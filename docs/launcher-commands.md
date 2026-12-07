@@ -230,13 +230,33 @@ MCP: `account_sign_out`, needs `confirm: true`.
 
 ## `horizon-launcher account select`
 
-Play as this account.
+Play as this account, or this offline name.
 
     horizon-launcher account select <WHO>
 
 - `WHO`
 
 MCP: `account_select`.
+
+## `horizon-launcher account add-offline`
+
+easy-horizon: add an offline name (3-16 letters, digits or _) and play as it, with no Microsoft account: single-player and offline-mode servers.
+
+    horizon-launcher account add-offline <NAME>
+
+- `NAME`
+
+MCP: `account_add_offline`.
+
+## `horizon-launcher account remove-offline`
+
+easy-horizon: forget an offline name.
+
+    horizon-launcher account remove-offline <NAME>
+
+- `NAME`
+
+MCP: `account_remove_offline`.
 
 ## `horizon-launcher settings`
 

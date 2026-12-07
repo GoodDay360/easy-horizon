@@ -597,6 +597,10 @@ impl Launcher {
     /// Settings' Microsoft accounts: who is signed in and plays, the sign-in with its code. The
     /// rows are numbered from 01; returns them and how many there are.
     pub(crate) fn account_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
+        // easy-horizon: offline-only: the offline names, no Microsoft rows.
+        if !owner_page::sign_in_preview() {
+            return (div().flex().flex_col().child(self.offline_rows(cx)), 0);
+        }
         let t = self.theme;
         let (mut rows, mut n) = self.microsoft_rows(cx);
         n += 1;
@@ -608,6 +612,8 @@ impl Launcher {
             action,
             &t,
         ));
+        // easy-horizon: the offline names.
+        rows = rows.child(self.offline_rows(cx));
         (rows, n)
     }
 

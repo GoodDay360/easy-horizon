@@ -1009,7 +1009,8 @@ impl Launcher {
         let strip = self.nav_strip.render(tabs, &t, performance, window);
 
         let (name, how) = self.who_plays();
-        let face = self.accounts.selected().map(|a| a.uuid.clone());
+        // easy-horizon: an offline name's key draws the plain head.
+        let face = self.playing_key();
         let open = self.account_menu;
         // Signed out, the chip is only the face: the Sign in with Microsoft button beside it
         // says it once, and the page tabs keep their room.
@@ -1076,7 +1077,7 @@ impl Launcher {
             .children(self.glass_account_menu(cx));
 
         // Signing in with Microsoft, while nobody is: the mockup's button.
-        let sign_in = self.accounts.selected().is_none().then(|| {
+        let sign_in = self.playing_key().is_none().then(|| {
             keyboard(
                 div()
                     .id("topbar-sign-in")
@@ -1090,16 +1091,16 @@ impl Launcher {
                     .bg(white(fill::BUTTON))
                     .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
                     .cursor_pointer()
-                    .child(microsoft::logo(16.))
+                    // easy-horizon: offline-only: adds an offline name (Settings).
                     .when(!tight, |d| {
                         d.child(
                             ui::text(14., FontWeight::MEDIUM, ink::FULL)
-                                .child(tr("Sign in with Microsoft")),
+                                .child(tr("Add an offline name")),
                         )
                     })
-                    .when(tight, |d| d.tooltip(ui::tip(tr("Sign in with Microsoft"))))
+                    .when(tight, |d| d.tooltip(ui::tip(tr("Add an offline name"))))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_sign_in();
+                        this.go(Page::Settings);
                         cx.notify();
                     })),
                 &t,
@@ -1198,7 +1199,7 @@ impl Launcher {
         }
         let t = self.theme;
         let soft = self.look.accent_soft;
-        let now = self.accounts.selected().map(|a| a.uuid.clone());
+        let now = self.playing_key();
         let mut menu = ui::popover(250.)
             .id("account-menu")
             .occlude()

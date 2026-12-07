@@ -372,6 +372,40 @@ pub fn missing_library(
     })
 }
 
+/// easy-horizon: a library [`missing_library`] finds missing, with where the version JSON says
+/// to download it.
+#[derive(Debug, PartialEq)]
+pub struct MissingLibrary {
+    /// Its path under `libraries` in the version JSON (`org/lwjgl/...`).
+    pub relative: PathBuf,
+    /// The download URL the version JSON gives, if any.
+    pub url: Option<String>,
+    pub sha1: String,
+}
+
+/// easy-horizon: [`missing_library`], with its URL and sha1, for a download of the library.
+pub fn missing_library_download(
+    libraries: &Path,
+    manifest: &Path,
+    imported: Option<&Path>,
+) -> Option<MissingLibrary> {
+    let found = missing_library(libraries, manifest, imported)?;
+    let manifest = read_json(manifest).ok()?;
+    let artifacts = client_library_artifacts(&manifest).ok()?;
+    artifacts.into_iter().find_map(|(name, artifact)| {
+        let (path, sha1) = artifact_fields(artifact).ok()?;
+        let relative = safe_relative(path)?;
+        (library_in(libraries, name, &relative) == found).then(|| MissingLibrary {
+            relative,
+            url: artifact
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            sha1: sha1.to_owned(),
+        })
+    })
+}
+
 /// A Maven name's path in a repository: `com.mojang:minecraft:26.3:client` is
 /// `com/mojang/minecraft/26.3/minecraft-26.3-client.jar`. Prism Launcher keeps a native's
 /// classifier in the artifact name (`org.lwjgl:lwjgl-freetype-natives-linux:3.4.3`), which this

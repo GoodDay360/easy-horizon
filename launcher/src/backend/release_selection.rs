@@ -15,11 +15,10 @@ pub(super) fn snapshot(tag: &str) -> Result<Vec<Release>, String> {
             "{tag} is not a snapshot's snapshot-<date>-<commit>."
         ));
     }
-    let release = crate::github::json_optional(&format!(
-        "{}/repos/{}/releases/tags/{tag}",
-        crate::github::API,
-        super::REPO
-    ))?
+    // easy-horizon: in upstream's list (its GitHub organization is gone).
+    let release = super::release_list()?
+        .as_array()
+        .and_then(|all| all.iter().find(|r| r["tag_name"].as_str() == Some(tag)).cloned())
     .ok_or_else(|| format!("No Horizon snapshot is tagged {tag}."))?;
     let settings = super::Settings::load();
     let assets = super::game_assets_for(
@@ -96,7 +95,7 @@ mod tests {
                 assert_eq!(release.nightly.as_deref(), Some(channel));
                 assert_eq!(
                     release.asset,
-                    Some((format!("https://github.com/horizon-rust/horizon/releases/download/{channel}/horizon-linux-x86_64.tar.gz"), 123))
+                    Some((format!("https://dl.playhorizon.dev/{channel}/horizon-linux-x86_64.tar.gz"), 123))
                 );
             }
         }

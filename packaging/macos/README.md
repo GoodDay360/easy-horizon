@@ -5,11 +5,11 @@
 - `Horizon.app`: `Contents/MacOS/horizon-launcher`, `Contents/Info.plist` (this folder's, bundle
   id `dev.horizon.launcher`, macOS 11 or later), `Contents/Resources/horizon.icns`
   (`packaging/icons`, from `cargo run -p xtask -- icons`).
-- `horizon-launcher-macos-arm64.dmg`: the installer. Opening it shows the app and a link to
+- `easy-horizon-macos-arm64.dmg`: the installer. Opening it shows the app and a link to
   Applications over `background.png` / `background@2x.png` (drawn from `background.html`); the
   player drags one onto the other. Built by [dmgbuild](https://github.com/dmgbuild/dmgbuild),
   which writes the Finder layout without a GUI session.
-- `horizon-launcher-macos-arm64.zip`: the same app, zipped with `ditto`. The launcher updates
+- `easy-horizon-macos-arm64.zip`: the same app, zipped with `ditto`. The launcher updates
   itself from this: inside Horizon.app it replaces the whole bundle (copied beside it, then
   swapped in by renaming, then restarted); a bare `horizon-launcher` binary, as launchers before
   the app shipped, finds the binary inside the zip and replaces only itself.

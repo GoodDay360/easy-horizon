@@ -476,6 +476,10 @@ impl Launcher {
     /// answer, or the selected account's own (a preview for it, a claim), from this visit or kept
     /// on disk.
     pub(super) fn wardrobe_shown(&self) -> bool {
+        // easy-horizon: offline-only: no Wardrobe or Shop (they need a Microsoft account).
+        if !owner_page::sign_in_preview() {
+            return false;
+        }
         let own = (self.wardrobe.as_ref())
             .and_then(|w| w.saved.me.as_ref())
             .map(|m| &m.claim)
@@ -1332,17 +1336,14 @@ impl Launcher {
     /// No Microsoft account selected: the way to sign in (the Wardrobe's and the Shop's).
     fn wardrobe_sign_in(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let sign_in = button(
-            "wardrobe-sign-in",
-            "Sign in with Microsoft",
-            Kind::Primary,
-            &t,
-        )
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.go(Page::Settings);
-            this.start_sign_in();
-            cx.notify();
-        }));
+        // easy-horizon: offline-only: skins and capes need a Microsoft account, so this only
+        // says so; the button opens the offline names.
+        let sign_in = button("wardrobe-sign-in", "Offline names", Kind::Secondary, &t).on_click(
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.go(Page::Settings);
+                cx.notify();
+            }),
+        );
         glass::plate(radius::PANEL)
             .flex()
             .items_center()

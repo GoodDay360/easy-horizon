@@ -723,7 +723,7 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
 }
 
 #[test]
-fn files_from_launchers_with_offline_names_load_and_lose_them_on_save() {
+fn files_from_launchers_with_offline_names_load_and_keep_them_on_save() {
     let dir = std::env::temp_dir().join(format!("horizon-old-offline-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("skins")).unwrap();
@@ -742,7 +742,9 @@ fn files_from_launchers_with_offline_names_load_and_lose_them_on_save() {
     let mut accounts = Accounts::load_from(&path);
     assert_eq!(accounts.accounts, vec![notch()]);
     assert!(accounts.selected().is_none());
-    // The account plays, and the save drops the names, their looks and their files.
+    // easy-horizon: the offline name is kept and still plays; the account's own launch works, and
+    // the save keeps the names (only the old looks are dropped) and leaves their files alone.
+    assert_eq!(accounts.offline_selected(), Some("Builder_1"));
     let (_, ep) = mock(|_| {});
     let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
     assert_eq!(pass.session.unwrap().0.uuid, UUID);
@@ -751,9 +753,14 @@ fn files_from_launchers_with_offline_names_load_and_lose_them_on_save() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
         saved,
-        serde_json::json!({ "accounts": accounts.accounts, "selected": UUID })
+        serde_json::json!({
+            "accounts": accounts.accounts,
+            "selected": UUID,
+            "offline": ["Builder_1"],
+            "offline_selected": "Builder_1",
+        })
     );
-    assert!(!dir.join("skins").exists());
+    assert!(dir.join("skins").exists());
     // The developer option of 0.2.58 reads as nothing and is not written back.
     let settings = crate::backend::Settings::parse(r#"{"dev_offline": true, "keep_versions": 3}"#);
     let saved = serde_json::to_value(&settings).unwrap();
@@ -1145,18 +1152,13 @@ fn session_files_are_private_and_complete() {
 }
 
 #[test]
-fn client_id_is_configuration() {
-    // The run-time variable overrides; empty means not configured.
-    std::env::set_var("HORIZON_MSA_CLIENT_ID", " ");
-    assert_eq!(client_id(), None);
+fn client_id_is_never_configured() {
+    // easy-horizon: offline-only: no Microsoft sign-in, whatever the environment says.
     std::env::set_var(
         "HORIZON_MSA_CLIENT_ID",
         "00000000-1111-2222-3333-444444444444",
     );
-    assert_eq!(
-        client_id().as_deref(),
-        Some("00000000-1111-2222-3333-444444444444")
-    );
+    assert_eq!(client_id(), None);
     std::env::remove_var("HORIZON_MSA_CLIENT_ID");
 }
 
@@ -1178,7 +1180,8 @@ fn play_as_picks_a_signed_in_account() {
     // An accounts.json written now has nothing but the accounts and who plays.
     assert_eq!(
         serde_json::to_string(&Accounts::default()).unwrap(),
-        r#"{"accounts":[],"selected":null}"#
+        // easy-horizon: and the offline names.
+        r#"{"accounts":[],"selected":null,"offline":[]}"#
     );
 }
 

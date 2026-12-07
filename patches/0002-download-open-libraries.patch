@@ -1,0 +1,174 @@
+diff --git a/crates/horizon-prepare/src/artifacts.rs b/crates/horizon-prepare/src/artifacts.rs
+index 53c9738af9..c03084a020 100644
+--- a/crates/horizon-prepare/src/artifacts.rs
++++ b/crates/horizon-prepare/src/artifacts.rs
+@@ -372,6 +372,40 @@ pub fn missing_library(
+     })
+ }
+ 
++/// easy-horizon: a library [`missing_library`] finds missing, with where the version JSON says
++/// to download it.
++#[derive(Debug, PartialEq)]
++pub struct MissingLibrary {
++    /// Its path under `libraries` in the version JSON (`org/lwjgl/...`).
++    pub relative: PathBuf,
++    /// The download URL the version JSON gives, if any.
++    pub url: Option<String>,
++    pub sha1: String,
++}
++
++/// easy-horizon: [`missing_library`], with its URL and sha1, for a download of the library.
++pub fn missing_library_download(
++    libraries: &Path,
++    manifest: &Path,
++    imported: Option<&Path>,
++) -> Option<MissingLibrary> {
++    let found = missing_library(libraries, manifest, imported)?;
++    let manifest = read_json(manifest).ok()?;
++    let artifacts = client_library_artifacts(&manifest).ok()?;
++    artifacts.into_iter().find_map(|(name, artifact)| {
++        let (path, sha1) = artifact_fields(artifact).ok()?;
++        let relative = safe_relative(path)?;
++        (library_in(libraries, name, &relative) == found).then(|| MissingLibrary {
++            relative,
++            url: artifact
++                .get("url")
++                .and_then(Value::as_str)
++                .map(str::to_owned),
++            sha1: sha1.to_owned(),
++        })
++    })
++}
++
+ /// A Maven name's path in a repository: `com.mojang:minecraft:26.3:client` is
+ /// `com/mojang/minecraft/26.3/minecraft-26.3-client.jar`. Prism Launcher keeps a native's
+ /// classifier in the artifact name (`org.lwjgl:lwjgl-freetype-natives-linux:3.4.3`), which this
+diff --git a/launcher/src/sources.rs b/launcher/src/sources.rs
+index 66c062b8e5..bf9b0dacdd 100644
+--- a/launcher/src/sources.rs
++++ b/launcher/src/sources.rs
+@@ -385,6 +385,38 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
+     )
+ }
+ 
++/// easy-horizon: downloads the first library `found` lacks into the import (`imported`), from the
++/// URL its version file gives, checked by its sha1: only an open-source one, never one under
++/// `com/mojang/` (the game's own files still come from the player's install). Whether it did.
++fn download_open_library(found: &Found, imported: &Path, fetch: Fetch, log: &dyn Fn(String)) -> bool {
++    let Some(manifest) = found.manifest.as_ref() else {
++        return false;
++    };
++    let Some(library) = horizon_platform::prepare::artifacts::missing_library_download(
++        &found.base.join("libraries"),
++        manifest,
++        Some(imported),
++    ) else {
++        return false;
++    };
++    if library.relative.starts_with("com/mojang") {
++        return false;
++    }
++    let Some(url) = library.url.filter(|u| u.starts_with("https://")) else {
++        return false;
++    };
++    let file = library.relative.display().to_string();
++    log(format!("Downloading the missing library {file} from {url}"));
++    let destination = imported.join("libraries/client").join(&library.relative);
++    match fetch_checked(fetch, &url, &library.sha1).and_then(|body| write_file(&destination, &body)) {
++        Ok(()) => true,
++        Err(e) => {
++            log(format!("Couldn't download {file}: {e}"));
++            false
++        }
++    }
++}
++
+ /// What Home says when the only folders with the game lack one of its libraries (`file`).
+ pub fn incomplete(version: &str, file: &str) -> String {
+     crate::i18n::trf(
+@@ -416,6 +448,14 @@ pub fn resolve(
+     let mut incomplete = None;
+     let mut look = |dir: &Path| {
+         let found = find(dir, pins)?;
++        // easy-horizon: an open-source library the folder lacks is downloaded into the import.
++        if let Some(imported) = whole {
++            for _ in 0..256 {
++                if !download_open_library(&found, imported, fetch, log) {
++                    break;
++                }
++            }
++        }
+         let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
+             return Ok(found);
+         };
+diff --git a/launcher/src/sources_tests.rs b/launcher/src/sources_tests.rs
+index 9320b22204..cf1234cf96 100644
+--- a/launcher/src/sources_tests.rs
++++ b/launcher/src/sources_tests.rs
+@@ -689,3 +689,66 @@ fn a_folder_missing_a_library_is_passed_over() {
+     assert_eq!(pick(&[], true), Resolved::Folder(partial.clone()));
+     assert!(mojang.urls.lock().unwrap().is_empty());
+ }
++
++/// easy-horizon: an open-source library the folder lacks (the Modrinth App's 26.3 lacked
++/// lwjgl-freetype) is downloaded from its version-file URL into the import, checked by sha1, and
++/// the folder is used; one under `com/mojang/` never is, nor a download with the wrong sha1.
++#[test]
++fn a_missing_open_library_is_downloaded_into_the_import() {
++    let library = |path: &str, body: &[u8]| {
++        format!(
++            r#"{{"name": "x:{path}:1", "downloads": {{"artifact": {{"path": "{path}",
++            "sha1": "{}", "size": 3, "url": "https://libraries.example/{path}"}}}}}}"#,
++            sha1_hex(body)
++        )
++    };
++    let manifest_for = |path: &str| {
++        format!(
++            r#"{{"id": "26.3", "libraries": [{}]}}"#,
++            library(path, b"lib")
++        )
++    };
++    let run = |path: &str, served: &[u8]| {
++        let manifest = manifest_for(path);
++        let pins = Pins::read(&serde_json::json!({ "minecraft": {
++            "version": "26.3",
++            "client_sha1": sha1_hex(CLIENT),
++            "manifest_sha1": sha1_hex(manifest.as_bytes()),
++        }}))
++        .unwrap();
++        let s = Scratch::new(&format!("download-{}", path.len()));
++        let folder = s.0.join(".minecraft");
++        s.write(".minecraft/versions/26.3/26.3.jar", CLIENT);
++        s.write(".minecraft/versions/26.3/26.3.json", manifest.as_bytes());
++        let imported = s.0.join("version/.local/minecraft/26.3");
++        let mojang = Mojang::new(served);
++        let resolved = resolve(
++            &folder,
++            &pins,
++            &[],
++            &s.0.join("linked"),
++            Some(&imported),
++            &|u| mojang.fetch(u),
++            &|_| {},
++        )
++        .unwrap();
++        let copy = fs::read(imported.join("libraries/client").join(path)).ok();
++        let urls = mojang.urls.lock().unwrap().clone();
++        (resolved == Resolved::Folder(folder), copy, urls)
++    };
++
++    let lwjgl = "org/lwjgl/lwjgl-freetype/3.4.3/lwjgl-freetype-3.4.3.jar";
++    let (used, copy, urls) = run(lwjgl, b"lib");
++    assert!(used);
++    assert_eq!(copy.as_deref(), Some(&b"lib"[..]));
++    assert_eq!(urls, [format!("https://libraries.example/{lwjgl}")]);
++
++    let (used, copy, _) = run(lwjgl, b"tampered");
++    assert!(!used);
++    assert_eq!(copy, None);
++
++    let (used, copy, urls) = run("com/mojang/brigadier/1/brigadier-1.jar", b"lib");
++    assert!(!used);
++    assert_eq!(copy, None);
++    assert!(urls.is_empty());
++}

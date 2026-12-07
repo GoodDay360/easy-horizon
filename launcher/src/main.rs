@@ -30,6 +30,7 @@ mod frame;
 mod game_tools;
 mod github_mods_page;
 mod glass_account;
+mod offline_names;
 mod glass_home;
 mod glass_home_lists;
 mod glass_home_mods;
@@ -546,6 +547,11 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    /// easy-horizon: Settings' Add an offline name field, the same way, and why it refused.
+    offline_input: line_edit::LineEdit,
+    offline_focused: bool,
+    offline_focus: FocusHandle,
+    offline_error: Option<String>,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).
@@ -700,8 +706,8 @@ fn page_after_startup(page: Page, data_folder_failed: bool) -> Page {
 fn menus() -> Vec<Menu> {
     vec![
         Menu {
-            name: "Horizon Launcher".into(),
-            items: vec![MenuItem::action(tr("Quit Horizon Launcher"), Quit)],
+            name: "Easy Horizon".into(),
+            items: vec![MenuItem::action(tr("Quit Easy Horizon"), Quit)],
             disabled: false,
         },
         Menu {
@@ -861,7 +867,7 @@ mod tests {
         let say = |prepared, owner| play_label(play_press(prepared, owner, false), owner);
         assert_eq!(say(true, Some(true)), "Play");
         assert_eq!(say(false, Some(true)), "Prepare & play");
-        assert_eq!(say(false, Some(false)), "Sign in to play");
+        assert_eq!(say(false, Some(false)), "Add an offline name"); // easy-horizon
         assert_eq!(say(false, None), "Play");
     }
 
@@ -939,10 +945,10 @@ mod tests {
     #[test]
     fn the_app_menu_has_quit() {
         let menus = super::menus();
-        assert_eq!(menus[0].name, "Horizon Launcher");
+        assert_eq!(menus[0].name, "Easy Horizon");
         assert!(matches!(
             &menus[0].items[0],
-            gpui::MenuItem::Action { name, .. } if name == "Quit Horizon Launcher"
+            gpui::MenuItem::Action { name, .. } if name == "Quit Easy Horizon"
         ));
     }
 

@@ -5,14 +5,43 @@
   </picture>
 </p>
 
+<h1 align="center">Easy Horizon</h1>
+
 <p align="center">
-  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
-  Play on existing worlds and servers.
+  <b>The Horizon launcher, offline accounts only.</b><br>
+  Play Horizon under an offline name: no Microsoft sign-in.
 </p>
 
 <p align="center">
-  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
-  <sub>You need your own copy of Minecraft: Java Edition.</sub>
+  <a href="https://github.com/GoodDay360/easy-horizon/releases/latest"><img src="docs/media/readme/download-button.png" alt="Download Easy Horizon for Windows, macOS and Linux" width="400"></a><br>
+  <sub>Windows: <code>easy-horizon-setup.exe</code> · Linux: <code>easy-horizon-linux-x86_64.AppImage</code> · macOS: <code>easy-horizon-macos-arm64.dmg</code></sub>
+</p>
+
+> [!IMPORTANT]
+> **Offline accounts only.** Easy Horizon has no Microsoft sign-in: you add an offline name
+> (3–16 letters, digits or `_`) and play as it. Skins, capes, the Wardrobe and the Shop need a
+> Microsoft account, so they aren't here, and online-mode servers won't let an offline name join.
+>
+> **You still need Minecraft 26.3 files on your PC.** Easy Horizon takes the game's files from a
+> Minecraft: Java Edition 26.3 install you already have (the official launcher, Modrinth App or
+> similar), since it can't download them from Mojang without a sign-in.
+
+What Easy Horizon changes from upstream Horizon:
+
+- **Offline names** instead of Microsoft accounts.
+- **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and
+  Nightly adds upstream's mirror builds too.
+- **Updates itself** from this repository's releases, signed with this project's own key.
+- **Missing open-source libraries** (such as LWJGL) are downloaded and checked instead of stopping Play.
+
+Easy Horizon is an unofficial fork, not made by or affiliated with the Horizon team, Mojang or
+Microsoft. Everything below is upstream Horizon's own README.
+
+---
+
+<p align="center">
+  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
+  Play on existing worlds and servers.
 </p>
 
 <p align="center">

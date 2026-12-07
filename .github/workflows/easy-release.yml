@@ -1,0 +1,169 @@
+name: easy-release
+
+# easy-horizon's launcher releases. Push a tag launcher@X.Y.Z (e.g. launcher@1.0.0), or draft a
+# release with that tag and push it from there: this builds the launcher for Linux, Windows and macOS with upstream's own
+# packaging scripts, under the file names the launcher updates itself from, signs them
+# (SHA256SUMS + SHA256SUMS.sig with the RELEASE_SIGNING_KEY secret, whose public key is in
+# crates/horizon-release-sign/easy-release-keys.txt) and attaches them, plus the project's knowledge
+# graph (graph.json.gz from `graphify update .`). The release stays a draft until every file is on
+# it, then is published (a failed build publishes nothing); installed launchers then update to it.
+#
+# Actions > easy-release > Run workflow with no tag: builds main and keeps the files as the run's
+# artifacts (unsigned, nothing published).
+on:
+  push:
+    tags: ["launcher@*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (launcher@X.Y.Z) to build and attach to; empty = build main only
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+
+jobs:
+  launcher:
+    name: launcher ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04
+            binary: horizon-launcher
+            asset: easy-horizon-linux-x86_64.tar.gz
+          - name: windows-x64
+            os: windows-latest
+            binary: horizon-launcher.exe
+            asset: easy-horizon-windows-x64.zip
+            setup_asset: easy-horizon-setup.exe
+          - name: macos-arm64
+            os: macos-15
+            binary: horizon-launcher
+            asset: easy-horizon-macos-arm64.zip
+            mac_arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || 'main' }}
+      - name: The version, from the tag
+        run: |
+          if [[ "$TAG" == launcher@* ]]; then
+            echo "HORIZON_LAUNCHER_VERSION=${TAG#launcher@}" >> "$GITHUB_ENV"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher
+          shared-key: easy-launcher-${{ matrix.name }}
+      - name: Linux libraries GPUI links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev patchelf
+      - run: cargo build --release --locked
+      - name: Package (as upstream does)
+        run: |
+          rm -rf dist out && mkdir -p out
+          version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Horizon.app, zipped (self-update) and in a .dmg (installer), signed ad hoc.
+            python3 -m venv "$RUNNER_TEMP/dmg" && "$RUNNER_TEMP/dmg/bin/pip" install --quiet dmgbuild==1.6.5
+            DMGBUILD="$RUNNER_TEMP/dmg/bin/dmgbuild" ../packaging/macos/package.sh "target/release/${{ matrix.binary }}" "$version" out ${{ matrix.mac_arch }}
+            rm -rf out/Horizon.app
+          else
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              # The AppImage players download; it updates itself from the next release's AppImage.
+              ../packaging/linux/appimage.sh "target/release/${{ matrix.binary }}" "$version" out
+            fi
+            mkdir -p dist
+            cp "target/release/${{ matrix.binary }}" dist/
+            if [[ "${{ matrix.asset }}" == *.tar.gz ]]; then
+              (cd dist && tar czf ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            else
+              (cd dist && 7z a ../out/${{ matrix.asset }} ${{ matrix.binary }})
+            fi
+          fi
+          if [[ -n "${{ matrix.setup_asset }}" ]]; then
+            # The launcher under its setup name: started with no arguments it installs itself.
+            cp "target/release/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"
+          fi
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-${{ matrix.name }}
+          path: launcher/out/*
+
+  publish:
+    # Signs every launcher file together, puts them and the graph on a draft release, then
+    # publishes it.
+    if: always() && needs.launcher.result == 'success' && startsWith(github.ref_name, 'launcher@') || always() && needs.launcher.result == 'success' && startsWith(inputs.tag, 'launcher@')
+    needs: [launcher, graph]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          sparse-checkout: tools/ci/sign_release.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: launcher-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: graph
+          path: extra
+      - name: Sign (SHA256SUMS, SHA256SUMS.sig)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "::error::No RELEASE_SIGNING_KEY secret: launchers would refuse this update."; exit 1; }
+          tools/ci/sign_release.sh "$TAG" dist/*
+          ls -l dist extra || true
+      - name: Draft, attach, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          if ! gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$repo" --draft --verify-tag \
+              --title "Easy Horizon ${TAG#launcher@}" --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "$repo"
+          if [ -f extra/graph.json.gz ]; then
+            gh release upload "$TAG" extra/graph.json.gz --clobber --repo "$repo"
+          fi
+          gh release edit "$TAG" --repo "$repo" --draft=false --latest
+
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || 'main' }}
+      - uses: astral-sh/setup-uv@v6
+      - name: Build the graph
+        run: |
+          uv tool install graphifyy
+          graphify update .
+          gzip -9 -c graphify-out/graph.json > graph.json.gz
+      - name: Keep as run artifact (the publish job attaches it)
+        uses: actions/upload-artifact@v4
+        with:
+          name: graph
+          path: graph.json.gz
