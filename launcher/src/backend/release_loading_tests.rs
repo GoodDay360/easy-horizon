@@ -187,24 +187,24 @@ fn each_platform_download_is_bound_to_the_fork_not_the_provider_url() {
             "linux",
             "x86_64",
             "horizon-linux-x86_64.tar.gz",
-            "horizon-launcher-linux-x86_64.tar.gz",
+            "easy-horizon-linux-x86_64.tar.gz",
         ),
         (
             "windows",
             "x86_64",
             "horizon-windows-x64.zip",
-            "horizon-launcher-windows-x64.zip",
+            "easy-horizon-windows-x64.zip",
         ),
         (
             "macos",
             "aarch64",
             "horizon-macos-arm64.zip",
-            "horizon-launcher-macos-arm64.zip",
+            "easy-horizon-macos-arm64.zip",
         ),
     ];
     let assets: Vec<_> = platforms.iter().flat_map(|(_, _, game, launcher)| [game, launcher])
         .map(|name| serde_json::json!({"name": name, "size": 9,
-            "browser_download_url": "https://github.com/horizon-rust/horizon/releases/download/wrong/file"}))
+            "browser_download_url": "https://dl.playhorizon.dev/wrong/file"}))
         .collect();
     let list = serde_json::json!([
         {"tag_name": "v0.9.9", "assets": assets},
@@ -226,9 +226,13 @@ fn each_platform_download_is_bound_to_the_fork_not_the_provider_url() {
             assert_eq!(
                 parsed[0].asset,
                 Some((
-                    format!(
-                        "https://github.com/horizon-rust/horizon/releases/download/{tag}/{expected}"
-                    ),
+                    // easy-horizon: game builds from upstream's downloads, launcher updates from
+                    // easy-horizon's own GitHub releases.
+                    if tag.starts_with("launcher@") {
+                        format!("https://github.com/GoodDay360/easy-horizon/releases/download/{tag}/{expected}")
+                    } else {
+                        format!("https://dl.playhorizon.dev/{tag}/{expected}")
+                    },
                     9
                 ))
             );
@@ -257,7 +261,7 @@ fn decoy_asset_names_never_replace_the_exact_platform_asset() {
                 got[0].asset,
                 Some((
                     format!(
-                        "https://github.com/horizon-rust/horizon/releases/download/{encoded}/{asset}"
+                        "https://dl.playhorizon.dev/{encoded}/{asset}"
                     ),
                     2
                 ))
@@ -280,7 +284,7 @@ fn decoy_asset_names_never_replace_the_exact_platform_asset() {
     assert!(draft.is_empty());
     assert_eq!(
         crate::signed::asset_url("../../x", "../evil.zip"),
-        "https://github.com/horizon-rust/horizon/releases/download/..%2F..%2Fx/..%2Fevil.zip"
+        "https://dl.playhorizon.dev/..%2F..%2Fx/..%2Fevil.zip"
     );
 }
 

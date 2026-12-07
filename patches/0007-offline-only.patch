@@ -1,0 +1,267 @@
+diff --git a/launcher/src/account.rs b/launcher/src/account.rs
+index 6d102dec25..c9880f26d3 100644
+--- a/launcher/src/account.rs
++++ b/launcher/src/account.rs
+@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ /// The keychain service name every secret is stored under.
+ pub const SERVICE: &str = "dev.playhorizon.launcher";
+ const SCOPE: &str = "XboxLive.signin offline_access";
+-pub const NOT_CONFIGURED: &str = "This build of the launcher has no Microsoft sign-in (HORIZON_MSA_CLIENT_ID), so it can't start the game.";
++pub const NOT_CONFIGURED: &str = "This launcher is offline-only, with no Microsoft sign-in: add an offline name to play (Settings, or horizon-launcher account add-offline NAME).";
+ /// What every Play says while no account in the launcher owns the game.
+ pub const NEEDS_OWNER: &str =
+     "Sign in with a Microsoft account that owns Minecraft: Java Edition to play";
+@@ -40,11 +40,8 @@ const RENEW_BEFORE: u64 = 3600;
+ /// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
+ /// empty value means none.
+ pub fn client_id() -> Option<String> {
+-    std::env::var("HORIZON_MSA_CLIENT_ID")
+-        .ok()
+-        .or_else(|| option_env!("HORIZON_MSA_CLIENT_ID").map(str::to_owned))
+-        .map(|id| id.trim().to_owned())
+-        .filter(|id| !id.is_empty())
++    // easy-horizon: offline-only, no Microsoft sign-in at all.
++    None
+ }
+ 
+ /// Where the requests go: the real services, or a mock in tests.
+diff --git a/launcher/src/account/tests.rs b/launcher/src/account/tests.rs
+index 41b0ce5276..2985359eda 100644
+--- a/launcher/src/account/tests.rs
++++ b/launcher/src/account/tests.rs
+@@ -1152,18 +1152,13 @@ fn session_files_are_private_and_complete() {
+ }
+ 
+ #[test]
+-fn client_id_is_configuration() {
+-    // The run-time variable overrides; empty means not configured.
+-    std::env::set_var("HORIZON_MSA_CLIENT_ID", " ");
+-    assert_eq!(client_id(), None);
++fn client_id_is_never_configured() {
++    // easy-horizon: offline-only: no Microsoft sign-in, whatever the environment says.
+     std::env::set_var(
+         "HORIZON_MSA_CLIENT_ID",
+         "00000000-1111-2222-3333-444444444444",
+     );
+-    assert_eq!(
+-        client_id().as_deref(),
+-        Some("00000000-1111-2222-3333-444444444444")
+-    );
++    assert_eq!(client_id(), None);
+     std::env::remove_var("HORIZON_MSA_CLIENT_ID");
+ }
+ 
+diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
+index f530104d81..96217ae30b 100644
+--- a/launcher/src/blocks_settings.rs
++++ b/launcher/src/blocks_settings.rs
+@@ -597,6 +597,10 @@ impl Launcher {
+     /// Settings' Microsoft accounts: who is signed in and plays, the sign-in with its code. The
+     /// rows are numbered from 01; returns them and how many there are.
+     pub(crate) fn account_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
++        // easy-horizon: offline-only: the offline names, no Microsoft rows.
++        if !owner_page::sign_in_preview() {
++            return (div().flex().flex_col().child(self.offline_rows(cx)), 0);
++        }
+         let t = self.theme;
+         let (mut rows, mut n) = self.microsoft_rows(cx);
+         n += 1;
+diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
+index 3641b6a667..9ad763cf43 100644
+--- a/launcher/src/cli.rs
++++ b/launcher/src/cli.rs
+@@ -2010,9 +2010,9 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+                     "owner": accounts.has_owner(account::store()),
+                 }));
+             } else if accounts.accounts.is_empty() && accounts.offline.is_empty() {
++                // easy-horizon: offline-only.
+                 println!(
+-                    "No Microsoft account signed in. Play needs one that owns Minecraft: Java \
+-                     Edition: horizon-launcher account sign-in"
++                    "No offline name yet. Add one to play: horizon-launcher account add-offline NAME"
+                 );
+             } else {
+                 let offline_plays = accounts.offline_selected().map(str::to_owned);
+diff --git a/launcher/src/frame.rs b/launcher/src/frame.rs
+index 9a3d76c9d4..b23a93f897 100644
+--- a/launcher/src/frame.rs
++++ b/launcher/src/frame.rs
+@@ -1091,16 +1091,16 @@ impl Launcher {
+                     .bg(white(fill::BUTTON))
+                     .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
+                     .cursor_pointer()
+-                    .child(microsoft::logo(16.))
++                    // easy-horizon: offline-only: adds an offline name (Settings).
+                     .when(!tight, |d| {
+                         d.child(
+                             ui::text(14., FontWeight::MEDIUM, ink::FULL)
+-                                .child(tr("Sign in with Microsoft")),
++                                .child(tr("Add an offline name")),
+                         )
+                     })
+-                    .when(tight, |d| d.tooltip(ui::tip(tr("Sign in with Microsoft"))))
++                    .when(tight, |d| d.tooltip(ui::tip(tr("Add an offline name"))))
+                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                        this.start_sign_in();
++                        this.go(Page::Settings);
+                         cx.notify();
+                     })),
+                 &t,
+diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
+index 2efa8d9d4e..ba1191396b 100644
+--- a/launcher/src/glass_account.rs
++++ b/launcher/src/glass_account.rs
+@@ -30,10 +30,17 @@ impl Launcher {
+ 
+     fn glass_account_cards(&mut self, cx: &mut Context<Self>) -> Div {
+         let wide = self.window_width >= crate::glass_home::WIDE;
+-        // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
+-        if self.accounts.selected().is_none() && self.accounts.offline_selected().is_none() {
+-            return div().child(self.glass_microsoft_card(cx).w_full());
++        // easy-horizon: offline-only: no Microsoft card; who plays, once an offline name does.
++        let _ = (wide, cx);
++        if self.accounts.offline_selected().is_none() {
++            return div();
+         }
++        div().child(self.glass_who_plays().w_full().min_w_0().p(px(20.)))
++    }
++
++    #[allow(dead_code)]
++    fn glass_account_cards_with_microsoft(&mut self, cx: &mut Context<Self>) -> Div {
++        let wide = self.window_width >= crate::glass_home::WIDE;
+         let left = self.glass_who_plays();
+         let right = self.glass_microsoft_card(cx);
+         if wide {
+diff --git a/launcher/src/glass_settings.rs b/launcher/src/glass_settings.rs
+index 1fe65d98ec..60d311ed73 100644
+--- a/launcher/src/glass_settings.rs
++++ b/launcher/src/glass_settings.rs
+@@ -51,11 +51,10 @@ const INDEX: [&[&str]; 10] = [
+         "Light",
+     ],
+     &[
+-        "Microsoft account",
+-        "Sign in with Microsoft",
+-        "Sign out",
++        // easy-horizon: offline-only.
++        "Offline name",
++        "Add an offline name",
+         "Play as",
+-        "Skin",
+     ],
+     &[
+         "Install new versions automatically",
+diff --git a/launcher/src/launcher_play.rs b/launcher/src/launcher_play.rs
+index fc9df00be0..0dd2c5eb4a 100644
+--- a/launcher/src/launcher_play.rs
++++ b/launcher/src/launcher_play.rs
+@@ -670,6 +670,12 @@ impl Launcher {
+     }
+ 
+     pub(crate) fn begin_sign_in(&mut self, target: Option<account::Account>) {
++        // easy-horizon: offline-only: Settings' offline names instead of a Microsoft sign-in.
++        let _ = target;
++        self.cancel_sign_in();
++        self.go(Page::Settings);
++        return;
++        #[allow(unreachable_code)]
+         self.cancel_sign_in();
+         // The code page offers a private window: find the default browser meanwhile.
+         std::thread::spawn(|| {
+diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
+index 38632111a4..12a262d5b5 100644
+--- a/launcher/src/owner_page.rs
++++ b/launcher/src/owner_page.rs
+@@ -8,6 +8,10 @@ impl Launcher {
+     /// Whether the screen covers the window: no owner, and either Play was refused or the player
+     /// hasn't read it yet. The data question comes first.
+     pub(crate) fn asking_owner(&self) -> bool {
++        // easy-horizon: offline-only: this Microsoft screen never shows.
++        if !sign_in_preview() {
++            return false;
++        }
+         (!horizon_launcher::developer_offline::selected() || sign_in_preview())
+             && (self.owner == Some(false) || sign_in_preview())
+             // easy-horizon: never at launch (offline names play without an owner); only after
+@@ -20,6 +24,12 @@ impl Launcher {
+     /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
+     /// screen, or Microsoft still answering) is shown as it is, not started over.
+     pub(crate) fn sign_in_to_play(&mut self) {
++        // easy-horizon: offline-only: Play with no offline name opens Settings to add one.
++        if !sign_in_preview() {
++            self.offline_error = Some(tr("Add an offline name to play.").into());
++            self.go(Page::Settings);
++            return;
++        }
+         self.owner_screen_open = true;
+         let under_way = self.sign_in.is_some()
+             && !matches!(self.sign_in_state, None | Some(SignInState::Done(_)));
+diff --git a/launcher/src/switch_page.rs b/launcher/src/switch_page.rs
+index 12a005a6c8..841bb8ca0a 100644
+--- a/launcher/src/switch_page.rs
++++ b/launcher/src/switch_page.rs
+@@ -14,7 +14,8 @@ impl Launcher {
+         }
+         match self.accounts.selected() {
+             Some(a) => (a.name.clone(), tr("Microsoft account")),
+-            None => (String::new(), tr("Sign in with Microsoft")),
++            // easy-horizon: offline-only.
++            None => (String::new(), tr("Add an offline name")),
+         }
+     }
+ 
+diff --git a/launcher/src/wardrobe_page.rs b/launcher/src/wardrobe_page.rs
+index 785222b3e9..aa3c553d4d 100644
+--- a/launcher/src/wardrobe_page.rs
++++ b/launcher/src/wardrobe_page.rs
+@@ -476,6 +476,10 @@ impl Launcher {
+     /// answer, or the selected account's own (a preview for it, a claim), from this visit or kept
+     /// on disk.
+     pub(super) fn wardrobe_shown(&self) -> bool {
++        // easy-horizon: offline-only: no Wardrobe or Shop (they need a Microsoft account).
++        if !owner_page::sign_in_preview() {
++            return false;
++        }
+         let own = (self.wardrobe.as_ref())
+             .and_then(|w| w.saved.me.as_ref())
+             .map(|m| &m.claim)
+@@ -1332,17 +1336,14 @@ impl Launcher {
+     /// No Microsoft account selected: the way to sign in (the Wardrobe's and the Shop's).
+     fn wardrobe_sign_in(&self, cx: &mut Context<Self>) -> Div {
+         let t = self.theme;
+-        let sign_in = button(
+-            "wardrobe-sign-in",
+-            "Sign in with Microsoft",
+-            Kind::Primary,
+-            &t,
+-        )
+-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-            this.go(Page::Settings);
+-            this.start_sign_in();
+-            cx.notify();
+-        }));
++        // easy-horizon: offline-only: skins and capes need a Microsoft account, so this only
++        // says so; the button opens the offline names.
++        let sign_in = button("wardrobe-sign-in", "Offline names", Kind::Secondary, &t).on_click(
++            cx.listener(|this, _: &ClickEvent, _, cx| {
++                this.go(Page::Settings);
++                cx.notify();
++            }),
++        );
+         glass::plate(radius::PANEL)
+             .flex()
+             .items_center()
+diff --git a/launcher/src/widgets.rs b/launcher/src/widgets.rs
+index e4b8ecdf8e..6533dd4d8b 100644
+--- a/launcher/src/widgets.rs
++++ b/launcher/src/widgets.rs
+@@ -551,7 +551,8 @@ pub(crate) fn play_press(prepared: bool, owner: Option<bool>, busy: bool) -> Pla
+ pub(crate) fn play_label(press: PlayPress, owner: Option<bool>) -> &'static str {
+     match (press, owner) {
+         (PlayPress::PrepareThenPlay, _) => "Prepare & play",
+-        (PlayPress::Nothing, Some(false)) => "Sign in to play",
++        // easy-horizon: offline-only.
++        (PlayPress::Nothing, Some(false)) => "Add an offline name",
+         _ => "Play",
+     }
+ }

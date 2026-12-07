@@ -139,13 +139,13 @@ fn saved_profile<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
 
-/// Which builds an instance's "latest" follows. Missing in a saved instance: Nightly, so nobody
-/// is moved to an older build.
+/// Which builds an instance's "latest" follows. easy-horizon: Stable by default (new instances,
+/// and saved ones that name none), the build of the week rather than every day's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
-    Stable,
     #[default]
+    Stable,
     Nightly,
 }
 
@@ -169,7 +169,7 @@ pub struct Meta {
     /// its channel's Latest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The builds "latest" means for it; missing is [`Channel::Nightly`].
+    /// The builds "latest" means for it; missing is [`Channel::Stable`] (easy-horizon).
     #[serde(
         default,
         deserialize_with = "saved_channel",

@@ -2,18 +2,31 @@
 //! Microsoft accounts.
 use super::*;
 
+/// easy-horizon: how [`Launcher::players`] keys an offline name.
+const OFFLINE_KEY: &str = "offline:";
+
 impl Launcher {
     /// The chip's two lines: the name that plays, and how.
     pub(super) fn who_plays(&self) -> (String, &'static str) {
+        // easy-horizon: an offline name plays instead of the selected account.
+        if let Some(name) = self.accounts.offline_selected() {
+            return (name.to_owned(), tr("Offline"));
+        }
         match self.accounts.selected() {
             Some(a) => (a.name.clone(), tr("Microsoft account")),
-            None => (String::new(), tr("Sign in with Microsoft")),
+            // easy-horizon: offline-only.
+            None => (String::new(), tr("Add an offline name")),
         }
     }
 
     pub(super) fn play_as(&mut self, uuid: &str) {
         let mut accounts = Accounts::load();
-        let done = accounts.play_as(uuid).and_then(|()| accounts.save());
+        // easy-horizon: `offline:<name>` from [`Self::players`] plays as that offline name.
+        let done = match uuid.strip_prefix(OFFLINE_KEY) {
+            Some(name) => accounts.play_offline(name),
+            None => accounts.play_as(uuid),
+        }
+        .and_then(|()| accounts.save());
         match done {
             Ok(()) => self.accounts = accounts,
             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
@@ -27,7 +40,22 @@ impl Launcher {
             .accounts
             .iter()
             .map(|a| (a.uuid.clone(), a.name.clone(), tr("Microsoft")))
+            // easy-horizon: the offline names, keyed `offline:<name>`.
+            .chain(
+                self.accounts
+                    .offline
+                    .iter()
+                    .map(|n| (format!("{OFFLINE_KEY}{n}"), n.clone(), tr("Offline"))),
+            )
             .collect()
+    }
+
+    /// easy-horizon: who plays now as [`Self::players`] keys it.
+    pub(super) fn playing_key(&self) -> Option<String> {
+        match self.accounts.offline_selected() {
+            Some(name) => Some(format!("{OFFLINE_KEY}{name}")),
+            None => self.accounts.selected().map(|a| a.uuid.clone()),
+        }
     }
 
     /// The menu under the account chip, while open.
@@ -36,7 +64,7 @@ impl Launcher {
             return None;
         }
         let t = self.theme;
-        let now = self.accounts.selected().map(|a| a.uuid.clone());
+        let now = self.playing_key();
         let mut menu = div()
             .id("account-menu")
             .absolute()

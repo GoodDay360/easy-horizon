@@ -244,10 +244,13 @@ pub fn stable_builds(releases: &[Release]) -> Vec<StableBuild> {
     use chrono::Datelike;
     // (monday, date, tag): the newest date of a week wins; the first listed on a tie.
     let mut weeks: Vec<(String, String, String)> = Vec::new();
-    for r in releases
-        .iter()
-        .filter(|r| r.nightly.is_some() && r.asset.is_some())
-    {
+    // easy-horizon: upstream's main builds only, never a mirror build.
+    for r in releases.iter().filter(|r| {
+        r.nightly
+            .as_deref()
+            .is_some_and(|tag| !crate::mirror_builds::is_mirror_tag(tag))
+            && r.asset.is_some()
+    }) {
         let Some(date) = date_of(&r.tag) else {
             continue;
         };

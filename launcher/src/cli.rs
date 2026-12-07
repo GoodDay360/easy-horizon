@@ -140,8 +140,13 @@ enum AccountCmd {
         /// Its name or UUID
         who: String,
     },
-    /// Play as this account
+    /// Play as this account, or this offline name
     Select { who: String },
+    /// easy-horizon: add an offline name (3-16 letters, digits or _) and play as it, with no
+    /// Microsoft account: single-player and offline-mode servers
+    AddOffline { name: String },
+    /// easy-horizon: forget an offline name
+    RemoveOffline { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1997,17 +2002,28 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                         "selected": accounts.selected.as_ref() == Some(&a.uuid),
                         "authentication": account::session::status(account::store(), &a.uuid),
                     })).collect::<Vec<_>>(),
+                    "offline": accounts.offline.iter().map(|n| serde_json::json!({
+                        "name": n,
+                        "selected": accounts.offline_selected() == Some(n.as_str()),
+                    })).collect::<Vec<_>>(),
                     "sign_in_configured": account::client_id().is_some(),
                     "owner": accounts.has_owner(account::store()),
                 }));
-            } else if accounts.accounts.is_empty() {
+            } else if accounts.accounts.is_empty() && accounts.offline.is_empty() {
+                // easy-horizon: offline-only.
                 println!(
-                    "No Microsoft account signed in. Play needs one that owns Minecraft: Java \
-                     Edition: horizon-launcher account sign-in"
+                    "No offline name yet. Add one to play: horizon-launcher account add-offline NAME"
                 );
             } else {
+                let offline_plays = accounts.offline_selected().map(str::to_owned);
+                for name in &accounts.offline {
+                    let mark = if offline_plays.as_ref() == Some(name) { "*" } else { " " };
+                    println!("{mark} {name}  (offline)");
+                }
                 for a in &accounts.accounts {
-                    let mark = if accounts.selected.as_ref() == Some(&a.uuid) {
+                    let mark = if offline_plays.is_none()
+                        && accounts.selected.as_ref() == Some(&a.uuid)
+                    {
                         "*"
                     } else {
                         " "
@@ -2103,10 +2119,32 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
             println!("Signed out {}.", a.name);
         }
         AccountCmd::Select { who } => {
+            if accounts.find(&who).is_none() {
+                if let Some(name) = accounts.find_offline(&who).map(str::to_owned) {
+                    accounts.play_offline(&name)?;
+                    accounts.save()?;
+                    println!("The game plays as {name} (offline).");
+                    return Ok(());
+                }
+            }
             let a = find(&accounts, &who)?;
             accounts.play_as(&a.uuid)?;
             accounts.save()?;
             println!("The game plays as {}.", a.name);
+        }
+        AccountCmd::AddOffline { name } => {
+            let name = accounts.add_offline(&name)?;
+            accounts.save()?;
+            println!("The game plays as {name} (offline).");
+        }
+        AccountCmd::RemoveOffline { name } => {
+            let name = accounts
+                .find_offline(&name)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("No offline name {name}."))?;
+            accounts.remove_offline(&name);
+            accounts.save()?;
+            println!("Removed the offline name {name}.");
         }
     }
     Ok(())

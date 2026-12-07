@@ -20,11 +20,23 @@ pub fn asset_url(tag: &str, name: &str) -> String {
             })
             .collect()
     };
-    format!(
-        "https://github.com/{REPO}/releases/download/{}/{}",
-        component(tag),
-        component(name)
-    )
+    // easy-horizon: a mirror build's files are where upstream's mirror catalog says.
+    if crate::mirror_builds::is_mirror_tag(tag) {
+        if let Some(file) = crate::mirror_builds::file(tag, name) {
+            return file.url;
+        }
+    }
+    // easy-horizon: its own launcher releases come from its GitHub; game builds from upstream's
+    // own downloads (its GitHub organization is gone).
+    let base = if crate::backend::launcher_version(tag).is_some() {
+        format!(
+            "https://github.com/{}/releases/download",
+            horizon_addresses::EASY_REPO
+        )
+    } else {
+        horizon_addresses::UPSTREAM_DOWNLOADS.to_owned()
+    };
+    format!("{base}/{}/{}", component(tag), component(name))
 }
 
 /// The signed SHA-256 of `asset` in release `tag`, fetching its SHA256SUMS and SHA256SUMS.sig
@@ -90,7 +102,7 @@ mod tests {
     #[test]
     fn metadata_cannot_escape_the_fork_download_path() {
         assert_eq!(asset_url("v1/../../other?x#y", "a%b.zip"),
-            "https://github.com/horizon-rust/horizon/releases/download/v1%2F..%2F..%2Fother%3Fx%23y/a%25b.zip");
+            "https://dl.playhorizon.dev/v1%2F..%2F..%2Fother%3Fx%23y/a%25b.zip");
     }
 
     #[test]
@@ -139,7 +151,7 @@ mod tests {
         let signature = key.sign("v2099.01.01", sums.as_bytes());
         // GitHub as it answers for a signed release (any tag: the files are what a replay would serve).
         let signed = |url: &str| -> Result<Option<Vec<u8>>, String> {
-            assert!(url.starts_with("https://github.com/horizon-rust/horizon/releases/download/"));
+            assert!(url.starts_with("https://dl.playhorizon.dev/"));
             Ok(Some(
                 if url.ends_with(".sig") {
                     signature.clone()
