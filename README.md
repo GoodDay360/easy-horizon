@@ -17,6 +17,15 @@
   <sub>Windows: <code>easy-horizon-setup.exe</code> · Linux: <code>easy-horizon-linux-x86_64.AppImage</code> · macOS: <code>easy-horizon-macos-arm64.dmg</code></sub>
 </p>
 
+**Linux, in one command** (installs for your user, adds it to your applications menu, and keeps it
+updated; no sudo):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/install.sh | bash
+```
+
+To remove it: `curl -fsSL https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/install.sh | bash -s -- --uninstall`
+
 > [!IMPORTANT]
 > **Offline accounts only.** Easy Horizon has no Microsoft sign-in: you add an offline name
 > (3–16 letters, digits or `_`) and play as it. Skins, capes, the Wardrobe and the Shop need a

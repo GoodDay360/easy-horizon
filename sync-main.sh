@@ -4,7 +4,8 @@
 #   files/     our own files, copied in whole (upstream has none of them: they never conflict)
 #   patches/   the small hooks in upstream's files, one patch per file at its path
 #              (patches/launcher/src/backend.rs.patch), so a conflict names its file
-#   .github/workflows/easy-*.yml, sync-main.sh, make-signing-key.sh, easy-test.sh, tests-skipped.txt
+#   .github/workflows/easy-*.yml, sync-main.sh, make-signing-key.sh, easy-test.sh, tests-skipped.txt,
+#   install.sh (the one-command Linux install)
 #
 # Run it on your PC from your clone of github.com/GoodDay360/easy-horizon:
 #   ./sync-main.sh             # mirror GitLab, rebuild main, push both to GitHub
@@ -52,7 +53,7 @@ overlay=$(mktemp -d)
 work=""
 trap 'rm -rf "$overlay"; [ -n "$work" ] && git worktree remove --force "$work" 2>/dev/null || true' EXIT
 mkdir -p "$overlay/.github/workflows"
-cp -r files patches sync-main.sh make-signing-key.sh easy-test.sh tests-skipped.txt "$overlay/"
+cp -r files patches sync-main.sh make-signing-key.sh easy-test.sh tests-skipped.txt install.sh "$overlay/"
 cp .github/workflows/easy-*.yml "$overlay/.github/workflows/" 2>/dev/null || true
 
 # 3. Rebuild main in a scratch worktree.
@@ -66,7 +67,7 @@ git worktree add --detach "$work" "$upstream"
     cp "$overlay"/.github/workflows/easy-*.yml .github/workflows/ 2>/dev/null || true
     rm -rf files patches
     cp -r "$overlay/files" "$overlay/patches" "$overlay/sync-main.sh" "$overlay/make-signing-key.sh" \
-        "$overlay/easy-test.sh" "$overlay/tests-skipped.txt" .
+        "$overlay/easy-test.sh" "$overlay/tests-skipped.txt" "$overlay/install.sh" .
     # Our own files, whole.
     cp -r files/. .
     # The hooks in upstream's files: every patch is tried, then every one that failed is named.

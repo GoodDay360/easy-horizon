@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 6aaf97f829..a878b47e55 100644
+index 6aaf97f829..80edc9268e 100644
 --- a/README.md
 +++ b/README.md
-@@ -5,14 +5,43 @@
+@@ -5,14 +5,52 @@
    </picture>
  </p>
  
@@ -13,14 +13,21 @@ index 6aaf97f829..a878b47e55 100644
 -  Play on existing worlds and servers.
 +  <b>The Horizon launcher, offline accounts only.</b><br>
 +  Play Horizon under an offline name: no Microsoft sign-in.
- </p>
- 
- <p align="center">
--  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
--  <sub>You need your own copy of Minecraft: Java Edition.</sub>
++</p>
++
++<p align="center">
 +  <a href="https://github.com/GoodDay360/easy-horizon/releases/latest"><img src="docs/media/readme/download-button.png" alt="Download Easy Horizon for Windows, macOS and Linux" width="400"></a><br>
 +  <sub>Windows: <code>easy-horizon-setup.exe</code> · Linux: <code>easy-horizon-linux-x86_64.AppImage</code> · macOS: <code>easy-horizon-macos-arm64.dmg</code></sub>
-+</p>
+ </p>
+ 
++**Linux, in one command** (installs for your user, adds it to your applications menu, and keeps it
++updated; no sudo):
++
++```sh
++curl -fsSL https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/install.sh | bash
++```
++
++To remove it: `curl -fsSL https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/install.sh | bash -s -- --uninstall`
 +
 +> [!IMPORTANT]
 +> **Offline accounts only.** Easy Horizon has no Microsoft sign-in: you add an offline name
@@ -44,7 +51,9 @@ index 6aaf97f829..a878b47e55 100644
 +
 +---
 +
-+<p align="center">
+ <p align="center">
+-  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
+-  <sub>You need your own copy of Minecraft: Java Edition.</sub>
 +  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
 +  Play on existing worlds and servers.
  </p>
