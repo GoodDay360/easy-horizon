@@ -25,7 +25,7 @@ jobs:
       matrix:
         base: [stable, main]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - name: Build main on upstream (dry run)
