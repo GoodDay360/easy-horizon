@@ -10,9 +10,28 @@ use horizon_theme::glass::{ink, radius};
 
 impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
+        // easy-horizon: the offline names under the cards.
+        let offline = ui::flat_rows(|| self.offline_rows(cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(self.glass_account_cards(cx))
+            .child(
+                div()
+                    .rounded(px(16.))
+                    .bg(white(0.045))
+                    .border_1()
+                    .border_color(white(ui::edge::REST))
+                    .p(px(8.))
+                    .child(offline),
+            )
+    }
+
+    fn glass_account_cards(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
         // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
-        if self.accounts.selected().is_none() {
+        if self.accounts.selected().is_none() && self.accounts.offline_selected().is_none() {
             return div().child(self.glass_microsoft_card(cx).w_full());
         }
         let left = self.glass_who_plays();
@@ -38,6 +57,12 @@ impl Launcher {
     fn glass_who_plays(&self) -> Div {
         let t = self.theme;
         let (uuid, name, status) = match self.accounts.selected() {
+            // easy-horizon: an offline name plays instead.
+            _ if self.accounts.offline_selected().is_some() => (
+                None,
+                self.accounts.offline_selected().unwrap_or_default().to_owned(),
+                (Tone::Live, tr("Offline name · offline-mode servers only")),
+            ),
             Some(a) => (
                 Some(a.uuid.clone()),
                 a.name.clone(),

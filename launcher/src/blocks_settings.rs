@@ -613,6 +613,8 @@ impl Launcher {
             action,
             &t,
         ));
+        // easy-horizon: the offline names.
+        rows = rows.child(self.offline_rows(cx));
         (rows, n)
     }
 

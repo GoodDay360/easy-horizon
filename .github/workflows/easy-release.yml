@@ -1,0 +1,88 @@
+name: easy-release
+
+# When a release is published on GitHub: build the launcher for Linux, Windows and macOS and
+# attach it, plus the project's knowledge graph (graph.json.gz from `graphify update .`).
+# The graph is never committed (about 95 MB); it ships only here.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the files to
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  launcher:
+    name: launcher ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04
+            binary: horizon-launcher
+          - name: windows-x64
+            os: windows-latest
+            binary: horizon-launcher.exe
+          - name: macos-arm64
+            os: macos-15
+            binary: horizon-launcher
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher
+          shared-key: easy-launcher-${{ matrix.name }}
+      - name: Linux libraries GPUI links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p out
+          name="easy-horizon-launcher-${TAG}-${{ matrix.name }}"
+          if [[ "${{ runner.os }}" == Windows ]]; then
+            cp "target/release/${{ matrix.binary }}" "out/$name.exe"
+          else
+            tar -czf "out/$name.tar.gz" -C target/release "${{ matrix.binary }}"
+          fi
+      - name: Attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: astral-sh/setup-uv@v6
+      - name: Build the graph
+        run: |
+          uv tool install graphifyy
+          graphify update .
+          gzip -9 -c graphify-out/graph.json > graph.json.gz
+      - name: Attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" graph.json.gz --clobber --repo "$GITHUB_REPOSITORY"

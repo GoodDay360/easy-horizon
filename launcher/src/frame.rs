@@ -1009,7 +1009,8 @@ impl Launcher {
         let strip = self.nav_strip.render(tabs, &t, performance, window);
 
         let (name, how) = self.who_plays();
-        let face = self.accounts.selected().map(|a| a.uuid.clone());
+        // easy-horizon: an offline name's key draws the plain head.
+        let face = self.playing_key();
         let open = self.account_menu;
         // Signed out, the chip is only the face: the Sign in with Microsoft button beside it
         // says it once, and the page tabs keep their room.
@@ -1076,7 +1077,7 @@ impl Launcher {
             .children(self.glass_account_menu(cx));
 
         // Signing in with Microsoft, while nobody is: the mockup's button.
-        let sign_in = self.accounts.selected().is_none().then(|| {
+        let sign_in = self.playing_key().is_none().then(|| {
             keyboard(
                 div()
                     .id("topbar-sign-in")
@@ -1198,7 +1199,7 @@ impl Launcher {
         }
         let t = self.theme;
         let soft = self.look.accent_soft;
-        let now = self.accounts.selected().map(|a| a.uuid.clone());
+        let now = self.playing_key();
         let mut menu = ui::popover(250.)
             .id("account-menu")
             .occlude()
