@@ -1,0 +1,32 @@
+name: easy-upstream-check
+
+# easy-horizon: an early warning, once a day. Builds main as ./sync-main.sh would (dry run: it
+# pushes nothing, and only ever reads from GitLab) on upstream's newest stable launcher tag and on
+# GitLab main. A run fails, and GitHub emails you, when one of patches/ no longer applies: the
+# failed step names each patch file. GitLab main is what upstream's next stable tag will be built
+# from, so a failure there gives warning before the next sync breaks.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: patches on ${{ matrix.base }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [stable, main]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build main on upstream (dry run)
+        env:
+          BASE: ${{ matrix.base }}
+        run: ./sync-main.sh --dry-run

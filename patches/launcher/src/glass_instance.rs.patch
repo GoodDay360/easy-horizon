@@ -1,0 +1,25 @@
+diff --git a/launcher/src/glass_instance.rs b/launcher/src/glass_instance.rs
+index 5623a7e7b6..0e7b5fb590 100644
+--- a/launcher/src/glass_instance.rs
++++ b/launcher/src/glass_instance.rs
+@@ -1059,17 +1059,9 @@ impl Launcher {
+         {
+             others.push(p.clone());
+         }
+-        let name = |tag: &str| match stable
+-            .iter()
+-            .find(|b| b.tag == tag && channel == Channel::Stable)
+-            .and_then(|b| b.week.as_deref())
+-        {
+-            Some(week) => trf(
+-                "Week of {date}",
+-                &[("date", &glass_versions::published(week, ""))],
+-            ),
+-            None => self.version_label(tag),
+-        };
++        // easy-horizon: one name for a build on both channels, the day it came out ("Nov 22
++        // update"), never Stable's "Week of" its Monday.
++        let name = |tag: &str| self.version_label(tag);
+         let this = cx.entity().downgrade();
+         let segs = ui::segments(
+             "instance-channel",

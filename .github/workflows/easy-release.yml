@@ -109,6 +109,9 @@ jobs:
       - name: Package (as upstream does)
         run: |
           rm -rf dist out && mkdir -p out
+          # Easy Horizon's name in upstream's package files (set here, not patched: fewer conflicts).
+          sed -i.bak 's|<string>Horizon</string>|<string>Easy Horizon</string>|' ../packaging/macos/Info.plist
+          sed -i.bak 's|^Name=Horizon$|Name=Easy Horizon|' ../packaging/linux/horizon-launcher.desktop
           version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             # Horizon.app, zipped (self-update) and in a .dmg (installer), signed ad hoc.
@@ -132,6 +135,10 @@ jobs:
             # The launcher under its setup name: started with no arguments it installs itself.
             cp "target/release/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"
           fi
+          # Upstream's scripts name their files horizon-launcher-*: this launcher's are easy-horizon-*.
+          for f in out/horizon-launcher-*; do
+            [ -e "$f" ] && mv "$f" "out/easy-horizon-${f#out/horizon-launcher-}"
+          done
           ls -l out
       - uses: actions/upload-artifact@v4
         with:

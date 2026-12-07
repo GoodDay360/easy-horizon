@@ -551,8 +551,7 @@ pub(crate) fn play_press(prepared: bool, owner: Option<bool>, busy: bool) -> Pla
 pub(crate) fn play_label(press: PlayPress, owner: Option<bool>) -> &'static str {
     match (press, owner) {
         (PlayPress::PrepareThenPlay, _) => "Prepare & play",
-        // easy-horizon: offline-only.
-        (PlayPress::Nothing, Some(false)) => "Add an offline name",
+        (PlayPress::Nothing, Some(false)) => "Sign in to play",
         _ => "Play",
     }
 }

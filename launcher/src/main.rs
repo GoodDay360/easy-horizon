@@ -706,8 +706,8 @@ fn page_after_startup(page: Page, data_folder_failed: bool) -> Page {
 fn menus() -> Vec<Menu> {
     vec![
         Menu {
-            name: "Easy Horizon".into(),
-            items: vec![MenuItem::action(tr("Quit Easy Horizon"), Quit)],
+            name: horizon_launcher::easy::APP_NAME.into(), // easy-horizon
+            items: vec![MenuItem::action(tr("Quit Horizon Launcher"), Quit)],
             disabled: false,
         },
         Menu {
@@ -867,7 +867,7 @@ mod tests {
         let say = |prepared, owner| play_label(play_press(prepared, owner, false), owner);
         assert_eq!(say(true, Some(true)), "Play");
         assert_eq!(say(false, Some(true)), "Prepare & play");
-        assert_eq!(say(false, Some(false)), "Add an offline name"); // easy-horizon
+        assert_eq!(say(false, Some(false)), "Sign in to play");
         assert_eq!(say(false, None), "Play");
     }
 
@@ -945,10 +945,10 @@ mod tests {
     #[test]
     fn the_app_menu_has_quit() {
         let menus = super::menus();
-        assert_eq!(menus[0].name, "Easy Horizon");
+        assert_eq!(menus[0].name, "Horizon Launcher");
         assert!(matches!(
             &menus[0].items[0],
-            gpui::MenuItem::Action { name, .. } if name == "Quit Easy Horizon"
+            gpui::MenuItem::Action { name, .. } if name == "Quit Horizon Launcher"
         ));
     }
 

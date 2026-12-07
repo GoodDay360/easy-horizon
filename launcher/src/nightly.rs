@@ -248,7 +248,7 @@ pub fn stable_builds(releases: &[Release]) -> Vec<StableBuild> {
     for r in releases.iter().filter(|r| {
         r.nightly
             .as_deref()
-            .is_some_and(|tag| !crate::mirror_builds::is_mirror_tag(tag))
+            .is_some_and(|tag| !crate::easy::mirror_builds::is_mirror_tag(tag))
             && r.asset.is_some()
     }) {
         let Some(date) = date_of(&r.tag) else {

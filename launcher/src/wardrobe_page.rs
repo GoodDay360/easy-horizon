@@ -1336,14 +1336,17 @@ impl Launcher {
     /// No Microsoft account selected: the way to sign in (the Wardrobe's and the Shop's).
     fn wardrobe_sign_in(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        // easy-horizon: offline-only: skins and capes need a Microsoft account, so this only
-        // says so; the button opens the offline names.
-        let sign_in = button("wardrobe-sign-in", "Offline names", Kind::Secondary, &t).on_click(
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.go(Page::Settings);
-                cx.notify();
-            }),
-        );
+        let sign_in = button(
+            "wardrobe-sign-in",
+            "Sign in with Microsoft",
+            Kind::Primary,
+            &t,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.go(Page::Settings);
+            this.start_sign_in();
+            cx.notify();
+        }));
         glass::plate(radius::PANEL)
             .flex()
             .items_center()

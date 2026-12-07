@@ -1,0 +1,20 @@
+diff --git a/launcher/src/backend/release_selection.rs b/launcher/src/backend/release_selection.rs
+index 0b5cc579ae..f7532f1a54 100644
+--- a/launcher/src/backend/release_selection.rs
++++ b/launcher/src/backend/release_selection.rs
+@@ -15,11 +15,10 @@ pub(super) fn snapshot(tag: &str) -> Result<Vec<Release>, String> {
+             "{tag} is not a snapshot's snapshot-<date>-<commit>."
+         ));
+     }
+-    let release = crate::github::json_optional(&format!(
+-        "{}/repos/{}/releases/tags/{tag}",
+-        crate::github::API,
+-        super::REPO
+-    ))?
++    // easy-horizon: in upstream's list (its GitHub organization is gone).
++    let release = super::release_list()?
++        .as_array()
++        .and_then(|all| all.iter().find(|r| r["tag_name"].as_str() == Some(tag)).cloned())
+     .ok_or_else(|| format!("No Horizon snapshot is tagged {tag}."))?;
+     let settings = super::Settings::load();
+     let assets = super::game_assets_for(

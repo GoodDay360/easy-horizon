@@ -1,0 +1,12 @@
+diff --git a/launcher/src/i18n.rs b/launcher/src/i18n.rs
+index ee8623e24c..d9073d6892 100644
+--- a/launcher/src/i18n.rs
++++ b/launcher/src/i18n.rs
+@@ -642,6 +642,7 @@ fn table(language: Language) -> &'static Table {
+ 
+ /// `en` in `language`, or `en` itself where the table lacks it.
+ pub fn tr_in(language: Language, en: &str) -> &str {
++    let en = crate::easy::text(en); // easy-horizon: its own name and offline-only words.
+     table(language).get(en).copied().unwrap_or(en)
+ }
+ 

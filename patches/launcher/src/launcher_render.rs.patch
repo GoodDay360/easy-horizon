@@ -1,0 +1,12 @@
+diff --git a/launcher/src/launcher_render.rs b/launcher/src/launcher_render.rs
+index efa6fc56c8..ed59d49542 100644
+--- a/launcher/src/launcher_render.rs
++++ b/launcher/src/launcher_render.rs
+@@ -55,6 +55,7 @@ impl Render for Launcher {
+         self.github.note_focus(window);
+         self.args_focused = self.args_focus.is_focused(window);
+         self.proxy_focused = self.proxy_focus.is_focused(window);
++        self.offline_focused = self.offline_focus.is_focused(window);
+         self.settings_query_focused = self.settings_query_focus.is_focused(window);
+         let size = window.viewport_size();
+         self.window_width = f32::from(size.width);

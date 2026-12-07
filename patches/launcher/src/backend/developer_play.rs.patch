@@ -1,0 +1,15 @@
+diff --git a/launcher/src/backend/developer_play.rs b/launcher/src/backend/developer_play.rs
+index 49ab9791fe..6d7042b365 100644
+--- a/launcher/src/backend/developer_play.rs
++++ b/launcher/src/backend/developer_play.rs
+@@ -35,6 +35,10 @@ pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
+         if let Some(file) = session.file {
+             cmd.arg("--session-file").arg(file);
+         }
++        // easy-horizon: an offline name plays with no session.
++        if let Some(name) = session.name {
++            cmd.arg("--name").arg(name);
++        }
+         cmd.envs(session.env);
+         if let Some(e) = session.offline {
+             eprintln!("Playing offline: {e}");

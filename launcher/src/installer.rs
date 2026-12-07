@@ -21,12 +21,10 @@ use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
-// easy-horizon: its own name, so it installs beside upstream's launcher, never over it.
-pub const APP_NAME: &str = "Easy Horizon";
+pub const APP_NAME: &str = crate::easy::APP_NAME; // easy-horizon: installs beside upstream's.
 const BINARY: &str = "horizon-launcher.exe";
 const PUBLISHER: &str = "Horizon";
 const ABOUT_URL: &str = horizon_addresses::LAUNCHER_ABOUT;
-// easy-horizon: its own entry in Apps, apart from upstream's launcher.
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EasyHorizon";
 const OWN_KEY: &str = r"Software\EasyHorizon\Launcher"; // easy-horizon
 const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";
@@ -81,7 +79,7 @@ fn args() -> Vec<String> {
     std::env::args().skip(1).collect()
 }
 
-/// Whether this binary is the setup: its file name starts with `easy-horizon-setup` (the
+/// Whether this binary is the setup: its file name starts with `horizon-launcher-setup` (the
 /// release workflow copies the launcher under that name). `HORIZON_LAUNCHER_SETUP=1` forces it,
 /// for screenshots and tests.
 pub fn is_setup_exe() -> bool {
@@ -91,11 +89,7 @@ pub fn is_setup_exe() -> bool {
     backend::exe_path()
         .file_stem()
         .and_then(|s| s.to_str())
-        // easy-horizon: its own setup name, and upstream's.
-        .is_some_and(|s| {
-            let s = s.to_ascii_lowercase();
-            s.starts_with("easy-horizon-setup") || s.starts_with("horizon-launcher-setup")
-        })
+        .is_some_and(crate::easy::is_setup_name) // easy-horizon: and its own setup name.
 }
 
 /// The window to open instead of the launcher: the wizard for the setup exe started without
@@ -460,7 +454,7 @@ fn builds_are_launchers(builds: &Path, data: &Path, location: Option<&Roots>) ->
 /// Takes the install away. Returns what could not be removed (a file in use, say).
 pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<String>, String> {
     let dir = registered()
-        .ok_or("Easy Horizon is not installed for this account.")?
+        .ok_or("Horizon Launcher is not installed for this account.")?
         .dir;
     close_running_launchers(&progress);
     clean_aside(&dir);
@@ -632,11 +626,11 @@ mod tests {
     fn the_install_folder_is_always_ours() {
         assert_eq!(
             folder_for(Path::new(r"C:\Games")),
-            PathBuf::from(r"C:\Games\Easy Horizon")
+            PathBuf::from(r"C:\Games\Horizon Launcher")
         );
         assert_eq!(
-            folder_for(Path::new(r"C:\Games\easy horizon")),
-            PathBuf::from(r"C:\Games\easy horizon")
+            folder_for(Path::new(r"C:\Games\horizon launcher")),
+            PathBuf::from(r"C:\Games\horizon launcher")
         );
     }
 
@@ -724,10 +718,10 @@ mod tests {
             .map_or(temp.clone(), PathBuf::from);
         let dir = temp.join(format!("horizon-link-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let exe = dir.join("Easy Horizon").join("horizon-launcher.exe");
+        let exe = dir.join("Horizon Launcher").join("horizon-launcher.exe");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"x").unwrap();
-        let link = dir.join("Easy Horizon.lnk");
+        let link = dir.join("Horizon Launcher.lnk");
         write_link(&link, &exe).unwrap();
         // The bug this guards: a link whose target the shell read as empty, so a double click did nothing.
         assert_eq!(

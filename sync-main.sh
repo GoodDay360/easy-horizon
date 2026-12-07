@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # easy-horizon: sync GitHub `main`. mirror GitLab `main` to the `upstream` branch, then rebuild `main` as
-# `upstream` + the easy-horizon overlay (sync-main.sh, patches/*.patch, .github/workflows/easy-*.yml).
+# upstream + the easy-horizon overlay:
+#   files/     our own files, copied in whole (upstream has none of them: they never conflict)
+#   patches/   the small hooks in upstream's files, one patch per file at its path
+#              (patches/launcher/src/backend.rs.patch), so a conflict names its file
+#   .github/workflows/easy-*.yml, sync-main.sh, make-signing-key.sh, easy-test.sh, tests-skipped.txt
 #
 # Run it on your PC from your clone of github.com/GoodDay360/easy-horizon:
 #   ./sync-main.sh             # mirror GitLab, rebuild main, push both to GitHub
@@ -43,12 +47,12 @@ else
 fi
 echo "Building main on $base_name (${upstream:0:10})."
 
-# 2. The overlay comes from this checkout: sync-main.sh, patches/ and .github/workflows/easy-*.yml.
+# 2. The overlay comes from this checkout.
 overlay=$(mktemp -d)
 work=""
 trap 'rm -rf "$overlay"; [ -n "$work" ] && git worktree remove --force "$work" 2>/dev/null || true' EXIT
 mkdir -p "$overlay/.github/workflows"
-cp -r patches sync-main.sh make-signing-key.sh "$overlay/"
+cp -r files patches sync-main.sh make-signing-key.sh easy-test.sh tests-skipped.txt "$overlay/"
 cp .github/workflows/easy-*.yml "$overlay/.github/workflows/" 2>/dev/null || true
 
 # 3. Rebuild main in a scratch worktree.
@@ -60,16 +64,26 @@ git worktree add --detach "$work" "$upstream"
     find .github/workflows -maxdepth 1 -type f ! -name 'easy-*' -delete 2>/dev/null || true
     mkdir -p .github/workflows
     cp "$overlay"/.github/workflows/easy-*.yml .github/workflows/ 2>/dev/null || true
-    rm -rf patches
-    cp -r "$overlay/patches" "$overlay/sync-main.sh" "$overlay/make-signing-key.sh" .
-    for p in patches/*.patch; do
-        echo "Applying $p"
-        git apply --3way --whitespace=nowarn "$p" || { echo "::error::$p no longer applies on upstream $upstream"; exit 1; }
-        # --3way leaves its result staged; a clean apply must not leave conflict markers.
-        if git diff --cached --name-only --diff-filter=U | grep -q .; then
-            echo "::error::$p conflicts with upstream $upstream"; exit 1
+    rm -rf files patches
+    cp -r "$overlay/files" "$overlay/patches" "$overlay/sync-main.sh" "$overlay/make-signing-key.sh" \
+        "$overlay/easy-test.sh" "$overlay/tests-skipped.txt" .
+    # Our own files, whole.
+    cp -r files/. .
+    # The hooks in upstream's files: every patch is tried, then every one that failed is named.
+    failed=()
+    while IFS= read -r p; do
+        if ! git apply --3way --whitespace=nowarn "$p" 2>/dev/null \
+            || git diff --cached --name-only --diff-filter=U | grep -q .; then
+            failed+=("$p")
+            f=${p#patches/}; f=${f%.patch}
+            git checkout -q HEAD -- "$f" 2>/dev/null || true
         fi
-    done
+    done < <(find patches -name '*.patch' | sort)
+    if [ ${#failed[@]} -gt 0 ]; then
+        for p in "${failed[@]}"; do echo "::error::$p no longer applies on upstream $upstream"; done
+        exit 1
+    fi
+    echo "Applied $(find patches -name '*.patch' | wc -l) patches and $(find files -type f | wc -l) files."
     git add -A
     git commit -q -m "easy-horizon: $base_name (${upstream:0:10}) + overlay"
 )

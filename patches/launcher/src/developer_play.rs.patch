@@ -1,0 +1,27 @@
+diff --git a/launcher/src/developer_play.rs b/launcher/src/developer_play.rs
+index d0b6e051d7..54429a6e38 100644
+--- a/launcher/src/developer_play.rs
++++ b/launcher/src/developer_play.rs
+@@ -25,11 +25,21 @@ impl Launcher {
+                     return;
+                 }
+             };
+-            if let Some(account::GameSession { file, offline, env }) = pass {
++            if let Some(account::GameSession {
++                file,
++                offline,
++                env,
++                name,
++            }) = pass
++            {
+                 self.owner = Some(true);
+                 if let Some(file) = file {
+                     cmd.arg("--session-file").arg(file);
+                 }
++                // easy-horizon: an offline name plays with no session.
++                if let Some(name) = name {
++                    cmd.arg("--name").arg(name);
++                }
+                 cmd.envs(env);
+                 // Still play, offline, and say why.
+                 if let Some(e) = offline {

@@ -1,0 +1,43 @@
+diff --git a/crates/horizon-release-sign/src/lib.rs b/crates/horizon-release-sign/src/lib.rs
+index 8bfe13c42b..5ef208a026 100644
+--- a/crates/horizon-release-sign/src/lib.rs
++++ b/crates/horizon-release-sign/src/lib.rs
+@@ -29,6 +29,8 @@ pub const SIGNATURE: &str = "SHA256SUMS.sig";
+ pub const SIGNATURE_V2: &str = "SHA256SUMS.v2.sig";
+ 
+ const KEYS: &str = include_str!("../release-keys.txt");
++/// easy-horizon: the keys its own launcher releases are signed with.
++const EASY_KEYS: &str = include_str!("../easy-release-keys.txt");
+ const LEGACY: &str = include_str!("../legacy-releases.txt");
+ 
+ /// An Ed25519 public key.
+@@ -92,6 +94,7 @@ fn extra_sdk_keys() -> Vec<PublicKey> {
+ fn repository_keys<'a>(repository: &str, keys: &'a str) -> &'a str {
+     match repository {
+         "horizon-rust/horizon" => keys,
++        "GoodDay360/easy-horizon" => EASY_KEYS,
+         _ => "",
+     }
+ }
+@@ -143,6 +146,21 @@ pub fn parse_sums(text: &str) -> Result<Vec<(String, String)>, String> {
+         .collect()
+ }
+ 
++/// easy-horizon: whether one of `keys` signed `message`, `signature` being base64 Ed25519
++/// signatures, one a line (upstream's mirror catalog, `launcher/src/mirror_builds.rs`).
++pub fn signs(message: &[u8], signature: &str, keys: &[PublicKey]) -> bool {
++    signature
++        .lines()
++        .filter_map(|line| STANDARD.decode(line.trim()).ok())
++        .any(|signature| {
++            keys.iter().any(|key| {
++                UnparsedPublicKey::new(&ED25519, key)
++                    .verify(message, &signature)
++                    .is_ok()
++            })
++        })
++}
++
+ /// Checks that one of `keys` signed `sums` for `tag`, and returns the list.
+ pub fn verify(
+     tag: &str,
