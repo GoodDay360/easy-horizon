@@ -1,0 +1,34 @@
+diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
+index a4adeae61f..12a262d5b5 100644
+--- a/launcher/src/owner_page.rs
++++ b/launcher/src/owner_page.rs
+@@ -8,9 +8,15 @@ impl Launcher {
+     /// Whether the screen covers the window: no owner, and either Play was refused or the player
+     /// hasn't read it yet. The data question comes first.
+     pub(crate) fn asking_owner(&self) -> bool {
++        // easy-horizon: offline-only: this Microsoft screen never shows.
++        if !sign_in_preview() {
++            return false;
++        }
+         (!horizon_launcher::developer_offline::selected() || sign_in_preview())
+             && (self.owner == Some(false) || sign_in_preview())
+-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
++            // easy-horizon: never at launch (offline names play without an owner); only after
++            // Play was refused.
++            && (self.owner_screen_open || sign_in_preview())
+             && !self.asking_consent()
+             && self.opening.is_none()
+     }
+@@ -18,6 +24,12 @@ impl Launcher {
+     /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
+     /// screen, or Microsoft still answering) is shown as it is, not started over.
+     pub(crate) fn sign_in_to_play(&mut self) {
++        // easy-horizon: offline-only: Play with no offline name opens Settings to add one.
++        if !sign_in_preview() {
++            self.offline_error = Some(tr("Add an offline name to play.").into());
++            self.go(Page::Settings);
++            return;
++        }
+         self.owner_screen_open = true;
+         let under_way = self.sign_in.is_some()
+             && !matches!(self.sign_in_state, None | Some(SignInState::Done(_)));

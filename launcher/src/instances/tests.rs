@@ -1052,10 +1052,9 @@ fn switching_what_an_instance_plays_keeps_its_worlds_mods_and_settings() {
 }
 
 #[test]
-fn an_instance_without_a_channel_is_stable_and_an_unknown_one_too() {
-    // easy-horizon: Stable is the default.
+fn an_instance_without_a_channel_is_nightly_and_an_unknown_one_too() {
     let meta: Meta = serde_json::from_str("{}").unwrap();
-    assert_eq!(meta.channel.unwrap_or_default(), Channel::Stable);
+    assert_eq!(meta.channel.unwrap_or_default(), Channel::Nightly);
     let meta: Meta = serde_json::from_str(r#"{"channel":"stable","group":"g"}"#).unwrap();
     assert_eq!(meta.channel, Some(Channel::Stable));
     let meta: Meta = serde_json::from_str(r#"{"channel":"beta","group":"g"}"#).unwrap();

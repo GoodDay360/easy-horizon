@@ -1,0 +1,19 @@
+# Upstream tests that pin upstream's behaviour where Easy Horizon changes it on purpose.
+# easy-test.sh skips them; the patches never edit upstream's tests (fewer conflicts).
+# One test name a line (as cargo prints it), then `#` and why.
+account::tests::client_id_is_configuration                        # no Microsoft sign-in: no client ID, ever
+account::tests::files_from_launchers_with_offline_names_load_and_lose_them_on_save  # offline names are kept
+account::tests::play_as_picks_a_signed_in_account                 # accounts.json also keeps offline names
+instances::tests::an_instance_without_a_channel_is_nightly_and_an_unknown_one_too   # Stable by default
+backend::release_loading_tests::decoy_asset_names_never_replace_the_exact_platform_asset  # downloads from dl.playhorizon.dev
+backend::release_loading_tests::each_platform_download_is_bound_to_the_fork_not_the_provider_url  # downloads from dl.playhorizon.dev
+backend::release_loading_tests::publish_games_before_older_launcher_fallback  # launcher files are easy-horizon-*
+backend::release_selection::tests::channel_and_exact_version_select_the_same_published_build  # downloads from dl.playhorizon.dev
+backend::tests::game_platform_assets_are_published                # upstream's build workflows aren't in this repository
+signed::tests::metadata_cannot_escape_the_fork_download_path      # downloads from dl.playhorizon.dev
+signed::tests::only_archives_signed_by_a_built_in_key_install     # downloads from dl.playhorizon.dev
+cli_tools::tests::the_launcher_reference_is_up_to_date            # docs/launcher-commands.md lacks the offline-name commands
+tests::the_app_menu_has_quit                                      # the app is "Easy Horizon"
+installer::tests::the_install_folder_is_always_ours               # (Windows) installs as "Easy Horizon"
+the_cli_refuses_to_play_without_an_owner                          # an offline name plays
+the_mcp_server_refuses_to_play_without_an_owner                   # an offline name plays

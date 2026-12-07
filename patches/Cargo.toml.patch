@@ -1,0 +1,16 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 123d900901..2fbd5c5c3a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -160,8 +160,10 @@ opt-level = 3
+ [profile.release.package.proc-macro2]
+ opt-level = 3
+ 
++# easy-horizon: full (fat) LTO for prod builds. Not stripped: crash reports and hang dumps
++# print std::backtrace, which needs the symbols.
+ [profile.release]
+-lto = "thin"
++lto = true
+ codegen-units = 1
+ 
+ # Optimized but quick-to-link builds for iteration: cargo build --profile fast

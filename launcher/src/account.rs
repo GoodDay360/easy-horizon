@@ -1751,20 +1751,8 @@ pub struct Accounts {
     pub offline_selected: Option<String>,
 }
 
-/// easy-horizon: why `name` can't be an offline name, if it can't: 3 to 16 characters, letters,
-/// digits and `_` only (what vanilla servers accept).
-pub fn valid_offline_name(name: &str) -> Result<(), String> {
-    let len = name.chars().count();
-    if !(3..=16).contains(&len) {
-        return Err(crate::i18n::tr("An offline name has 3 to 16 characters.").into());
-    }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(
-            crate::i18n::tr("An offline name has only letters, digits and _.").into(),
-        );
-    }
-    Ok(())
-}
+// easy-horizon: offline names (launcher/src/easy/offline.rs).
+pub use crate::easy::offline::valid_offline_name;
 
 /// The secrets an account keeps in `store`, if it still has them there.
 fn secrets_in(store: &dyn SecretStore, uuid: &str) -> Option<Secrets> {
@@ -1893,62 +1881,6 @@ impl Accounts {
         self.selected = Some(uuid.to_string());
         self.offline_selected = None;
         Ok(())
-    }
-
-    /// easy-horizon: the offline name that plays, if one does (and is still in the list).
-    pub fn offline_selected(&self) -> Option<&str> {
-        let chosen = self.offline_selected.as_deref()?;
-        self.offline
-            .iter()
-            .find(|n| n.eq_ignore_ascii_case(chosen))
-            .map(String::as_str)
-    }
-
-    /// easy-horizon: an offline name as it is kept, found in any case.
-    pub fn find_offline(&self, who: &str) -> Option<&str> {
-        self.offline
-            .iter()
-            .find(|n| n.eq_ignore_ascii_case(who))
-            .map(String::as_str)
-    }
-
-    /// easy-horizon: keeps a new offline name (one there in another case stays as it was) and
-    /// plays as it. Returns the name as kept.
-    pub fn add_offline(&mut self, name: &str) -> Result<String, String> {
-        let name = name.trim();
-        valid_offline_name(name)?;
-        let kept = match self.find_offline(name) {
-            Some(n) => n.to_owned(),
-            None => {
-                self.offline.push(name.to_owned());
-                name.to_owned()
-            }
-        };
-        self.offline_selected = Some(kept.clone());
-        Ok(kept)
-    }
-
-    /// easy-horizon: plays as the offline name `name`.
-    pub fn play_offline(&mut self, name: &str) -> Result<(), String> {
-        let kept = self
-            .find_offline(name)
-            .ok_or_else(|| crate::i18n::tr("There is no such offline name.").to_string())?
-            .to_owned();
-        self.offline_selected = Some(kept);
-        Ok(())
-    }
-
-    /// easy-horizon: forgets an offline name; if it played, the Microsoft account selected
-    /// before plays again, or with none signed in, the first offline name left.
-    pub fn remove_offline(&mut self, name: &str) {
-        self.offline.retain(|n| !n.eq_ignore_ascii_case(name));
-        if self.offline_selected().is_none() {
-            self.offline_selected = if self.accounts.is_empty() {
-                self.offline.first().cloned()
-            } else {
-                None
-            };
-        }
     }
 
     /// A renewed profile (its name or skin changed) in place of the old one; who plays stays.
@@ -2384,20 +2316,12 @@ pub struct GameSession {
     pub name: Option<String>,
 }
 
-/// easy-horizon: the game session for an offline name: no session file, no owner gate.
-fn offline_game(name: &str) -> GameSession {
-    GameSession {
-        name: Some(name.to_owned()),
-        ..GameSession::default()
-    }
-}
-
 /// The owner gate for the game about to start, then the selected account's session in a file
 /// for it, and the other accounts' for its splitscreen players.
 pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
     let mut accounts = Accounts::load();
     if let Some(name) = accounts.offline_selected() {
-        return Ok(offline_game(name));
+        return Ok(crate::easy::offline::game(name));
     }
     let pass = launch_for_game(
         &Endpoints::live(),
@@ -2424,7 +2348,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
     let mut accounts = Accounts::load();
     if accounts.find(who).is_none() {
         if let Some(name) = accounts.find_offline(who) {
-            return Ok(offline_game(name));
+            return Ok(crate::easy::offline::game(name));
         }
     }
     let pass = launch_as(

@@ -14,8 +14,7 @@ impl Launcher {
         }
         match self.accounts.selected() {
             Some(a) => (a.name.clone(), tr("Microsoft account")),
-            // easy-horizon: offline-only.
-            None => (String::new(), tr("Add an offline name")),
+            None => (String::new(), tr("Sign in with Microsoft")),
         }
     }
 

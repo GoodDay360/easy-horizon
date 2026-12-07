@@ -1,4 +1,4 @@
-//! easy-horizon: upstream's mirror builds, offered on the Nightly channel only.
+//! Upstream's mirror builds, offered on the Nightly channel only.
 //!
 //! While GitHub hides Horizon, upstream builds Nightlies off GitHub and serves them from its
 //! download server, listed in `catalog.json` there rather than in `releases.json`. The catalog is
@@ -191,6 +191,18 @@ fn read() -> Result<Vec<Build>, String> {
 /// The file `name` of the mirror release `tag`, when the catalog lists it.
 pub fn file(tag: &str, name: &str) -> Option<File> {
     file_in(&builds(), tag, name)
+}
+
+/// The SHA-256 the catalog gives for the file `name` of mirror release `tag`, or why it can't be
+/// checked (then it isn't installed).
+pub fn sha256(tag: &str, name: &str) -> Result<String, String> {
+    file(tag, name).map(|f| f.sha256).ok_or_else(|| {
+        crate::i18n::trf(
+            "{tag} is no longer in Horizon's mirror catalog, so it can't be checked: it was not \
+             installed.",
+            &[("tag", tag)],
+        )
+    })
 }
 
 fn file_in(builds: &[Build], tag: &str, name: &str) -> Option<File> {

@@ -450,7 +450,7 @@ const fn game_fallback_for(os: &str, arch: &str) -> Option<&'static str> {
 /// one file. A launcher running from one updates by replacing that file ([`appimage_path`]), so it
 /// needs this archive rather than the platform's `.tar.gz`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const LAUNCHER_APPIMAGE_ASSET: Option<&str> = Some("easy-horizon-linux-x86_64.AppImage");
+pub const LAUNCHER_APPIMAGE_ASSET: Option<&str> = Some("horizon-launcher-linux-x86_64.AppImage");
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub const LAUNCHER_APPIMAGE_ASSET: Option<&str> = None;
 
@@ -669,25 +669,20 @@ pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
 fn release_list() -> Result<serde_json::Value, String> {
     // easy-horizon: and upstream's mirror builds, for the Nightly channel.
-    Ok(crate::mirror_builds::with_mirror(
+    Ok(crate::easy::mirror_builds::with_mirror(
         crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])),
     ))
 }
 
 fn release_list_url() -> String {
-    // easy-horizon: upstream's live list, in GitHub's format, on its own server (its GitHub
-    // organization is gone). `HORIZON_RELEASE_LIST` (an `https://` address) replaces it.
-    std::env::var("HORIZON_RELEASE_LIST")
-        .ok()
-        .filter(|u| u.starts_with("https://"))
-        .unwrap_or_else(|| format!("{}/releases.json", horizon_addresses::UPSTREAM_DOWNLOADS))
+    crate::easy::release_list_url() // easy-horizon: upstream's list on its own server.
 }
 
 /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
 pub fn releases_from_network() -> Result<Vec<Release>, String> {
     let list = crate::github::json_from_network(&release_list_url())?;
     // easy-horizon: and upstream's mirror builds.
-    Ok(game_releases(&crate::mirror_builds::with_mirror(
+    Ok(game_releases(&crate::easy::mirror_builds::with_mirror(
         list.unwrap_or_else(|| serde_json::json!([])),
     )))
 }
@@ -795,17 +790,9 @@ fn game_releases_with(
 /// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
 /// public release).
 fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
-    // easy-horizon: never upstream's launcher (it would replace this one and its offline names):
-    // only easy-horizon's own releases, `launcher@X.Y.Z` on its GitHub, signed with its key.
+    // easy-horizon: only this repository's own releases, never upstream's launcher.
     let _ = list;
-    let url = format!(
-        "https://api.github.com/repos/{}/releases?per_page=30",
-        horizon_addresses::EASY_REPO
-    );
-    match crate::github::json_optional(&url) {
-        Ok(Some(ours)) => parse_releases(&ours, launcher_asset(), is_launcher_tag),
-        _ => Vec::new(),
-    }
+    parse_releases(&crate::easy::own_launcher_releases(), launcher_asset(), is_launcher_tag)
 }
 
 // easy-horizon: unused while upstream's launcher is never offered as an update.
@@ -1225,17 +1212,11 @@ pub(crate) fn fetch_small(url: &str) -> Result<Option<Vec<u8>>, String> {
 
 /// The SHA-256 the release's signed checksums give for `asset`, or why it must not be installed.
 fn signed_digest(tag: &str, asset: &str) -> Result<String, String> {
-    // easy-horizon: its own launcher releases are signed with its own key, game builds with
-    // upstream's.
-    let repo = if launcher_version(tag).is_some() {
-        horizon_addresses::EASY_REPO
-    } else {
-        REPO
-    };
     crate::signed::digest(
         tag,
         asset,
-        &horizon_release_sign::trusted_keys_for(repo),
+        // easy-horizon: its own launcher releases are signed with its own key.
+        &horizon_release_sign::trusted_keys_for(crate::easy::signing_repo(tag, REPO)),
         fetch_small,
     )
 }
@@ -1359,19 +1340,8 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> 
         .to_string()
     })?;
     let sha256 = match &release.nightly {
-        // easy-horizon: a mirror build is checked against the SHA-256 its signed catalog gives.
-        Some(mirror_tag) if crate::mirror_builds::is_mirror_tag(mirror_tag) => {
-            crate::mirror_builds::file(mirror_tag, asset)
-                .map(|f| f.sha256)
-                .ok_or_else(|| {
-                    crate::i18n::trf(
-                        "{tag} is no longer in Horizon's mirror catalog, so it can't be checked: \
-                         it was not installed.",
-                        &[("tag", mirror_tag)],
-                    )
-                    .to_string()
-                })?
-        }
+        // easy-horizon: a mirror build is checked against its signed catalog.
+        Some(t) if crate::easy::mirror_builds::is_mirror_tag(t) => crate::easy::mirror_builds::sha256(t, asset)?,
         // Signed for its own version (SHA256SUMS.v2.sig), which its title names and it installs as;
         // served under its own GitHub tag. A title that doesn't parse strictly is refused: nothing
         // signs GitHub's publication time.
@@ -3843,7 +3813,8 @@ pub fn update_target() -> PathBuf {
 /// The launcher archive this build installs from: the AppImage's when it runs from one (a `.tar.gz`
 /// binary would be written inside the read-only mount), this platform's otherwise.
 pub fn launcher_asset() -> Option<&'static str> {
-    launcher_asset_running_from(appimage_path().is_some())
+    // easy-horizon: its own file names.
+    launcher_asset_running_from(appimage_path().is_some()).map(crate::easy::launcher_asset_name)
 }
 
 fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
@@ -5280,25 +5251,25 @@ pub fn {f}("
             platform_assets("macos", "aarch64"),
             Some((
                 "horizon-macos-arm64.zip",
-                "easy-horizon-macos-arm64.zip"
+                "horizon-launcher-macos-arm64.zip"
             ))
         );
         assert_eq!(
             platform_assets("macos", "x86_64"),
-            Some(("horizon-macos-x64.zip", "easy-horizon-macos-x64.zip"))
+            Some(("horizon-macos-x64.zip", "horizon-launcher-macos-x64.zip"))
         );
         assert_eq!(
             platform_assets("windows", "x86_64"),
             Some((
                 "horizon-windows-x64.zip",
-                "easy-horizon-windows-x64.zip"
+                "horizon-launcher-windows-x64.zip"
             ))
         );
         assert_eq!(
             platform_assets("windows", "aarch64"),
             Some((
                 "horizon-windows-arm64.zip",
-                "easy-horizon-windows-arm64.zip"
+                "horizon-launcher-windows-arm64.zip"
             ))
         );
         assert_eq!(platform_assets("linux", "aarch64"), None);
@@ -5620,8 +5591,8 @@ pub fn {f}("
     #[test]
     fn an_arm64_launcher_skips_a_release_without_its_zip() {
         let (arm, x64) = (
-            "easy-horizon-windows-arm64.zip",
-            "easy-horizon-windows-x64.zip",
+            "horizon-launcher-windows-arm64.zip",
+            "horizon-launcher-windows-x64.zip",
         );
         let asset = |name: &str| serde_json::json!({"name": name, "browser_download_url": format!("https://example.test/{name}"), "size": 1});
         let list = serde_json::json!([
@@ -5637,7 +5608,6 @@ pub fn {f}("
 
     /// Every asset a launcher looks for is one the release workflows build, sign and publish.
     #[test]
-    #[ignore = "easy-horizon: upstream's build workflows aren't in this repository"]
     fn game_platform_assets_are_published() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let read = |path: &str| fs::read_to_string(repo.join(path)).unwrap();
@@ -5960,7 +5930,7 @@ pub fn {f}("
         assert_eq!(launcher_version("launcher-vx"), None);
         let list = serde_json::json!([
             {"tag_name": "v2026.10.12", "assets": [{"name": "horizon-linux-x86_64.tar.gz", "browser_download_url": "u", "size": 1}]},
-            {"tag_name": "launcher-v9.0.0", "assets": [{"name": "easy-horizon-linux-x86_64.tar.gz", "browser_download_url": "u", "size": 1}]},
+            {"tag_name": "launcher-v9.0.0", "assets": [{"name": "horizon-launcher-linux-x86_64.tar.gz", "browser_download_url": "u", "size": 1}]},
             {"tag_name": "v2026.10.13", "assets": []},
             {"tag_name": "launcher-v0.0.1", "draft": true, "assets": []},
         ]);
@@ -6331,7 +6301,7 @@ pub fn {f}("
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!(
             launcher_asset_running_from(true),
-            Some("easy-horizon-linux-x86_64.AppImage")
+            Some("horizon-launcher-linux-x86_64.AppImage")
         );
     }
 
@@ -6344,7 +6314,7 @@ pub fn {f}("
         let inside = |dir: &str| in_temp_folder(Path::new(dir), temp);
         assert!(inside("/tmp/t"));
         assert!(inside(
-            "/tmp/t/Temp12_easy-horizon-windows-x64.zip/inner"
+            "/tmp/t/Temp12_horizon-launcher-windows-x64.zip/inner"
         ));
         assert!(inside("/tmp/t/7zO8A1B2C3D"));
         assert!(!inside("/tmp/tools"));

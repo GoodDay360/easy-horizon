@@ -1,0 +1,15 @@
+diff --git a/launcher/src/wardrobe_page.rs b/launcher/src/wardrobe_page.rs
+index 785222b3e9..88c607a89a 100644
+--- a/launcher/src/wardrobe_page.rs
++++ b/launcher/src/wardrobe_page.rs
+@@ -476,6 +476,10 @@ impl Launcher {
+     /// answer, or the selected account's own (a preview for it, a claim), from this visit or kept
+     /// on disk.
+     pub(super) fn wardrobe_shown(&self) -> bool {
++        // easy-horizon: offline-only: no Wardrobe or Shop (they need a Microsoft account).
++        if !owner_page::sign_in_preview() {
++            return false;
++        }
+         let own = (self.wardrobe.as_ref())
+             .and_then(|w| w.saved.me.as_ref())
+             .map(|m| &m.claim)

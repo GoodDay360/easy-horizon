@@ -1,0 +1,15 @@
+diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
+index 50097f31e3..d344fba726 100644
+--- a/launcher/src/launcher_setup.rs
++++ b/launcher/src/launcher_setup.rs
+@@ -197,6 +197,10 @@ impl Launcher {
+             ),
+             proxy_focused: false,
+             proxy_focus: cx.focus_handle(),
++            offline_input: line_edit::LineEdit::new(String::new(), 16, 20),
++            offline_focused: false,
++            offline_focus: cx.focus_handle(),
++            offline_error: None,
+             settings,
+             settings_save_error: migration_error,
+             links: backend::Links::default(),

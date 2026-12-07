@@ -1,34 +1,64 @@
 name: easy-release
 
-# easy-horizon's launcher releases. Push a tag launcher@X.Y.Z (e.g. launcher@1.0.0), or draft a
-# release with that tag and push it from there: this builds the launcher for Linux, Windows and macOS with upstream's own
+# easy-horizon's launcher releases. Push or merge into the `build` branch (e.g. a pull request
+# main -> build): this builds the launcher for Linux, Windows and macOS with upstream's own
 # packaging scripts, under the file names the launcher updates itself from, signs them
 # (SHA256SUMS + SHA256SUMS.sig with the RELEASE_SIGNING_KEY secret, whose public key is in
-# crates/horizon-release-sign/easy-release-keys.txt) and attaches them, plus the project's knowledge
-# graph (graph.json.gz from `graphify update .`). The release stays a draft until every file is on
-# it, then is published (a failed build publishes nothing); installed launchers then update to it.
+# crates/horizon-release-sign/easy-release-keys.txt) and puts them, plus the project's knowledge
+# graph (graph.json.gz from `graphify update .`), on a DRAFT release. Publish the draft by hand on
+# GitHub; installed launchers then update to it.
 #
-# Actions > easy-release > Run workflow with no tag: builds main and keeps the files as the run's
-# artifacts (unsigned, nothing published).
+# The draft's version: while the newest launcher release is still a draft, that one (a later push
+# replaces its files); otherwise the next patch version after the newest published one.
 on:
   push:
-    tags: ["launcher@*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Release tag (launcher@X.Y.Z) to build and attach to; empty = build main only
-        required: false
-        default: ""
+    branches: [build]
 
 permissions:
   contents: write
 
-env:
-  TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re, subprocess
+          repo = os.environ["GITHUB_REPOSITORY"]
+          out = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/releases?per_page=100",
+                                "--jq", ".[] | {tag_name, draft}"],
+                               capture_output=True, text=True, check=True).stdout
+          releases = [json.loads(line) for line in out.splitlines() if line.strip()]
+          seen = {}  # version -> published?
+          for r in releases:
+              m = re.fullmatch(r"launcher@(\d+)\.(\d+)\.(\d+)", r["tag_name"])
+              if m:
+                  v = tuple(map(int, m.groups()))
+                  seen[v] = seen.get(v, False) or not r["draft"]
+          tags = subprocess.run(["git", "ls-remote", "--tags", f"https://github.com/{repo}", "launcher@*"],
+                                capture_output=True, text=True, check=True).stdout
+          for m in re.finditer(r"refs/tags/launcher@(\d+)\.(\d+)\.(\d+)$", tags, re.M):
+              seen[tuple(map(int, m.groups()))] = True
+          if not seen:
+              v = (1, 0, 0)
+          else:
+              v = max(seen)
+              if seen[v]:
+                  v = (v[0], v[1], v[2] + 1)
+          print("tag=launcher@%d.%d.%d" % v)
+          PY
+          cat "$GITHUB_OUTPUT"
+
   launcher:
     name: launcher ${{ matrix.name }}
+    needs: version
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,12 +85,13 @@ jobs:
         working-directory: launcher
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG || 'main' }}
-      - name: The version, from the tag
+      - name: The version, from the draft's tag
         run: |
           if [[ "$TAG" == launcher@* ]]; then
             echo "HORIZON_LAUNCHER_VERSION=${TAG#launcher@}" >> "$GITHUB_ENV"
+            # The tag too: without it own_tag() reads launcher-vX.Y.Z (the pre-0.2 form), which
+            # sorts below every launcher@ tag, so the launcher offered its own release as an update.
+            echo "HORIZON_LAUNCHER_TAG=$TAG" >> "$GITHUB_ENV"
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -76,6 +107,17 @@ jobs:
       - name: Package (as upstream does)
         run: |
           rm -rf dist out && mkdir -p out
+          # Easy Horizon's name in upstream's package files (set here, not patched: fewer conflicts).
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            sed -i.bak -e 's|<string>Horizon</string>|<string>Easy Horizon</string>|' \
+              -e 's|<string>Horizon is licensed under|<string>Easy Horizon: Horizon with offline names, an unofficial fork (github.com/GoodDay360/easy-horizon). Horizon is licensed under|' \
+              ../packaging/macos/Info.plist
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            sed -i -e 's|^Name=Horizon$|Name=Easy Horizon|' \
+              -e 's|^Comment=.*|Comment=Play Horizon, Minecraft: Java Edition 26.3 rewritten in Rust, with an offline name|' \
+              -e '/^Comment=/a Keywords=minecraft;horizon;offline;launcher;game;java;' \
+              ../packaging/linux/horizon-launcher.desktop
+          fi
           version=${HORIZON_LAUNCHER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             # Horizon.app, zipped (self-update) and in a .dmg (installer), signed ad hoc.
@@ -99,6 +141,10 @@ jobs:
             # The launcher under its setup name: started with no arguments it installs itself.
             cp "target/release/${{ matrix.binary }}" "out/${{ matrix.setup_asset }}"
           fi
+          # Upstream's scripts name their files horizon-launcher-*: this launcher's are easy-horizon-*.
+          for f in out/horizon-launcher-*; do
+            [ -e "$f" ] && mv "$f" "out/easy-horizon-${f#out/horizon-launcher-}"
+          done
           ls -l out
       - uses: actions/upload-artifact@v4
         with:
@@ -106,15 +152,15 @@ jobs:
           path: launcher/out/*
 
   publish:
-    # Signs every launcher file together, puts them and the graph on a draft release, then
-    # publishes it.
-    if: always() && needs.launcher.result == 'success' && startsWith(github.ref_name, 'launcher@') || always() && needs.launcher.result == 'success' && startsWith(inputs.tag, 'launcher@')
-    needs: [launcher, graph]
+    # Signs every launcher file together and puts them and the graph on the draft release.
+    if: always() && needs.launcher.result == 'success' && needs.version.outputs.tag != ''
+    needs: [version, launcher, graph]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           sparse-checkout: tools/ci/sign_release.sh
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
@@ -134,28 +180,29 @@ jobs:
           [ -n "$RELEASE_SIGNING_KEY" ] || { echo "::error::No RELEASE_SIGNING_KEY secret: launchers would refuse this update."; exit 1; }
           tools/ci/sign_release.sh "$TAG" dist/*
           ls -l dist extra || true
-      - name: Draft, attach, publish
+      - name: Draft release (publish it by hand)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           repo="$GITHUB_REPOSITORY"
-          if ! gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$repo" --draft --verify-tag \
+          if draft=$(gh release view "$TAG" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null); then
+            [ "$draft" = true ] || { echo "::error::$TAG is already published."; exit 1; }
+            gh release edit "$TAG" --repo "$repo" --target "$GITHUB_SHA"
+          else
+            gh release create "$TAG" --repo "$repo" --draft --target "$GITHUB_SHA" \
               --title "Easy Horizon ${TAG#launcher@}" --generate-notes
           fi
           gh release upload "$TAG" dist/* --clobber --repo "$repo"
           if [ -f extra/graph.json.gz ]; then
             gh release upload "$TAG" extra/graph.json.gz --clobber --repo "$repo"
           fi
-          gh release edit "$TAG" --repo "$repo" --draft=false --latest
+          echo "Draft $TAG is ready: publish it on GitHub (Releases)." >> "$GITHUB_STEP_SUMMARY"
 
   graph:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG || 'main' }}
       - uses: astral-sh/setup-uv@v6
       - name: Build the graph
         run: |

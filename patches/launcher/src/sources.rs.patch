@@ -1,0 +1,30 @@
+diff --git a/launcher/src/sources.rs b/launcher/src/sources.rs
+index 66c062b8e5..3893a66e98 100644
+--- a/launcher/src/sources.rs
++++ b/launcher/src/sources.rs
+@@ -385,6 +385,10 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
+     )
+ }
+ 
++// easy-horizon: an open-source library a folder lacks is downloaded (launcher/src/easy).
++#[path = "easy/libraries.rs"]
++mod easy_libraries;
++
+ /// What Home says when the only folders with the game lack one of its libraries (`file`).
+ pub fn incomplete(version: &str, file: &str) -> String {
+     crate::i18n::trf(
+@@ -416,6 +420,14 @@ pub fn resolve(
+     let mut incomplete = None;
+     let mut look = |dir: &Path| {
+         let found = find(dir, pins)?;
++        // easy-horizon: an open-source library the folder lacks is downloaded into the import.
++        if let Some(imported) = whole {
++            for _ in 0..256 {
++                if !easy_libraries::download_open_library(&found, imported, fetch, log) {
++                    break;
++                }
++            }
++        }
+         let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
+             return Ok(found);
+         };

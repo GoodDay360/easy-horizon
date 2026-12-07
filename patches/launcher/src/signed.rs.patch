@@ -1,0 +1,18 @@
+diff --git a/launcher/src/signed.rs b/launcher/src/signed.rs
+index 30ba8dd631..cebd9be89f 100644
+--- a/launcher/src/signed.rs
++++ b/launcher/src/signed.rs
+@@ -20,11 +20,8 @@ pub fn asset_url(tag: &str, name: &str) -> String {
+             })
+             .collect()
+     };
+-    format!(
+-        "https://github.com/{REPO}/releases/download/{}/{}",
+-        component(tag),
+-        component(name)
+-    )
++    // easy-horizon: from upstream's own downloads, its mirror, or this repository's releases.
++    crate::easy::asset_url(tag, name, &component(tag), &component(name))
+ }
+ 
+ /// The signed SHA-256 of `asset` in release `tag`, fetching its SHA256SUMS and SHA256SUMS.sig

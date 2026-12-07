@@ -28,7 +28,7 @@ impl Launcher {
         }
         // A signed-in account shows its face (its skin, else its UUID's default).
         let (name, how) = self.who_plays();
-        let face = self.playing_key();
+        let face = self.playing_key(); // easy-horizon: an offline name too.
         let picture = match face {
             Some(uuid) => (self.profile_heads)
                 .draw(Some(&uuid), 28., self.scale, &t)
@@ -394,7 +394,7 @@ impl Launcher {
                 .child(
                     shell::text(theme::night::TITLE, shell::c(n.ink))
                         .font_family(theme::DISPLAY_FONT)
-                        .child(tr("Easy Horizon")),
+                        .child(tr("Horizon Launcher")),
                 )
         });
         shell::sidebar_plate(&t)

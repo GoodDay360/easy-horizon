@@ -51,10 +51,11 @@ const INDEX: [&[&str]; 10] = [
         "Light",
     ],
     &[
-        // easy-horizon: offline-only.
-        "Offline name",
-        "Add an offline name",
+        "Microsoft account",
+        "Sign in with Microsoft",
+        "Sign out",
         "Play as",
+        "Skin",
     ],
     &[
         "Install new versions automatically",

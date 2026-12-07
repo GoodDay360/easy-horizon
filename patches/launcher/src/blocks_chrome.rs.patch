@@ -1,0 +1,13 @@
+diff --git a/launcher/src/blocks_chrome.rs b/launcher/src/blocks_chrome.rs
+index 9a83dd1049..a0e95ecb53 100644
+--- a/launcher/src/blocks_chrome.rs
++++ b/launcher/src/blocks_chrome.rs
+@@ -28,7 +28,7 @@ impl Launcher {
+         }
+         // A signed-in account shows its face (its skin, else its UUID's default).
+         let (name, how) = self.who_plays();
+-        let face = self.accounts.selected().map(|a| a.uuid.clone());
++        let face = self.playing_key(); // easy-horizon: an offline name too.
+         let picture = match face {
+             Some(uuid) => (self.profile_heads)
+                 .draw(Some(&uuid), 28., self.scale, &t)

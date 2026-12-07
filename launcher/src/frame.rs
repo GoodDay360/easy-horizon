@@ -1091,16 +1091,16 @@ impl Launcher {
                     .bg(white(fill::BUTTON))
                     .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
                     .cursor_pointer()
-                    // easy-horizon: offline-only: adds an offline name (Settings).
+                    // easy-horizon: no Microsoft logo (it adds an offline name).
                     .when(!tight, |d| {
                         d.child(
                             ui::text(14., FontWeight::MEDIUM, ink::FULL)
-                                .child(tr("Add an offline name")),
+                                .child(tr("Sign in with Microsoft")),
                         )
                     })
-                    .when(tight, |d| d.tooltip(ui::tip(tr("Add an offline name"))))
+                    .when(tight, |d| d.tooltip(ui::tip(tr("Sign in with Microsoft"))))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.go(Page::Settings);
+                        this.start_sign_in();
                         cx.notify();
                     })),
                 &t,

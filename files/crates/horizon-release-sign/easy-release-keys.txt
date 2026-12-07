@@ -1,0 +1,4 @@
+# easy-horizon: the public key(s) easy-horizon's launcher releases (github.com/GoodDay360/easy-horizon,
+# tags launcher@X.Y.Z) are signed with: one base64 Ed25519 key per line. The private key exists only as
+# that repository's RELEASE_SIGNING_KEY secret. With no key here, no easy-horizon update installs.
+GNo44odNBWPzYlWQx6cW4t6Gwy9IGGMcaclz9Zc92xE=
