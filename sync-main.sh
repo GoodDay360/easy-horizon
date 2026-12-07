@@ -4,6 +4,7 @@
 #
 # Run it on your PC from your clone of github.com/GoodDay360/easy-horizon:
 #   ./sync-main.sh             # mirror GitLab, rebuild main, push both to GitHub
+#   (then, to release: pull request main -> build, merge; a draft release is built)
 #   ./sync-main.sh --dry-run   # build main locally (branch easy-main-built), push nothing
 #   BASE=main ./sync-main.sh   # build from GitLab main (the Nightly code) instead
 # By default main is built on upstream's newest stable launcher release (tag launcher@X.Y.Z).
@@ -74,14 +75,23 @@ git worktree add --detach "$work" "$upstream"
 )
 built=$(git -C "$work" rev-parse HEAD)
 
-# 4. Push only when the tree changed.
+# 4. Push only when the tree changed. The new main is a commit on top of the old one (and of the
+# upstream base, when that is new), never a rewrite: `build` stays an earlier point of main, so a
+# pull request main -> build always merges cleanly.
+old_main=$(git rev-parse -q --verify refs/remotes/origin/main || true)
 old_tree=$(git rev-parse -q --verify 'refs/remotes/origin/main^{tree}' || true)
 new_tree=$(git rev-parse "$built^{tree}")
+if [ -n "$old_main" ]; then
+    parents=(-p "$old_main")
+    git merge-base --is-ancestor "$upstream" "$old_main" || parents+=(-p "$upstream")
+    built=$(git log -1 --format=%B "$built" | git commit-tree "$new_tree" "${parents[@]}")
+fi
 git update-ref refs/heads/easy-main-built "$built"
 if [ "$old_tree" = "$new_tree" ]; then
     echo "main is up to date."
 elif [ "$PUSH" = 1 ]; then
-    git push --force origin "$built:refs/heads/main"
+    git push origin "$built:refs/heads/main"
+    echo "Pushed main. To release: open a pull request main -> build on GitHub and merge it (a draft release is built)."
 else
     echo "Built main at $built (branch easy-main-built); not pushed (PUSH=0)."
 fi
