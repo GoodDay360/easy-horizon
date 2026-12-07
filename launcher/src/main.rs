@@ -30,6 +30,7 @@ mod frame;
 mod game_tools;
 mod github_mods_page;
 mod glass_account;
+mod offline_names;
 mod glass_home;
 mod glass_home_lists;
 mod glass_home_mods;
@@ -548,6 +549,11 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    /// easy-horizon: Settings' Add an offline name field, the same way, and why it refused.
+    offline_input: line_edit::LineEdit,
+    offline_focused: bool,
+    offline_focus: FocusHandle,
+    offline_error: Option<String>,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).

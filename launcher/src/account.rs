@@ -1744,11 +1744,29 @@ pub struct Accounts {
     pub accounts: Vec<Account>,
     /// The UUID of the account the game starts with; none: the first one.
     pub selected: Option<String>,
-    /// Offline names an older launcher kept (`offline`), read only so that the next save also
-    /// deletes their skins and capes (`skins/<name>.png`, `skins/<name>.cape.png`). Its
-    /// `offline_selected` and `looks` are dropped on read.
-    #[serde(default, rename = "offline", skip_serializing)]
-    old_offline: Vec<String>,
+    /// easy-horizon: offline names, played with no Microsoft account and no session
+    /// ([`valid_offline_name`]). Offline-mode servers and single-player only.
+    #[serde(default)]
+    pub offline: Vec<String>,
+    /// easy-horizon: the offline name that plays; while it is set, it plays instead of
+    /// `selected` and the owner gate is not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_selected: Option<String>,
+}
+
+/// easy-horizon: why `name` can't be an offline name, if it can't: 3 to 16 characters, letters,
+/// digits and `_` only (what vanilla servers accept).
+pub fn valid_offline_name(name: &str) -> Result<(), String> {
+    let len = name.chars().count();
+    if !(3..=16).contains(&len) {
+        return Err(crate::i18n::tr("An offline name has 3 to 16 characters.").into());
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(
+            crate::i18n::tr("An offline name has only letters, digits and _.").into(),
+        );
+    }
+    Ok(())
 }
 
 /// The secrets an account keeps in `store`, if it still has them there.
@@ -1788,16 +1806,6 @@ impl Accounts {
         {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.to_string());
-        }
-        // An older launcher's offline names: their skins and capes go too, missing files are fine.
-        if let Some(skins) = path.parent().map(|dir| dir.join("skins")) {
-            for name in &self.old_offline {
-                let key = name.to_ascii_lowercase();
-                for file in [format!("{key}.png"), format!("{key}.cape.png")] {
-                    let _ = std::fs::remove_file(skins.join(file));
-                }
-            }
-            let _ = std::fs::remove_dir(&skins);
         }
         Ok(())
     }
@@ -1858,6 +1866,7 @@ impl Accounts {
             &serde_json::to_string(secrets).map_err(|e| e.to_string())?,
         )?;
         self.selected = Some(account.uuid.clone());
+        self.offline_selected = None;
         match self.accounts.iter_mut().find(|a| a.uuid == account.uuid) {
             Some(a) => *a = account,
             None => self.accounts.push(account),
@@ -1867,6 +1876,10 @@ impl Accounts {
     /// Whether an account here owned the game at its last check (the keychain's answer, no
     /// request): what Play needs.
     pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
+        // easy-horizon: an offline name plays without an owner.
+        if self.offline_selected().is_some() {
+            return true;
+        }
         // The selected account first: it owning the game ends the search after one account's
         // item — every account's item read can ask for the keychain (macOS, #4912).
         self.selected()
@@ -1881,7 +1894,60 @@ impl Accounts {
             return Err("That account isn't signed in.".into());
         }
         self.selected = Some(uuid.to_string());
+        self.offline_selected = None;
         Ok(())
+    }
+
+    /// easy-horizon: the offline name that plays, if one does (and is still in the list).
+    pub fn offline_selected(&self) -> Option<&str> {
+        let chosen = self.offline_selected.as_deref()?;
+        self.offline
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(chosen))
+            .map(String::as_str)
+    }
+
+    /// easy-horizon: an offline name as it is kept, found in any case.
+    pub fn find_offline(&self, who: &str) -> Option<&str> {
+        self.offline
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(who))
+            .map(String::as_str)
+    }
+
+    /// easy-horizon: keeps a new offline name (one there in another case stays as it was) and
+    /// plays as it. Returns the name as kept.
+    pub fn add_offline(&mut self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        valid_offline_name(name)?;
+        let kept = match self.find_offline(name) {
+            Some(n) => n.to_owned(),
+            None => {
+                self.offline.push(name.to_owned());
+                name.to_owned()
+            }
+        };
+        self.offline_selected = Some(kept.clone());
+        Ok(kept)
+    }
+
+    /// easy-horizon: plays as the offline name `name`.
+    pub fn play_offline(&mut self, name: &str) -> Result<(), String> {
+        let kept = self
+            .find_offline(name)
+            .ok_or_else(|| crate::i18n::tr("There is no such offline name.").to_string())?
+            .to_owned();
+        self.offline_selected = Some(kept);
+        Ok(())
+    }
+
+    /// easy-horizon: forgets an offline name; if it played, the Microsoft account selected
+    /// before plays again.
+    pub fn remove_offline(&mut self, name: &str) {
+        self.offline.retain(|n| !n.eq_ignore_ascii_case(name));
+        if self.offline_selected().is_none() {
+            self.offline_selected = None;
+        }
     }
 
     /// A renewed profile (its name or skin changed) in place of the old one; who plays stays.
@@ -2313,12 +2379,25 @@ pub struct GameSession {
     pub offline: Option<String>,
     /// The other accounts' sessions, for splitscreen players (`account_sessions`).
     pub env: Vec<(&'static str, String)>,
+    /// easy-horizon: the offline name the game plays as (`--name`), with no session.
+    pub name: Option<String>,
+}
+
+/// easy-horizon: the game session for an offline name: no session file, no owner gate.
+fn offline_game(name: &str) -> GameSession {
+    GameSession {
+        name: Some(name.to_owned()),
+        ..GameSession::default()
+    }
 }
 
 /// The owner gate for the game about to start, then the selected account's session in a file
 /// for it, and the other accounts' for its splitscreen players.
 pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
     let mut accounts = Accounts::load();
+    if let Some(name) = accounts.offline_selected() {
+        return Ok(offline_game(name));
+    }
     let pass = launch_for_game(
         &Endpoints::live(),
         client_id().as_deref(),
@@ -2342,6 +2421,11 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
 /// `account select` picked is not touched.
 pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, String> {
     let mut accounts = Accounts::load();
+    if accounts.find(who).is_none() {
+        if let Some(name) = accounts.find_offline(who) {
+            return Ok(offline_game(name));
+        }
+    }
     let pass = launch_as(
         &Endpoints::live(),
         client_id().as_deref(),
