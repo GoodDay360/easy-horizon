@@ -1,13 +1,27 @@
 diff --git a/launcher/src/desktop.rs b/launcher/src/desktop.rs
-index 87d279ed20..9283cd07b1 100644
+index 87d279ed20..726f2bcb6e 100644
 --- a/launcher/src/desktop.rs
 +++ b/launcher/src/desktop.rs
-@@ -82,7 +82,7 @@ pub fn launcher_entry(exe: &Path) -> String {
+@@ -82,9 +82,10 @@ pub fn launcher_entry(exe: &Path) -> String {
      format!(
          "[Desktop Entry]\n\
           Type=Application\n\
 -         Name=Horizon\n\
 +         Name=Easy Horizon\n\
           GenericName=Game launcher\n\
-          Comment=Install, prepare and play Horizon, Minecraft: Java Edition {minecraft} rewritten in Rust\n\
+-         Comment=Install, prepare and play Horizon, Minecraft: Java Edition {minecraft} rewritten in Rust\n\
++         Comment={comment}\n\
++         Keywords={keywords}\n\
           Exec={}\n\
+          TryExec={}\n\
+          Icon=horizon\n\
+@@ -93,7 +94,8 @@ pub fn launcher_entry(exe: &Path) -> String {
+          StartupWMClass=horizon-launcher\n",
+         quote(exe),
+         exe.display(),
+-        minecraft = horizon_platform::version::VANILLA_VERSION,
++        comment = crate::easy::description(), // easy-horizon
++        keywords = crate::easy::KEYWORDS,
+     )
+ }
+ 

@@ -84,7 +84,8 @@ pub fn launcher_entry(exe: &Path) -> String {
          Type=Application\n\
          Name=Easy Horizon\n\
          GenericName=Game launcher\n\
-         Comment=Install, prepare and play Horizon, Minecraft: Java Edition {minecraft} rewritten in Rust\n\
+         Comment={comment}\n\
+         Keywords={keywords}\n\
          Exec={}\n\
          TryExec={}\n\
          Icon=horizon\n\
@@ -93,7 +94,8 @@ pub fn launcher_entry(exe: &Path) -> String {
          StartupWMClass=horizon-launcher\n",
         quote(exe),
         exe.display(),
-        minecraft = horizon_platform::version::VANILLA_VERSION,
+        comment = crate::easy::description(), // easy-horizon
+        keywords = crate::easy::KEYWORDS,
     )
 }
 

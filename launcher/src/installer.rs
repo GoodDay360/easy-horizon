@@ -23,8 +23,8 @@ use winreg::RegKey;
 
 pub const APP_NAME: &str = crate::easy::APP_NAME; // easy-horizon: installs beside upstream's.
 const BINARY: &str = "horizon-launcher.exe";
-const PUBLISHER: &str = "Horizon";
-const ABOUT_URL: &str = horizon_addresses::LAUNCHER_ABOUT;
+const PUBLISHER: &str = crate::easy::PUBLISHER; // easy-horizon
+const ABOUT_URL: &str = crate::easy::ABOUT_URL;
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EasyHorizon";
 const OWN_KEY: &str = r"Software\EasyHorizon\Launcher"; // easy-horizon
 const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";

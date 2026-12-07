@@ -12,6 +12,18 @@ pub mod offline;
 
 /// The app's name.
 pub const APP_NAME: &str = "Easy Horizon";
+/// What it is, in a line (app menus).
+pub fn description() -> String {
+    format!(
+        "Play Horizon, Minecraft: Java Edition {} rewritten in Rust, with an offline name",
+        horizon_platform::version::VANILLA_VERSION
+    )
+}
+/// Words an app menu's search finds it by.
+pub const KEYWORDS: &str = "minecraft;horizon;offline;launcher;game;java;";
+/// Who publishes it, and where to read about it.
+pub const PUBLISHER: &str = "Easy Horizon (unofficial Horizon fork)";
+pub const ABOUT_URL: &str = "https://github.com/GoodDay360/easy-horizon";
 
 /// What the launcher says instead of upstream's `en`, before it is translated. A name and the
 /// offline-only labels; anything else is upstream's.
