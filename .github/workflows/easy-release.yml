@@ -89,6 +89,9 @@ jobs:
         run: |
           if [[ "$TAG" == launcher@* ]]; then
             echo "HORIZON_LAUNCHER_VERSION=${TAG#launcher@}" >> "$GITHUB_ENV"
+            # The tag too: without it own_tag() reads launcher-vX.Y.Z (the pre-0.2 form), which
+            # sorts below every launcher@ tag, so the launcher offered its own release as an update.
+            echo "HORIZON_LAUNCHER_TAG=$TAG" >> "$GITHUB_ENV"
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
