@@ -1,14 +1,12 @@
 name: easy-upstream-check
 
-# easy-horizon: an early warning, once a day. Builds main as ./sync-main.sh would (dry run: it
+# easy-horizon: an early warning, run by hand only (Actions > easy-upstream-check > Run workflow;
+# no schedule, so nothing runs on its own). Builds main as ./sync-main.sh would (dry run: it
 # pushes nothing, and only ever reads from GitLab) on upstream's newest stable launcher tag and on
-# GitLab main. On the stable tag, a patch that no longer applies fails the run, and GitHub emails
-# you: the next ./sync-main.sh would stop there. On GitLab main (what the next stable tag is built
-# from) it is a warning only, listed in the run's summary, never an email: upstream's work in
+# GitLab main. On the stable tag, a patch that no longer applies fails the run: the next
+# ./sync-main.sh would stop there. On GitLab main (what the next stable tag is built from) it is a warning only, listed in the run's summary, never an email: upstream's work in
 # progress often breaks a hook for a while.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:

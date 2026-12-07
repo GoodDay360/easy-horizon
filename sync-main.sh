@@ -63,6 +63,8 @@ git worktree add --detach "$work" "$upstream"
 (
     cd "$work"
     find .github/workflows -maxdepth 1 -type f ! -name 'easy-*' -delete 2>/dev/null || true
+    # Upstream's Dependabot config would run Dependabot on every push to main: syncs are by hand only.
+    rm -f .github/dependabot.yml .github/dependabot.yaml
     mkdir -p .github/workflows
     cp "$overlay"/.github/workflows/easy-*.yml .github/workflows/ 2>/dev/null || true
     rm -rf files patches

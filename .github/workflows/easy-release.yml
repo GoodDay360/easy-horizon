@@ -10,13 +10,9 @@ name: easy-release
 #
 # The draft's version: while the newest launcher release is still a draft, that one (a later push
 # replaces its files); otherwise the next patch version after the newest published one.
-#
-# Actions > easy-release > Run workflow: builds the chosen branch and keeps the files as the run's
-# artifacts (unsigned, no release).
 on:
   push:
     branches: [build]
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,7 +24,6 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
     steps:
       - id: v
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
