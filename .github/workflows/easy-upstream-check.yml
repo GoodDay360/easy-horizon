@@ -2,9 +2,10 @@ name: easy-upstream-check
 
 # easy-horizon: an early warning, once a day. Builds main as ./sync-main.sh would (dry run: it
 # pushes nothing, and only ever reads from GitLab) on upstream's newest stable launcher tag and on
-# GitLab main. A run fails, and GitHub emails you, when one of patches/ no longer applies: the
-# failed step names each patch file. GitLab main is what upstream's next stable tag will be built
-# from, so a failure there gives warning before the next sync breaks.
+# GitLab main. On the stable tag, a patch that no longer applies fails the run, and GitHub emails
+# you: the next ./sync-main.sh would stop there. On GitLab main (what the next stable tag is built
+# from) it is a warning only, listed in the run's summary, never an email: upstream's work in
+# progress often breaks a hook for a while.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -18,6 +19,7 @@ jobs:
     name: patches on ${{ matrix.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    continue-on-error: ${{ matrix.base == 'main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -29,4 +31,13 @@ jobs:
       - name: Build main on upstream (dry run)
         env:
           BASE: ${{ matrix.base }}
-        run: ./sync-main.sh --dry-run
+        run: |
+          set -o pipefail
+          ./sync-main.sh --dry-run 2>&1 | tee sync.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Patches on upstream ${{ matrix.base }}"
+            grep -E '::error::|Applied|Built main' sync.log | sed 's/^::error::/- ❌ /' || true
+          } >> "$GITHUB_STEP_SUMMARY"
