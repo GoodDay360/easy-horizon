@@ -158,10 +158,12 @@ jobs:
           name: launcher-${{ matrix.name }}
           path: launcher/out/*
 
-  linux-arm32:
-    # horizon-server and the headless engine for 32-bit ARM Linux, cross-compiled with cross
-    # (a container with the armhf toolchain). The engine is horizon-client from the horizon-game
-    # package, built without default features as upstream's horizon-engine is (docs/server.md).
+  server-linux-arm32:
+    # Not a launcher build: the dedicated server. horizon-server and the headless engine for 32-bit
+    # ARM Linux, cross-compiled with cross (a container with the armhf toolchain). The engine is
+    # horizon-client from the horizon-game package, built without default features as upstream's
+    # horizon-engine is (docs/server.md).
+    name: server linux-arm32
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -224,7 +226,7 @@ jobs:
     # Signs every launcher file (and the ARM server, when it built) together and puts them and the
     # graph on the draft release.
     if: always() && needs.launcher.result == 'success' && needs.version.outputs.tag != ''
-    needs: [version, launcher, graph, linux-arm32]
+    needs: [version, launcher, graph, server-linux-arm32]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.version.outputs.tag }}
@@ -240,7 +242,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v4
         # The ARM server goes in when its job built it; the launcher release never waits on it.
-        if: needs.linux-arm32.result == 'success'
+        if: needs.server-linux-arm32.result == 'success'
         with:
           name: server-linux-arm32
           path: dist
