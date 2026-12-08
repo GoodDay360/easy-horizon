@@ -8,6 +8,13 @@ name: easy-release
 # graph (graph.json.gz from `graphify update .`), on a DRAFT release. Publish the draft by hand on
 # GitHub; installed launchers then update to it.
 #
+# The draft also carries a dedicated server for 32-bit ARM Linux (armv7 hard-float, e.g. Raspberry
+# Pi OS 32-bit): horizon-server-linux-arm32 and horizon-client-linux-arm32, the headless game engine
+# the server runs (built with --no-default-features: no sound, no controllers, no GUI libraries).
+# On the device, keep both in one folder and rename them horizon-server and horizon-client (the
+# server runs the engine beside it); docs/hosting.md has the rest. They are signed with the
+# launcher files, but a failed ARM build never holds back the launcher release.
+#
 # The draft's version: while the newest launcher release is still a draft, that one (a later push
 # replaces its files); otherwise the next patch version after the newest published one.
 on:
@@ -151,10 +158,73 @@ jobs:
           name: launcher-${{ matrix.name }}
           path: launcher/out/*
 
+  linux-arm32:
+    # horizon-server and the headless engine for 32-bit ARM Linux, cross-compiled with cross
+    # (a container with the armhf toolchain). The engine is horizon-client from the horizon-game
+    # package, built without default features as upstream's horizon-engine is (docs/server.md).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      TARGET: armv7-unknown-linux-gnueabihf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: easy-server-linux-arm32
+      - name: Cross configuration
+        run: |
+          cat > "$RUNNER_TEMP/Cross.toml" <<'EOF'
+          [target.armv7-unknown-linux-gnueabihf]
+          image = "ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf:main"
+          pre-build = [
+              "dpkg --add-architecture armhf",
+              "apt-get update",
+              "apt-get install -y --no-install-recommends pkg-config libasound2-dev:armhf libudev-dev:armhf",
+          ]
+
+          [target.armv7-unknown-linux-gnueabihf.env]
+          passthrough = [
+              "PKG_CONFIG_ALLOW_CROSS=1",
+              "PKG_CONFIG_SYSROOT_DIR=/",
+              "PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig",
+          ]
+
+          # horizon-mod-host's build script records the commit; pass it in rather than rely on git
+          # inside the container.
+          [build.env]
+          passthrough = ["HORIZON_GAME_BUILD_ID"]
+          EOF
+          echo "CROSS_CONFIG=$RUNNER_TEMP/Cross.toml" >> "$GITHUB_ENV"
+          echo "HORIZON_GAME_BUILD_ID=$GITHUB_SHA" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          # One invocation each: the engine's --no-default-features must not merge with another
+          # package's features.
+          cross build --locked --release --target "$TARGET" -p horizon-server
+          cross build --locked --release --target "$TARGET" -p horizon-game --no-default-features
+      - name: Package
+        run: |
+          mkdir -p out
+          cp "target/$TARGET/release/horizon-server" out/horizon-server-linux-arm32
+          cp "target/$TARGET/release/horizon-client" out/horizon-client-linux-arm32
+          file out/*
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-arm32
+          path: out/*
+
   publish:
-    # Signs every launcher file together and puts them and the graph on the draft release.
+    # Signs every launcher file (and the ARM server, when it built) together and puts them and the
+    # graph on the draft release.
     if: always() && needs.launcher.result == 'success' && needs.version.outputs.tag != ''
-    needs: [version, launcher, graph]
+    needs: [version, launcher, graph, linux-arm32]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.version.outputs.tag }}
@@ -168,6 +238,12 @@ jobs:
           pattern: launcher-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        # The ARM server goes in when its job built it; the launcher release never waits on it.
+        if: needs.linux-arm32.result == 'success'
+        with:
+          name: server-linux-arm32
+          path: dist
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
