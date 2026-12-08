@@ -1,0 +1,13 @@
+diff --git a/launcher/src/native_mods.rs b/launcher/src/native_mods.rs
+index b270173e69..7ca7ebdbf7 100644
+--- a/launcher/src/native_mods.rs
++++ b/launcher/src/native_mods.rs
+@@ -1461,7 +1461,7 @@ fn kill_tree(pid: u32) {
+         libc::kill(-(pid as i32), libc::SIGTERM);
+     }
+     #[cfg(windows)]
+-    let _ = Command::new("taskkill")
++    let _ = crate::process::command("taskkill")
+         .args(["/T", "/F", "/PID", &pid.to_string()])
+         .status();
+ }
