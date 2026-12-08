@@ -1,0 +1,15 @@
+diff --git a/launcher/src/update_handoff.rs b/launcher/src/update_handoff.rs
+index bff9d3f776..d423d81257 100644
+--- a/launcher/src/update_handoff.rs
++++ b/launcher/src/update_handoff.rs
+@@ -573,8 +573,8 @@ fn install(staged: &Staged) -> Result<(), String> {
+     let target = backend::update_target();
+     let installed = backend::installed_launcher_version(&target);
+     let Some(staged) = still_wanted(installed.as_deref(), staged, || {
+-        let snapshot = crate::dist::snapshot()?;
+-        backend::offered_stage(&snapshot, &work, staged, &backend::own_tag())
++        // easy-horizon: proven again with this repository's key ([`crate::easy::updates`]).
++        crate::easy::updates::offered_stage(&work, staged, &backend::own_tag())
+             .map_err(|why| format!("{} was not installed: {why}", staged.tag))
+     })?
+     else {

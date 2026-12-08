@@ -70,15 +70,36 @@ pub trait ScreensClientHost {
     /// a single-player game (as the inventory doesn't). True when it is open:
     /// false while another screen is (or another mod's), over the title
     /// screen, a book, a sign editor, a dialog or a prompt, while the world
-    /// loads, and anywhere but the window's own client (the server thread, a
-    /// dedicated server). A gamepad can close it (B, Start) but not click on
-    /// it: its clicks don't reach the mouse hooks.
+    /// loads, and anywhere but the window's own client (the server thread, a dedicated server). A
+    /// gamepad's clicks, wheel and drags reach the mouse hooks as the mouse's do, B and Start ask
+    /// the Escape hook first, and the on-screen keyboard types into a focused `widget_text_field`.
     #[access(WorldOnly)]
     fn mod_screen_open(&mut self, mod_id: &str) -> bool;
     /// Side: client.
     /// Closes mod `mod_id`'s own screen, if it is open.
     #[access(WorldOnly)]
     fn mod_screen_close(&mut self, mod_id: &str);
+    /// Side: client.
+    /// Grabs (`grab`) or frees the pointer over mod `mod_id`'s own screen,
+    /// as the world grabs it: hidden and held in the window, its motion read
+    /// with `mod_screen_mouse_motion` instead of turning the player (a mod
+    /// screen that looks around a map or a model with the mouse). True when the
+    /// pointer is grabbed after the call: false when releasing, when `mod_id`'s
+    /// screen is not open, or when the window cannot grab it now (it is not
+    /// focused); that wish is kept, and the pointer is grabbed when the focus
+    /// returns. Any change of screen ends the grab, and Escape or
+    /// `mod_screen_close` back to the world grabs it for the world as before.
+    #[access(WorldOnly)]
+    fn mod_screen_grab_pointer(&mut self, mod_id: &str, grab: bool) -> bool;
+    /// Side: client.
+    /// The motion the grabbed pointer made over mod `mod_id`'s own screen
+    /// since that screen opened, summed: `[x, y]` in the raw device units the
+    /// world's mouse look turns by (right and down are positive). It doesn't
+    /// change while the pointer is free; a mod reads `cursor` then. A mod
+    /// keeps the last value and turns by the difference. None when `mod_id`'s
+    /// screen is not open.
+    #[access(ClientSetup)]
+    fn mod_screen_mouse_motion(&self, mod_id: &str) -> Option<[f64; 2]>;
     /// Side: client.
     /// Closes the open screen as its Escape key does: a container screen
     /// closes as the player's container close (`ServerboundContainerClosePacket`
@@ -127,6 +148,10 @@ pub trait ScreensClientHost {
     /// no sign editor is open or outside a world.
     #[access(ClientSetup)]
     fn sign_editor(&self) -> Option<SignEditView>;
+    /// Copies the active book or sign overlay's client-visible contents.
+    /// None when no such editor is active or a modal prompt covers it.
+    #[access(ClientSetup)]
+    fn editor_overlay(&self) -> Option<EditorOverlayView>;
     /// Side: client.
     /// The mod whose own screen is open, if one is (Escape, or another screen
     /// replacing it, closes it).
@@ -147,7 +172,7 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn window_focused(&self) -> bool;
     /// Side: client.
-    /// The same screen identifier provided to screen hooks.
+    /// The visible screen's identifier, as used by its render and input hooks.
     #[access(ClientSetup)]
     fn observed_screen_id(&self) -> Option<ScreenId>;
     /// The topmost open screen, including dialogs and prompts, without needing a rendered view.

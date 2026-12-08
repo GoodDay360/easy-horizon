@@ -3,12 +3,15 @@
 //! marked `easy-horizon:` (patches/, one patch per upstream file).
 //!
 //! - [`offline`]: offline names, which play with no Microsoft account.
-//! - [`mirror_builds`]: upstream's mirror builds, on the Nightly channel.
 //! - [`text`]: the words that differ from upstream's (the app's name, the offline-only labels).
 //! - [`launcher_asset_name`]: this launcher's release files, `easy-horizon-*`.
-//! - [`own_launcher_releases`]: this launcher updates from this repository's releases.
-pub mod mirror_builds;
+//! - [`updates`]: this launcher updates from this repository's releases, signed with its key.
+//!
+//! Game builds, mod tools and the mod registry come from upstream's signed lists, as in upstream's
+//! launcher: upstream's root keys vouch for its release keys, so a new release key needs no new
+//! launcher.
 pub mod offline;
+pub mod updates;
 
 /// The app's name.
 pub const APP_NAME: &str = "Easy Horizon";
@@ -58,57 +61,10 @@ pub fn is_setup_name(stem: &str) -> bool {
     stem.starts_with("easy-horizon-setup") || stem.starts_with("horizon-launcher-setup")
 }
 
-/// The release list launcher updates come from: this repository's GitHub releases (never
-/// upstream's launcher, which would replace this one), in GitHub's format.
-pub fn own_launcher_releases() -> serde_json::Value {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases?per_page=30",
-        horizon_addresses::EASY_REPO
-    );
-    crate::github::json_optional(&url)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| serde_json::json!([]))
-}
-
-/// The list game builds come from: upstream's live list on its own server (its GitHub organization
-/// is gone), or `HORIZON_RELEASE_LIST` (an `https://` address).
-pub fn release_list_url() -> String {
-    std::env::var("HORIZON_RELEASE_LIST")
-        .ok()
-        .filter(|u| u.starts_with("https://"))
-        .unwrap_or_else(|| format!("{}/releases.json", horizon_addresses::UPSTREAM_DOWNLOADS))
-}
-
-/// Where release `tag`'s file `name` is downloaded from (`tag_part` and `name_part` being them as
-/// address parts): a mirror build's where upstream's mirror catalog says, this launcher's own
-/// releases from this repository, every other build from upstream's own downloads (its GitHub
-/// organization is gone).
-pub fn asset_url(tag: &str, name: &str, tag_part: &str, name_part: &str) -> String {
-    if mirror_builds::is_mirror_tag(tag) {
-        if let Some(file) = mirror_builds::file(tag, name) {
-            return file.url;
-        }
-    }
-    let base = if crate::backend::launcher_version(tag).is_some() {
-        format!(
-            "https://github.com/{}/releases/download",
-            horizon_addresses::EASY_REPO
-        )
-    } else {
-        horizon_addresses::UPSTREAM_DOWNLOADS.to_owned()
-    };
-    format!("{base}/{tag_part}/{name_part}")
-}
-
-/// Whose keys sign release `tag`: this repository's for its launcher releases, upstream's for game
-/// builds.
-pub fn signing_repo(tag: &str, upstream: &'static str) -> &'static str {
-    if crate::backend::launcher_version(tag).is_some() {
-        horizon_addresses::EASY_REPO
-    } else {
-        upstream
-    }
+/// The launcher releases this launcher updates from, with the archive `asset`: this repository's
+/// own (never upstream's launcher, which would replace this one), newest first.
+pub fn own_launcher_releases(asset: Option<&str>) -> Vec<crate::backend::Release> {
+    updates::releases(asset)
 }
 
 #[cfg(test)]

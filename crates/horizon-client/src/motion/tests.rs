@@ -2626,6 +2626,14 @@ fn resident_bubble_columns_and_nautilus_preserve_their_air_rules() {
     w.tick_environment_damage().unwrap();
     assert_eq!(w.player.air, 0);
     assert_eq!(w.player.health.health(), 18.0);
+    // A data pack's `#can_breathe_under_water` with `minecraft:player`
+    // (canBreatheUnderwater): the air refills under water and nothing hurts.
+    w.player.breathes_under_water = true;
+    w.player.air = -19;
+    w.fluid_base_tick().unwrap();
+    w.tick_environment_damage().unwrap();
+    assert_eq!(w.player.air, -15);
+    assert_eq!(w.player.health.health(), 18.0);
 }
 
 #[test]
@@ -3332,8 +3340,8 @@ fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
     seed.client_side = true;
     for _ in 0..2 {
         mw!(&mut seed, &mut scene)
-            .local_tick(crate::sprint::Keys::default(), |p, _| {
-                p.set_sprinting(false)
+            .local_tick(crate::sprint::Keys::default(), false, |world, _, _| {
+                world.player.set_sprinting(false)
             })
             .unwrap();
     }
@@ -3351,8 +3359,8 @@ fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
         full.replaying = true;
         let full_before_events = full.events.len();
         mw!(&mut full, &mut scene_full)
-            .local_tick(crate::sprint::Keys::default(), |p, _| {
-                p.set_sprinting(false)
+            .local_tick(crate::sprint::Keys::default(), false, |world, _, _| {
+                world.player.set_sprinting(false)
             })
             .unwrap();
         full.replaying = false;
@@ -3431,8 +3439,8 @@ fn stationary_replayed_tick_fast_path_matches_full_local_tick() {
         .unwrap();
     full_bounce.replaying = true;
     mw!(&mut full_bounce, &mut scene_full)
-        .local_tick(crate::sprint::Keys::default(), |p, _| {
-            p.set_sprinting(false)
+        .local_tick(crate::sprint::Keys::default(), false, |world, _, _| {
+            world.player.set_sprinting(false)
         })
         .unwrap();
     full_bounce.replaying = false;
@@ -3478,8 +3486,8 @@ fn stationary_server_travel_fast_path_matches_full_and_respects_bounciness() {
     let mut seed = PlayerMotion::new(resources, Vec3::new(20.5, 64.0, 20.5)).unwrap();
     for _ in 0..2 {
         mw!(&mut seed, &mut scene)
-            .local_tick(crate::sprint::Keys::default(), |p, _| {
-                p.set_sprinting(false)
+            .local_tick(crate::sprint::Keys::default(), false, |world, _, _| {
+                world.player.set_sprinting(false)
             })
             .unwrap();
     }
@@ -3672,4 +3680,21 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
         health: &resources.health,
     };
     assert!(!w_eye.is_dry_air_fast());
+}
+
+#[test]
+fn native_living_jump_forwards_jump_velocity() {
+    crate::native_client_hooks::test_hooks::install();
+    let context = crate::test_resources::server_loop_context();
+    let expected = [0.2, 0.42, -0.15];
+    fire_living_jump(
+        context,
+        7,
+        "minecraft:player",
+        Vec3::new(expected[0], expected[1], expected[2]),
+    );
+    assert_eq!(
+        crate::native_client_hooks::test_hooks::last_jump_velocity(),
+        Some(expected)
+    );
 }

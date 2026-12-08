@@ -45,6 +45,7 @@ mod block_changes;
 pub mod chat;
 pub mod chat_filter;
 mod fake_kicks;
+pub(super) mod ghost_blocks;
 mod item_particles;
 mod joined;
 mod move_collision;
@@ -55,6 +56,7 @@ mod raw_inbox;
 mod selector_sync;
 mod spawn_info;
 pub(super) mod terrain;
+mod vehicle_effects;
 mod view_center;
 use advancements::AdvancementOwners;
 use chat::yellow_names;
@@ -62,6 +64,7 @@ pub use pending_move::{
     Accepted, Hearing, MOVE_PACKET_BUDGET, MOVE_PACKET_QUEUE, MovePacket, PendingMove,
 };
 use raw_inbox::{DeferredPayload, PacketDrain, yield_raw};
+pub use vehicle_effects::VehicleEffect;
 pub use view_center::ViewCenterRefusal;
 pub mod game_event {
     pub const NO_RESPAWN_BLOCK_AVAILABLE: u8 = 0;
@@ -424,6 +427,10 @@ pub struct Hub {
     /// The `player_movement_check` and `elytra_movement_check` game rules,
     /// set by the game before each tick.
     pub movement_checks: (bool, bool),
+    /// The boxes of the active level's entities that `canBeCollidedWith` a player on the
+    /// server (boats, living shulkers, held-still happy ghasts), set by the game before each
+    /// drain: a guest's move collides with them (`EntityGetter.getEntityCollisions`).
+    pub entity_colliders: Vec<horizon_core::geometry::Aabb>,
     /// The anticheat, when `server.toml` turns it on (dedicated servers).
     pub anticheat: Option<Box<super::anticheat::Anticheat>>,
     /// The chat filter, when `server.toml` turns it on (dedicated servers).
@@ -622,6 +629,12 @@ fn frozen_meta(state: &mut EntityState, ticks: i32) {
     }
     state.defaults.push((7, serializer::INT, Value::Int(0)));
 }
+
+/// The most entity data entries a player's tracked state holds besides its effects'
+/// (`player_state`'s 7, then the stuck arrows and stingers, frozen ticks and the two shoulders),
+/// and the most defaults (`player_state`'s 4, then those of the same).
+const PLAYER_META_ENTRIES: usize = 12;
+const PLAYER_META_DEFAULTS: usize = 9;
 
 /// `Player.DATA_SHOULDER_PARROT_LEFT` (19) and `_RIGHT` (20), an
 /// `OptionalInt`: 0 for none, else the parrot variant's id plus one.
@@ -853,6 +866,7 @@ impl Hub {
             reduced_debug_info: false,
             limited_crafting: false,
             movement_checks: (true, true),
+            entity_colliders: Vec::new(),
             anticheat: None,
             chat_filter: None,
             far: None,
@@ -967,7 +981,24 @@ impl Hub {
                 .and_then(|i| i.id(name))
                 .unwrap_or(0)
         };
-        stack_to_network(item_id, |registry, name| sync.id(registry, name), s)
+        let mut stack = stack_to_network(item_id, |registry, name| sync.id(registry, name), s)?;
+        // `ResolvableProfile` resolution: a head of a player who is on shows their skin.
+        super::guest::resolve_profile(&mut stack, |id, name| {
+            let g = self.guests.iter().find(|g| match id {
+                Some(id) => g.uuid == id,
+                None => name.is_some_and(|n| g.name.eq_ignore_ascii_case(n)),
+            })?;
+            // The mods' overrides replace the login's properties of the same name.
+            let properties = g
+                .properties
+                .iter()
+                .filter(|p| !g.profile_overrides.iter().any(|o| o.name == p.name))
+                .chain(&g.profile_overrides)
+                .map(|p| (p.name.clone(), p.value.clone(), p.signature.clone()))
+                .collect();
+            Some((g.name.clone(), g.uuid, properties))
+        });
+        Some(stack)
     }
 
     /// `PlayerList.broadcastAll`: send a packet to every placed player.
@@ -1192,6 +1223,18 @@ impl Hub {
             content,
             overlay: true,
         }));
+    }
+    /// [`Self::overlay_message`] to the players of the level in place only
+    /// (`ServerLevel.announceSleepStatus`'s `this.players`).
+    pub fn overlay_message_here(&self, content: Tag) {
+        let packet = C::SystemChat(play::SystemChat {
+            content,
+            overlay: true,
+        });
+        self.broadcast_to(
+            &packet,
+            self.guests.simulation_iter().filter(|g| self.here(g)),
+        );
     }
     /// A chat message from the host (a disguised chat: the host has no connection to sign with).
     pub fn chat(&self, sender: &str, text: &str) {
@@ -1738,6 +1781,7 @@ impl Hub {
             g.center_sent = Some((cx, cz));
             g.placed_at = self.ticks;
             g.level_entered = self.ticks;
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
             g.last_reported = (g.position, [g.yaw, g.pitch]);
         });
         self.send_active_effects(i);
@@ -1859,6 +1903,7 @@ impl Hub {
             g.placed = true;
             g.placed_at = self.ticks;
             g.level_entered = self.ticks;
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
             g.last_reported = (g.position, [g.yaw, g.pitch]);
         });
         // The player list entry of the newcomer, to everyone placed or held (itself included).
@@ -2157,13 +2202,21 @@ impl Hub {
 
     /// ServerGamePacketListenerImpl.teleport: move the client and wait for its confirmation.
     pub fn teleport(&mut self, i: usize, position: Option<[f64; 3]>) {
-        // ServerPlayer.teleportTo: resetFlyingTicks.
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         self.teleport_relative(i, position, 0);
+    }
+
+    /// `ServerPlayer.teleportTo`'s `resetFlyingTicks`. The floating of the move before the teleport
+    /// ends with it too: the moves until the client confirms are dropped, so nothing would end it,
+    /// and a teleport far away (`/rtp`) whose confirmation came late was kicked for flying.
+    fn reset_flying_ticks(&mut self, i: usize) {
+        let ticks = self.ticks;
+        self.guests.update(i, |g| {
+            g.above_ground_ticks = 0;
+            g.client_is_floating = false;
+            g.hover_excused = false;
+            g.unsent_exempt_until = ticks + super::guest::ARRIVAL_GRACE;
+        });
     }
 
     /// `ServerGamePacketListenerImpl.teleport` alone (a refused or too fast
@@ -2175,11 +2228,7 @@ impl Hub {
     /// A teleport to `position` that keeps the player's motion and look
     /// (`Relative.DELTA` and `Relative.ROTATION`: an End gateway's).
     pub fn teleport_keeping_motion(&mut self, i: usize, position: [f64; 3]) {
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X_ROT, Y_ROT};
         let relatives = Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
         self.teleport_relative(i, Some(position), relatives);
@@ -2201,11 +2250,7 @@ impl Hub {
         if delta[2] {
             relatives |= DELTA_Z;
         }
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         self.teleport_relative(i, Some(position), relatives);
     }
 
@@ -2215,11 +2260,7 @@ impl Hub {
     /// `ServerPlayer.teleport` sends it), and its motion kept
     /// (`Relative.DELTA`).
     pub fn teleport_rider(&mut self, i: usize, position: [f64; 3]) {
-        {
-            let value = 0;
-            self.guests
-                .update(i, |guest| guest.above_ground_ticks = value);
-        }
+        self.reset_flying_ticks(i);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
         self.teleport_relative(i, Some(position), DELTA_X | DELTA_Y | DELTA_Z);
     }
@@ -2234,7 +2275,7 @@ impl Hub {
             g.pending_move = None;
             if let Some(p) = position {
                 g.position = p;
-                g.previous_position = p;
+                (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
             }
             g.last_reported = (g.position, [g.yaw, g.pitch]);
             g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
@@ -3348,7 +3389,7 @@ impl Hub {
 
     /// `ParticleTypes.STREAM_CODEC`'s value for `options`: the type's
     /// network id and the data it carries (`state` for the block particles).
-    /// None for a particle whose data isn't sent from here (items, trails).
+    /// None for a particle whose data isn't sent from here (items).
     pub fn particle(
         &self,
         options: &crate::particles::ParticleOptions,
@@ -3409,7 +3450,12 @@ impl Hub {
                     ticks: *ticks,
                 })
             }
-            T::Item | T::Trail => return item_particles::encode(self, id, options),
+            T::Item => return item_particles::encode(self, id, options),
+            // `TrailParticleOption(target, color, duration)`.
+            T::Trail => {
+                let (target, duration) = options.trail?;
+                Some(ParticleData::Trail(target, rgb, duration))
+            }
             _ => None,
         };
         Some(Particle { id, data })
@@ -3433,6 +3479,15 @@ impl Hub {
     /// The synchronized registry tables, available to helper threads.
     pub fn sync_data(&self) -> &SyncData {
         &self.sync
+    }
+
+    /// The stonecutter table `player`'s menu numbers its buttons by
+    /// ([`stonecutter_table`]).
+    pub fn stonecutter_table(
+        &self,
+        player: u128,
+    ) -> Option<&std::sync::Arc<[crate::stations::Stonecutting]>> {
+        stonecutter_table(self.singleplayer_owner, player, &self.sync)
     }
 
     /// DATA_EFFECT_PARTICLES and DATA_EFFECT_AMBIENCE_ID for `particles` and
@@ -3505,7 +3560,9 @@ impl Hub {
         } else {
             0
         };
-        let mut meta = Vec::new();
+        // Sized for every entry this and the callers (`stuck_meta`, `frozen_meta`, `shoulder_meta`)
+        // add: built for every player every tick, it is not grown on the way.
+        let mut meta = Vec::with_capacity(PLAYER_META_ENTRIES + effect_meta.len());
         if shared != 0 {
             meta.push((0, serializer::BYTE, Value::Byte(shared)));
         }
@@ -3548,12 +3605,16 @@ impl Hub {
             // swirls to none, the hand one holds LEFT back to RIGHT (send_dirty
             // sends defaults, entity.rs), and the skin parts to 0, every outer
             // layer hidden (Avatar.DATA_PLAYER_MODE_CUSTOMISATION).
-            defaults: vec![
-                (10, serializer::PARTICLES, Value::Particles(Vec::new())),
-                (11, serializer::BOOLEAN, Value::Bool(false)),
-                (15, serializer::HUMANOID_ARM, Value::Id(1)),
-                (16, serializer::BYTE, Value::Byte(0)),
-            ],
+            defaults: {
+                let mut defaults = Vec::with_capacity(PLAYER_META_DEFAULTS);
+                defaults.extend([
+                    (10, serializer::PARTICLES, Value::Particles(Vec::new())),
+                    (11, serializer::BOOLEAN, Value::Bool(false)),
+                    (15, serializer::HUMANOID_ARM, Value::Id(1)),
+                    (16, serializer::BYTE, Value::Byte(0)),
+                ]);
+                defaults
+            },
             equipment,
             attributes,
             ..EntityState::default()
@@ -3794,12 +3855,13 @@ impl Hub {
                             now,
                             &mut g.advancements,
                             &mut g.recipe_book,
+                            &mut g.recipes_unlocked,
                         );
                         if let Some(add) = first.recipe_book_add {
                             g.send(&raw(ids::RECIPE_BOOK_ADD, add));
                         }
                         g.send(&raw(ids::UPDATE_ADVANCEMENTS, first.update_advancements));
-                        g.advancements_visible = sync.advancements.visibility(&g.advancements);
+                        g.advancements_visible = first.visible;
                         g.advancements_changed.clear();
                     }
                 });
@@ -4650,6 +4712,7 @@ impl Hub {
                 // refused: the block went down without the place sound that only the
                 // placer's client plays (BlockItem.place's playSound(player, ...)).
                 S::UseItemOn(p) => {
+                    self.block_used(i, p.pos, p.face);
                     events.push(HostEvent::Packet(conn, Box::new(S::UseItemOn(p))));
                     *held = self.move_queued(i);
                 }
@@ -4754,12 +4817,18 @@ impl Hub {
     /// `handleMovePlayer` while a teleport awaits its accept (`updateAwaitingTeleport`): the move's
     /// position is ignored, its turn is not: `absSnapRotationTo(Mth.wrapDegrees(yRot),
     /// Mth.wrapDegrees(xRot))`, which clamps the pitch to 90 degrees either way. A move without a
-    /// turn carries the player's own, so it changes nothing.
-    fn snap_rotation(&mut self, i: usize, rot: Option<(f32, f32)>) {
+    /// turn carries the player's own, so it changes nothing. `handleUseItem` turns the player the
+    /// same way. A value that isn't finite is dropped and the old one kept, as
+    /// `Entity.setYRot`/`setXRot` do.
+    pub fn snap_rotation(&mut self, i: usize, rot: Option<(f32, f32)>) {
         if let Some((yaw, pitch)) = rot {
             self.guests.update(i, |g| {
-                g.yaw = wrap_degrees(yaw);
-                g.pitch = wrap_degrees(pitch).clamp(-90.0, 90.0);
+                if yaw.is_finite() {
+                    g.yaw = wrap_degrees(yaw);
+                }
+                if pitch.is_finite() {
+                    g.pitch = wrap_degrees(pitch).clamp(-90.0, 90.0);
+                }
             });
         }
     }
@@ -4873,13 +4942,14 @@ impl Hub {
         // levitation, gliding, riptide). A move whose ground claim the anticheat dropped never counts:
         // a false claim ends in the anticheat's own kick, logged and told to the operators, or not at all.
         // One it dropped again without a flag (standing still where one was dropped) counts.
-        let floating = !corrected && ctx.collision.is_some() && {
+        let hovers = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
             to[1] - g.position[1] >= -0.03125
                 && !stands
                 && !g.spectator()
                 && !self.config.allow_flight
-                && !g.creative()
+                // Abilities.mayfly, not the game mode: a survival player a mod lets fly hovers too.
+                && !g.abilities.may_fly
                 && g.effects.get("levitation").is_none()
                 && !g.fall_flying
                 && !g
@@ -4888,10 +4958,26 @@ impl Hub {
                     .is_some_and(|m| m.auto_spin_attack_ticks > 0)
                 && self.no_blocks_around(i, to, ctx.world)
         };
+        // Nor does one made where the client can't fall yet (`hover_excused`): it hovers until its
+        // level loads or the chunk comes, and floats once the server's deadline passes.
+        let hover_excused = hovers && self.hover_excused(&self.guests[i], to);
+        let floating = hovers && !hover_excused;
+        // A glide's landing as the server sees it, for the prediction replay: a ground claim the
+        // server's own collision supports where the gliding player ends up.
+        let glide_support =
+            flags & 1 != 0 && self.guests[i].fall_flying && self.supported(i, to, ctx);
         // handlePlayerPositionChange: a client that says it is on the ground while the last move
         // the server resolved came down onto nothing is sent the blocks under it again, so a
         // client that missed a block change cannot stand on air for good.
-        if (flags & 1 != 0 || again) && !self.guests[i].rests_on_ground {
+        //
+        // A claim the anticheat refused, or one with nothing at all around the body, is a client
+        // standing on a block the server doesn't have (a ghost block, from a placement or a break
+        // it predicted wrong): it is told at once what is under the spot it claimed, and falls,
+        // instead of claiming the ground with every move until a kick. Without the anticheat, as
+        // vanilla: a floating claim is told the cells under the player once in 200 ticks.
+        if corrected || again || (floating && flags & 1 != 0 && self.anticheat.is_some()) {
+            self.send_blocks_under_claim(i, to, corrected || again, ctx);
+        } else if flags & 1 != 0 && !self.guests[i].rests_on_ground {
             self.force_send_player_support_blocks(i, ctx);
         }
         let accepted = Accepted {
@@ -4901,6 +4987,8 @@ impl Hub {
             flags,
             stands,
             floating,
+            hover_excused,
+            glide_support,
             on_ground: client_on_ground,
             has_position,
             has_rotation,
@@ -4942,46 +5030,8 @@ impl Hub {
             self.guests
                 .update(i, |guest| guest.support_blocks_sent = value);
         }
-        let conn = self.guests[i].conn;
-        let g = &self.guests[i];
-        let d = g.dimensions();
-        let half = f64::from(d.width) / 2.0;
-        let at = g.position;
-        // `box.minY - 9.999999747378752E-6`, which is (double) 1.0E-5f.
-        let y = at[1] - f64::from(1.0E-5_f32);
-        let cell = |v: f64| v.floor() as i32;
-        let mut positions: Vec<[i32; 3]> = Vec::with_capacity(4);
-        for (x, z) in [
-            (at[0] - half, at[2] - half),
-            (at[0] + half, at[2] - half),
-            (at[0] - half, at[2] + half),
-            (at[0] + half, at[2] + half),
-        ] {
-            let pos = [cell(x), cell(y), cell(z)];
-            if !positions.contains(&pos) {
-                positions.push(pos);
-            }
-        }
-        for pos @ [x, y, z] in positions {
-            self.send_block_correction(conn, ctx.world, pos);
-            if !self.terrain_metadata_visible(conn, ctx.world, pos) {
-                continue;
-            }
-            let state = ctx.world.block(x, y, z);
-            let Some(entity) = ctx.world.block_entities.get(&(x, y, z)) else {
-                continue;
-            };
-            let Some(tag) = self.encoder.update_tag((x, y, z), state.0, entity) else {
-                continue;
-            };
-            let Some(kind) = self.encoder.entity_type(state.0) else {
-                continue;
-            };
-            self.send_to(
-                conn,
-                &C::BlockEntityData(play::BlockEntityData { pos, kind, tag }),
-            );
-        }
+        let cells = self.support_cells(i, self.guests[i].position);
+        self.send_support_cells(self.guests[i].conn, cells.as_slice(), ctx);
     }
 
     /// Acknowledge a block interaction (ClientboundBlockChangedAckPacket).
@@ -5298,12 +5348,21 @@ impl Hub {
             super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
             // PlayerList.respawn: into the level in place (the respawn level).
             g.dimension = self.config.dimension.clone();
-            // A new player: a mod's collision exclusions were the dead one's (arismoko/horizon#3717).
+            // A new player: a mod's collision exclusions were the dead one's (arismoko/horizon#3717),
+            // and so were the blocks told under its ground claims.
             g.collision_exclusions.clear();
+            g.claim_blocks = ghost_blocks::ClaimBlocks::entered(&g.dimension);
             // restartClientLoadTimerAfterRespawn: the client loads a whole new level before it
             // reports it loaded.
             g.load_timeout = super::guest::CLIENT_LOADED_TIMEOUT;
             g.loading = true;
+            // The new player hovers over nothing until its chunks come (a respawn out of the End
+            // is no death, which would have ended the floating).
+            g.client_is_floating = false;
+            g.hover_excused = false;
+            g.above_ground_ticks = 0;
+            g.loading_exempt_until = self.ticks + super::guest::LOADING_GRACE;
+            g.unsent_exempt_until = self.ticks + super::guest::ARRIVAL_GRACE;
             // ServerLevel.removePlayerImmediately: the dead player's
             // Entity.setRemoved (KILLED) stops its riding; the new player rides
             // nothing.
@@ -5466,6 +5525,8 @@ impl Hub {
             g.level_entered = self.ticks;
             // A mod's collision exclusions were the old level's (arismoko/horizon#3717).
             g.collision_exclusions.clear();
+            // So were the blocks told under its ground claims, and their repair.
+            g.claim_blocks = ghost_blocks::ClaimBlocks::entered(&g.dimension);
             // The load timer is not restarted: vanilla resets the client's loaded state on death and
             // respawn only, and covers a level change with its separate `isChangingDimension` term.
             g.center = None;
@@ -5582,11 +5643,9 @@ pub(crate) const INBOX_LIMIT: usize = 20 * PACKETS_PER_TICK;
 /// Legacy ordinary-packet transport wire counter, not a Hub inbox quota.
 pub(crate) const INBOX_BYTES: usize = 16 << 20;
 
-/// The `minecraft:gravity` attribute of a player.
+/// The `minecraft:gravity` attribute's default, for a guest whose body does not exist yet.
 const PLAYER_GRAVITY: f64 = 0.08;
 
-/// `ServerGamePacketListenerImpl.getMaximumFlyingTicks`: 80 ticks, more where
-/// gravity is weaker, none at all (never kicked) without gravity.
 /// `ServerGamePacketListenerImpl.noBlocksAround` over a box: every block from `lo` to `hi` is
 /// `isAir()` (`air`'s state table), in loaded chunks (a chunk not loaded yet is not known to be air).
 pub fn no_blocks_in(world: &World, lo: [f64; 3], hi: [f64; 3], air: &ChunkEncoder) -> bool {
@@ -5599,6 +5658,8 @@ pub fn no_blocks_in(world: &World, lo: [f64; 3], hi: [f64; 3], air: &ChunkEncode
     })
 }
 
+/// `ServerGamePacketListenerImpl.getMaximumFlyingTicks`: 80 ticks, more where
+/// gravity is weaker, none at all (never kicked) without gravity.
 fn maximum_flying_ticks(gravity: f64) -> i32 {
     if gravity < f64::from(1.0E-5_f32) {
         return i32::MAX;
@@ -5805,6 +5866,18 @@ fn neighbours_ready(
     c: &Chunk,
 ) -> bool {
     chunks.surrounded((c.x, c.z)) || neighbours_scanned(chunks, proto, c)
+}
+
+/// The stonecutter table a player's menu on this server numbers its buttons
+/// by: a remote player's client lists the packet's choices
+/// (`SyncData::stonecutting`), while an integrated server's owner plays in
+/// the window that runs it, which lists this game's own recipes (None).
+pub(crate) fn stonecutter_table(
+    owner: Option<u128>,
+    player: u128,
+    sync: &SyncData,
+) -> Option<&std::sync::Arc<[crate::stations::Stonecutting]>> {
+    (owner != Some(player)).then_some(&sync.stonecutting)
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index 50097f31e3..d344fba726 100644
+index 5d0e6f0ce3..c2dc700739 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -197,6 +197,10 @@ impl Launcher {
+@@ -198,6 +198,10 @@ impl Launcher {
              ),
              proxy_focused: false,
              proxy_focus: cx.focus_handle(),

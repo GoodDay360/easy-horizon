@@ -11,8 +11,9 @@
 #   ./sync-main.sh             # mirror GitLab, rebuild main, push both to GitHub
 #   (then, to release: pull request main -> build, merge; a draft release is built)
 #   ./sync-main.sh --dry-run   # build main locally (branch easy-main-built), push nothing
-#   BASE=main ./sync-main.sh   # build from GitLab main (the Nightly code) instead
-# By default main is built on upstream's newest stable launcher release (tag launcher@X.Y.Z).
+#   BASE=stable ./sync-main.sh # build on upstream's newest stable launcher tag (launcher@X.Y.Z) instead
+# By default main is built on GitLab main, which has upstream's signed release lists: a new upstream
+# release key reaches this launcher through them, with no rebuild (patches/ is made against it).
 # The patches come from this checkout's patches/. A patch that no longer applies stops the
 # run and leaves `main` as it was. It only reads from GitLab; it never pushes there.
 set -euo pipefail
@@ -20,7 +21,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 
 UPSTREAM_URL=${UPSTREAM_URL:-https://gitlab.com/horizon-rust/horizon.git}
 PUSH=${PUSH:-1}
-BASE=${BASE:-stable}
+BASE=${BASE:-main}
 [ "${1:-}" = "--dry-run" ] && PUSH=0
 
 git config user.name >/dev/null || git config user.name "easy-horizon sync"

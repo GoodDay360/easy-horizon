@@ -25,7 +25,7 @@ pack supplies the file. The selected mode is saved in `options.txt` and is not c
 
 With VSync off, **Present Mode: Mailbox** uses FIFO on surfaces that do not support Mailbox, so
 the explicit tear-free choice never becomes Immediate. **Auto** still follows vanilla's selection.
-The F3 display shows the mode that the surface actually uses.
+The F3 display shows the mode that the surface actually uses. With Mailbox or Immediate the swapchain keeps 7 images, since only the newest frame is shown: a compositor that scans fullscreen frames out directly (GNOME on Wayland) returns images only at each refresh, and with the 3 images FIFO keeps the frame rate stopped at the refresh rate even with VSync off.
 
 Each preset is a fixed table (`graphics_preset.rs`), so picking one gives the same settings whatever was set before:
 
@@ -64,10 +64,11 @@ Every preset also turns on the optimizations that leave the picture as it is: as
 | Advanced | present mode, frame pacing, graphics API, translucent batching, performance overlay (FPS, frame/CPU/GPU times, the render thread's wait on the GPU and the display, frame-time graph) | `horizon-graphics.txt` |
 | HDR | HDR, calibration, black level, peak brightness, paper white, UI brightness, look | `horizon-graphics.txt` |
 
-Classic `shaders/` packs use GLSL. The translator allows up to 32 active nesting steps while parsing
-after macro expansion and while lowering expressions and composite types. If it needs to go deeper, it
-reports a source diagnostic. This is a depth limit, not a limit on the size or number of statements
-in the shader.
+Classic `shaders/` packs use GLSL. The translator allows up to 64 active nesting steps while parsing
+after macro expansion and while lowering expressions and composite types (every block, `else if`,
+bracket, call, operator of a chain and array dimension is one; Complementary's terrain programs take
+34), on a thread whose stack holds that depth. If it needs to go deeper, it reports a source
+diagnostic. This is a depth limit, not a limit on the size or number of statements in the shader.
 
 `options.txt` keeps exactly vanilla's keys and values, so the options harness still compares it with vanilla; Horizon's settings live in `horizon-graphics.txt` beside it. Their defaults render as vanilla does: cave culling on, GPU, entity, particle and leaf culling off, no upload budgets, sky, fog and weather on, 100% resolution, no anti-aliasing, HDR off, the present mode following VSync. VSync on always waits for the display (Fifo), in a window and in fullscreen, as in vanilla; the present mode setting chooses how frames are shown only while VSync is off. Frame pacing defaults to Efficient: the limiter sleeps through the last half millisecond where vanilla spins, and paces frames on a fixed grid of slots (vanilla starts each slot when the thread wakes up, so every late wake-up lengthens a frame), which changes timing, not pixels.
 
@@ -160,7 +161,7 @@ Upscalers come in two kinds. AMD FSR is MIT-licensed, so it lives in this reposi
 DLSS and other NVIDIA-licensed technology never do: the project decided on 2026-11-09 that they go in an optional
 [native mod](native-mods.md) that downloads NVIDIA's libraries itself on the player's machine, so the repository and
 Horizon's downloads hold no NVIDIA binary, header or SDK file. The game's side, planned in
-[#12918](https://github.com/horizon-rust/horizon/issues/12918), is a vendor-neutral upscaler interface such a mod plugs into.
+[#12918](https://gitlab.com/horizon-rust/horizon/-/issues/12918), is a vendor-neutral upscaler interface such a mod plugs into.
 
 **Frame Generation** (`frameGeneration` in `horizon-graphics.txt`, Off or FSR 3.1, off by default) shows a made frame between each two real ones: AMD FidelityFX Super Resolution 3.1's optical flow and frame interpolation (FidelityFX SDK 1.1.4, MIT), ported to WGSL, so it runs on every GPU Horizon does. Each frame keeps the world without the hand and HUD at the screen's size; the optical flow finds how its 8×8 blocks moved since the last one, and the interpolation builds the frame halfway from those and the motion vectors, fills what neither frame shows from a pyramid of the result, and the hand and HUD are drawn over it as over the real frame, the hand at its halfway pose. The motion vectors are the camera's (from the depth and the camera's movement), except on mobs and dropped items: the game tags each one's vertices with its entity id, and one whose model has the same shape as last frame gets each vertex's own motion (walking, limbs, bobbing and spin) where the world shows it (its depth, or a translucent item's texture). Other moving things (boats, minecarts, projectiles) follow the optical flow. A present thread copies the made frame to the swapchain, then the real one half a real frame later, so frames show about half a frame later than without it. With VSync on, real frames run at half the refresh rate and the screen gets one frame per refresh. With HDR output it runs on the float frame with the HUD's layer (HDR, above): the world it keeps is light before the tone curve, and the made frame goes through the tone curve, the HUD's layer and the last pass as the real one does, so the two match in brightness and HUD; the optical flow reads that light as perceived brightness up to the Peak Brightness. It is off under a shader pack, with HDR output on another frame, on the title screen and over menus that blur the world. The F3 screen's first line adds the frames per second reaching the screen while it runs. `HORIZON_FRAMEGEN_DEBUG=generated` shows (and screenshots) only made frames; `motion` paints, on each made frame, what has motion vectors of its own in blue. What differs from AMD's code is listed at the top of `gfx/frame_gen/*.rs`: WGSL has no image atomics, wave operations or 16-bit floats everywhere, so those are storage buffers, workgroup atomics and integer packing, with the same results.
 
@@ -171,6 +172,17 @@ Not implemented: anisotropic filtering (wgpu needs linear magnification for it, 
 `HORIZON_VISBUFFER=1` (read at startup, off by default) draws solid terrain through a visibility buffer (`gfx/visbuffer.rs`, `visbuffer.wgsl`). Pass 1 rasterises the solid draws, near sections and far terrain alike, writing only depth and, per pixel, a 32-bit ID of the quad it shows (bit 31 set, the arena page in bits 22 to 30, the quad in that page below); cutout and fading quads keep their alpha test and dither there, the other quads never discard, so a tiled GPU still hides what lies behind them. Pass 2 is one full-screen draw with up to 16 arena pages bound (more pages, more draws; one draw per page made each GPU thread group shade once for every page among its pixels, 36 ms instead of 2 at 1440p): it reads the quad's corners from its page and its section's origin (through a copy of the drawn pages' block tables in one buffer) as the vertex shaders do, runs the terrain vertex code on the triangle the pixel falls in, interpolates with perspective-correct barycentrics (homogeneous 2D rasterisation, so corners behind the camera need no clipping) and works out the UV's screen gradients over that triangle as `dpdxFine`/`dpdyFine` would, so the texel, mip level and RGSS blend, light, HDR light and fog come out as in the normal path. Both passes sample only the side of RGSS's blend with nearest texels that it keeps (one tap where the texels are large), which gives the same value. Each solid pixel is then shaded once, however many quads were drawn over it and however small they are.
 
 It runs only in frames drawn flat (Metal past `flat::MIN_SECTIONS` sections in view, or `HORIZON_FLAT_DRAWS=1` elsewhere), with or without occlusion culling. Frames with a shader pack's terrain, one of Horizon's own packs with a material stage or a shadow pass, a pack's surface target, and the title screen keep the normal solid passes, as do translucent terrain and the water mirror's own pass.
+
+## Shader pack shadow draws
+
+A `shaders/` pack's frames are drawn flat: each frame a compute pass copies the indices of every section draw into one list, which the pack's programs draw from. The shadow pass's solid terrain, the frame's largest list (the light sees down to bedrock, with no cave culling), is left out of that list and drawn with indirect multi-draws over the quad indices at each section's base vertex instead (`gfx::pack_shadow_indirect`), where all of these hold:
+
+- frames without a pack draw section by section: DirectX 12 and Vulkan, not OpenGL, Metal, Qualcomm's Adreno under DirectX 12, or Intel Gen11 and Gen12 on Vulkan, except Raptor Lake on Mesa 26.0.8 or later; and not with `HORIZON_FLAT_DRAWS=1`, which draws every frame flat;
+- the device runs a multi-draw of the whole list as one command: always under DirectX 12, and on Vulkan with `multiDrawIndirect` and a `maxDrawIndirectCount` of at least the list's draws (wgpu-hal replays it draw by draw otherwise);
+- the pack's shadow program has no geometry stage, which reads the flat list itself;
+- the indirect buffer has room for the list's arguments; where video memory has none, that frame keeps the list flat.
+
+The pack's vertex stage reads the same `gl_VertexIndex` (the base vertex plus the quad's corner) and `gl_InstanceID` (0) either way. `HORIZON_PACK_SHADOW_INDIRECT=0` keeps the shadow's solid terrain in the flat list, for A/B checks; it is read once per process, so set it before the game starts.
 
 ## Benchmark
 

@@ -5,7 +5,7 @@ without a restart wherever one can be avoided. This note says what can change li
 restart, how the in-game browser installs, and which native-mod path gets a code change from "minutes, then
 restart" to seconds. It builds on the registry v2 ([registry-v2.md](registry-v2.md)), the content mods of
 [mods.md](../mods.md), the native mods of [native-mods.md](../native-mods.md) and the plan in
-[#7386](https://github.com/horizon-rust/horizon/issues/7386).
+[#7386](https://gitlab.com/horizon-rust/horizon/-/issues/7386).
 
 ## Where things stand
 
@@ -78,7 +78,7 @@ running world's tables, caches and connections all hold the old numbering, so a 
 4. Reopen the same world, at the same place.
 
 The cost is a world's load, about what the player waits for when opening it from the title screen. Two things keep
-this step out of the first PRs:
+this step out of the first MRs:
 
 - **Process-wide tables are set once.** Mob effects (`potions::MOD_EFFECTS`), thrown entity types
   (`projectiles::THROWN_TYPES`), mod menu types, living entity types and native component types
@@ -115,11 +115,15 @@ Options > Mods gets a **Browse mods** button beside **Open mod folder**. It open
 with the options screen's widgets (`options_ui`), every string through `Text::tr` keys in
 `assets/horizon/lang/*.json`.
 
-- **The index.** The same file the launcher reads (`horizon-mods` `index.json`, `HORIZON_MOD_INDEX` for a test
-  registry), fetched on a worker with the game's `ureq` when the page opens (a Pages file, not the API: no rate
-  limit), kept in `mod-browser/horizon-index.json` beside `options.txt`. The launcher and the game share that copy,
-  so an offline game still lists what the launcher saw last. Parsed with `horizon_mod_package::index::Index::parse`, which
-  refuses an index with a bad entry as the launcher does.
+- **The index.** The same file the launcher reads: the one Horizon's signed registry list pins, which the launcher
+  verifies, fetches and keeps by its SHA-256 in `mod-browser/v2/` beside `options.txt`
+  (`horizon_mod_package::index::record`). The game reads it on a worker when the page opens, through
+  `mod-browser/v2/record.json` and its digest, under the folder's install lock; it never fetches the registry (the
+  game can't link the signature verifier, `docs/layers.md`), and without a record it asks the player to open the
+  launcher. The launcher writes that copy into every game folder it starts and removes it when its own list fails
+  closed, so the in-game index is as fresh as the launcher's last verified read; an install reads the record again
+  first. `HORIZON_MOD_INDEX` still reads a test registry directly. Parsed with
+  `horizon_mod_package::index::Index::parse`, which refuses an index with a bad entry as the launcher does.
 - **The list.** A search box and the projects this game can install, sorted by downloads: name, author, summary,
   its categories, and **Installed**, **Update** or nothing. A search matches the name, id, summary, tags and
   categories.
@@ -166,7 +170,7 @@ A native mod's code is in the game's binary. What can be made fast:
   interface is generated at build time). It would give native speed and run-time loading, but no sandbox and no
   sound unload. We don't build it.
 - **C and E are arismoko's work, and we build on it.** The fork has the `dylib` loader (#797), its acceptance harness
-  (#798) and the wasm runtime. They merge upstream through their own PRs; Horizon's side is to keep the hook catalog
+  (#798) and the wasm runtime. They merge upstream through their own MRs; Horizon's side is to keep the hook catalog
   and `Hooks` dispatch shaped so both can sit behind it.
 - **A is the biggest win for the least risk, now.** Turning a native mod on or off is the common case (trying a mod,
   finding a conflict, a modpack switch), and it needs no compiler at all while the mod is in the build. Step one
@@ -202,7 +206,7 @@ crate or code outside the game's binary (C, E) makes a change fast.
 Nothing in this note widens what a mod can do.
 
 - Content mods have no code. The game checks every downloaded file against the index exactly as the launcher does,
-  and keeps the content fence ([mods.md](../mods.md#namespaces-and-limits)).
+  and keeps the content fence ([content-mods.md](../modding/src/how-to/content-mods.md#namespaces-and-limits)).
 - Native mods stay full-trust native code. The in-game browser shows the launcher's trust notice and red warning
   before installing one, and installing never builds or runs it: the launcher does, behind its own warning.
 - The registry review stays the gate for listing a project, `revoked.toml` turns off taken-down files in the game
@@ -210,7 +214,7 @@ Nothing in this note widens what a mod can do.
 - The browser fetches only the index, the registry's release assets (`horizon_mod_package::index::FILE_HOST`) and, later,
   the registry's own mirrored images. It never follows a project's own links.
 
-## Plan, small PRs
+## Plan, small MRs
 
 1. This note.
 2. The in-game browser and install, for content mods (#10104).

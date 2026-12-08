@@ -1,5 +1,5 @@
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 3c93ad6e54..ff7357b6c4 100644
+index befe706b86..45cbfb9a2a 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
 @@ -30,6 +30,7 @@ mod frame;
@@ -10,7 +10,7 @@ index 3c93ad6e54..ff7357b6c4 100644
  mod glass_home;
  mod glass_home_lists;
  mod glass_home_mods;
-@@ -546,6 +547,11 @@ struct Launcher {
+@@ -548,6 +549,11 @@ struct Launcher {
      proxy_input: line_edit::LineEdit,
      proxy_focused: bool,
      proxy_focus: FocusHandle,

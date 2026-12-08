@@ -1,4 +1,4 @@
-# Game internals a native mod could declare (internals.json) that a pull request removed on purpose, checked by
+# Game internals a native mod could declare (internals.json) that a merge request removed on purpose, checked by
 # tools/check_mod_api_unchanged.py. A removal passes only when its path is listed here; a listed path the game still
 # has fails, so a line goes when its internal comes back.
 #
@@ -52,9 +52,31 @@ horizon_client::game::banners::layer_textures  #20193
 horizon_client::game::item_draw::Game<'_>::item_level  kind=method  #20192
 horizon_client::game::native_shaders::manifest_refused  #20601
 horizon_client::game::shader_packs::block_id_table  #20601
+horizon_client::game::native_replay::FileIdentity  kind=struct  #19246
+horizon_client::game::native_replay::FileIdentity::device  kind=field  #19246
+horizon_client::game::native_replay::FileIdentity::index  kind=field  #19246
+horizon_client::game::native_replay::FileIdentity::of  kind=method  #19246
+horizon_client::game::native_replay::ReplayOrigin::identity  kind=field  #19246
+horizon_client::game::replay::Replay::archive  kind=field  #19246
+horizon_client::game::replay::Replay::identity  kind=field  #19246
+horizon_client::game::studio::archive_unchanged  kind=fn  #19246
+horizon_client::game::studio::note_written  kind=fn  #19246
 horizon_client_render::gfx::Renderer::pack_atlas  #20466
 horizon_client_render::gfx::Renderer::pack_material_atlases  #20466
 horizon_client::game::creatures::mob_group::Group<M>::deferred  kind=field  #18420
 horizon_client::game::creatures::mob_islands::Foreign<'_>::defers  kind=field  #18420
 horizon_client::game::creatures::mob_islands::defers  kind=fn  #18420
 horizon_client::game::spear::Game<'_>::remote_sync_look  #16850
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::discard  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::id_assigned  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::install  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::parts_table  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::register  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::registered  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::replace  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::retire_extracted  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::slot  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::table  #16831
+horizon_client::entry::horizon_look  #15407
+horizon_client::game::native_hooks::Game<'_>::screen_menu  kind=method  #20038

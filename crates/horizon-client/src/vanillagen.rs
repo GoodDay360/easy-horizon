@@ -271,9 +271,12 @@ impl VanillaTerrain {
         regions: Option<Arc<RegionLayout>>,
     ) -> crate::Result<Self> {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
-        let generator = OverworldGenerator::for_world_with_settings(
-            data, seed, preset, dimension, structures, saved_stem, regions,
-        )?;
+        // Its decoration too, the first time a biome source asks for it.
+        let generator = crate::spans::startup::time("worldgen.generator", || {
+            OverworldGenerator::for_world_with_settings(
+                data, seed, preset, dimension, structures, saved_stem, regions,
+            )
+        })?;
         Self::assemble(resources, generator, seed, preset, dimension)
     }
     /// A superflat overworld with the structures its settings allow
@@ -644,6 +647,11 @@ impl VanillaTerrain {
     pub fn density_debug_line(&self, feet: [i32; 3]) -> Option<String> {
         self.generator.debug_density_line(feet)
     }
+    /// `BiomeSource.addDebugInfo`: F3's `Biome builder` line at the feet,
+    /// for a multi-noise biome source; nothing for the others.
+    pub fn climate_debug_line(&self, feet: [i32; 3]) -> Option<String> {
+        self.generator.debug_climate_line(feet)
+    }
     /// `ChunkGenerator.findNearestMapStructure` for an exploration map: with
     /// `skip_known` (`skip_existing_chunks`) the nearest start no map pointed
     /// at yet, which then counts as pointed at (`StructureStart.addReference`,
@@ -927,6 +935,7 @@ pub fn shared_data_with(
     }) {
         return Ok(data.clone());
     }
+    let _step = crate::spans::startup::step("worldgen.data");
     let started = std::time::Instant::now();
     let modified = biome_modifiers_over_packs(dir, overrides);
     let data = GeneratorData::load_with(dir, registry, modified.as_ref().unwrap_or(overrides))?;
@@ -967,6 +976,9 @@ impl ChunkGenerator for VanillaTerrain {
     }
     fn all_idle(&self) {
         self.generator.release_caches();
+    }
+    fn forget_kept_starts(&self) {
+        self.generator.forget_structure_starts();
     }
     fn lod_surface(
         &self,

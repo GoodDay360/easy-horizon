@@ -1,80 +1,31 @@
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 2bea776316..a425ff9206 100644
+index 25f4c77cdd..957a6af73d 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
-@@ -668,19 +668,23 @@ pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
- /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
- /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
- fn release_list() -> Result<serde_json::Value, String> {
--    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
-+    // easy-horizon: and upstream's mirror builds, for the Nightly channel.
-+    Ok(crate::easy::mirror_builds::with_mirror(
-+        crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])),
-+    ))
+@@ -744,6 +744,8 @@ pub(crate) fn parse_releases(
+     out
  }
  
- fn release_list_url() -> String {
--    format!("https://api.github.com/repos/{REPO}/releases?per_page=100")
-+    crate::easy::release_list_url() // easy-horizon: upstream's list on its own server.
++// easy-horizon: upstream's launcher releases, unused here ([`crate::easy::updates`]).
++#[cfg_attr(not(test), allow(dead_code))]
+ fn is_launcher_tag(tag: &str) -> bool {
+     launcher_version(tag).is_some()
+ }
+@@ -802,9 +804,11 @@ fn game_releases_with(
+     out
  }
  
- /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
- pub fn releases_from_network() -> Result<Vec<Release>, String> {
-     let list = crate::github::json_from_network(&release_list_url())?;
--    Ok(game_releases(
--        &list.unwrap_or_else(|| serde_json::json!([])),
--    ))
-+    // easy-horizon: and upstream's mirror builds.
-+    Ok(game_releases(&crate::easy::mirror_builds::with_mirror(
-+        list.unwrap_or_else(|| serde_json::json!([])),
-+    )))
- }
- 
- /// The releases in `list` whose tag passes `keep`, newest first, with the asset named `asset`.
-@@ -786,9 +790,13 @@ fn game_releases_with(
- /// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
- /// public release).
- fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
--    launcher_releases_in_with(list, |url| crate::github::json_optional(&url))
-+    // easy-horizon: only this repository's own releases, never upstream's launcher.
+-/// The launcher releases in `list`.
++/// The launcher releases in `list`. easy-horizon: this repository's own releases instead,
++/// never upstream's launcher, which would replace this one.
+ fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+-    parse_releases(list, launcher_asset(), is_launcher_tag)
 +    let _ = list;
-+    parse_releases(&crate::easy::own_launcher_releases(), launcher_asset(), is_launcher_tag)
++    crate::easy::own_launcher_releases(launcher_asset())
  }
  
-+// easy-horizon: unused while upstream's launcher is never offered as an update.
-+#[cfg_attr(not(test), allow(dead_code))]
- fn launcher_releases_in_with(
-     list: &serde_json::Value,
-     json: impl Fn(String) -> Result<Option<serde_json::Value>, String>,
-@@ -823,6 +831,8 @@ fn launcher_releases_in_with(
- }
- 
- /// The launcher tags in GitHub's matching-refs answer, newest first.
-+// easy-horizon: unused while upstream's launcher is never offered as an update.
-+#[cfg_attr(not(test), allow(dead_code))]
- fn newest_launcher_tags(refs: &serde_json::Value) -> Vec<String> {
-     let mut tags: Vec<String> = refs
-         .as_array()
-@@ -1205,7 +1215,8 @@ fn signed_digest(tag: &str, asset: &str) -> Result<String, String> {
-     crate::signed::digest(
-         tag,
-         asset,
--        &horizon_release_sign::trusted_keys_for(REPO),
-+        // easy-horizon: its own launcher releases are signed with its own key.
-+        &horizon_release_sign::trusted_keys_for(crate::easy::signing_repo(tag, REPO)),
-         fetch_small,
-     )
- }
-@@ -1329,6 +1340,8 @@ pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String>
-         .to_string()
-     })?;
-     let sha256 = match &release.nightly {
-+        // easy-horizon: a mirror build is checked against its signed catalog.
-+        Some(t) if crate::easy::mirror_builds::is_mirror_tag(t) => crate::easy::mirror_builds::sha256(t, asset)?,
-         // Signed for its own version (SHA256SUMS.v2.sig), which its title names and it installs as;
-         // served under its own GitHub tag. A title that doesn't parse strictly is refused: nothing
-         // signs GitHub's publication time.
-@@ -3217,8 +3230,9 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
+ /// The newest Horizon release that has a build for this platform.
+@@ -3173,8 +3177,9 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
              .ok_or_else(|| format!("{tag} is not installed."));
      }
      let settings = Settings::load();
@@ -85,7 +36,7 @@ index 2bea776316..a425ff9206 100644
          &installed,
          settings.selected.as_deref(),
      )
-@@ -3799,7 +3813,8 @@ pub fn update_target() -> PathBuf {
+@@ -3759,7 +3764,8 @@ pub fn update_target() -> PathBuf {
  /// The launcher archive this build installs from: the AppImage's when it runs from one (a `.tar.gz`
  /// binary would be written inside the read-only mount), this platform's otherwise.
  pub fn launcher_asset() -> Option<&'static str> {
@@ -95,3 +46,41 @@ index 2bea776316..a425ff9206 100644
  }
  
  fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
+@@ -4338,8 +4344,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
+         return Ok(None);
+     }
+     let asset = launcher_asset().unwrap_or_default();
+-    let (pinned, proof) =
+-        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
++    // easy-horizon: from this repository's releases, signed with its key.
++    let (pinned, proof) = crate::easy::updates::pinned(&release.tag, &own_tag(), asset)?;
+     let work = update_work_dir();
+     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
+     let stage = new_stage_folder(&work)?;
+@@ -4356,6 +4362,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
+     staged.map(Some)
+ }
+ 
++// easy-horizon: upstream's own launcher updates, unused here ([`crate::easy::updates`]).
++#[cfg_attr(not(test), allow(dead_code))]
+ /// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
+ /// the `SHA256SUMS` and signature that prove it. Each base's pair is checked together: a wrong
+ /// pair gives way to the next base.
+@@ -4378,6 +4386,8 @@ pub(crate) fn launcher_pinned(
+     Ok((pinned_file(bases, entry, asset)?, proof))
+ }
+ 
++// easy-horizon: upstream's own launcher updates, unused here ([`crate::easy::updates`]).
++#[cfg_attr(not(test), allow(dead_code))]
+ /// `tag` and its file `asset` when the snapshot offers them as an update for the launcher `own`:
+ /// only a strictly newer launcher the list names.
+ fn offered_launcher<'a>(
+@@ -4400,6 +4410,8 @@ fn offered_launcher<'a>(
+     Ok((entry, entry.file(asset).ok_or_else(not_offered)?))
+ }
+ 
++// easy-horizon: upstream's own launcher updates, unused here ([`crate::easy::updates`]).
++#[cfg_attr(not(test), allow(dead_code))]
+ /// `staged` as the handoff's own snapshot still offers it to the launcher `own`: the stage's
+ /// `SHA256SUMS` and signature checked again with today's roles, and the archive's SHA-256 taken
+ /// from the list's pin, never from whoever started the handoff.

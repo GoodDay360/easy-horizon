@@ -2,10 +2,10 @@ name: easy-upstream-check
 
 # easy-horizon: an early warning, run by hand only (Actions > easy-upstream-check > Run workflow;
 # no schedule, so nothing runs on its own). Builds main as ./sync-main.sh would (dry run: it
-# pushes nothing, and only ever reads from GitLab) on upstream's newest stable launcher tag and on
-# GitLab main. On the stable tag, a patch that no longer applies fails the run: the next
-# ./sync-main.sh would stop there. On GitLab main (what the next stable tag is built from) it is a warning only, listed in the run's summary, never an email: upstream's work in
-# progress often breaks a hook for a while.
+# pushes nothing, and only ever reads from GitLab) on GitLab main and on upstream's newest stable
+# launcher tag. On GitLab main, what ./sync-main.sh builds on, a patch that no longer applies fails
+# the run: the next ./sync-main.sh would stop there. On the stable tag (an older base patches/ is
+# not made against) it is a warning only, listed in the run's summary, never an email.
 on:
   workflow_dispatch:
 
@@ -17,11 +17,11 @@ jobs:
     name: patches on ${{ matrix.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: ${{ matrix.base == 'main' }}
+    continue-on-error: ${{ matrix.base == 'stable' }}
     strategy:
       fail-fast: false
       matrix:
-        base: [stable, main]
+        base: [main, stable]
     steps:
       - uses: actions/checkout@v4
         with:

@@ -4,7 +4,7 @@ use horizon_platform::mod_package::index::native::{
     all_dependencies, check_sdk_dependency, dependency_tables, has_mod_api_dependency,
 };
 pub(super) use horizon_platform::mod_package::index::native::{
-    sdk_source, INTERNALS_PACKAGE, MOD_API_PACKAGE as API_PACKAGE, POINTS_PACKAGE,
+    sdk_source_at, INTERNALS_PACKAGE, MOD_API_PACKAGE as API_PACKAGE, POINTS_PACKAGE,
     SDK_PACKAGES as PACKAGES,
 };
 use std::fs;
@@ -609,7 +609,7 @@ mod tests {
                 None,
             ),
             (
-                "{ git = 'https://github.com/horizon-rust/horizon', rev = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }",
+                "{ git = 'https://gitlab.com/horizon-rust/horizon', rev = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }",
                 Some("example: E_SDK_SOURCE: horizon-mod-api: the SDK is no longer named by git; write horizon-mod-api = { path = \".horizon/sdk/api/crates/horizon-mod-api\" }"),
             ),
             (

@@ -32,6 +32,7 @@ impl Game<'_> {
             others,
             live_mobs: None,
             dragon: self.dragon_target(),
+            armor_stands: &self.stand_targets,
             leash_boats: &self.leash_boats,
             others_grid: None,
             others_index: None,
@@ -50,6 +51,7 @@ impl Game<'_> {
             thundering: weather && thunder > 0.9,
             level: self.level_key(),
             block_tags: &self.items().block_tags,
+            entity_tags: self.world_entity_tags(),
             landing: &self.motion.landing,
             biomes: world_biomes!(self),
             mob_griefing: self
