@@ -1,0 +1,62 @@
+diff --git a/crates/horizon-threads/src/sampler.rs b/crates/horizon-threads/src/sampler.rs
+index 377a0fee21..e858a87485 100644
+--- a/crates/horizon-threads/src/sampler.rs
++++ b/crates/horizon-threads/src/sampler.rs
+@@ -1,4 +1,8 @@
+ //! In-process stack sampling of named threads: per-thread rings filled by a signal handler, nothing running while off.
++//!
++//! On architectures other than x86_64 and aarch64 (32-bit ARM) the handler is never installed
++//! (`linux::install_handler` returns `Unsupported`), so its sampling path is compiled but unused there.
++#![cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+ 
+ use std::alloc::{Layout, alloc_zeroed, dealloc};
+ use std::cell::{Cell, RefCell};
+@@ -128,6 +132,8 @@ pub(crate) struct Regs {
+ 
+ const TAG_PAD: u8 = 0;
+ const TAG_FRAMES: u8 = 1;
++/// A TAG_FRAMES record's frame size: one return address, `usize` (8 bytes on 64-bit, 4 on 32-bit ARM).
++const FRAME_BYTES: usize = std::mem::size_of::<usize>();
+ const TAG_COPY: u8 = 2;
+ const TAG_TICK: u8 = 3;
+ /// Set in a stack entry's `value` for a wall sample; bit 0 is then "was running".
+@@ -415,14 +421,14 @@ fn on_sample(regs: Regs, wall: bool) {
+     } else {
+         0
+     };
+-    if let Some(slot) = ring.reserve(if copy == 0 { MAX_FRAMES * 8 } else { copied }) {
++    if let Some(slot) = ring.reserve(if copy == 0 { MAX_FRAMES * FRAME_BYTES } else { copied }) {
+         if copy == 0 {
+             // SAFETY: the slot's payload holds MAX_FRAMES words, 8-aligned.
+             let frames =
+                 unsafe { std::slice::from_raw_parts_mut(slot.payload().cast(), MAX_FRAMES) };
+             // SAFETY: bounds are this thread's stack and the registers are its interrupted ones.
+             let depth = unsafe { unwind::walk(regs.pc, regs.fp, regs.sp, bounds, frames) };
+-            slot.write(TAG_FRAMES, depth * 8, tag, regs);
++            slot.write(TAG_FRAMES, depth * FRAME_BYTES, tag, regs);
+         } else {
+             // SAFETY: [sp, sp + copied) lies inside this thread's mapped stack and the slot's payload holds that many bytes.
+             unsafe { std::ptr::copy_nonoverlapping(regs.sp as *const u8, slot.payload(), copied) };
+@@ -543,7 +549,7 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
+         0 => 2 * config.hz as usize,
+         n => n,
+     } * (1 + usize::from(config.wall));
+-    let ring_bytes = samples.max(2) * align8(HDR + copy.max(MAX_FRAMES * 8));
++    let ring_bytes = samples.max(2) * align8(HDR + copy.max(MAX_FRAMES * FRAME_BYTES));
+     let registry = REGISTRY.lock().unwrap();
+     let mut session = Session {
+         threads: Vec::new(),
+@@ -613,11 +619,11 @@ impl Session {
+                         0
+                     }
+                     TAG_FRAMES => {
+-                        let (words, _) = payload.as_chunks::<8>();
++                        let (words, _) = payload.as_chunks::<FRAME_BYTES>();
+                         for (slot, w) in record.frames.iter_mut().zip(words) {
+                             *slot = usize::from_ne_bytes(*w);
+                         }
+-                        payload.len() / 8
++                        payload.len() / FRAME_BYTES
+                     }
+                     _ => {
+                         let unwinder = self.unwinder.get_or_insert_with(eh::StackUnwinder::new);

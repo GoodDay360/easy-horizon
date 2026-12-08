@@ -1,0 +1,12 @@
+diff --git a/crates/horizon-threads/src/sampler/linux.rs b/crates/horizon-threads/src/sampler/linux.rs
+index 30fab6c646..a44cfd7e35 100644
+--- a/crates/horizon-threads/src/sampler/linux.rs
++++ b/crates/horizon-threads/src/sampler/linux.rs
+@@ -1,6 +1,7 @@
+ //! Linux: a per-thread CPU-time POSIX timer signals SIGPROF to its own thread.
+ 
+ use std::io;
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use std::sync::OnceLock;
+ 
+ #[derive(Default)]

@@ -1,0 +1,121 @@
+diff --git a/crates/horizon-threads/src/sampler/eh.rs b/crates/horizon-threads/src/sampler/eh.rs
+index 430e8ec2a5..b4918d1925 100644
+--- a/crates/horizon-threads/src/sampler/eh.rs
++++ b/crates/horizon-threads/src/sampler/eh.rs
+@@ -1,17 +1,24 @@
+ //! Unwinds a copied stack with the loaded objects' `.eh_frame` tables (framehop); runs on the draining thread only.
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use std::collections::HashSet;
+ use std::ffi::{CStr, c_int, c_void};
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use std::fs::File;
+ use std::ops::Range;
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use std::sync::Arc;
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use framehop::{CacheNative, MayAllocateDuringUnwind, Module, ModuleSectionInfo};
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use framehop::{Unwinder, UnwinderNative};
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use object::{Object, ObjectSection, ReadCache};
+ 
+ use super::Regs;
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ type Data = Arc<[u8]>;
+ 
+ /// A loaded ELF object: its file, load bias and address range.
+@@ -22,8 +29,10 @@ pub(crate) struct Loaded {
+ }
+ 
+ /// An ELF file's sections as framehop wants them; only the unwind tables are read, not the code.
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ struct Sections<'a>(object::File<'a, &'a ReadCache<File>>);
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ impl ModuleSectionInfo<Data> for Sections<'_> {
+     fn base_svma(&self) -> u64 {
+         0
+@@ -39,6 +48,12 @@ impl ModuleSectionInfo<Data> for Sections<'_> {
+     }
+ }
+ 
++/// An ELF address field widened to the u64 framehop uses: a no-op on 64-bit targets, where the
++/// fields are already u64, and a zero-extension on 32-bit ones (armv7), where they are u32.
++fn widen(addr: impl Into<u64>) -> u64 {
++    addr.into()
++}
++
+ unsafe extern "C" fn collect(
+     info: *mut libc::dl_phdr_info,
+     _: libc::size_t,
+@@ -61,9 +76,9 @@ unsafe extern "C" fn collect(
+         None => return 0,
+     };
+     let loads = phdrs.iter().filter(|p| p.p_type == libc::PT_LOAD);
+-    let lo = loads.clone().map(|p| p.p_vaddr).min();
+-    let hi = loads.map(|p| p.p_vaddr + p.p_memsz).max();
+-    let base = info.dlpi_addr;
++    let lo = loads.clone().map(|p| widen(p.p_vaddr)).min();
++    let hi = loads.map(|p| widen(p.p_vaddr) + widen(p.p_memsz)).max();
++    let base = widen(info.dlpi_addr);
+     if let (Some(lo), Some(hi)) = (lo, hi) {
+         out.push(Loaded {
+             path,
+@@ -87,6 +102,7 @@ pub(crate) fn loaded_modules() -> Vec<Loaded> {
+     modules
+ }
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ fn load(m: &Loaded) -> Option<Module<Data>> {
+     let cache = ReadCache::new(File::open(&m.path).ok()?);
+     let file = object::File::parse(&cache).ok()?;
+@@ -108,12 +124,14 @@ fn native(r: &Regs) -> framehop::UnwindRegsNative {
+     framehop::UnwindRegsNative::new(r.lr as u64, r.sp as u64, r.fp as u64)
+ }
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ pub struct StackUnwinder {
+     unwinder: UnwinderNative<Data, MayAllocateDuringUnwind>,
+     cache: CacheNative<MayAllocateDuringUnwind>,
+     seen: HashSet<u64>,
+ }
+ 
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ impl StackUnwinder {
+     pub fn new() -> Self {
+         Self {
+@@ -165,3 +183,31 @@ impl StackUnwinder {
+         n
+     }
+ }
++
++/// Other architectures (32-bit ARM, ...): framehop has no native unwinder for them, and
++/// `linux::install_handler` refuses to install the sampling signal handler there, so no stack is ever
++/// captured to unwind. This keeps the same API so the rest of the sampler builds; it unwinds nothing.
++#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
++pub struct StackUnwinder;
++
++#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
++impl StackUnwinder {
++    pub fn new() -> Self {
++        Self
++    }
++
++    pub fn refresh(&mut self) {}
++
++    pub fn unwind(&mut self, _regs: &Regs, _stack: &[u8], _out: &mut [usize]) -> usize {
++        0
++    }
++
++    pub fn unwind_with(
++        &mut self,
++        _regs: &Regs,
++        _read: impl FnMut(u64) -> Result<u64, ()>,
++        _out: &mut [usize],
++    ) -> usize {
++        0
++    }
++}
