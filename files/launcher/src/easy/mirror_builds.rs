@@ -54,6 +54,32 @@ pub fn is_mirror_tag(tag: &str) -> bool {
         .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The version a Nightly mirror build is the same game build as: `nightly-2026-12-06-11cd443` for
+/// its mirror tag `nightly-2026-12-06-11cd443-mirror.2` (an instance can keep that old name, which
+/// upstream's mirror launchers installed it as); any other version as it is. Upstream publishes the
+/// build, and its signed mod SDK index, under that plain version.
+pub fn plain_version(version: &str) -> &str {
+    match version.rsplit_once("-mirror.") {
+        Some((plain, _)) if version.starts_with("nightly-") && is_mirror_tag(version) => plain,
+        _ => version,
+    }
+}
+
+/// Whether the signed catalog gives `sha256` for the file `name` of release `tag`: an SDK's
+/// (`sdk-<commit>`), or a mirror build's by its tag or by its [`plain_version`]. Upstream signs these
+/// with keys this launcher's base doesn't know yet; the catalog is how it vouches for them here.
+pub fn vouches(tag: &str, name: &str, sha256: &str) -> bool {
+    vouches_in(&builds(), tag, name, sha256)
+}
+
+fn vouches_in(builds: &[Build], tag: &str, name: &str, sha256: &str) -> bool {
+    builds
+        .iter()
+        .filter(|b| b.tag == tag || (is_mirror_tag(&b.tag) && plain_version(&b.tag) == tag))
+        .flat_map(|b| &b.files)
+        .any(|f| f.name == name && f.sha256.eq_ignore_ascii_case(sha256))
+}
+
 /// Whether one of the mirror keys signed the catalog `bytes`.
 pub fn signed(bytes: &[u8], signature: &str) -> bool {
     signed_by(bytes, signature, &keys())
@@ -301,6 +327,28 @@ mod tests {
         // One the main list already has is not added twice.
         let both = with_builds(list.clone(), &builds);
         assert_eq!(both.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_nightly_mirror_tag_reads_as_its_plain_version() {
+        assert_eq!(
+            plain_version("nightly-2026-12-06-11cd443-mirror.2"),
+            "nightly-2026-12-06-11cd443"
+        );
+        assert_eq!(plain_version("nightly-2026-12-06-11cd443"), "nightly-2026-12-06-11cd443");
+        assert_eq!(plain_version("v0.2.97"), "v0.2.97");
+        assert_eq!(plain_version("nightly-2026-12-06-11cd443-mirror."), "nightly-2026-12-06-11cd443-mirror.");
+    }
+
+    #[test]
+    fn the_catalog_vouches_for_a_mirror_build_by_either_name_and_only_for_its_hash() {
+        let builds = parse(CATALOG.as_bytes(), "https://dl.example").unwrap();
+        let file = "horizon-linux-x86_64.tar.gz";
+        let good = "2222222222222222222222222222222222222222222222222222222222222222";
+        assert!(vouches_in(&builds, "nightly-2026-12-06-11cd443-mirror.2", file, good));
+        assert!(vouches_in(&builds, "nightly-2026-12-06-11cd443", file, good));
+        assert!(!vouches_in(&builds, "nightly-2026-12-06-11cd443", file, &"2".repeat(63)));
+        assert!(!vouches_in(&builds, "nightly-2026-12-05-11cd443", file, good));
     }
 
     #[test]
