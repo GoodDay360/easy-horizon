@@ -119,7 +119,9 @@ pub(super) fn wrapper() -> Option<i32> {
             path.parent()
                 .ok_or("rustc adapter: the plan has no folder")?,
         )?;
-        let status = Command::new(program)
+        // The launcher is a GUI program with no console: a console rustc it starts without the
+        // no-window flag would open a terminal window for every crate.
+        let status = crate::process::command(program)
             .args(args)
             .env_remove(PLAN)
             .status()
