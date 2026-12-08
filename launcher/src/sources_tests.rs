@@ -149,6 +149,52 @@ fn a_folder_name_cmd_would_expand_is_refused() {
     assert!(fs::symlink_metadata(linked.join("libraries")).is_err());
 }
 
+/// easy-horizon: a launcher in another layout keeps no pinned version file, so Mojang's is
+/// linked in; an open-source library that file lists and the launcher lacks (a player's 26.3
+/// lacked lwjgl-freetype) is downloaded into the import, as Prepare would otherwise stop on it.
+#[test]
+fn a_linked_folder_missing_an_open_library_gets_it_downloaded() {
+    let lwjgl = "org/lwjgl/lwjgl-freetype/3.4.3/lwjgl-freetype-3.4.3.jar";
+    let manifest = format!(
+        r#"{{"id": "26.3", "libraries": [{{"name": "org.lwjgl:lwjgl-freetype:3.4.3",
+        "downloads": {{"artifact": {{"path": "{lwjgl}", "sha1": "{}", "size": 3,
+        "url": "https://libraries.example/{lwjgl}"}}}}}}]}}"#,
+        sha1_hex(b"lib")
+    );
+    let pins = Pins::read(&serde_json::json!({ "minecraft": {
+        "version": "26.3",
+        "client_sha1": sha1_hex(CLIENT),
+        "manifest_sha1": sha1_hex(manifest.as_bytes()),
+    }}))
+    .unwrap();
+    let s = Scratch::new("linked-download");
+    let dir = s.launcher(
+        "Prism",
+        "",
+        "libraries/com/mojang/minecraft/26.3/minecraft-26.3-client.jar",
+    );
+    let linked = s.0.join("linked");
+    let imported = s.0.join("version/.local/minecraft/26.3");
+    let urls = Mutex::new(Vec::new());
+    let fetch = |url: &str| -> Result<Vec<u8>, String> {
+        urls.lock().unwrap().push(url.to_string());
+        Ok(match url.starts_with("https://piston-meta.mojang.com/") {
+            true => manifest.clone().into_bytes(),
+            false => b"lib".to_vec(),
+        })
+    };
+    let resolved = resolve(&dir, &pins, &[], &linked, Some(&imported), &fetch, &|_| {}).unwrap();
+    assert_eq!(resolved, Resolved::Folder(linked));
+    assert_eq!(
+        fs::read(imported.join("libraries/client").join(lwjgl)).unwrap(),
+        b"lib"
+    );
+    assert!(urls
+        .lock()
+        .unwrap()
+        .contains(&format!("https://libraries.example/{lwjgl}")));
+}
+
 #[test]
 fn maven_names_become_repository_paths() {
     assert_eq!(

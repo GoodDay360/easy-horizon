@@ -20,6 +20,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+// Its tests (forge_install_tests.rs, a child module) start Java themselves.
+#[cfg(test)]
+use std::process::Command;
 
 /// The repository's name of `version` (as players name it: `47.3.0`) for `minecraft`:
 /// `1.20.1-47.3.0` where versions carry the game's in front.
