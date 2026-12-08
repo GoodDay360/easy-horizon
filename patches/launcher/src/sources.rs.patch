@@ -1,5 +1,5 @@
 diff --git a/launcher/src/sources.rs b/launcher/src/sources.rs
-index 66c062b8e5..3893a66e98 100644
+index 66c062b8e5..9a6dbefb3a 100644
 --- a/launcher/src/sources.rs
 +++ b/launcher/src/sources.rs
 @@ -385,6 +385,10 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
@@ -28,3 +28,26 @@ index 66c062b8e5..3893a66e98 100644
          let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
              return Ok(found);
          };
+@@ -465,6 +477,22 @@ pub fn resolve(
+         return Ok(Resolved::Folder(found.base));
+     }
+     link_official_layout(&found, pins, linked, fetch, log)?;
++    // easy-horizon: a launcher without the pinned version file (a Prism-style layout) was looked
++    // at without one, so nothing it lacks was downloaded; the linked folder now holds Mojang's
++    // file, which Prepare reads, so an open-source library that file lists is downloaded now.
++    if let Some(imported) = whole {
++        let v = &pins.version;
++        let linked_found = Found {
++            base: linked.to_path_buf(),
++            client: found.client.clone(),
++            manifest: Some(linked.join("versions").join(v).join(format!("{v}.json"))),
++        };
++        for _ in 0..256 {
++            if !easy_libraries::download_open_library(&linked_found, imported, fetch, log) {
++                break;
++            }
++        }
++    }
+     Ok(Resolved::Folder(linked.to_path_buf()))
+ }
+ 
