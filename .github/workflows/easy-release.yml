@@ -9,11 +9,11 @@ name: easy-release
 # GitHub; installed launchers then update to it.
 #
 # The draft also carries a dedicated server for 32-bit ARM Linux (armv7 hard-float, e.g. Raspberry
-# Pi OS 32-bit): horizon-server-linux-arm32 and horizon-client-linux-arm32, the headless game engine
-# the server runs (built with --no-default-features: no sound, no controllers, no GUI libraries).
-# On the device, keep both in one folder and rename them horizon-server and horizon-client (the
-# server runs the engine beside it); docs/hosting.md has the rest. They are signed with the
-# launcher files, but a failed ARM build never holds back the launcher release.
+# Pi OS 32-bit), as one archive: horizon-server-linux-arm32.tar.gz, a folder of that name holding
+# horizon-server and horizon-client, the headless game engine the server runs (built with
+# --no-default-features: no sound, no controllers, no GUI libraries). Unpack it and run
+# horizon-server from that folder (it runs the engine beside it); docs/hosting.md has the rest. It
+# is signed with the launcher files, but a failed ARM build never holds back the launcher release.
 #
 # The draft's version: while the newest launcher release is still a draft, that one (a later push
 # replaces its files); otherwise the next patch version after the newest published one.
@@ -212,10 +212,14 @@ jobs:
           cross build --locked --release --target "$TARGET" -p horizon-game --no-default-features
       - name: Package
         run: |
-          mkdir -p out
-          cp "target/$TARGET/release/horizon-server" out/horizon-server-linux-arm32
-          cp "target/$TARGET/release/horizon-client" out/horizon-client-linux-arm32
-          file out/*
+          # One archive, so the release lists one server file: a folder with both programs under
+          # the names horizon-server looks for (the engine beside it), ready to run unpacked.
+          name=horizon-server-linux-arm32
+          mkdir -p "pkg/$name" out
+          cp "target/$TARGET/release/horizon-server" "target/$TARGET/release/horizon-client" "pkg/$name/"
+          file "pkg/$name"/*
+          tar -C pkg --owner=0 --group=0 -czf "out/$name.tar.gz" "$name"
+          tar -tvzf "out/$name.tar.gz"
           ls -l out
       - uses: actions/upload-artifact@v4
         with:
