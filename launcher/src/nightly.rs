@@ -2,7 +2,7 @@
 //! requests the trusted reviewers picked, published as the `nightly` pre-release a few times a day.
 //! Every launcher installs it as its update (`backend::horizon_update`), as its own version
 //! `nightly-<date>-<commit>`, beside the player's worlds, which it never touches. Its checksums must
-//! be signed for the nightly channel (`signed::build_digest`).
+//! be the ones Horizon's releases list pins (`backend::install`).
 //!
 //! Before that it was opt-in and played in its own "Nightly" instance (`instances/nightly/`):
 //! that instance, and its worlds, stay, and keep following the Nightly.
@@ -244,13 +244,10 @@ pub fn stable_builds(releases: &[Release]) -> Vec<StableBuild> {
     use chrono::Datelike;
     // (monday, date, tag): the newest date of a week wins; the first listed on a tie.
     let mut weeks: Vec<(String, String, String)> = Vec::new();
-    // easy-horizon: upstream's main builds only, never a mirror build.
-    for r in releases.iter().filter(|r| {
-        r.nightly
-            .as_deref()
-            .is_some_and(|tag| !crate::easy::mirror_builds::is_mirror_tag(tag))
-            && r.asset.is_some()
-    }) {
+    for r in releases
+        .iter()
+        .filter(|r| r.nightly.is_some() && r.asset.is_some())
+    {
         let Some(date) = date_of(&r.tag) else {
             continue;
         };

@@ -1,5 +1,5 @@
 diff --git a/launcher/src/lib.rs b/launcher/src/lib.rs
-index 949d014442..822391d56e 100644
+index fa54f21608..2ad0dd775f 100644
 --- a/launcher/src/lib.rs
 +++ b/launcher/src/lib.rs
 @@ -41,6 +41,7 @@ mod native_cache;

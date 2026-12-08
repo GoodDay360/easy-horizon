@@ -58,6 +58,23 @@ pub fn native_living_jump(context: &LoopContext, entity: u32, kind: &str) {
     crate::native_client_hooks::living_jump(context, entity, kind);
 }
 
+/// A living entity jumped (`LivingEvent.LivingJumpEvent`), with its post-write jump velocity.
+#[inline(never)]
+pub fn native_living_jump_velocity(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    velocity: [f64; 3],
+) {
+    crate::native_client_hooks::living_jump_velocity(context, entity, kind, velocity);
+}
+
+/// Notify both `living_jump` and `living_jump_velocity` after a living entity writes its jump velocity.
+pub(crate) fn fire_living_jump(context: &LoopContext, entity: u32, kind: &str, velocity: Vec3) {
+    native_living_jump(context, entity, kind);
+    native_living_jump_velocity(context, entity, kind, [velocity.x, velocity.y, velocity.z]);
+}
+
 /// A living entity's jump power is about to be used (beyond NeoForge: there is no counterpart).
 /// Mods may change it. Fires on replayed ticks too, so a listener must be a pure function of its inputs.
 #[inline(never)]
@@ -79,6 +96,36 @@ pub fn native_living_speed(context: &LoopContext, entity: u32, kind: &str, speed
 #[inline(never)]
 pub fn native_living_flying_speed(context: &LoopContext, entity: u32, kind: &str, speed: &mut f32) {
     crate::native_client_hooks::living_flying_speed(context, entity, kind, speed);
+}
+
+/// The player's swim admission for a fluid being tested by the movement loop.
+#[inline(never)]
+pub fn native_can_swim_in_fluid(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    fluid: &str,
+    fire_resistance: bool,
+    can_swim: &mut bool,
+) {
+    if let Some(hook) = crate::native_client_hooks::can_swim_in_fluid() {
+        hook(context, entity, kind, fluid, fire_resistance, can_swim);
+    }
+}
+
+/// A fluid travel invocation: the game context and the generated borrowed event arguments.
+#[doc(hidden)]
+pub struct LivingFluidTravelCall<'a> {
+    pub context: &'a LoopContext,
+    pub values: mod_api::__private::LivingFluidTravelCall<'a>,
+}
+
+/// The player's existing water or lava travel is about to consume these values.
+#[inline(never)]
+pub fn native_living_fluid_travel(call: LivingFluidTravelCall<'_>) {
+    if let Some(hook) = crate::native_client_hooks::living_fluid_travel() {
+        hook(call);
+    }
 }
 
 /// The player's crouch edge backoff asks whether it is staying on the ground surface
@@ -122,7 +169,8 @@ pub mod ladder;
 pub mod surface;
 pub use fluids::{
     BubbleColumn, FluidResources, FluidTags, LAVA, PlayerFluids, RiddenBoat, WATER,
-    bubble_column_at, bubble_column_push, bubble_column_push_over, bubble_column_surfaces,
+    bubble_column_at, bubble_column_at_fluids, bubble_column_push, bubble_column_push_over,
+    bubble_column_surfaces,
 };
 pub(crate) use surface::ModBlockFactors;
 pub use surface::{
@@ -523,6 +571,9 @@ pub struct PlayerMotion {
     pub leather_boots: bool,
     /// An armor piece in `#freeze_immune_wearables` (`LivingEntity.canFreeze`).
     pub freeze_immune: bool,
+    /// `LivingEntity.canBreatheUnderwater`: `minecraft:player` in the world's
+    /// `#can_breathe_under_water`, which only a data pack puts it in.
+    pub breathes_under_water: bool,
     /// A worn enchantment's `damage_immunity` to `#burn_from_stepping` (frost walker).
     pub burn_from_stepping_immune: bool,
     /// `Entity.oldPosition`: where this tick started.
@@ -605,6 +656,9 @@ impl PlayerMotion {
                 .and_then(|t| crate::save::number(t.get("invulnerable_time")))
                 .unwrap_or(0) as i32;
             self.fall_distance = level.fall_distance;
+            // LivingEntity.readAdditionalSaveData: the impulse context, so a launch
+            // saved mid-air still measures its fall from the impact point.
+            self.impulse = crate::save::saved_impulse(extra);
             // LivingEntity.readAdditionalSaveData applies the saved attributes
             // before it reads the health (a raised max_health keeps its hearts).
             self.apply_saved_attributes(extra.and_then(|t| t.get("attributes")))?;
@@ -890,6 +944,13 @@ impl PlayerMotion {
         self.run_sprint_tick(keys, conditions, sprint_window)
     }
     fn sprint_conditions(&self) -> crate::sprint::Conditions {
+        self.sprint_conditions_for_swim(self.fluids.was_touching_water, self.is_under_water())
+    }
+    fn sprint_conditions_for_swim(
+        &self,
+        in_water: bool,
+        under_water: bool,
+    ) -> crate::sprint::Conditions {
         crate::sprint::Conditions {
             sprinting: self.sprinting,
             mobility_restricted: self.mobility_restricted,
@@ -897,15 +958,15 @@ impl PlayerMotion {
             may_fly: self.may_fly,
             flying: self.flying,
             // Entity.isInShallowWater.
-            shallow_water: self.fluids.was_touching_water && !self.is_under_water(),
+            shallow_water: in_water && !under_water,
             fall_flying: self.fall_flying,
             on_ground: self.ground.on_ground,
             horizontal_collision: self.collision.horizontal,
             minor_horizontal_collision: self.collision.minor,
             slow_item: self.item_use_slows_sprint,
-            moving_slowly: self.moving_slowly(),
-            in_water: self.fluids.was_touching_water,
-            under_water: self.is_under_water(),
+            moving_slowly: self.moving_slowly_in(in_water),
+            in_water,
+            under_water,
             swimming: self.swimming,
             ..Default::default()
         }
@@ -1142,10 +1203,7 @@ impl MotionWorld<'_, '_, '_> {
             }
         }
         // LocalPlayer.goDownInWater, before LivingEntity.aiStep's velocity cleanup.
-        if self.player.fluids.was_touching_water
-            && self.player.shift_key_down
-            && !self.player.flying
-        {
+        if self.player.shift_key_down && !self.player.flying && self.touching_swimmable_fluid() {
             self.player.velocity.y += f64::from(-0.04f32);
         }
         if self.player.flying {
@@ -1228,8 +1286,28 @@ impl MotionWorld<'_, '_, '_> {
         keys: crate::sprint::Keys,
         sprint_window: i32,
     ) -> Result<()> {
-        self.local_tick(keys, |player, keys| {
-            player.sprint_input_tick_with_window(keys, sprint_window)
+        self.local_tick(keys, false, |world, keys, in_water| {
+            let conditions = world
+                .player
+                .sprint_conditions_for_swim(in_water, world.eyes_in_swimmable_fluid());
+            world
+                .player
+                .run_sprint_tick(keys, conditions, sprint_window)
+        })
+    }
+    /// Local controller override that retains the analog shape, with the same gameplay multipliers.
+    pub fn controlled_simulation_tick_with_linear_stick(
+        &mut self,
+        keys: crate::sprint::Keys,
+        sprint_window: i32,
+    ) -> Result<()> {
+        self.local_tick(keys, true, |world, keys, in_water| {
+            let conditions = world
+                .player
+                .sprint_conditions_for_swim(in_water, world.eyes_in_swimmable_fluid());
+            world
+                .player
+                .run_sprint_tick(keys, conditions, sprint_window)
         })
     }
     /// A client's tick played again by the server's movement prediction: the
@@ -1239,11 +1317,11 @@ impl MotionWorld<'_, '_, '_> {
         self.player.replaying = true;
         let result = match self.try_fast_stationary_replayed_tick(keys, sprinting) {
             Ok(true) => Ok(()),
-            Ok(false) => self.local_tick(keys, |player, _| {
-                if player.sprinting == sprinting {
+            Ok(false) => self.local_tick(keys, false, |world, _, _| {
+                if world.player.sprinting == sprinting {
                     Ok(())
                 } else {
-                    player.set_sprinting(sprinting)
+                    world.player.set_sprinting(sprinting)
                 }
             }),
             Err(err) => Err(err),
@@ -1573,7 +1651,8 @@ impl MotionWorld<'_, '_, '_> {
     fn local_tick(
         &mut self,
         keys: crate::sprint::Keys,
-        sprint: impl FnOnce(&mut PlayerMotion, crate::sprint::Keys) -> Result<()>,
+        linear_stick: bool,
+        sprint: impl FnOnce(&mut Self, crate::sprint::Keys, bool) -> Result<()>,
     ) -> Result<()> {
         // The base tick (fluids, swimming) precedes LocalPlayer.aiStep.
         self.player.health.advance_clock();
@@ -1587,18 +1666,23 @@ impl MotionWorld<'_, '_, '_> {
             self.player.auto_jump_time -= 1;
             keys.jump = true;
         }
-        sprint(self.player, keys)?;
+        let in_water = self.touching_swimmable_fluid();
+        sprint(self, keys, in_water)?;
         self.player.shift_key_down = keys.shift;
         let direction = keys.direction();
         self.player.move_vector = direction;
         let sneak = if direction[0] * direction[0] + direction[1] * direction[1] != 0.0
-            && self.player.moving_slowly()
+            && self.player.moving_slowly_in(in_water)
         {
             Some(self.player.attribute("minecraft:sneaking_speed")? as f32)
         } else {
             None
         };
-        let modified = crate::input::modify_input(direction, self.player.item_use_speed, sneak);
+        let modified = if linear_stick {
+            crate::input::modify_input_linear(direction, self.player.item_use_speed, sneak)
+        } else {
+            crate::input::modify_input(direction, self.player.item_use_speed, sneak)
+        };
         self.player.applied_input = modified;
         self.simulation_tick_with_fluids(modified, keys.jump)
     }
@@ -2359,10 +2443,11 @@ impl MotionWorld<'_, '_, '_> {
     pub fn jump_from_ground(&mut self) -> Result<()> {
         living_motion::jump_from_ground(self)?;
         if !self.player.replaying {
-            native_living_jump(
+            fire_living_jump(
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
+                self.player.velocity,
             );
         }
         self.player

@@ -1,4 +1,0 @@
-# easy-horizon: upstream Horizon's mirror keys (its launcher/release-mirror/mirror-launcher-keys.txt),
-# which sign its download mirror's catalog (catalog.json, over `horizon mirror catalog v1` and its
-# bytes). One base64 Ed25519 public key per line.
-V4a7mn8/j+ZY8ODTTkQffeARbodRO+jYO+Z5LUykoe8=

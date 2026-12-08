@@ -92,12 +92,12 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   source's level minus its distance in blocks when that is brighter, then light it through the
   lightmap as usual. The light doesn't stop at walls.
 - Off: nothing is gathered and the shaders' loop runs zero times (the count is 0), so it costs
-  nothing measurable (numbers in the pull request, #814).
+  nothing measurable (numbers in the merge request, #814).
 
 ### Moved to native mods
 
 The **FPS counter**, **Keystrokes**, **Zoom** and the **Minimap** are official native mods now (in
-horizon-rust/horizon-mods under `native/<name>/`, [mods.md](modding/src/start/installing.md#horizons-official-mods)), with the same look and
+horizon-rust/horizon-mods under `native/<name>/`, [installing.md](modding/src/start/installing.md#horizons-own-mods)), with the same look and
 options. Players install them from the launcher's Mods page, and the launcher builds them into the game
 ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)). The game keeps
 the hook points they use (`crates/horizon-client/src/game/native_hooks/`), and `horizon-extras.txt` keeps the old

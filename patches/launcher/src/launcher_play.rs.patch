@@ -1,5 +1,5 @@
 diff --git a/launcher/src/launcher_play.rs b/launcher/src/launcher_play.rs
-index 7f563b203e..0dd2c5eb4a 100644
+index 6810251129..6b8eb57413 100644
 --- a/launcher/src/launcher_play.rs
 +++ b/launcher/src/launcher_play.rs
 @@ -36,8 +36,9 @@ impl Launcher {
@@ -13,7 +13,7 @@ index 7f563b203e..0dd2c5eb4a 100644
              &self.installed,
              self.settings.selected.as_deref(),
          )?;
-@@ -669,6 +670,12 @@ impl Launcher {
+@@ -745,6 +746,12 @@ impl Launcher {
      }
  
      pub(crate) fn begin_sign_in(&mut self, target: Option<account::Account>) {

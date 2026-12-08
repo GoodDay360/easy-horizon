@@ -78,6 +78,25 @@ impl Game<'_> {
     pub(super) fn connect_server_body(&mut self, address: &str, name: &str) -> Result<()> {
         self.connect_server_with_cookies(address, name, None)
     }
+    /// `QuickPlay.joinMultiplayerWorld`: `connect_server`, the connection marked as quick play's
+    /// for its disconnect screen's title (`ConnectScreen.startConnecting`'s `isQuickPlay`).
+    pub(super) fn connect_quick_play_body(&mut self, address: &str, name: &str) -> Result<()> {
+        if self.defer_world_entry(super::super::PendingWorldEntry::Server {
+            address: address.to_owned(),
+            name: name.to_owned(),
+            cookies: None,
+            lan: false,
+            realm: false,
+            quick_play: true,
+        })? {
+            return Ok(());
+        }
+        self.connect_server(address, name)?;
+        if let Some(remote) = self.remote.as_mut() {
+            remote.quick_play = true;
+        }
+        Ok(())
+    }
     /// `connect_server` carrying a transfer's stored server cookies
     /// (`TransferState`); None on an ordinary join.
     pub(super) fn connect_server_with_cookies_body(
@@ -107,6 +126,7 @@ impl Game<'_> {
             cookies: cookies.clone(),
             lan,
             realm,
+            quick_play: false,
         })? {
             return Ok(());
         }
@@ -182,7 +202,10 @@ impl Game<'_> {
             },
             |a| (a.name.clone(), a.uuid),
         );
+        let transferred = local.is_none() && cookies.is_some();
         self.server_packs_connect_for(local.is_none().then_some(address), user, cookies.is_some());
+        let external_server = local.is_none();
+        self.insecure_chat.connect(cookies.is_some());
         let session = match local {
             Some(pipe) => Session::connect_local(
                 pipe,
@@ -311,6 +334,7 @@ impl Game<'_> {
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,
+            external_server,
             brand: "unknown".into(),
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
@@ -321,15 +345,22 @@ impl Game<'_> {
             far_terrain: None,
             splash_sound: Default::default(),
             builtin,
-            status: lang
-                .get("connect.connecting")
-                .cloned()
-                .unwrap_or_else(|| "Connecting to the server...".into()),
+            status: if transferred {
+                lang.get("connect.transferring")
+                    .cloned()
+                    .unwrap_or_else(|| "Transferring to new server...".into())
+            } else {
+                lang.get("connect.connecting")
+                    .cloned()
+                    .unwrap_or_else(|| "Connecting to the server...".into())
+            },
             lang,
             registries: Arc::new(Dynamic::default()),
             tags: None,
             enchantments: None,
             joined: false,
+            transferred,
+            quick_play: false,
             reconfiguring: None,
             logged_in: false,
             entity_id: 0,
@@ -562,6 +593,7 @@ impl Game<'_> {
             selector_metadata_supported: true,
             professions: self.client_professions()?,
             session,
+            external_server: false,
             brand: "horizon-studio".into(),
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
@@ -581,6 +613,8 @@ impl Game<'_> {
             tags: None,
             enchantments: None,
             joined: false,
+            transferred: false,
+            quick_play: false,
             reconfiguring: None,
             logged_in: true,
             logged_out: false,
@@ -719,8 +753,9 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Disconnect and return to the multiplayer screen (DisconnectedScreen), whose Back
-    /// leads to the title after a single player world.
+    /// Disconnect: with a reason to DisconnectedScreen, whose Back leads to the server list,
+    /// the Realms screen or the title; without one to the server list, or Realms after a Realm
+    /// (`Minecraft.disconnectFromWorld`).
     pub(super) fn leave_server_body(&mut self, reason: Option<Text>) -> Result<()> {
         self.leave_server_with(reason, false)
     }
@@ -732,6 +767,14 @@ impl Game<'_> {
     }
 
     fn leave_server_with(&mut self, reason: Option<Text>, transferring: bool) -> Result<()> {
+        // DisconnectedScreen's title: where the connection was when it ended.
+        let ended = self.remote.as_ref().map_or_else(Default::default, |r| {
+            horizon_client::multiplayer::DisconnectTitle::after(
+                r.session.reached(),
+                r.transferred,
+                r.quick_play,
+            )
+        });
         self.interrupt_export_for_world_exit("export interrupted because the client disconnected");
         // A replay ends with the session it plays on: one that owns its session, left without
         // a reason, closes as Escape closes it, which leaves that session; otherwise the replay
@@ -857,6 +900,8 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.clear_sections(self.world.layout());
         }
+        // DisconnectionDetails: what an exception left goes to this screen, or with the world.
+        let details = self.disconnect_details.take().unwrap_or_default();
         if transferring {
             return Ok(());
         }
@@ -871,15 +916,31 @@ impl Game<'_> {
             self.capture(false);
             return Ok(());
         }
-        title.mode = horizon_client::title::Mode::Multiplayer(match reason {
-            Some(reason) => horizon_client::multiplayer::Screen::Disconnected {
-                reason,
-                retry: None,
-                lines: std::cell::Cell::new(1),
-                to_title: single_player,
-            },
-            None => horizon_client::multiplayer::Screen::list(&saves),
-        });
+        // `getCurrentServer().isRealm()`: the connection came from Realms.
+        let realm = !single_player && self.realm_session;
+        title.mode = match reason {
+            // `ClientCommonPacketListenerImpl.createDisconnectScreen`.
+            Some(reason) => horizon_client::title::Mode::Multiplayer(
+                horizon_client::multiplayer::Screen::Disconnected {
+                    title: ended,
+                    reason,
+                    retry: None,
+                    lines: std::cell::Cell::new(1),
+                    back: horizon_client::multiplayer::DisconnectBack::after(single_player, realm),
+                    report: details.report,
+                    bug_report: details.bug_report,
+                },
+            ),
+            // `Minecraft.disconnectFromWorld`: a Realm's player goes back to
+            // `new RealmsMainScreen(new TitleScreen())`, a server's to its list.
+            None if realm => horizon_client::title::Mode::Realms(
+                horizon_client::realms::Screen::with_saves(Some(saves.clone())),
+            ),
+            None => horizon_client::title::Mode::Multiplayer(
+                horizon_client::multiplayer::Screen::list(&saves),
+            ),
+        };
+        title.disconnected_without_multiplayer();
         self.show_title(title);
         self.capture(false);
         Ok(())

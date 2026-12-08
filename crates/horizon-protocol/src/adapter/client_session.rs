@@ -16,7 +16,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicI32, AtomicU8, Ordering},
     },
 };
 
@@ -100,7 +100,13 @@ pub struct ClientSession {
     orb: Mutex<Option<play::AddEntity>>,
     /// A packet to pass on after the one just translated ([`Self::next_serverbound`]).
     pending: Mutex<Option<(i32, Vec<u8>)>>,
+    /// The container id of the open brewing stand menu, or -1: 26.3's menu has four data slots (brew time,
+    /// fuel, total brew time, total fuel), every older release's two; the client fails on the other two.
+    brewing: AtomicI32,
 }
+
+/// `minecraft:brewing_stand` in the pinned `minecraft:menu` registry.
+const BREWING_STAND_MENU: i32 = 11;
 
 /// A position, yaw and pitch.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -109,6 +115,9 @@ struct Place {
     yaw: f32,
     pitch: f32,
 }
+
+/// Teleports kept waiting for an accept; older ones are folded into the place.
+const MAX_PENDING_TELEPORTS: usize = 64;
 
 /// A `player_position` the server sent.
 #[derive(Clone, Copy, Debug)]
@@ -196,7 +205,38 @@ impl ClientSession {
             accepted: Mutex::new(None),
             orb: Mutex::new(None),
             pending: Mutex::new(None),
+            brewing: AtomicI32::new(-1),
         }
+    }
+
+    /// Follows the open menu and leaves out the brewing stand's data slots 2 and 3 (its totals, new in 26.3):
+    /// an older client's `BrewingStandMenu` has two (`SimpleContainerData(2)`) and drops the connection on a
+    /// third. `false` when the packet is not sent.
+    fn menu_data_fits(&self, id: i32, payload: &[u8]) -> Result<bool> {
+        use packet_ids::play::clientbound as cb;
+        match id {
+            cb::OPEN_SCREEN => {
+                let mut r = Reader::new(payload);
+                let container = r.varint()?;
+                let menu = r.varint()?;
+                let open = if menu == BREWING_STAND_MENU {
+                    container
+                } else {
+                    -1
+                };
+                self.brewing.store(open, Ordering::Release);
+            }
+            cb::CONTAINER_SET_DATA => {
+                let mut r = Reader::new(payload);
+                let container = r.varint()?;
+                let slot = r.i16()?;
+                if container == self.brewing.load(Ordering::Acquire) && slot >= 2 {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
     }
 
     /// A client before 1.21.2 has no `client_tick_end`; it sends at most one movement per tick, so the end of
@@ -517,6 +557,12 @@ impl ClientSession {
             _ => state,
         };
         self.writing.store(to_u8(next), Ordering::Release);
+        if state == State::Play
+            && self.version != ServerVersion::Current
+            && !self.menu_data_fits(id, payload)?
+        {
+            return Ok(None);
+        }
         let rebiomed;
         // Items and entity data written below take the client's synchronised registry ids.
         let maps: Arc<synced::IdMaps> = self
@@ -997,7 +1043,16 @@ impl ClientSession {
             pitch: r.f32()?,
         };
         let relatives = r.i32()?;
-        self.teleports.lock().unwrap().push_back(Teleport {
+        let mut place = self.place.lock().unwrap();
+        let mut teleports = self.teleports.lock().unwrap();
+        // A client that never accepts would grow the queue with every resend: past the cap, the oldest is
+        // taken as applied (an accept of any later one applies it first anyway).
+        while teleports.len() >= MAX_PENDING_TELEPORTS {
+            if let Some(t) = teleports.pop_front() {
+                *place = t.applied(*place);
+            }
+        }
+        teleports.push_back(Teleport {
             id,
             to,
             relatives,
@@ -1268,6 +1323,9 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
         }
     };
     match value {
+        // DYE_COLOR (43) came with 26.3 and only the cushion (also new in 26.3, never spawned for an older
+        // client) uses it: no older client can read it ("Unknown serializer type 43" drops the connection).
+        _ if kind == serializer::DYE_COLOR => false,
         Value::Id(id)
             if matches!(
                 kind,
@@ -1557,6 +1615,45 @@ mod tests {
         s.clientbound(&body(3, &[])).unwrap();
         s.serverbound(3, Vec::new()).unwrap();
         assert_eq!((s.reading(), s.writing()), (State::Play, State::Play));
+    }
+
+    #[test]
+    fn an_older_client_gets_only_the_brewing_stands_first_two_data_slots() {
+        use packet_ids::play::clientbound as cb;
+        let open = |s: &ClientSession, container: i32, menu: i32| {
+            let screen = play::Clientbound::OpenScreen(play::OpenScreen {
+                container,
+                menu,
+                title: horizon_core::nbt::Tag::String("Brewing Stand".into()),
+            });
+            s.clientbound(&screen.encode()).unwrap()
+        };
+        let data = |s: &ClientSession, container: i32, slot: i16| {
+            let mut w = Writer::new();
+            w.varint(container);
+            w.i16(slot);
+            w.i16(400);
+            s.clientbound(&body(cb::CONTAINER_SET_DATA, &w.data))
+                .unwrap()
+        };
+        let s = in_play();
+        assert!(open(&s, 3, BREWING_STAND_MENU).is_some());
+        // Brew time and fuel go; 26.3's total brew time and total fuel are left out.
+        assert!(data(&s, 3, 0).is_some());
+        assert!(data(&s, 3, 1).is_some());
+        assert_eq!(data(&s, 3, 2), None);
+        assert_eq!(data(&s, 3, 3), None);
+        // A furnace (14) has four slots in every release: all of them go.
+        assert!(open(&s, 4, 14).is_some());
+        assert!(data(&s, 4, 3).is_some());
+        // So do those of a container that is no longer the brewing stand.
+        assert!(data(&s, 3, 2).is_some());
+        // A 1.21.1 client (a byte window id) is cut the same way.
+        let old = ClientSession::new(ServerVersion::V1_21_1);
+        old.writing.store(to_u8(State::Play), Ordering::Release);
+        assert!(open(&old, 5, BREWING_STAND_MENU).is_some());
+        assert!(data(&old, 5, 1).is_some());
+        assert_eq!(data(&old, 5, 3), None);
     }
 
     #[test]
@@ -2003,6 +2100,32 @@ mod tests {
         assert_eq!(accept(2), ([11.0, -58.0, 13.0], 100.0, 30.0));
         // An unknown id: where the client last was.
         assert_eq!(accept(7), ([11.0, -58.0, 13.0], 100.0, 30.0));
+    }
+
+    #[test]
+    fn teleports_never_accepted_stay_capped_and_still_count_toward_the_place() {
+        use play::relative as rel;
+        let s = in_play();
+        for id in 1..=200 {
+            let p = play::Clientbound::PlayerPosition(play::PlayerPosition {
+                teleport: id,
+                position: [1.0, 0.0, 0.0],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: rel::X | rel::Y | rel::Z | rel::Y_ROT | rel::X_ROT,
+            });
+            s.clientbound(&p.encode()).unwrap().unwrap();
+        }
+        assert_eq!(s.teleports.lock().unwrap().len(), MAX_PENDING_TELEPORTS);
+        // Accepting the last one applies all 200 moves of one block, the dropped ones included.
+        let mut w = Writer::new();
+        w.varint(200);
+        let (pinned, payload) = s.serverbound(0, w.data).unwrap().unwrap();
+        match play::Serverbound::decode(pinned, &payload).unwrap() {
+            play::Serverbound::AcceptTeleportation(p) => assert_eq!(p.x, 200.0),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -2627,6 +2750,33 @@ mod tests {
         }
     }
 
+    /// A cushion (new in 26.3) is not spawned for an older client, but its entity data still arrives: its colour
+    /// uses serializer 43 (`DYE_COLOR`, added in 26.3), which no older client can read ("Unknown serializer type
+    /// 43" drops the connection). The value is left out; the rest of the packet goes through.
+    #[test]
+    fn a_dye_colour_value_never_reaches_an_older_client() {
+        let data = play::Clientbound::SetEntityData(play::SetEntityData {
+            id: 5,
+            values: vec![
+                (8, serializer::DYE_COLOR, Value::Id(14)),
+                (0, serializer::BYTE, Value::Byte(0)),
+            ],
+        })
+        .encode();
+        for version in [
+            ServerVersion::V26_2,
+            ServerVersion::V1_21_11,
+            ServerVersion::V1_21_5,
+            ServerVersion::V1_20_6,
+        ] {
+            let s = ClientSession::new(version);
+            s.reading.store(to_u8(State::Play), Ordering::Release);
+            s.writing.store(to_u8(State::Play), Ordering::Release);
+            let sent = s.clientbound(&data).unwrap().unwrap();
+            // Entity id 5, index 0 as a byte (serializer 0) set to 0, the end marker: no index 8.
+            assert!(sent.ends_with(&[5, 0, 0, 0, 0xff]), "{version:?}: {sent:?}");
+        }
+    }
     /// 1.21.2 split `boat` and `chest_boat` into one type per wood; a client through 1.21.1 knows the two
     /// types (10 and 17) and takes the wood from entity data index 11 (Boat.Type's ordinal), where the
     /// paddles and the bubble time move up by one.

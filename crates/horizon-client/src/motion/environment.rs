@@ -70,6 +70,7 @@ impl MotionWorld<'_, '_, '_> {
             .is_some_and(|state| state.name == "minecraft:bubble_column");
         let submerged = self.player.is_eye_in_fluid(WATER) && !bubble_column;
         let drowns = submerged
+            && !self.player.breathes_under_water
             && !self.player.status.water_breathing
             && !self.player.status.breath_of_the_nautilus
             && !self.player.invulnerable
@@ -111,6 +112,8 @@ impl MotionWorld<'_, '_, '_> {
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
+                self.player.air,
+                300,
                 vanilla,
             )
         };
@@ -279,6 +282,16 @@ impl LivingFluidWorld for MotionWorld<'_, '_, '_> {
     }
     fn can_float_while_ridden(&mut self) -> Result<bool> {
         Ok(false)
+    }
+    fn fluid_travel_listened(&self) -> bool {
+        crate::native_client_hooks::living_fluid_travel_listened()
+    }
+    fn edit_fluid_travel(
+        &mut self,
+        lava_deep: Option<bool>,
+        values: &mut horizon_world::living_fluid::FluidTravelValues,
+    ) {
+        self.edit_player_fluid_travel(lava_deep, values);
     }
 }
 impl PlayerMotion {

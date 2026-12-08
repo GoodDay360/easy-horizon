@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-threads/src/sampler/linux.rs b/crates/horizon-threads/src/sampler/linux.rs
-index 30fab6c646..a44cfd7e35 100644
+index 3f9a62fd0a..92f4ce5f51 100644
 --- a/crates/horizon-threads/src/sampler/linux.rs
 +++ b/crates/horizon-threads/src/sampler/linux.rs
 @@ -1,6 +1,7 @@

@@ -1,8 +1,8 @@
 diff --git a/launcher/src/instances.rs b/launcher/src/instances.rs
-index b2bf8f7337..e7b06a48df 100644
+index c1931dec45..e1559d87f3 100644
 --- a/launcher/src/instances.rs
 +++ b/launcher/src/instances.rs
-@@ -139,13 +139,13 @@ fn saved_profile<'de, D: serde::Deserializer<'de>>(
+@@ -176,13 +176,13 @@ fn saved_profile<'de, D: serde::Deserializer<'de>>(
      Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
  }
  
@@ -19,7 +19,7 @@ index b2bf8f7337..e7b06a48df 100644
      Nightly,
  }
  
-@@ -169,7 +169,7 @@ pub struct Meta {
+@@ -206,7 +206,7 @@ pub struct Meta {
      /// its channel's Latest.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub version: Option<String>,

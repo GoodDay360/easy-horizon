@@ -692,6 +692,11 @@ impl ItemStack {
             extra: None,
         }
     }
+    /// `ItemStack.isEmpty`: the air stack, or a stack whose count has reached
+    /// zero (a save or a mod can leave one).
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 || &*self.item == "minecraft:air"
+    }
     /// The stack `ItemStack.CODEC` reads from `tag` (`id`, `count`,
     /// `components`), as `item_nbt::item_from_nbt` does; None for air or an
     /// id that is no valid identifier. The id is not looked up in a registry.
@@ -700,6 +705,19 @@ impl ItemStack {
     }
     pub fn data(&self) -> Option<&StackData> {
         self.extra.as_deref()
+    }
+    /// `ItemStack.get(DataComponents.TOOLTIP_STYLE)`: the `Identifier` naming
+    /// the tooltip background and frame sprites (`tooltip/<path>_background`
+    /// and `_frame`); None when absent or removed.
+    pub fn tooltip_style(&self) -> Option<String> {
+        let data = self.data()?;
+        if data.other("!minecraft:tooltip_style").is_some() {
+            return None;
+        }
+        match data.other("minecraft:tooltip_style")? {
+            Tag::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        }
     }
     /// Whether the stack carries component `id`: its own data sets it, or its item has it by
     /// default and the stack's changes don't remove it (a `!id` entry). Reads the live
@@ -3930,6 +3948,36 @@ mod tests {
     }
 
     #[test]
+    fn tooltip_style_round_trips() {
+        let components = Tag::compound([(
+            "minecraft:tooltip_style",
+            Tag::String("sunfall:rare".into()),
+        )]);
+        let (_, extra) = decode_components(Some(&components));
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        stack.extra = extra;
+        assert_eq!(stack.tooltip_style().as_deref(), Some("sunfall:rare"));
+        let encoded = encode_components(&stack).expect("the style is saved");
+        assert_eq!(
+            encoded.get("minecraft:tooltip_style"),
+            Some(&Tag::String("sunfall:rare".into()))
+        );
+
+        // A removal marker wins over a style the prototype may have.
+        let removed = Tag::compound([
+            (
+                "minecraft:tooltip_style",
+                Tag::String("sunfall:rare".into()),
+            ),
+            ("!minecraft:tooltip_style", Tag::String("".into())),
+        ]);
+        let (_, extra) = decode_components(Some(&removed));
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        stack.extra = extra;
+        assert_eq!(stack.tooltip_style(), None);
+    }
+
+    #[test]
     fn banner_pattern_patch_elides_only_the_prototype_value() {
         let key = "minecraft:banner_patterns";
         let empty = Tag::List(Vec::new());
@@ -4701,5 +4749,13 @@ mod written_book_tests {
         assert_eq!(template(Some(0)), None);
         assert_eq!(template(Some(100)), None);
         assert_eq!(template(Some(-1)), None);
+    }
+
+    /// `ItemStack.isEmpty`: the air stack or a count of zero.
+    #[test]
+    fn an_item_stack_is_empty_after_air_or_a_zero_count() {
+        assert!(ItemStack::new("minecraft:air", 1).is_empty());
+        assert!(ItemStack::new("minecraft:stone", 0).is_empty());
+        assert!(!ItemStack::new("minecraft:stone", 1).is_empty());
     }
 }

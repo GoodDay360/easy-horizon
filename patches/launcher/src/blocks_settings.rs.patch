@@ -1,8 +1,8 @@
 diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
-index 771ee403da..96217ae30b 100644
+index a037fa20e7..1add6b60bf 100644
 --- a/launcher/src/blocks_settings.rs
 +++ b/launcher/src/blocks_settings.rs
-@@ -597,6 +597,10 @@ impl Launcher {
+@@ -602,6 +602,10 @@ impl Launcher {
      /// Settings' Microsoft accounts: who is signed in and plays, the sign-in with its code. The
      /// rows are numbered from 01; returns them and how many there are.
      pub(crate) fn account_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
@@ -13,7 +13,7 @@ index 771ee403da..96217ae30b 100644
          let t = self.theme;
          let (mut rows, mut n) = self.microsoft_rows(cx);
          n += 1;
-@@ -608,6 +612,8 @@ impl Launcher {
+@@ -613,6 +617,8 @@ impl Launcher {
              action,
              &t,
          ));

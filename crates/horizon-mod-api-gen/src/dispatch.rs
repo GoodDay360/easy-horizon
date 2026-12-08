@@ -960,6 +960,13 @@ pub(super) fn emit<'a>(
                     call(&mod_item, "break"),
                 ),
             ),
+            None if name == "apply_effect_tick" => (
+                String::new(),
+                format!(
+                    "{{ let __owner = super::effect_owner({event}.effect); let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if let Some(expected) = __owner && owner.id != expected {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                    call(&mod_item, "break"),
+                ),
+            ),
             None if mod_cancel && hook.isolate => (
                 String::new(),
                 format!(
@@ -976,7 +983,10 @@ pub(super) fn emit<'a>(
             ),
             None => (
                 String::new(),
-                format!("for {binding} in {each} {{ {} }}", call(&mod_item, "break")),
+                format!(
+                    "for {binding} in {each} {{ if super::contain_listener_refusal(|| {{ {} false }}) {{ break; }} }}",
+                    call(&mod_item, "return true")
+                ),
             ),
             Some((_, lookup)) => (
                 // The parts are looked up first: the key may be moved into the event. A worldgen
@@ -2282,6 +2292,7 @@ fn main() {{ game::run(std::env::args_os().nth(1).unwrap().into()); }}
 struct Gatherer {{ pushes: &'static [u32] }}
 static MODS: [(&str, Gatherer); 3] = [("a", Gatherer {{ pushes: &[1, 2] }}), ("quiet", Gatherer {{ pushes: &[] }}), ("b", Gatherer {{ pushes: &[3] }})];
 fn listened(_: generated::HookId) -> bool {{ true }}
+fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {{ f() }}
 fn entered_with_id(_: generated::HookId, _: &str) -> impl Iterator<Item = (&'static str, &'static Gatherer)> {{ MODS.iter().map(|(id, m)| (*id, m)) }}
 impl Gatherer {{ fn gather(&self, _: &mut dyn generated::ServerHost, event: &mut generated::GatherEvent<'_>) {{ assert!(event.entries.is_empty()); event.entries.extend(self.pushes); }} }}
 mod generated {{

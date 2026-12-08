@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-addresses/src/lib.rs b/crates/horizon-addresses/src/lib.rs
-index 1211295804..0fff9c974d 100644
+index b82e50c2fb..26bdd49a11 100644
 --- a/crates/horizon-addresses/src/lib.rs
 +++ b/crates/horizon-addresses/src/lib.rs
-@@ -91,14 +91,23 @@ pub const CARGO_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/
+@@ -103,6 +103,14 @@ pub const DIST_BASES: &[&str] = &["https://dl.playhorizon.dev/{tag}/{file}"];
  pub const HORIZON_MIXINS_SOURCE: &str =
      "https://codeload.github.com/horizon-rust/horizon-mixins/tar.gz";
  
@@ -14,20 +14,6 @@ index 1211295804..0fff9c974d 100644
 +/// organization is gone). Every file is still checked against upstream's signing keys.
 +pub const UPSTREAM_DOWNLOADS: &str = "https://dl.playhorizon.dev";
 +
- /// Where the fork releases the prebuilt horizon-mixins tool; a release's tag and file follow.
--pub const MIXINS_TOOL_RELEASES: &str = "https://github.com/horizon-rust/horizon/releases/download";
-+/// easy-horizon: upstream's downloads ([`UPSTREAM_DOWNLOADS`]).
-+pub const MIXINS_TOOL_RELEASES: &str = "https://dl.playhorizon.dev";
- 
  /// Where the fork publishes each game build's mod SDK (`sdk-<build id>`) and the game releases
  /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`
--/// overrides it.
--pub const SDK_RELEASES: &str = "https://github.com/horizon-rust/horizon/releases/download";
-+/// overrides it. easy-horizon: upstream's downloads ([`UPSTREAM_DOWNLOADS`]).
-+pub const SDK_RELEASES: &str = "https://dl.playhorizon.dev";
- 
- /// The fork's newest releases, which `cargo horizon-mod` reads to find the one SDK a short sha names.
--pub const SDK_RELEASE_LIST: &str =
--    "https://api.github.com/repos/horizon-rust/horizon/releases?per_page=100";
-+/// easy-horizon: upstream's copy of that list, in GitHub's format.
-+pub const SDK_RELEASE_LIST: &str = "https://dl.playhorizon.dev/releases.json";
+ /// overrides it.

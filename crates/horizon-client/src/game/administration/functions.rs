@@ -286,10 +286,39 @@ pub(super) fn overlay_files(
         files.entry(path).or_default().push(bytes);
     }
     let packs = stack.enabled_packs().collect::<Vec<_>>();
-    for (path, versions) in DataStore::load(&packs).files {
+    let store = DataStore::load(&packs);
+    // The world's packs' filters hide what they match of the content and
+    // the mods' files below them, as of each other's (`DataStore::load`).
+    files.retain(|key, _| {
+        !store
+            .filters
+            .iter()
+            .any(|filter| datapack::hides_content(filter, key))
+    });
+    for (path, versions) in store.files {
         files.entry(path).or_default().extend(versions);
     }
     files.into_iter().collect()
+}
+/// The `/datapack disable` and `enable` suggestions: the selected packs after
+/// the built-in one, and the packs found but not selected.
+fn datapack_names(enabled: &[String], packs: &[Arc<DataPack>]) -> (Vec<String>, Vec<String>) {
+    let selected = std::iter::once("vanilla".to_owned())
+        .chain(enabled.iter().cloned())
+        .collect();
+    let available = packs
+        .iter()
+        .filter(|p| !enabled.contains(&p.id))
+        .map(|p| p.id.clone())
+        .collect();
+    (selected, available)
+}
+
+/// The `pack.mcmeta` filters of the world's enabled packs, lowest first: all
+/// of them sit above the resource root, so each hides what it matches of the
+/// root's own data (`PackOverlay::hidden`).
+pub(super) fn pack_filters(stack: &PackStack) -> Vec<horizon_world::pack_filter::PackFilter> {
+    stack.enabled_packs().filter_map(DataPack::filter).collect()
 }
 
 impl FnState {
@@ -318,7 +347,6 @@ impl FnState {
     }
 
     /// Enabled pack ids, in load order (later overrides earlier).
-    #[cfg(test)]
     pub(super) fn enabled(&self) -> &[String] {
         &self.enabled
     }
@@ -384,6 +412,7 @@ impl Game<'_> {
         horizon_client::mod_content::check_jars(
             &self.options.resources,
             &horizon_client::logging::game_home().join("jars"),
+            self.options.mods.jar_side,
         )
         .map_err(|error| {
             ReloadStageError::OriginalJars(
@@ -620,16 +649,8 @@ impl Game<'_> {
             .cloned()
             .collect();
 
-        reg.datapacks_enabled = std::iter::once("vanilla".to_owned())
-            .chain(self.fns.enabled.iter().cloned())
-            .collect();
-        reg.datapacks_disabled = self
-            .fns
-            .packs
-            .iter()
-            .filter(|p| !self.fns.enabled.contains(&p.id))
-            .map(|p| p.id.clone())
-            .collect();
+        (reg.datapacks_enabled, reg.datapacks_disabled) =
+            datapack_names(&self.fns.enabled, &self.fns.packs);
         // A pack's worldgen ids join the completion registries
         // (`command-registries.json` lists only the game's own), and so do
         // its worldgen tag ids for the `#tag` completions. The packs are the
@@ -1388,6 +1409,11 @@ impl Game<'_> {
             Some(Arg::Str(n)) => Some(n.clone()),
             _ => None,
         };
+        if id == "datapack.list" {
+            // `DataPackCommand.listEnabledPacks`/`listAvailablePacks` start
+            // with `repository.reload()`; enable and disable do not.
+            self.rescan_pack_repository();
+        }
         let selected = self.selected_packs();
         let previous_enabled = self.fns.enabled.clone();
         let previous_vanilla_disabled = self.cmds.vanilla_disabled;
@@ -1545,6 +1571,36 @@ impl Game<'_> {
                 Ok(self.selected_packs().len() as i32)
             }
         }
+    }
+    /// `PackRepository.reload`: find the world's packs again
+    /// (`discoverAvailable`, every pack finder) and keep the selected ones
+    /// that are still there, with any required pack added
+    /// (`rebuildSelected`). The loaded data stays until the next reload, so
+    /// a selected pack keeps the copy it was loaded from.
+    fn rescan_pack_repository(&mut self) {
+        let additional = super::pack_finders::data_packs(&self.mods);
+        let packs: Vec<Arc<DataPack>> = super::pack_finders::data_repository(
+            &self.world_root,
+            &self.options.resources,
+            &additional,
+        )
+        .into_iter()
+        .map(|pack| {
+            self.fns
+                .packs
+                .iter()
+                .find(|loaded| loaded.id == pack.id && self.fns.enabled.contains(&loaded.id))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(pack))
+        })
+        .collect();
+        self.fns.enabled = datapack::selected_ids(packs.iter().map(Arc::as_ref), &self.fns.enabled);
+        self.fns.packs = packs;
+        // `/datapack enable` and `disable` suggest from the repository the
+        // reload left (`getAvailablePacks`, `getSelectedPacks`).
+        let reg = &mut self.ui.registries;
+        (reg.datapacks_enabled, reg.datapacks_disabled) =
+            datapack_names(&self.fns.enabled, &self.fns.packs);
     }
     /// `ReloadCommand.reloadPacks`: no message of its own. It reloads the
     /// server's data as `/reload` does (`reload_datapacks`), the content
@@ -3883,7 +3939,9 @@ mod required_tag_tests {
             }
             store.function_tags.insert(
                 "minecraft:tick".into(),
-                ids.iter().map(|id| ((*id).to_owned(), true, false)).collect(),
+                ids.iter()
+                    .map(|id| ((*id).to_owned(), true, false))
+                    .collect(),
             );
             store
         };

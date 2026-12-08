@@ -9,6 +9,8 @@
 //! server thread's), never on a client's.
 #[path = "native_server/argument_kinds.rs"]
 mod argument_kinds;
+#[path = "native_server/command_reply.rs"]
+mod command_reply;
 #[path = "native_server/registered_commands.rs"]
 mod registered_commands;
 #[cfg(test)]
@@ -23,8 +25,8 @@ use super::{Dim, Game, commands::execute, respawn_anchor::RespawnConfig};
 use crate::game::level_control_hooks::LevelControl;
 pub(super) use argument_kinds::{CommandArguments, command_arguments};
 use argument_kinds::{
-    UNCENTERED, argument_type, custom_value, dimension_value, nbt_value, parsed_type, parser,
-    positional_value, resource_parser,
+    TOKEN, UNCENTERED, argument_type, custom_value, dimension_value, nbt_value, parsed_type,
+    parser, positional_value, resource_parser,
 };
 use mod_api::__private::game::*;
 pub(super) use registered_commands::NativeCommandState;
@@ -111,9 +113,16 @@ fn usage_nodes(
             .transpose()?;
         let builtin =
             resource.or_else(|| parser(kind).map(|(parser, properties, _)| (parser, properties)));
+        let mut token = false;
         let (parser, properties, greedy, custom) = match builtin {
             Some((parser, properties)) => (parser, properties, kind == "text", None),
             None => {
+                // `token:<id>` reads the registered type `<id>` as one space-free token.
+                // A type registered under the full `token:...` id keeps it.
+                let (kind, as_token) = match kind.strip_prefix("token:") {
+                    Some(id) if !custom.contains_key(kind) => (id, true),
+                    _ => (kind, false),
+                };
                 let Some(argument) = custom.get(kind) else {
                     return Err(format!("`{usage}`: unknown kind `{kind}`"));
                 };
@@ -122,7 +131,17 @@ fn usage_nodes(
                 )
                 .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?
                 {
-                    mod_api::CommandArgumentKind::Word => (json!({"type": "word"}), false),
+                    // The wire says `word`: a client that does not know the type parses one
+                    // word, and the node's `token` marker (below) makes the server read a token.
+                    mod_api::CommandArgumentKind::Word => {
+                        token = as_token;
+                        (json!({"type": "word"}), false)
+                    }
+                    mod_api::CommandArgumentKind::Greedy if as_token => {
+                        return Err(format!(
+                            "`{usage}`: `token:{kind}` needs a Word type, `{kind}` takes the rest of the line"
+                        ));
+                    }
                     mod_api::CommandArgumentKind::Greedy => (json!({"type": "greedy"}), true),
                     _ => {
                         return Err(format!(
@@ -148,6 +167,9 @@ fn usage_nodes(
         if custom.is_some() || kind == "id" || kind == "player_name" {
             if let Some(id) = custom {
                 node["custom_argument"] = id.into();
+            }
+            if token {
+                node[TOKEN] = true.into();
             }
             node["suggestions"] = "minecraft:ask_server".into();
         }
@@ -505,27 +527,24 @@ impl Game<'_> {
         {
             return false;
         }
-        let Some(mut host) = self.lan.take() else {
-            return false;
-        };
-        let index = host.hub.guests.iter().position(|g| {
-            g.is_fake()
-                && g.uuid == player.fields().uuid
-                && g.entity_id as u32 == player.fields().entity.id()
-                && host
-                    .hub
-                    .holder_guest(g.uuid, &g.dimension)
-                    .is_some_and(|owner| owner.conn == g.conn)
-        });
-        let removed = if let Some(index) = index {
+        self.with_lan_lifted(|game, host| {
+            let index = host.hub.guests.iter().position(|g| {
+                g.is_fake()
+                    && g.uuid == player.fields().uuid
+                    && g.entity_id as u32 == player.fields().entity.id()
+                    && host
+                        .hub
+                        .holder_guest(g.uuid, &g.dimension)
+                        .is_some_and(|owner| owner.conn == g.conn)
+            });
+            let Some(index) = index else {
+                return false;
+            };
             let guest = host.hub.guests.remove(index);
-            self.cleanup_fake_player(&mut host, &guest);
+            game.cleanup_fake_player(host, &guest);
             true
-        } else {
-            false
-        };
-        self.lan = Some(host);
-        removed
+        })
+        .unwrap_or(false)
     }
 
     /// A fake player acts as a player does, through the game's own path for the action
@@ -725,20 +744,18 @@ impl Game<'_> {
 
     /// Drop the fake players belonging to a level as it closes.
     pub(super) fn remove_level_fake_players(&mut self, dimension: &str) {
-        let Some(mut host) = self.lan.take() else {
-            return;
-        };
-        let mut i = 0;
-        while i < host.hub.guests.len() {
-            let g = &host.hub.guests[i];
-            if g.is_fake() && g.dimension == dimension {
-                let guest = host.hub.guests.remove(i);
-                self.cleanup_fake_player(&mut host, &guest);
-            } else {
-                i += 1;
+        self.with_lan_lifted(|game, host| {
+            let mut i = 0;
+            while i < host.hub.guests.len() {
+                let g = &host.hub.guests[i];
+                if g.is_fake() && g.dimension == dimension {
+                    let guest = host.hub.guests.remove(i);
+                    game.cleanup_fake_player(host, &guest);
+                } else {
+                    i += 1;
+                }
             }
-        }
-        self.lan = Some(host);
+        });
     }
 
     /// Whether a live player handle names a connectionless actor.
@@ -980,7 +997,7 @@ impl Game<'_> {
         }
         let mut changed = false;
         self.native_as_player_handle(player, |game| {
-            changed = game.set_game_mode(mode);
+            changed = game.set_game_mode_because(mode, "plugin");
         }) && changed
     }
 
@@ -1862,7 +1879,10 @@ impl Game<'_> {
         };
         self.native_command_filter = filter;
         self.command_source = outer;
-        (result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)), lines)
+        (
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            lines,
+        )
     }
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's
@@ -2296,7 +2316,8 @@ impl Game<'_> {
     /// `ServerHost::mod_command_raw`: the leaf text of the mod command whose
     /// `run_mod_command` listeners are running, None outside them.
     pub(super) fn mod_command_raw(&self) -> Option<String> {
-        mod_api::content::crash::current_native_call().filter(|call| call.hook == "run_mod_command")?;
+        mod_api::content::crash::current_native_call()
+            .filter(|call| call.hook == "run_mod_command")?;
         self.exec.native_command_raw.clone()
     }
 
@@ -3484,6 +3505,67 @@ mod tests {
         assert_eq!(suggestions[0].apply(typed), "replace dirt");
     }
 
+    /// A test mod's account argument: one token, so `*` and `**` are taken as typed.
+    struct TokenArgument;
+
+    impl mod_api::CommandArgumentType for TokenArgument {
+        fn kind(&self) -> mod_api::CommandArgumentKind {
+            mod_api::CommandArgumentKind::Word
+        }
+
+        fn parse(&self, input: &str) -> Result<String, mod_api::CommandArgumentError> {
+            Ok(input.to_owned())
+        }
+
+        fn suggest(
+            &self,
+            _: Option<&mod_api::CommandSender>,
+            _: &str,
+        ) -> Vec<mod_api::CommandSuggestion> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_token_argument_goes_out_as_a_word_and_is_read_as_a_token_by_the_server() {
+        let arguments: CommandArguments = HashMap::from([(
+            "test:account".into(),
+            Arc::new(TokenArgument) as Arc<dyn mod_api::CommandArgumentType>,
+        )]);
+        let (tree, _, problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "eco give <who:token:test:account> <amount:integer>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let who = &tree["children"]["eco"]["children"]["give"]["children"]["who"];
+        assert_eq!(who["parser"], "brigadier:string");
+        assert_eq!(who["properties"]["type"], "word");
+        assert_eq!(who["token"], true);
+        // The same type without the prefix stays a word.
+        let (plain, _, problems) = super::command_tree(
+            &[mod_api::Command::new("eco give <who:test:account>")],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(plain["children"]["eco"]["children"]["give"]["children"]["who"]["token"].is_null());
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(&mut dispatcher, &tree, "native_mod_command", &arguments);
+        let registries = horizon_client::command::Registries::default();
+        let parsed = dispatcher.parse("eco give ** 7", &registries);
+        let (context, _) = parsed.executable().unwrap();
+        assert_eq!(
+            context.get("who"),
+            Some(&Arg::Custom {
+                kind: "test:account".into(),
+                value: "**".into(),
+            })
+        );
+    }
+
     /// A type whose completion mixes one the text can hold with one it cannot.
     struct MixedOffsets;
 
@@ -3980,7 +4062,11 @@ mod tests {
 
         let opened = Arc::new(AtomicBool::new(false));
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("menus", Box::new(Menus(opened.clone())))].into(),
+            vec![mod_api::ModEntry::new(
+                "menus",
+                Box::new(Menus(opened.clone())),
+            )]
+            .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
                     game.build_registries();
@@ -4009,7 +4095,9 @@ mod tests {
                 _: &mut dyn mod_api::ServerHost,
                 event: &mut mod_api::RegisterCommandsEvent<'_>,
             ) {
-                event.commands.push(mod_api::Command::new("scoped <message:text>"));
+                event
+                    .commands
+                    .push(mod_api::Command::new("scoped <message:text>"));
             }
 
             fn run_mod_command(
@@ -4045,7 +4133,11 @@ mod tests {
         }
 
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("scoped_commands", Box::new(Commands))].into(),
+            vec![mod_api::ModEntry::new(
+                "scoped_commands",
+                Box::new(Commands),
+            )]
+            .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
                     game.build_registries();
@@ -4059,7 +4151,8 @@ mod tests {
                         parameters: Vec::new(),
                     };
                     assert_eq!(
-                        game.run_function(&function, None, game.server_source()).unwrap(),
+                        game.run_function(&function, None, game.server_source())
+                            .unwrap(),
                         Outcome::Value(1)
                     );
                     assert!(game.exec.functions.is_empty());
@@ -4693,7 +4786,10 @@ mod tests {
         let (t, levels, problems) = tree(&[mod_api::Command::new("cu callItemClear")]);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(levels.keys().collect::<Vec<_>>(), ["cu"]);
-        assert_eq!(t["children"]["cu"]["children"]["callItemClear"]["type"], "literal");
+        assert_eq!(
+            t["children"]["cu"]["children"]["callItemClear"]["type"],
+            "literal"
+        );
         let arguments = command_arguments();
         let mut dispatcher = Dispatcher::new();
         register_dispatcher(&mut dispatcher, &t, "native_mod_command", &arguments);

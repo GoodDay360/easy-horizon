@@ -2,7 +2,7 @@
 
 Use the registry to distribute content, WebAssembly and native mods (`.hmod`), modpacks (`.hpack`),
 resource packs, data packs, shaders-folder packs and Horizon shader packs (`.hshader`).
-Submit your project page and version file in a pull request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
+Submit your project page and version file in a merge request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
 Versions are pinned by SHA-256. The launcher and website read schema 1 of `index.json`.
 The format is defined by `horizon_mod_package::index` and `horizon_mod_package::modpack`.
 
@@ -27,7 +27,7 @@ entry leaves out.
     "versions": [{
       "version": "0.1.0", "published": "2026-10-24", "changelog": "",
       "api": "0.2", "side": "client", "capabilities": ["registries"], "game": "26.3",
-      "file": { "name": "coords_hud-0.1.0.hmod", "url": "https://github.com/horizon-rust/horizon-mods/releases/download/...",
+      "file": { "name": "coords_hud-0.1.0.hmod", "url": "https://gitlab.com/horizon-rust/horizon-mods/-/releases/<tag>/downloads/<file>",
                 "size": 438, "sha256": "e113...", "signature": "untrusted comment: ...\n...\ntrusted comment: ...\n...\n" }
     }]
   }],
@@ -56,7 +56,7 @@ entry leaves out.
 | `side`, `capabilities` | A mod's, read from its manifest during validation. |
 | `game` | The Minecraft version it is for. |
 | `requires` | A modpack's mods: `{ id, version, sha256 }`, each a version in this index with that hash. |
-| `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://github.com/horizon-rust/horizon-mods/releases/download/<id>-<version>/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
+| `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://gitlab.com/horizon-rust/horizon-mods/-/releases/<id>-<version>/downloads/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
 | `revoked` | Files taken down: one file by `sha256`, or every version of `id` without it. The launcher refuses to install them and turns installed copies off with the reason. |
 
 Readers ignore fields they don't know, so an optional field can be added to schema 1. Renaming or removing a field, or
@@ -119,7 +119,7 @@ them into the profile's game folder.
 
 ## Submitting a project
 
-Submit a pull request on [horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
+Submit a merge request on [horizon-rust/horizon-mods](https://gitlab.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
 submission form can't take `.hmod` files made with this SDK yet. Your page needs:
 
 - A description of 50–10,000 characters after trimming.
@@ -129,7 +129,7 @@ submission form can't take `.hmod` files made with this SDK yet. Your page needs
 
 The generated index supplies HTTPS URLs for images. Unknown entry keys are refused.
 A project’s kind cannot change. If you set a minisign key, sign every version with it.
-For a repository-linked project, the submission service directs you to publish a GitHub
+For a repository-linked project, the submission service directs you to publish a GitLab
 release in that repository instead of accepting a file update.
 
 Check your package before submitting it:
@@ -168,9 +168,16 @@ SDK release is refused by name; there is no other source. No game or mod code is
 `horizon-launcher native-build --catalog` (which needs trusted native code), stage the pinned source with the
 modules, and keep the discovery catalog under `target/horizon-mod/catalog-snapshots/`; the game and the mod do not
 run. Each build's data is kept in
-`.horizon/cache/<build id>/build-data/`, so `update` can show the old signatures after that release expires.
-If a needed catalog is neither cached nor downloadable, the command fails without changing the pin
-or declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
+`.horizon/cache/<build id>/build-data-<archive>/`, so `update` can show the old signatures after that release expires, while
+the build's kept `sdk.json` still checks under today's release keys. When no build data kept for a build can be used
+(kept from before its archive stamp, `.archive.sha256`, or no longer vouched for, or none kept) and every host answers
+that its release or its `build-data.tar.xz` is gone, it is refused, and the error names a newer build to move to.
+`update` itself moves past such an old catalog, since nothing can verify it any more: it says why once and reads
+nothing from it. Each declaration the new catalog resolves is reported as `not compared`,
+and its pinned fingerprint is refreshed; one the new catalog lacks is reported as `missing`. An old release that is
+still served but fails its checks, or hosts that can't be reached, stop the command instead. If the new catalog is
+neither cached nor downloadable, or an old one that is read is refused, the command fails without changing the pin or
+declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
 Rust lifetimes or other shell metacharacters, for example:
 
 ```sh

@@ -1,5 +1,5 @@
 diff --git a/launcher/Cargo.toml b/launcher/Cargo.toml
-index bb1b683193..02f96b2e92 100644
+index e0d179a3d0..817e6d32f7 100644
 --- a/launcher/Cargo.toml
 +++ b/launcher/Cargo.toml
 @@ -131,6 +131,9 @@ gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"]
