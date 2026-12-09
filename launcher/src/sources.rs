@@ -420,13 +420,9 @@ pub fn resolve(
     let mut incomplete = None;
     let mut look = |dir: &Path| {
         let found = find(dir, pins)?;
-        // easy-horizon: an open-source library the folder lacks is downloaded into the import.
+        // easy-horizon: every open-source library the folder lacks is downloaded into the import.
         if let Some(imported) = whole {
-            for _ in 0..256 {
-                if !easy_libraries::download_open_library(&found, imported, fetch, log) {
-                    break;
-                }
-            }
+            easy_libraries::download_open_libraries(&found, imported, fetch, log);
         }
         let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
             return Ok(found);
@@ -487,11 +483,7 @@ pub fn resolve(
             client: found.client.clone(),
             manifest: Some(linked.join("versions").join(v).join(format!("{v}.json"))),
         };
-        for _ in 0..256 {
-            if !easy_libraries::download_open_library(&linked_found, imported, fetch, log) {
-                break;
-            }
-        }
+        easy_libraries::download_open_libraries(&linked_found, imported, fetch, log);
     }
     Ok(Resolved::Folder(linked.to_path_buf()))
 }

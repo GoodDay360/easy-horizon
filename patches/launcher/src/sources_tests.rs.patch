@@ -1,5 +1,5 @@
 diff --git a/launcher/src/sources_tests.rs b/launcher/src/sources_tests.rs
-index 9320b22204..ca4315918e 100644
+index 9320b22204..0438281fd6 100644
 --- a/launcher/src/sources_tests.rs
 +++ b/launcher/src/sources_tests.rs
 @@ -149,6 +149,52 @@ fn a_folder_name_cmd_would_expand_is_refused() {
@@ -55,14 +55,15 @@ index 9320b22204..ca4315918e 100644
  #[test]
  fn maven_names_become_repository_paths() {
      assert_eq!(
-@@ -689,3 +735,66 @@ fn a_folder_missing_a_library_is_passed_over() {
+@@ -689,3 +735,96 @@ fn a_folder_missing_a_library_is_passed_over() {
      assert_eq!(pick(&[], true), Resolved::Folder(partial.clone()));
      assert!(mojang.urls.lock().unwrap().is_empty());
  }
 +
 +/// easy-horizon: an open-source library the folder lacks (the Modrinth App's 26.3 lacked
 +/// lwjgl-freetype) is downloaded from its version-file URL into the import, checked by sha1, and
-+/// the folder is used; one under `com/mojang/` never is, nor a download with the wrong sha1.
++/// the folder is used; a closed one under `com/mojang/` never is, nor a download with the wrong
++/// sha1.
 +#[test]
 +fn a_missing_open_library_is_downloaded_into_the_import() {
 +    let library = |path: &str, body: &[u8]| {
@@ -72,21 +73,22 @@ index 9320b22204..ca4315918e 100644
 +            sha1_hex(body)
 +        )
 +    };
-+    let manifest_for = |path: &str| {
++    let manifest_for = |paths: &[&str]| {
++        let libraries: Vec<String> = paths.iter().map(|path| library(path, b"lib")).collect();
 +        format!(
 +            r#"{{"id": "26.3", "libraries": [{}]}}"#,
-+            library(path, b"lib")
++            libraries.join(",")
 +        )
 +    };
-+    let run = |path: &str, served: &[u8]| {
-+        let manifest = manifest_for(path);
++    let run_all = |paths: &[&str], served: &[u8]| {
++        let manifest = manifest_for(paths);
 +        let pins = Pins::read(&serde_json::json!({ "minecraft": {
 +            "version": "26.3",
 +            "client_sha1": sha1_hex(CLIENT),
 +            "manifest_sha1": sha1_hex(manifest.as_bytes()),
 +        }}))
 +        .unwrap();
-+        let s = Scratch::new(&format!("download-{}", path.len()));
++        let s = Scratch::new(&format!("download-{}", paths.concat().len()));
 +        let folder = s.0.join(".minecraft");
 +        s.write(".minecraft/versions/26.3/26.3.jar", CLIENT);
 +        s.write(".minecraft/versions/26.3/26.3.json", manifest.as_bytes());
@@ -102,9 +104,16 @@ index 9320b22204..ca4315918e 100644
 +            &|_| {},
 +        )
 +        .unwrap();
-+        let copy = fs::read(imported.join("libraries/client").join(path)).ok();
++        let copies: Vec<Option<Vec<u8>>> = paths
++            .iter()
++            .map(|path| fs::read(imported.join("libraries/client").join(path)).ok())
++            .collect();
 +        let urls = mojang.urls.lock().unwrap().clone();
-+        (resolved == Resolved::Folder(folder), copy, urls)
++        (resolved == Resolved::Folder(folder), copies, urls)
++    };
++    let run = |path: &str, served: &[u8]| {
++        let (used, mut copies, urls) = run_all(&[path], served);
++        (used, copies.remove(0), urls)
 +    };
 +
 +    let lwjgl = "org/lwjgl/lwjgl-freetype/3.4.3/lwjgl-freetype-3.4.3.jar";
@@ -117,8 +126,29 @@ index 9320b22204..ca4315918e 100644
 +    assert!(!used);
 +    assert_eq!(copy, None);
 +
-+    let (used, copy, urls) = run("com/mojang/brigadier/1/brigadier-1.jar", b"lib");
++    let (used, copy, urls) = run("com/mojang/authlib/1/authlib-1.jar", b"lib");
 +    assert!(!used);
 +    assert_eq!(copy, None);
 +    assert!(urls.is_empty());
++
++    // A closed library listed first no longer stops the open ones after it: Mojang's open-source
++    // jtracy natives (a player's 26.3 lacked jtracy-1.14.38-natives-windows.jar) and Brigadier
++    // are downloaded too, jtracy's classes jar (no licence) is not.
++    let jtracy = "com/mojang/jtracy/1/jtracy-1-natives-windows.jar";
++    let brigadier = "com/mojang/brigadier/1/brigadier-1.jar";
++    let paths = [
++        "com/mojang/authlib/1/authlib-1.jar",
++        "com/mojang/jtracy/1/jtracy-1.jar",
++        jtracy,
++        brigadier,
++        lwjgl,
++    ];
++    let (used, copies, urls) = run_all(&paths, b"lib");
++    assert!(!used);
++    let lib = Some(b"lib".to_vec());
++    assert_eq!(copies, [None, None, lib.clone(), lib.clone(), lib]);
++    assert_eq!(
++        urls,
++        [jtracy, brigadier, lwjgl].map(|p| format!("https://libraries.example/{p}"))
++    );
 +}
