@@ -1,5 +1,5 @@
 diff --git a/launcher/src/sources.rs b/launcher/src/sources.rs
-index 66c062b8e5..9a6dbefb3a 100644
+index 66c062b8e5..7949b10a5f 100644
 --- a/launcher/src/sources.rs
 +++ b/launcher/src/sources.rs
 @@ -385,6 +385,10 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
@@ -13,22 +13,18 @@ index 66c062b8e5..9a6dbefb3a 100644
  /// What Home says when the only folders with the game lack one of its libraries (`file`).
  pub fn incomplete(version: &str, file: &str) -> String {
      crate::i18n::trf(
-@@ -416,6 +420,14 @@ pub fn resolve(
+@@ -416,6 +420,10 @@ pub fn resolve(
      let mut incomplete = None;
      let mut look = |dir: &Path| {
          let found = find(dir, pins)?;
-+        // easy-horizon: an open-source library the folder lacks is downloaded into the import.
++        // easy-horizon: every open-source library the folder lacks is downloaded into the import.
 +        if let Some(imported) = whole {
-+            for _ in 0..256 {
-+                if !easy_libraries::download_open_library(&found, imported, fetch, log) {
-+                    break;
-+                }
-+            }
++            easy_libraries::download_open_libraries(&found, imported, fetch, log);
 +        }
          let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
              return Ok(found);
          };
-@@ -465,6 +477,22 @@ pub fn resolve(
+@@ -465,6 +473,18 @@ pub fn resolve(
          return Ok(Resolved::Folder(found.base));
      }
      link_official_layout(&found, pins, linked, fetch, log)?;
@@ -42,11 +38,7 @@ index 66c062b8e5..9a6dbefb3a 100644
 +            client: found.client.clone(),
 +            manifest: Some(linked.join("versions").join(v).join(format!("{v}.json"))),
 +        };
-+        for _ in 0..256 {
-+            if !easy_libraries::download_open_library(&linked_found, imported, fetch, log) {
-+                break;
-+            }
-+        }
++        easy_libraries::download_open_libraries(&linked_found, imported, fetch, log);
 +    }
      Ok(Resolved::Folder(linked.to_path_buf()))
  }
