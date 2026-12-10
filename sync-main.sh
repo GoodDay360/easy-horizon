@@ -88,6 +88,12 @@ git worktree add --detach "$work" "$upstream"
         exit 1
     fi
     echo "Applied $(find patches -name '*.patch' | wc -l) patches and $(find files -type f | wc -l) files."
+    # Upstream sometimes changes a manifest without updating every lockfile (79e902f3b6 gave
+    # horizon-server-files `url` but left launcher/Cargo.lock out), and easy-release builds with
+    # --locked. `cargo metadata` adds only the missing entries; it upgrades nothing.
+    for d in . launcher; do
+        (cd "$d" && cargo metadata --format-version 1 >/dev/null)
+    done
     git add -A
     git commit -q -m "easy-horizon: $base_name (${upstream:0:10}) + overlay"
 )

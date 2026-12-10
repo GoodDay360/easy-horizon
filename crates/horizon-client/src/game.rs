@@ -26,6 +26,24 @@ macro_rules! world_items {
         }
     };
 }
+macro_rules! world_movement {
+    ($s:ident) => {
+        match (&$s.server_motion, &$s.world_tables) {
+            (Some(s), _) => &s.movement,
+            (None, Some(t)) => &t.movement,
+            (None, None) => &$s.motion.blocks,
+        }
+    };
+}
+macro_rules! world_climbing {
+    ($s:ident) => {
+        match (&$s.server_motion, &$s.world_tables) {
+            (Some(s), _) => &s.climbing,
+            (None, Some(t)) => &t.climbing,
+            (None, None) => &$s.motion.climbing,
+        }
+    };
+}
 macro_rules! world_recipes {
     ($s:ident) => {
         match &$s.world_tables {
@@ -182,6 +200,12 @@ use {
 
 /// A frame's finished meshes up to this many upload at once, unqueued.
 const AUTO_UPLOADS_AT_ONCE: usize = 8;
+#[cfg(test)]
+thread_local! {
+    /// A test sets this to run `Game::with_level_at_class` as plain `with_level`, the reference its
+    /// shortcut is compared with.
+    static BUILD_LEVEL_AT_ANY_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Playing,
@@ -696,6 +720,13 @@ struct WorldTableInputs {
     recipes_use_class_tags: bool,
 }
 
+/// Movement and climbing state tables rebound from `server_items` (remote
+/// `ClientboundUpdateTagsPacket` overrides, matching `world_items!`).
+struct ServerMotionTables {
+    movement: horizon_world::movement_properties::BoundMovementProperties,
+    climbing: horizon_world::climbing::ClimbingRegistry<'static>,
+}
+
 /// The content tables a world's data packs change, loaded when the world
 /// opens and on `/reload`: `ReloadableServerResources` loads a server's
 /// recipes, loot tables and tags from the world's pack stack, over the
@@ -703,6 +734,8 @@ struct WorldTableInputs {
 /// while the world retains its own registry bindings.
 struct WorldTables {
     conditions: horizon_world::conditions::LoadConditions,
+    movement: horizon_world::movement_properties::BoundMovementProperties,
+    climbing: horizon_world::climbing::ClimbingRegistry<'static>,
     suffocation: horizon_world::suffocation::SuffocationRegistry<'static>,
     /// The pack files the tables were built from (a native mod's among
     /// them), for the advancement tree reload and the loot data.
@@ -1341,6 +1374,8 @@ struct Game<'a> {
     /// `mobs` by network id, for the packets that name one (`game/mobs/mob_index.rs`).
     mob_index: mob_index::MobIndex,
     creatures: creatures::Creatures,
+    /// The block columns the arrows' boxes reach, for the pickup check (`lan_actions/pickups.rs`).
+    arrow_columns: crate::game::lan_actions::ArrowColumns,
     sculk: sculk::SculkState,
     raiding: raids::Raiding,
     attack_ticks: u32,
@@ -1494,6 +1529,9 @@ struct Game<'a> {
     /// Server-owned loot and item snapshots, independent of client preloads.
     server_loot: horizon_client::structure_blocks::LootSnapshot,
     server_items: Option<Arc<Items>>,
+    /// Movement and climbing state tables rebound against `server_items`
+    /// (remote `ClientboundUpdateTagsPacket` overrides, matching `world_items!`).
+    server_motion: Option<ServerMotionTables>,
     /// The world is superflat (`ServerLevel.isFlat`, for every dimension).
     world_flat: bool,
     /// The world is the Debug preset (`Level.isDebug`, for every dimension): its blocks
@@ -2866,6 +2904,23 @@ impl Game<'_> {
         &mut self,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
+        self.with_level_players(true, f)
+    }
+    /// [`with_level`](Self::with_level) for a question about the level alone (the weather, a biome, the
+    /// blocks) that reads no entity and writes nothing: the guests of the level are not listed (their boxes,
+    /// fire places, hooks and open menus stay empty). The rain check of every player each tick asked through
+    /// `with_level`, which walked every guest several times for each player.
+    pub(super) fn with_level_alone<R>(
+        &mut self,
+        f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
+    ) -> R {
+        self.with_level_players(false, f)
+    }
+    fn with_level_players<R>(
+        &mut self,
+        players: bool,
+        f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
+    ) -> R {
         self.ensure_stateful_entity_table();
         let darken = self.sky_darken();
         let (rain, thunder) = self.weather_levels(1.0);
@@ -2919,11 +2974,13 @@ impl Game<'_> {
                 (b.min_position().components(), b.max_position().components())
             })
             .collect();
-        let guest_boxes = self.lan_block_trigger_boxes();
-        let building_player_boxes = self
-            .lan_acting
-            .is_some()
-            .then(|| self.lan_building_boxes.boxes(self.dim));
+        let guest_boxes = if players {
+            self.lan_block_trigger_boxes()
+        } else {
+            Default::default()
+        };
+        let building_player_boxes =
+            (players && self.lan_acting.is_some()).then(|| self.lan_building_boxes.boxes(self.dim));
         let dimension = self.dim.level();
         let rules = self.level_rules();
         let fire_players: Vec<[f64; 3]> = self
@@ -2931,7 +2988,7 @@ impl Game<'_> {
             .iter()
             .filter(|_| !spectator)
             .map(|p| [p.position.x, p.position.y, p.position.z])
-            .chain(self.lan.iter().flat_map(|h| {
+            .chain(self.lan.iter().filter(|_| players).flat_map(|h| {
                 h.hub
                     .guests
                     .simulation_iter()
@@ -2944,7 +3001,9 @@ impl Game<'_> {
             .iter()
             .map(|h| (h.bounds(), h.applies_block_effects()))
             .collect();
-        self.lan_hook_triggers(&mut trigger_hooks);
+        if players {
+            self.lan_hook_triggers(&mut trigger_hooks);
+        }
         // EntityType.LIGHTNING_BOLT: 0 x 0.
         let trigger_extras: Vec<Aabb> = self
             .bolts
@@ -2962,6 +3021,7 @@ impl Game<'_> {
         for key in self.container.into_iter().filter(|_| !spectator).chain(
             self.lan
                 .iter()
+                .filter(|_| players)
                 .flat_map(|h| {
                     h.hub
                         .guests
@@ -3071,6 +3131,40 @@ impl Game<'_> {
             self.flush_native_sounds();
         }
         result
+    }
+    /// [`with_level`](Self::with_level) for a callback that does something only at a block of `class`
+    /// (a bell's, a big dripleaf's or a target block's projectile hit: each answers `false` or `None` at
+    /// any other block, which is `R::default()`). The block is read first, and the level (with every
+    /// player of it listed, each time) is built only when the block is of that class. Where the call is
+    /// left out, what `with_level` does around its callback is done all the same: the stateful entity
+    /// table before, the spill and the queued particles and sounds after.
+    pub(super) fn with_level_at_class<R: Default>(
+        &mut self,
+        pos: [i32; 3],
+        class: horizon_world::level::classes::Class,
+        f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
+    ) -> R {
+        #[cfg(test)]
+        let build_always = BUILD_LEVEL_AT_ANY_BLOCK.get();
+        #[cfg(not(test))]
+        let build_always = false;
+        if !build_always {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            if !self.res.behaviours().data(state).is(class) {
+                self.skip_level_call();
+                return R::default();
+            }
+        }
+        self.with_level(f)
+    }
+    /// What [`with_level`](Self::with_level) does besides building the level and running the callback.
+    fn skip_level_call(&mut self) {
+        self.ensure_stateful_entity_table();
+        self.flush_spill();
+        if self.lan.is_some() {
+            self.flush_lan_particles();
+            self.flush_native_sounds();
+        }
     }
     pub(super) fn native_block_ignite_allowed(
         &mut self,
@@ -6763,6 +6857,25 @@ impl Game<'_> {
         self.native_world_opened(dim);
         self.open_saved_portal_levels()
     }
+    /// The world's memory went back to the allocator with it, but mimalloc hands a heap's free
+    /// pages back only when that heap's own thread collects (`heap.c:191`: `mi_collect` collects
+    /// the calling thread's heap and no other's), and nothing asks a worker that is between jobs.
+    /// A quit to the title therefore kept the closed world's pages: measured on this machine,
+    /// +576 MB of committed memory over a fresh title, of which the heap census could name only
+    /// 2.4 MB — the pages were free and nobody's thread had looked at them.
+    ///
+    /// Asked at the close: every worker gives back what its own heap holds free within
+    /// `horizon_threads::RELEASE_POLL`, and this thread's forced collect frees the free spans of
+    /// the arenas and the segments the exited server thread left behind. Measured effect on the
+    /// same run: +449 MB instead of +576 (three runs each, spread under 5 MB).
+    ///
+    /// Asking again later, once the title is up, measured *worse* (+583 MB with a repeat every
+    /// three seconds, +593 with one repeat after ten): the forced collect on this thread pulls
+    /// the abandoned segments into its own heap, where they stop being reclaimable. One ask, at
+    /// the close, is both the cheaper and the better point.
+    fn give_back_memory_after_world_close(&mut self) {
+        horizon_threads::release_everywhere();
+    }
     fn finish_close_world(&mut self) -> Result<()> {
         self.ambience.clear(&mut self.audio);
         // updateLevelInEngines(null): every sound stops; the music manager
@@ -6776,7 +6889,7 @@ impl Game<'_> {
         // The save screen has finished every write before releasing storage.
         self.ui.dispatcher = Default::default();
         self.server_loot.set(None);
-        self.server_items = None;
+        self.set_server_items(None);
         self.session_lock = None;
         self.clear_world_parts();
         self.world_adopted = false;
@@ -6806,6 +6919,9 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.clear_sections(self.world.layout());
         }
+        horizon_client::lan::conn::forget_shared_frames();
+        horizon_client::structure_blocks::forget_loot_data();
+        horizon_client::vanillagen::forget_shared_data();
         // Clear sync data (registries, dialog tags) so dialogs don't leak
         // between worlds.
         lan::sync::forget_sync_data();
@@ -6817,6 +6933,7 @@ impl Game<'_> {
         title.skip_multiplayer_warning = self.settings.file.bool("skipMultiplayerWarning");
         self.show_title(title);
         self.capture(false);
+        self.give_back_memory_after_world_close();
         Ok(())
     }
     /// Let go of every entity of the level (saved first): the next world
@@ -11453,6 +11570,7 @@ impl<'a> Game<'a> {
             stand_states: Default::default(),
             mob_index: Default::default(),
             creatures: Default::default(),
+            arrow_columns: Default::default(),
             sculk: Default::default(),
             raiding: Default::default(),
             attack_ticks: 100,
@@ -11832,6 +11950,7 @@ impl<'a> Game<'a> {
             world_tables: None,
             server_loot: Default::default(),
             server_items: None,
+            server_motion: None,
             cmds: Default::default(),
             reload_resources: Default::default(),
             ui: chat::UiState::new(),

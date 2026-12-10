@@ -1,64 +1,48 @@
-//! easy-horizon: open-source libraries a Minecraft folder lacks (such as LWJGL's), downloaded into
-//! the import. A child module of `sources` (its `#[path]`), for its private parts.
-use super::{fetch_checked, write_file, Fetch, Found};
+//! easy-horizon: open-source libraries a Minecraft folder in the official layout lacks (the
+//! Modrinth App's 26.3 lacked lwjgl-freetype), downloaded into the import so the folder is used.
+//! Upstream downloads them only for a folder it links (`download_libraries`, Prism's layout) and
+//! passes an official-layout folder over. A child module of `sources` (its `#[path]`).
+use super::{fetch_checked, sha1_hex, write_file, Fetch, Found, Pins};
+use std::fs;
 use std::path::Path;
 
-/// Mojang's libraries that are open source, by their path under `libraries`: Brigadier and
-/// DataFixerUpper (MIT, github.com/Mojang), and jtracy's natives jars, which hold only the Tracy
-/// profiler's library (3-clause BSD, its `Tracy_LICENSE`). Every other `com/mojang/` file (the
-/// game's own, authlib, jtracy's classes) still comes from the player's install.
-fn open_mojang_library(relative: &Path) -> bool {
-    let file = relative
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    relative.starts_with("com/mojang/brigadier")
-        || relative.starts_with("com/mojang/datafixerupper")
-        || (relative.starts_with("com/mojang/jtracy") && file.contains("-natives-"))
-}
-
-/// Whether the library at `relative` may be downloaded: anything outside `com/mojang/`, and
-/// Mojang's open-source ones.
-fn open_library(relative: &Path) -> bool {
-    !relative.starts_with("com/mojang") || open_mojang_library(relative)
-}
-
-/// Downloads every open-source library `found` lacks into the import (`imported`), from the URL
-/// its version file gives, checked by its sha1. One that can't be downloaded (closed, no URL, a
-/// failed or tampered download) is skipped and the rest are still downloaded: the import then
-/// names what is still missing.
+/// Downloads every library `found`'s pinned version file lists that the folder and the import
+/// (`imported`) lack, from the URL that file gives, checked by its sha1: only open-source ones,
+/// never one under `com/mojang/` (the game's own files still come from the player's install).
+/// A failed download is a line in the log; the folder is then passed over as upstream does.
 pub(super) fn download_open_libraries(
     found: &Found,
+    pins: &Pins,
     imported: &Path,
     fetch: Fetch,
     log: &dyn Fn(String),
 ) {
-    let Some(manifest) = found.manifest.as_ref() else {
+    if !found.official_layout(&pins.version) {
+        return;
+    }
+    let Some(manifest) = found.manifest.as_ref().and_then(|m| fs::read(m).ok()) else {
         return;
     };
-    let missing = horizon_platform::prepare::artifacts::missing_library_downloads(
+    // The URLs and checksums only from the pinned file's bytes, read once.
+    if !pins.manifests.contains(&sha1_hex(&manifest)) {
+        return;
+    }
+    let client = imported.join("libraries/client");
+    for library in horizon_platform::prepare::artifacts::libraries_to_download(
         &found.base.join("libraries"),
-        manifest,
-        Some(imported),
-    );
-    for library in missing {
-        let file = library.relative.display().to_string();
-        if !open_library(&library.relative) {
-            log(format!(
-                "{file} is missing and is not open source: it must come from your launcher"
-            ));
-            continue;
-        }
-        let Some(url) = library.url.filter(|u| u.starts_with("https://")) else {
-            log(format!(
-                "{file} is missing and its version file gives no download"
-            ));
+        &manifest,
+        imported,
+    ) {
+        let Ok(relative) = library.destination.strip_prefix(&client) else {
             continue;
         };
-        log(format!("Downloading the missing library {file} from {url}"));
-        let destination = imported.join("libraries/client").join(&library.relative);
-        if let Err(e) = fetch_checked(fetch, &url, &library.sha1)
-            .and_then(|body| write_file(&destination, &body))
+        if relative.starts_with("com/mojang") || !library.url.starts_with("https://") {
+            continue;
+        }
+        let file = relative.display().to_string();
+        log(format!("Downloading the missing library {file} from {}", library.url));
+        if let Err(e) = fetch_checked(fetch, &library.url, &library.sha1)
+            .and_then(|body| write_file(&library.destination, &body))
         {
             log(format!("Couldn't download {file}: {e}"));
         }
