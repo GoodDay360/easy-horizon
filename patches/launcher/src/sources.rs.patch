@@ -1,45 +1,27 @@
 diff --git a/launcher/src/sources.rs b/launcher/src/sources.rs
-index 66c062b8e5..7949b10a5f 100644
+index 9153f3b25e..397c77c797 100644
 --- a/launcher/src/sources.rs
 +++ b/launcher/src/sources.rs
-@@ -385,6 +385,10 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
+@@ -386,6 +386,11 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
      )
  }
  
-+// easy-horizon: an open-source library a folder lacks is downloaded (launcher/src/easy).
++// easy-horizon: an open-source library an official-layout folder lacks is downloaded
++// (launcher/src/easy).
 +#[path = "easy/libraries.rs"]
 +mod easy_libraries;
 +
  /// What Home says when the only folders with the game lack one of its libraries (`file`).
  pub fn incomplete(version: &str, file: &str) -> String {
      crate::i18n::trf(
-@@ -416,6 +420,10 @@ pub fn resolve(
-     let mut incomplete = None;
-     let mut look = |dir: &Path| {
+@@ -420,6 +425,10 @@ pub fn resolve(
+     let mut repairable = None;
+     let mut look = |name: &'static str, dir: &Path| {
          let found = find(dir, pins)?;
-+        // easy-horizon: every open-source library the folder lacks is downloaded into the import.
++        // easy-horizon: an open-source library the folder lacks is downloaded into the import.
 +        if let Some(imported) = whole {
-+            easy_libraries::download_open_libraries(&found, imported, fetch, log);
++            easy_libraries::download_open_libraries(&found, pins, imported, fetch, log);
 +        }
          let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
              return Ok(found);
          };
-@@ -465,6 +473,18 @@ pub fn resolve(
-         return Ok(Resolved::Folder(found.base));
-     }
-     link_official_layout(&found, pins, linked, fetch, log)?;
-+    // easy-horizon: a launcher without the pinned version file (a Prism-style layout) was looked
-+    // at without one, so nothing it lacks was downloaded; the linked folder now holds Mojang's
-+    // file, which Prepare reads, so an open-source library that file lists is downloaded now.
-+    if let Some(imported) = whole {
-+        let v = &pins.version;
-+        let linked_found = Found {
-+            base: linked.to_path_buf(),
-+            client: found.client.clone(),
-+            manifest: Some(linked.join("versions").join(v).join(format!("{v}.json"))),
-+        };
-+        easy_libraries::download_open_libraries(&linked_found, imported, fetch, log);
-+    }
-     Ok(Resolved::Folder(linked.to_path_buf()))
- }
- 

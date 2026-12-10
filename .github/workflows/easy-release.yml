@@ -10,10 +10,12 @@ name: easy-release
 #
 # The draft also carries a dedicated server for 32-bit ARM Linux (armv7 hard-float, e.g. Raspberry
 # Pi OS 32-bit), as one archive: horizon-server-linux-arm32.tar.gz, a folder of that name holding
-# horizon-server and horizon-client, the headless game engine the server runs (built with
-# --no-default-features: no sound, no controllers, no GUI libraries). Unpack it and run
-# horizon-server from that folder (it runs the engine beside it); docs/hosting.md has the rest. It
-# is signed with the launcher files, but a failed ARM build never holds back the launcher release.
+# horizon-server, horizon-client (the headless game engine the server runs, built with
+# --no-default-features: no sound, no controllers, no GUI libraries) and horizon-wasm-std.wasm
+# (the shared standard library wasm mods link against, read from beside the engine). Unpack it and
+# run horizon-server from that folder (it runs the engine beside it); docs/hosting.md has the
+# rest. It is signed with the launcher files, but a failed ARM build never holds back the launcher
+# release.
 #
 # The draft's version: while the newest launcher release is still a draft, that one (a later push
 # replaces its files); otherwise the next patch version after the newest published one.
@@ -158,12 +160,38 @@ jobs:
           name: launcher-${{ matrix.name }}
           path: launcher/out/*
 
+  wasm-std:
+    # The shared standard library every wasm mod links against, built once for the server archive.
+    # Without it beside the engine, every wasm mod is refused ("this game has no wasm standard
+    # library member"). Separate from the arm32 job, which has no wasm target toolchain.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rust-src
+          targets: wasm32-unknown-unknown
+      - name: Build the shared wasm standard library
+        run: |
+          mkdir -p wasm-std
+          cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-std
+          path: wasm-std/horizon-wasm-std.wasm
+          if-no-files-found: error
+
   server-linux-arm32:
     # Not a launcher build: the dedicated server. horizon-server and the headless engine for 32-bit
     # ARM Linux, cross-compiled with cross (a container with the armhf toolchain). The engine is
     # horizon-client from the horizon-game package, built without default features as upstream's
     # horizon-engine is (docs/server.md).
     name: server linux-arm32
+    needs: wasm-std
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -175,6 +203,10 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-std
+          path: wasm-std
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-gnueabihf
@@ -217,11 +249,13 @@ jobs:
           cross build --locked --release --target "$TARGET" -p horizon-game --no-default-features
       - name: Package
         run: |
-          # One archive, so the release lists one server file: a folder with both programs under
-          # the names horizon-server looks for (the engine beside it), ready to run unpacked.
+          # One archive, so the release lists one server file: a folder with both programs and the
+          # shared wasm std under the names horizon-server looks for (the engine beside it), ready
+          # to run unpacked.
           name=horizon-server-linux-arm32
           mkdir -p "pkg/$name" out
           cp "target/$TARGET/release/horizon-server" "target/$TARGET/release/horizon-client" "pkg/$name/"
+          cp wasm-std/horizon-wasm-std.wasm "pkg/$name/"
           file "pkg/$name"/*
           tar -C pkg --owner=0 --group=0 -czf "out/$name.tar.gz" "$name"
           tar -tvzf "out/$name.tar.gz"

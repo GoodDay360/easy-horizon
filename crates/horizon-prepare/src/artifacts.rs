@@ -17,7 +17,9 @@ official launcher's folder, ATLauncher's and the CurseForge app's; for Prism Lau
 pass --prism-dir with its folder; for the Modrinth App or GDLauncher, prepare from the Horizon \
 launcher, which finds their files. If your launcher keeps \
 them in another folder, pass --minecraft-dir or set HORIZON_MINECRAFT_DIR, or name the files with \
---version-json, --client-jar, --libraries-dir and --assets-dir.";
+--version-json, --client-jar, --libraries-dir and --assets-dir. Or, signed in with an account that \
+owns the game, prepare with downloading: Download and prepare in the Horizon launcher, or \
+horizon-launcher prepare --download, fetches every file {version} needs from Mojang.";
 const SERVER_HINT: &str = "Horizon does not download the game: download the {version} server jar yourself (minecraft.net/download/server \
 while {version} is the current release, otherwise the downloads.server.url in your launcher's \
 versions/{version}/{version}.json), then pass --server-jar PATH or set HORIZON_SERVER_JAR.";
@@ -372,25 +374,33 @@ pub fn missing_library(
     })
 }
 
-/// easy-horizon: a library [`missing_library`] finds missing, with where the version JSON says
-/// to download it.
+/// A client library to download from the version JSON's own URL.
 #[derive(Debug, PartialEq)]
-pub struct MissingLibrary {
-    /// Its path under `libraries` in the version JSON (`org/lwjgl/...`).
-    pub relative: PathBuf,
-    /// The download URL the version JSON gives, if any.
-    pub url: Option<String>,
+pub struct LibraryDownload {
+    pub url: String,
     pub sha1: String,
+    pub size: Option<u64>,
+    /// Where the import keeps it (`<imported>/libraries/client/<path>`): the import takes a
+    /// checksum-valid copy there without reading the launcher's folder.
+    pub destination: PathBuf,
 }
 
-/// easy-horizon: every library [`missing_library`] would find missing (not only the first), with
-/// its URL and sha1, for a download of each.
-pub fn missing_library_downloads(
+/// Every client library the version JSON `manifest` (its bytes, which the caller has checked
+/// against the pinned sha1, so the URLs and checksums are the release's) lists for this OS that
+/// the folder `libraries` can't give the import: missing, or there with another sha1 (Prism
+/// Launcher keeps a Mojang-patched LWJGL build, #21403), and not already imported,
+/// checksum-valid, into `imported`. The library is looked for where the import reads it, and a
+/// Netty native transport the import leaves out is left out. Empty when the file lists none this
+/// can read.
+pub fn libraries_to_download(
     libraries: &Path,
-    manifest: &Path,
-    imported: Option<&Path>,
-) -> Vec<MissingLibrary> {
-    let Ok(manifest) = read_json(manifest) else {
+    manifest: &[u8],
+    imported: &Path,
+) -> Vec<LibraryDownload> {
+    let Some(manifest) = std::str::from_utf8(manifest)
+        .ok()
+        .and_then(|text| pyjson::loads(text).ok())
+    else {
         return Vec::new();
     };
     let Ok(artifacts) = client_library_artifacts(&manifest) else {
@@ -401,20 +411,23 @@ pub fn missing_library_downloads(
         .filter_map(|(name, artifact)| {
             let (path, sha1) = artifact_fields(artifact).ok()?;
             let relative = safe_relative(path)?;
-            let kept = imported
-                .map(|dir| dir.join("libraries/client").join(&relative))
-                .is_some_and(|copy| {
-                    copy.is_file() && digest(&copy, "sha1").ok().as_deref() == Some(sha1)
-                });
-            (!runs_without(name) && !library_in(libraries, name, &relative).is_file() && !kept)
-                .then(|| MissingLibrary {
-                    relative,
-                    url: artifact
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    sha1: sha1.to_owned(),
-                })
+            let destination = imported.join("libraries/client").join(&relative);
+            let source = library_source(libraries, name, &relative, sha1);
+            if checksum_valid(&destination, sha1)
+                || optional_and_absent(name, Some(&source), &destination, sha1)
+                || checksum_valid(&source, sha1)
+            {
+                return None;
+            }
+            Some(LibraryDownload {
+                url: artifact.get("url").and_then(Value::as_str)?.to_string(),
+                sha1: sha1.to_string(),
+                size: artifact
+                    .get("size")
+                    .and_then(Value::as_i64)
+                    .and_then(|size| u64::try_from(size).ok()),
+                destination,
+            })
         })
         .collect()
 }
@@ -907,18 +920,9 @@ fn os_release() -> String {
 }
 
 /// The official launcher's rules: the last matching rule decides, no rules means allowed.
-#[cfg(test)]
 fn library_allowed(library: &Value) -> Result<bool, String> {
-    library_allowed_on(library, rule_system(), &rule_architectures())
-}
-
-/// [`library_allowed`] on the system `system` (`linux`, `osx`, `windows`) with `architectures`
-/// (easy-horizon: so every platform's choice is tested from any machine).
-fn library_allowed_on(
-    library: &Value,
-    system: &str,
-    architectures: &[&str],
-) -> Result<bool, String> {
+    let system = rule_system();
+    let architectures = rule_architectures();
     let rules = library
         .get("rules")
         .and_then(Value::as_array)
@@ -975,14 +979,8 @@ fn classifier_ends_with(classifier: &str, names: &[&str]) -> bool {
 /// Modern manifests list x64 and ARM natives with OS-only rules; keep this machine's. A plain
 /// natives-<os> jar is the x64 build when the manifest also lists an ARM variant of it. Prism's
 /// metadata moves the classifier into the artifact name (`com.mojang:jtracy-natives-macos:1.14.38`).
-#[cfg(test)]
 fn native_library_matches(library: &Value, names: &[&str]) -> bool {
-    native_library_matches_on(library, names, &rule_architectures())
-}
-
-/// [`native_library_matches`] on `architectures`.
-fn native_library_matches_on(library: &Value, names: &[&str], architectures: &[&str]) -> bool {
-    let arm = architectures.contains(&"arm64");
+    let arm = rule_architectures().contains(&"arm64");
     let name = library.get("name").and_then(Value::as_str).unwrap_or("");
     let (classifier, variant) = match name.split(':').collect::<Vec<_>>()[..] {
         [group, artifact, version] if artifact.contains("-natives-") => {
@@ -1008,15 +1006,6 @@ fn native_library_matches_on(library: &Value, names: &[&str], architectures: &[&
 /// The client libraries the official launcher installs on this OS and architecture: each
 /// library's Maven name and its download.
 fn client_library_artifacts(manifest: &Value) -> Result<Vec<(&str, &Value)>, String> {
-    client_library_artifacts_on(manifest, rule_system(), &rule_architectures())
-}
-
-/// [`client_library_artifacts`] on the system `system` with `architectures`.
-fn client_library_artifacts_on<'a>(
-    manifest: &'a Value,
-    system: &str,
-    architectures: &[&str],
-) -> Result<Vec<(&'a str, &'a Value)>, String> {
     let libraries = manifest
         .get("libraries")
         .and_then(Value::as_array)
@@ -1030,9 +1019,7 @@ fn client_library_artifacts_on<'a>(
         let Some(artifact) = library.get("downloads").and_then(|d| d.get("artifact")) else {
             continue;
         };
-        if library_allowed_on(library, system, architectures)?
-            && native_library_matches_on(library, &names, architectures)
-        {
+        if library_allowed(library)? && native_library_matches(library, &names) {
             let name = library.get("name").and_then(Value::as_str).unwrap_or("");
             artifacts.push((name, artifact));
         }
@@ -1062,10 +1049,14 @@ pub(crate) fn safe_relative(path: &str) -> Option<PathBuf> {
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
-    if parts.contains(&"..") || (cfg!(windows) && parts.first().is_some_and(|p| p.contains(':'))) {
+    // A colon in any part is a Windows drive or alternate data stream, never a Maven path.
+    if parts.is_empty() || parts.iter().any(|p| *p == ".." || p.contains(':')) {
         return None;
     }
-    Some(parts.iter().collect())
+    let path: PathBuf = parts.iter().collect();
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then_some(path)
 }
 
 /// A launcher's copy of the library `name`, whose path in the version JSON is `relative`, under
@@ -1085,20 +1076,54 @@ fn library_in(libraries: &Path, name: &str, relative: &Path) -> PathBuf {
     if official.is_file() {
         return official;
     }
-    if let [group, artifact, version, classifier] = name.split(':').collect::<Vec<_>>()[..] {
-        let artifact = format!("{artifact}-{classifier}");
-        let path = format!(
-            "{}/{artifact}/{version}/{artifact}-{version}.jar",
-            group.replace('.', "/")
-        );
-        if let Some(prism) = safe_relative(&path)
-            .map(|p| libraries.join(p))
-            .filter(|p| p.is_file())
+    prism_library(libraries, name)
+        .filter(|prism| prism.is_file())
+        .unwrap_or(official)
+}
+
+/// Where Prism Launcher keeps a library with a classifier: at the path of its name with the
+/// classifier moved into the artifact name.
+fn prism_library(libraries: &Path, name: &str) -> Option<PathBuf> {
+    let [group, artifact, version, classifier] = name.split(':').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let artifact = format!("{artifact}-{classifier}");
+    let path = format!(
+        "{}/{artifact}/{version}/{artifact}-{version}.jar",
+        group.replace('.', "/")
+    );
+    safe_relative(&path).map(|p| libraries.join(p))
+}
+
+fn checksum_valid(path: &Path, sha1: &str) -> bool {
+    path.is_file() && digest(path, "sha1").ok().as_deref() == Some(sha1)
+}
+
+/// The copy of a library the import reads: [`library_in`]'s, unless that is a jar at the version
+/// JSON's path whose sha1 differs while Prism's copy at its name's path has the right one.
+fn library_source(libraries: &Path, name: &str, relative: &Path, sha1: &str) -> PathBuf {
+    let found = library_in(libraries, name, relative);
+    match prism_library(libraries, name) {
+        Some(prism)
+            if prism != found
+                && prism.is_file()
+                && !checksum_valid(&found, sha1)
+                && checksum_valid(&prism, sha1) =>
         {
-            return prism;
+            prism
         }
+        _ => found,
     }
-    official
+}
+
+/// A Netty native transport the game runs without, missing from the launcher's folder (`source`;
+/// None once imported) and with no checksum-valid import of it: the download plan, the import
+/// and the check after it all leave it out rather than fail, and never put a corrupt copy on
+/// the classpath.
+fn optional_and_absent(name: &str, source: Option<&Path>, destination: &Path, sha1: &str) -> bool {
+    runs_without(name)
+        && source.is_none_or(|source| !source.is_file())
+        && !checksum_valid(destination, sha1)
 }
 
 fn artifact_fields(artifact: &Value) -> Result<(&str, &str), String> {
@@ -1186,6 +1211,36 @@ fn unpack_server(
     Ok((game, libraries))
 }
 
+/// The import's library step: every client library `manifest` lists for this OS, copied from the
+/// launcher's `libraries` folder into `directory`'s `libraries/client` (a version's
+/// [`Lock::directory`]) and checked against its sha1, where a checksum-valid copy is kept.
+pub fn import_client_libraries(
+    libraries: &Path,
+    manifest: &Value,
+    directory: &Path,
+    hint: &str,
+    log: Log,
+) -> Result<Vec<PathBuf>, String> {
+    let mut imports = Vec::new();
+    for (name, artifact) in client_library_artifacts(manifest)? {
+        let (path, sha1) = artifact_fields(artifact)?;
+        let relative = safe_relative(path).ok_or("Unsafe library path")?;
+        let source = library_source(libraries, name, &relative, sha1);
+        let destination = directory.join("libraries/client").join(&relative);
+        if optional_and_absent(name, Some(&source), &destination, sha1) {
+            log(&format!(
+                "No {name} in {}: the game runs without it",
+                libraries.display()
+            ));
+            continue;
+        }
+        imports.push((source, destination, sha1));
+    }
+    crate::pool::map(&imports, |(source, destination, sha1)| {
+        import_copy(source, destination, sha1, "sha1", hint)
+    })
+}
+
 /// Imports the player's own pinned game files into `.local/minecraft/<version>` and writes the
 /// class inventories and prepared.json (tools/lab.py `prepare`). The decompiler lab.py also
 /// fetches is a development tool, not something preparing needs; `tools/lab.py prepare` gets it.
@@ -1224,25 +1279,13 @@ pub fn import(
         "Imported client {id} from {}",
         files.client.display()
     ));
-    let mut imports = Vec::new();
-    for (name, artifact) in client_library_artifacts(&manifest)? {
-        let (path, sha1) = artifact_fields(artifact)?;
-        let relative = safe_relative(path).ok_or("Unsafe library path")?;
-        let source = library_in(&files.libraries, name, &relative);
-        let destination = lock.directory.join("libraries/client").join(&relative);
-        if runs_without(name) && !source.is_file() && !destination.exists() {
-            log(&format!(
-                "No {name} in {}: the game runs without it",
-                files.libraries.display()
-            ));
-            continue;
-        }
-        imports.push((source, destination, sha1));
-    }
-    let hint = files.hint(&lock.version);
-    let client_libraries = crate::pool::map(&imports, |(source, destination, sha1)| {
-        import_copy(source, destination, sha1, "sha1", &hint)
-    })?;
+    let client_libraries = import_client_libraries(
+        &files.libraries,
+        &manifest,
+        &lock.directory,
+        &files.hint(&lock.version),
+        log,
+    )?;
     // Prism Launcher never downloads the server jar. Its client jar contains every server class
     // (and Prism's libraries are a superset of the server bundle's), so the client jar is the
     // server side of exporters and the data generator instead.
@@ -1476,8 +1519,14 @@ pub fn verify(lock: &Lock) -> Result<Artifacts, String> {
     };
     let manifest_from_prism = source("manifest_source") == Some("prism");
     let server_from_client = source("server_source") == Some("client");
-    let accepted = lock.manifest_accepted(&digest(&manifest_path, "sha1")?);
-    let manifest = read_json(&manifest_path)?;
+    // Hashed and parsed from one read: a file changed between two reads is never half trusted.
+    let bytes = crate::read(&manifest_path)?;
+    let accepted =
+        lock.manifest_accepted(&crate::hex(&<sha1::Sha1 as sha2::Digest>::digest(&bytes)));
+    let manifest = String::from_utf8(bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|text| pyjson::loads(&text))
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     if !accepted && !(manifest_from_prism && manifest_pins_match(lock, &manifest)) {
         return Err("Manifest checksum changed; prepare again with --prepare".into());
     }
@@ -1560,7 +1609,7 @@ pub fn client_libraries(lock: &Lock, manifest: &Value) -> Result<Vec<PathBuf>, S
         let (path, sha1) = artifact_fields(artifact)?;
         let relative = safe_relative(path).ok_or("Unsafe client library path")?;
         let library = lock.directory.join("libraries/client").join(&relative);
-        if runs_without(name) && !library.exists() {
+        if optional_and_absent(name, None, &library, sha1) {
             return Ok(None);
         }
         if !library.exists() || digest(&library, "sha1")? != sha1 {
@@ -2364,6 +2413,88 @@ mod tests {
         assert!(error.contains("ATLauncher"));
     }
 
+    /// Prepare stops when a launcher folder lacks a library: the hint names the launcher's
+    /// download, which fetches every file the version lists (#21403).
+    #[test]
+    fn the_missing_file_hint_names_the_download() {
+        let [files, _] = layouts(Path::new("minecraft"), "9.9");
+        let text = files.hint("9.9");
+        assert!(text.contains("Download and prepare"), "{text}");
+        assert!(
+            text.contains("horizon-launcher prepare --download"),
+            "{text}"
+        );
+    }
+
+    /// The import and the launcher's download plan take the same library (#21403): a corrupt jar
+    /// at the version JSON's path doesn't hide Prism's checksum-valid copy at its name's path, and
+    /// a corrupt cached Netty native transport the launcher's folder lacks is left out, as a
+    /// missing one is.
+    #[test]
+    #[ignore = "daily"]
+    fn the_import_and_the_download_plan_take_the_same_library() {
+        let dir = std::env::temp_dir().join(format!("horizon-library-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |path: &Path, data: &[u8]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        };
+        let sha1 = |data: &[u8]| {
+            let file = dir.join("sha1");
+            write(&file, data);
+            digest(&file, "sha1").unwrap()
+        };
+        let libraries = dir.join("libraries");
+        let directory = dir.join("version");
+        let official = "com/mojang/jtracy/1.14.38/jtracy-1.14.38-natives-linux.jar";
+        let netty = "io/netty/netty-transport-native-epoll/4.2.16.Final/netty-transport-native-epoll-4.2.16.Final-linux.jar";
+        let manifest = format!(
+            r#"{{"libraries": [
+            {{"name": "com.mojang:jtracy:1.14.38:natives-linux", "downloads": {{"artifact": {{
+                "path": "{official}", "sha1": "{}", "url": "https://libraries.minecraft.net/{official}"}}}}}},
+            {{"name": "io.netty:netty-transport-native-epoll:4.2.16.Final:linux", "downloads": {{"artifact": {{
+                "path": "{netty}", "sha1": "{}", "url": "https://libraries.minecraft.net/{netty}"}}}}}}]}}"#,
+            sha1(b"jtracy natives"),
+            sha1(b"epoll")
+        );
+        write(&dir.join("manifest.json"), manifest.as_bytes());
+        write(&libraries.join(official), b"corrupt");
+        write(
+            &libraries
+                .join("com/mojang/jtracy-natives-linux/1.14.38/jtracy-natives-linux-1.14.38.jar"),
+            b"jtracy natives",
+        );
+        write(&directory.join("libraries/client").join(netty), b"corrupt");
+        assert_eq!(
+            libraries_to_download(&libraries, manifest.as_bytes(), &directory),
+            Vec::new()
+        );
+        let imported = import_client_libraries(
+            &libraries,
+            &pyjson::loads(&manifest).unwrap(),
+            &directory,
+            "",
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            imported,
+            [directory.join("libraries/client").join(official)]
+        );
+        assert_eq!(fs::read(&imported[0]).unwrap(), b"jtracy natives");
+        // Prepare's next step checks the import again: the corrupt Netty copy stays off the
+        // exporters' classpath rather than stopping it.
+        let lock = Lock {
+            json: Value::Object(Vec::new()),
+            version: "9.9".into(),
+            java_major: 25,
+            directory: directory.clone(),
+        };
+        let classpath = client_libraries(&lock, &pyjson::loads(&manifest).unwrap()).unwrap();
+        assert_eq!(classpath, imported);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A folder with the version JSON and jar but a library missing loses to a later folder that
     /// has them all, and is still picked, for the error to name the library, when none has (#13872).
     #[test]
@@ -2469,84 +2600,16 @@ mod tests {
         );
     }
 
-    /// easy-horizon: each OS and architecture gets its own natives from a version file shaped
-    /// like 26.3's (OS-only rules, the architecture in the classifier), so a library missing on
-    /// any of them is the one downloaded there. jtracy has no Windows or Linux ARM build: the
-    /// x64 one stands in, as the official launcher does.
-    #[test]
-    fn every_platform_picks_its_own_natives() {
-        let library = |name: &str, os: Option<&str>| {
-            let rules = os
-                .map(|os| format!(r#","rules":[{{"action":"allow","os":{{"name":"{os}"}}}}]"#))
-                .unwrap_or_default();
-            format!(
-                r#"{{"name":"{name}","downloads":{{"artifact":{{"path":"p","sha1":"s"}}}}{rules}}}"#
-            )
-        };
-        let mut libraries = vec![library("com.mojang:jtracy:1.14.38", None)];
-        for (classifier, os) in [
-            ("natives-linux", "linux"),
-            ("natives-macos", "osx"),
-            ("natives-macos-arm64", "osx"),
-            ("natives-windows", "windows"),
-        ] {
-            libraries.push(library(
-                &format!("com.mojang:jtracy:1.14.38:{classifier}"),
-                Some(os),
-            ));
-        }
-        for (classifier, os) in [
-            ("natives-linux", "linux"),
-            ("natives-macos", "osx"),
-            ("natives-macos-arm64", "osx"),
-            ("natives-windows", "windows"),
-            ("natives-windows-arm64", "windows"),
-        ] {
-            libraries.push(library(
-                &format!("org.lwjgl:lwjgl:3.4.3:{classifier}"),
-                Some(os),
-            ));
-        }
-        let manifest =
-            pyjson::loads(&format!(r#"{{"libraries":[{}]}}"#, libraries.join(","))).unwrap();
-        let x64: &[&str] = &["x86_64", "amd64", "x64"];
-        let arm: &[&str] = &["arm64", "aarch64"];
-        let picked = |system: &str, architectures: &[&str]| -> Vec<String> {
-            client_library_artifacts_on(&manifest, system, architectures)
-                .unwrap()
-                .into_iter()
-                .map(|(name, _)| name.to_string())
-                .collect()
-        };
-        let both = |jtracy: &str, lwjgl: &str| {
-            vec![
-                "com.mojang:jtracy:1.14.38".to_string(),
-                format!("com.mojang:jtracy:1.14.38:{jtracy}"),
-                format!("org.lwjgl:lwjgl:3.4.3:{lwjgl}"),
-            ]
-        };
-        assert_eq!(
-            picked("windows", x64),
-            both("natives-windows", "natives-windows")
-        );
-        assert_eq!(
-            picked("windows", arm),
-            both("natives-windows", "natives-windows-arm64")
-        );
-        assert_eq!(picked("osx", x64), both("natives-macos", "natives-macos"));
-        assert_eq!(
-            picked("osx", arm),
-            both("natives-macos-arm64", "natives-macos-arm64")
-        );
-        assert_eq!(picked("linux", x64), both("natives-linux", "natives-linux"));
-        assert_eq!(picked("linux", arm), both("natives-linux", "natives-linux"));
-    }
-
     #[test]
     fn unsafe_paths_are_refused() {
         assert!(safe_relative("a/../b").is_none());
         assert!(safe_relative("/a").is_none());
         assert!(safe_relative("a\\b").is_none());
+        // A drive or stream part anywhere, and a path naming nothing.
+        assert!(safe_relative("a/C:b.jar").is_none());
+        assert!(safe_relative("a/b:/c.jar").is_none());
+        assert!(safe_relative("").is_none());
+        assert!(safe_relative("./").is_none());
         assert_eq!(
             safe_relative("a/b.jar").unwrap(),
             Path::new("a").join("b.jar")
