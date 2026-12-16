@@ -126,7 +126,7 @@ pub(crate) struct State {
     depth: usize,
     path: Vec<(Arc<str>, u32)>,
     refusals: std::collections::HashSet<String>,
-    epoch_budget: u64,
+    fuel_budget: u64,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -148,7 +148,7 @@ impl State {
             depth: 0,
             path: Vec::with_capacity(64),
             refusals: Default::default(),
-            epoch_budget: 0,
+            fuel_budget: 0,
             group: 0,
             lending: Arc::default(),
         }
@@ -156,7 +156,21 @@ impl State {
 }
 
 /// Explicit engine settings; the remaining defaults are covered by Wasmtime compatibility.
-pub(crate) const ENGINE_CONFIG: (&str, bool) = ("epoch_interruption", true);
+pub(crate) const ENGINE_CONFIG: (&str, bool) = ("consume_fuel", true);
+
+// --- Runaway budget -----------------------------------------------------------------------------
+// Local fuel-based implementation of docs/design/wasm-group-faults.md §1. Wasmtime fuel counts
+// guest instructions only, never time spent in host imports, descheduling or machine load, so a
+// slow server gets the same allowance as a fast one. When upstream lands its own fuel budgets,
+// replace these constants and the fuel hooks in `engine_config`, `instantiate`, `try_call` and
+// `fault_reason`; nothing else depends on them.
+
+/// Guest fuel for one outermost ordinary (non-`Load`) call. Chosen as guest work, not wall time:
+/// roughly the work a fast machine did in the old 100 ms budget, with headroom.
+pub(crate) const HOOK_FUEL_BUDGET: u64 = 250_000_000;
+
+/// Guest fuel for one outermost `Load` call, which also covers group instantiation and start.
+pub(crate) const LOAD_FUEL_BUDGET: u64 = 20_000_000_000;
 
 /// Wasm threads stay off: Wasmtime's `threads` feature is compiled in, which turns the proposal on
 /// by default, but no mod may define or import shared memory or run an atomic instruction. Pulley
@@ -170,17 +184,17 @@ pub(crate) fn without_threads(config: &mut wasmtime::Config) -> &mut wasmtime::C
         .shared_memory(THREADS[1].1)
 }
 
-/// Wasmtime's other defaults with [`THREADS`]: for tests that need no epoch deadlines.
+/// Wasmtime's other defaults with [`THREADS`], without fuel metering for tests that need none.
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
     Engine::new(without_threads(&mut wasmtime::Config::new())).unwrap()
 }
 
-/// The settings of the engine mods run on, without its epoch ticker.
+/// The settings of the engine mods run on.
 pub(crate) fn engine_config() -> wasmtime::Config {
     let mut config = wasmtime::Config::new();
     without_threads(&mut config);
-    config.epoch_interruption(ENGINE_CONFIG.1);
+    config.consume_fuel(ENGINE_CONFIG.1);
     config.max_wasm_stack(horizon_guest_stack::GUEST_STACK_BYTES);
     // Wasmtime validates this bound even for synchronous engines. No async
     // support or fiber execution is enabled by setting its size.
@@ -191,19 +205,7 @@ pub(crate) fn engine_config() -> wasmtime::Config {
 }
 
 pub(crate) fn engine() -> wasmtime::Result<Engine> {
-    let config = engine_config();
-    let engine = Engine::new(&config)?;
-    let weak = engine.weak();
-    std::thread::Builder::new()
-        .name("wasm epoch".into())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(1));
-                let Some(engine) = weak.upgrade() else { break };
-                engine.increment_epoch();
-            }
-        })?;
-    Ok(engine)
+    Engine::new(&engine_config())
 }
 
 struct Releases<T> {
@@ -322,13 +324,13 @@ thread_local! {
         ).into()
     };
 }
-/// A test's budget for non-load calls in this process, in epoch ticks (about 1 ms each); 0 keeps
-/// a hook's 100. Process-wide: the calls it covers run on the game's own threads.
+/// A test's fuel override for non-load calls in this process; 0 keeps [`HOOK_FUEL_BUDGET`].
+/// Process-wide: the calls it covers run on the game's own threads.
 pub(crate) static CALL_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn note(reason: String) {
     LAST_REFUSAL.with(|last| *last.borrow_mut() = Some(reason));
 }
-/// Why this thread's last guest call answered nothing: an epoch deadline, a trap with its
+/// Why this thread's last guest call answered nothing: a fuel budget, a trap with its
 /// code, a refusal by the stack guard, the group's state or the guest's own refusal.
 pub(crate) fn take_refusal() -> String {
     LAST_REFUSAL
@@ -337,10 +339,8 @@ pub(crate) fn take_refusal() -> String {
 }
 fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> String {
     let reason = match error.downcast_ref::<wasmtime::Trap>() {
-        Some(wasmtime::Trap::Interrupt) => {
-            format!(
-                "epoch deadline: the call ran past its budget of {budget} ticks (about {budget} ms)"
-            )
+        Some(wasmtime::Trap::OutOfFuel) => {
+            format!("runaway guest: the call ran past its budget of {budget} fuel")
         }
         Some(trap) => format!("{trap}"),
         None => format!("fault: {error:#}"),
@@ -958,18 +958,14 @@ impl WasmMod {
         let limits = Limits::new(group.join("+").into(), memory_mib);
         let mut store = Store::new(engine, State::new(limits));
         store.limiter(|state| &mut state.limits);
-        store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
-        let mut armed = false;
+        store
+            .set_fuel(LOAD_FUEL_BUDGET)
+            .map_err(|error| Refusal::Runtime(format!("{error:#}")))?;
         // Each API call is its own import, linked by name: what the group imports, and the
         // first import this game changed or doesn't have.
         let mut imported = std::collections::BTreeSet::new();
         let mut unlinked = None;
         let mut group = Group::link_cached_with(store, members, cache, |store, module, name| {
-            // Compilation is not guest execution and must not consume its load deadline.
-            if !armed {
-                store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
-                armed = true;
-            }
             if module != "horizon" {
                 return None;
             }
@@ -1218,15 +1214,19 @@ impl WasmMod {
             None => {
                 let store = &mut locked.as_mut().expect("group locked without a loan").store;
                 let budget = if class == CallClass::Load {
-                    horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS
+                    LOAD_FUEL_BUDGET
                 } else {
                     match CALL_BUDGET.load(Ordering::Relaxed) {
-                        0 => 100,
+                        0 => HOOK_FUEL_BUDGET,
                         budget => budget,
                     }
                 };
-                store.set_epoch_deadline(budget);
-                store.data_mut().epoch_budget = budget;
+                if let Err(error) = store.set_fuel(budget) {
+                    log::error!("wasm mod {}: cannot set fuel budget: {error:#}", self.id);
+                    note(format!("cannot set fuel budget: {error:#}"));
+                    return Ok(None);
+                }
+                store.data_mut().fuel_budget = budget;
                 store.as_context_mut()
             }
         };
@@ -1237,7 +1237,7 @@ impl WasmMod {
             note("its group has stopped after an earlier fault".into());
             return Ok(None);
         }
-        let budget = store.data().epoch_budget;
+        let budget = store.data().fuel_budget;
         let depth = store.data().depth + 1;
         if depth > 64 {
             let path = format!("{:?} -> ({}, {id}), limit 64", store.data().path, self.id);
@@ -1377,7 +1377,7 @@ impl WasmMod {
                 let reason = fault.unwrap_or_default();
                 if first_failure {
                     log::error!(
-                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active epoch budget {budget}: {reason}: {e:#}",
+                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active fuel budget {budget}: {reason}: {e:#}",
                         self.id
                     );
                 }
