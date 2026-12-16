@@ -1,0 +1,33 @@
+diff --git a/crates/horizon-mod-wasm/src/module_cache_tests.rs b/crates/horizon-mod-wasm/src/module_cache_tests.rs
+index 1a7207b93f..534de52338 100644
+--- a/crates/horizon-mod-wasm/src/module_cache_tests.rs
++++ b/crates/horizon-mod-wasm/src/module_cache_tests.rs
+@@ -22,8 +22,8 @@ pub(super) fn entry(cache: &ModuleCache, engine: &Engine, bytes: &[u8]) -> PathB
+ fn answer(engine: &Engine, module: &Module) -> i32 {
+     crate::test_stack::on_guest_stack(|| {
+         let mut store = Store::new(engine, ());
+-        // Production engines use epoch interruption.
+-        store.set_epoch_deadline(u64::MAX / 2);
++        // Production engines meter guest fuel; the plain test engine does not configure it.
++        let _ = store.set_fuel(crate::runtime::LOAD_FUEL_BUDGET);
+         let instance = Instance::new(&mut store, module, &[]).unwrap();
+         instance
+             .get_typed_func::<(), i32>(&mut store, "answer")
+@@ -117,7 +117,7 @@ fn configurations_coexist_without_eviction() {
+     let production = crate::runtime::engine().unwrap();
+     let mut config = wasmtime::Config::new();
+     crate::runtime::without_threads(&mut config);
+-    config.epoch_interruption(crate::runtime::ENGINE_CONFIG.1);
++    config.consume_fuel(crate::runtime::ENGINE_CONFIG.1);
+     config.max_wasm_stack(horizon_guest_stack::GUEST_STACK_BYTES);
+     // Wasmtime validates this bound even for synchronous engines. No async
+     // support or fiber execution is enabled by setting its size.
+@@ -358,7 +358,7 @@ fn group_linker_uses_cache_and_programmatic_linking_leaves_it_empty() {
+     crate::test_stack::on_guest_stack(|| {
+         use crate::link::{Group, Member};
+         let (_dir, cache, _, _) = fixture();
+-        // Programmatic linking does not install a production epoch deadline.
++        // Programmatic linking does not install a production fuel budget.
+         let engine = crate::runtime::test_engine();
+         let bytes = wat::parse_str(
+             r#"(module

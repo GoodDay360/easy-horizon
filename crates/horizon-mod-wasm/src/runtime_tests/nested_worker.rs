@@ -31,8 +31,8 @@ fn contended_nested_worker_refuses_without_stopping_either_group() {
                 });
                 let mut frame = Frame::default();
                 frame.set_structure_random_mut(&mut random);
-                // Native synchronization is not guest work: use the existing long
-                // load budget rather than the ordinary 100 ms guest deadline.
+                // Native synchronization is not guest work: use the long load budget
+                // rather than the ordinary hook budget.
                 target_thread.call(CallClass::Load, frame, 0, None, |_| {}, |r| r.take::<i64>())
             })
         });
