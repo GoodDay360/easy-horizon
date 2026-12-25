@@ -17,3 +17,6 @@ tests::the_app_menu_has_quit                                      # the app is "
 installer::tests::the_install_folder_is_always_ours               # (Windows) installs as "Easy Horizon"
 the_cli_refuses_to_play_without_an_owner                          # an offline name plays
 the_mcp_server_refuses_to_play_without_an_owner                   # an offline name plays
+backend::tests::mojang_downloads_only_for_an_owner        # game files download directly from Mojang, no owner gate
+backend::prepare_store::tests::signed_in_owner_prepares_from_pinned_store_over_other_launcher  # always downloads directly from Mojang
+prepare_download_explains_the_sign_in_requirement         # prepare --download needs no sign-in

@@ -92,5 +92,5 @@ if [ -n "$missing" ]; then
     say "   (usually: libxkbcommon, wayland, vulkan loader, fontconfig, alsa-lib)"
 fi
 say ""
-say "You need Minecraft: Java Edition 26.3 files on this PC (the official launcher, Modrinth App or"
-say "similar): Easy Horizon plays offline names only and takes the game's files from that install."
+say "Easy Horizon plays offline names only. On first Play it downloads the Minecraft: Java Edition"
+say "files it needs directly from Mojang's public servers."

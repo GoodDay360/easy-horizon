@@ -2358,8 +2358,9 @@ pub fn complete_assets(tag: &str) {
     });
 }
 
-fn should_refill_own_store(own: &Path, resources: &Path) -> bool {
-    own.join("assets/indexes").is_dir() && !prepare::missing_extras(resources).is_empty()
+fn should_refill_own_store(_own: &Path, resources: &Path) -> bool {
+    // easy-horizon: download missing extras into our own store even if it isn't there yet.
+    !prepare::missing_extras(resources).is_empty()
 }
 
 /// Horizon's own download (an owner's) may have stopped before the extras (such as fonts, sounds,
@@ -2451,41 +2452,14 @@ fn complete_assets_in(
     }
 }
 
-/// The Minecraft folders whose asset store can hold what a prepared version lacks: Horizon's own
-/// download first, then the one chosen in the launcher, the official launcher's (or
-/// HORIZON_MINECRAFT_DIR), the folder other launchers' files are linked into, then every
-/// launcher's default folder.
+/// easy-horizon: only the store downloaded from Mojang; never another launcher's folder.
 fn minecraft_folders() -> Vec<PathBuf> {
-    let mut folders = vec![data_dir().join("minecraft")];
-    folders.extend(Settings::load().minecraft_dir);
-    folders.extend([
-        prepare::artifacts::minecraft_dir(None),
-        data_dir().join(sources::LINKED),
-    ]);
-    folders.extend(
-        sources::Folders::current()
-            .map(|f| sources::known_folders(sources::Os::current(), &f))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, dir)| dir),
-    );
-    let mut found: Vec<PathBuf> = Vec::new();
-    for folder in folders {
-        if folder.is_dir() && !found.contains(&folder) {
-            found.push(folder);
-        }
-    }
-    found
+    vec![data_dir().join("minecraft")]
 }
 
-/// The official launcher's game directory, else the first other launcher's found
-/// (sources.rs); preparing looks in all of them anyway.
+/// easy-horizon: there is no Minecraft install to find; the game is downloaded from Mojang.
 pub fn default_minecraft_dir() -> Option<PathBuf> {
-    let folders = sources::Folders::current()?;
-    sources::known_folders(sources::Os::current(), &folders)
-        .into_iter()
-        .map(|(_, dir)| dir)
-        .find(|dir| dir.is_dir())
+    None
 }
 
 fn python(stop: &prepare_job::Stop<'_>) -> Option<&'static str> {
@@ -2511,9 +2485,8 @@ fn preparer_binary(dir: &Path) -> Option<PathBuf> {
     binary.is_file().then_some(binary)
 }
 
-/// Downloads the pinned version from Mojang into `dir` when an account in the launcher owns
-/// Minecraft (asked again now), else says what signing in would do, as the last line of the
-/// not-found error.
+/// Downloads the pinned version from Mojang into `dir`. easy-horizon: offline-only, so no
+/// Microsoft account or owner gate; files come straight from Mojang's public servers.
 fn download_for_owner(
     pins: &sources::Pins,
     dir: &Path,
@@ -2521,24 +2494,9 @@ fn download_for_owner(
     cancel: &AtomicBool,
     log: &dyn Fn(String),
 ) -> OwnerDownload {
-    let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it, not only the one that plays; a kept
-    // trusted answer lets Play start but does not authorize a download, so ask afresh.
-    let pass = account::launch_fresh(
-        &account::Endpoints::live(),
-        account::client_id().as_deref(),
-        account::store(),
-        &mut accounts,
-    );
-    if let Err(e) = accounts.save_renewed() {
-        log(format!("Horizon: the accounts are not saved: {e}"));
-    }
-    let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
-    let signed_in = !accounts.accounts.is_empty();
-    match download_for(pins, dir, pass, signed_in, fetch, cancel, log) {
+    match download_for(pins, dir, Err(account::NoOwner::default()), false, fetch, cancel, log) {
         Ok(()) => OwnerDownload::Ok,
-        Err(e) if verified => OwnerDownload::Failed(e),
-        Err(e) => OwnerDownload::Unavailable(e),
+        Err(e) => OwnerDownload::Failed(e),
     }
 }
 
@@ -2654,60 +2612,25 @@ pub fn java_game(
     )
 }
 
-/// What [`download_for_owner`] does with the owner gate's answer: Mojang's files only for its
-/// `owner`, an account the services said owns the game just now.
+/// easy-horizon: download the pinned version directly from Mojang; the account gate is gone.
 fn download_for(
     pins: &sources::Pins,
     dir: &Path,
-    pass: Result<account::Launch, account::NoOwner>,
-    signed_in: bool,
+    _pass: Result<account::Launch, account::NoOwner>,
+    _signed_in: bool,
     fetch: sources::Fetch,
     cancel: &AtomicBool,
     log: &dyn Fn(String),
 ) -> Result<(), String> {
     let v = &pins.version;
-    match pass {
-        Ok(account::Launch {
-            owner: Some((owner, _)),
-            ..
-        }) => {
-            let name = owner.name;
-            log(format!(
-                "{name} owns Minecraft: downloading {v} from Mojang"
-            ));
-            let os = match sources::Os::current() {
-                sources::Os::Linux => "linux",
-                sources::Os::MacOs => "osx",
-                sources::Os::Windows => "windows",
-            };
-             mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log).map_err(|e| {
-                 format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
-             })
-        }
-        // An owner by its last answer, who can't be asked now.
-        Ok(pass) => Err(format!(
-            "\n  • Downloading {v} from Mojang needs your Microsoft account, which could not be \
-             checked: {}",
-            pass.offline.unwrap_or_default()
-        )),
-        Err(_) if signed_in => Err(
-            "\n  • No signed-in account owns Minecraft: Java Edition, so Horizon can't download it."
-                .into(),
-        ),
-        Err(_) => Err(crate::i18n::trf(
-            "\n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
-             {version} from Mojang.",
-            &[("version", v)],
-        )),
-    }
-}
-
-/// The folder of the Microsoft Store's Minecraft Launcher (the one Windows offers, and the Xbox
-/// app's) under `local`, `%LOCALAPPDATA%`. Its game files are in `%APPDATA%\.minecraft` like the
-/// other launcher's, but the Java it downloads is in this folder's `runtime`, so a preparation
-/// found none and downloaded the same runtime from Mojang again (411 files, 100 MB for 26.3).
-fn store_launcher_folder(local: &Path) -> PathBuf {
-    local.join(r"Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe\LocalCache\Local")
+    log(format!("Downloading Minecraft {v} from Mojang"));
+    let os = match sources::Os::current() {
+        sources::Os::Linux => "linux",
+        sources::Os::MacOs => "osx",
+        sources::Os::Windows => "windows",
+    };
+    mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log)
+        .map_err(|e| format!("\n  • Horizon tried to download {v} from Mojang, but: {e}"))
 }
 
 /// The Java home for this version: a runtime for precompiled exporters, a JDK for older
@@ -2788,6 +2711,7 @@ fn with_java(cmd: &mut Command, home: &Path) {
 /// `download` (a line starting with a bullet). Folders that have the game but lack `incomplete` (a
 /// library's file name) get one short sentence, and the window offers the download again
 /// ([`prepare_offers_mojang`]); otherwise every folder looked in, with what it lacks.
+#[cfg_attr(not(test), allow(dead_code))]
 fn incomplete_or_not_found(
     version: &str,
     checked: &[(PathBuf, String)],
@@ -2866,7 +2790,7 @@ pub fn prepare_offers_mojang() -> bool {
 /// launcher's layout (sources.rs).
 fn preparer(
     tag: &str,
-    minecraft: &Path,
+    _minecraft: &Path,
     from: MinecraftFrom,
     log: &dyn Fn(String),
     stop: &prepare_job::Stop<'_>,
@@ -2880,31 +2804,23 @@ fn preparer(
     let version = game_version(tag);
     let dir = version_dir(tag);
     let reused = prepare::artifacts::reuse_imported(&dir, &|line| log(line.to_string()))?;
-    let chosen = minecraft.to_path_buf();
-    // Resolved even when the game files are reused: the assets still come from the install.
+    // easy-horizon: always download the pinned Minecraft files from Mojang into our own store;
+    // no other launcher folder is searched or copied from.
     let pins = read_json(&dir.join("research-lock.json"))
         .and_then(|lock| sources::Pins::read(&lock))
         .ok_or("The version's research-lock.json doesn't pin the Minecraft files")?;
     let cancel = stop.downloads();
     let minecraft = {
         let own = data_dir().join("minecraft");
-        let mut known = vec![("Horizon's own download", own.clone())];
-        known.extend(
-            sources::Folders::current()
-                .map(|f| sources::known_folders(sources::Os::current(), &f))
-                .unwrap_or_default(),
-        );
         let fetch = |url: &str| crate::downloads::install_metadata_with(url, cancel);
         let linked = data_dir().join(sources::LINKED);
-        // Reused game files need only the assets: a folder missing libraries still has them.
-        // Otherwise a library this version already imported needn't be in the folder.
         let imported = prepare::artifacts::Lock::read(&dir).map(|lock| lock.directory);
         let whole = imported.as_ref().ok().filter(|_| !reused);
         prepare_minecraft_dir(
             &PrepareMinecraft {
-                chosen: minecraft,
+                chosen: &own,
                 own: &own,
-                known: &known,
+                known: &[],
                 linked: &linked,
                 pins: &pins,
                 whole: whole.map(PathBuf::as_path),
@@ -2933,17 +2849,8 @@ fn preparer(
     let major = read_json(&dir.join("research-lock.json"))
         .and_then(|lock| lock["minecraft"]["java_major"].as_i64())
         .unwrap_or(25);
-    let mut games = vec![chosen, minecraft.clone(), data_dir().join("minecraft")];
-    games.extend(
-        sources::Folders::current()
-            .map(|f| sources::known_folders(sources::Os::current(), &f))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, dir)| dir),
-    );
-    if cfg!(windows) {
-        games.extend(dirs::data_local_dir().map(|local| store_launcher_folder(&local)));
-    }
+    // easy-horizon: only our own downloaded game folder's runtime; no other launcher's dirs.
+    let games = vec![data_dir().join("minecraft")];
     set_prepare_step(PrepareStep::Java);
     let java_home = java(
         major,

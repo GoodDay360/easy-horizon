@@ -129,8 +129,8 @@ impl Launcher {
         let first = (!prepared && !self.preparing)
             .then_some(self.owner)
             .flatten();
-        // No launcher folder with Minecraft on this computer: an owner needs none.
-        let no_install = self.settings.minecraft_dir.is_none();
+        // easy-horizon: the game is always downloaded from Mojang; no install folder is used.
+        let no_install = true;
         let resources_value = match first {
             _ if self.preparing => tr("Preparing…").to_string(),
             Some(true) if no_install => trf(

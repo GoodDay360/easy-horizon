@@ -520,7 +520,7 @@ impl Launcher {
         self.prepare_error = None;
         self.prepare_fix = None;
         self.prepare_log
-            .push_back("Checking Java and your Minecraft install".into());
+            .push_back("Checking Java and downloading Minecraft files".into());
         self.prepare_job = Some(backend::prepare_job::Preparation::start(
             tag,
             minecraft,

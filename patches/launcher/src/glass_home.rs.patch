@@ -1,0 +1,40 @@
+diff --git a/launcher/src/glass_home.rs b/launcher/src/glass_home.rs
+index fede491777..04c465fe15 100644
+--- a/launcher/src/glass_home.rs
++++ b/launcher/src/glass_home.rs
+@@ -1207,7 +1207,7 @@ impl Launcher {
+ 
+     /// The folder button and its ⋯ (`FolderGroup`), which shows under the pointer or while its
+     /// menu is open: the instance's folder, its screenshots, and (Horizon) the Minecraft folder.
+-    fn folder_group(&self, horizon: bool, cx: &mut Context<Self>) -> Option<Div> {
++    fn folder_group(&self, _horizon: bool, cx: &mut Context<Self>) -> Option<Div> {
+         let t = self.theme;
+         let instance = self.selected_instance()?;
+         let home = instance.home.clone();
+@@ -1293,7 +1293,7 @@ impl Launcher {
+         if open || menu_in > 0. {
+             let shots = home.join("screenshots");
+             let count = std::fs::read_dir(&shots).map_or(0, |d| d.count());
+-            let mut items = vec![
++            let items = vec![
+                 (
+                     "folder-instance",
+                     tr("Open the instance folder"),
+@@ -1311,17 +1311,6 @@ impl Launcher {
+                     Some(shots),
+                 ),
+             ];
+-            if horizon {
+-                items.push((
+-                    "folder-minecraft",
+-                    tr("Choose the Minecraft folder"),
+-                    self.settings
+-                        .minecraft_dir
+-                        .as_deref()
+-                        .map_or_else(|| tr("Not found").into(), short),
+-                    None,
+-                ));
+-            }
+             let mut menu = ui::popover(290.)
+                 .id("folder-menu")
+                 .occlude()

@@ -31,13 +31,15 @@ To remove it: `curl -fsSL https://raw.githubusercontent.com/GoodDay360/easy-hori
 > (3–16 letters, digits or `_`) and play as it. Skins, capes, the Wardrobe and the Shop need a
 > Microsoft account, so they aren't here, and online-mode servers won't let an offline name join.
 >
-> **You still need Minecraft 26.4.1 files on your PC.** Easy Horizon takes the game's files from a
-> Minecraft: Java Edition 26.4.1 install you already have (the official launcher, Modrinth App or
-> similar), since it can't download them from Mojang without a sign-in.
+> **The game files download for you.** On first Play, Easy Horizon downloads the Minecraft: Java
+> Edition 26.4.1 files it needs (the client jar, libraries and assets) directly from Mojang's
+> public servers and prepares them, with no Microsoft sign-in and no Minecraft install needed.
 
 What Easy Horizon changes from upstream Horizon:
 
 - **Offline names** instead of Microsoft accounts.
+- **Direct game download:** Minecraft 26.4.1 files come straight from Mojang; no existing install
+  or copying from another launcher.
 - **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and
   Nightly adds upstream's mirror builds too.
 - **Updates itself** from this repository's releases, signed with this project's own key.
