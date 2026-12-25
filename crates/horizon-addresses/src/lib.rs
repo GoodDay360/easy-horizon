@@ -134,7 +134,7 @@ pub const UPSTREAM_DOWNLOADS: &str = "https://dl.playhorizon.dev";
 
 /// easy-horizon: published computed tables for `horizon-server`'s Java-free game-file setup.
 pub const SERVER_FACTS: &str =
-    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/server-facts.json";
+    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/facts/server-facts.json";
 
 /// Where the fork publishes each game build's mod SDK (`sdk-<build id>`) and the game releases
 /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`

@@ -1,0 +1,117 @@
+name: easy-facts
+
+# easy-horizon: publishes the computed Minecraft tables `horizon-server` uses for Java-free
+# setup. Runs when the `build` branch changes (so a new Minecraft version or preparer output
+# gets its archive prepared before the release is published), and can be started by hand.
+# The archive holds only computed tables, on a prerelease tag `minecraft-<version>-o<output>`;
+# it never touches the `launcher@X.Y.Z` release version or its signing.
+on:
+  push:
+    branches: [build]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  facts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          lock = json.load(open("research-lock.json"))["minecraft"]
+          source = open("crates/horizon-prepare/src/lib.rs").read()
+          output = int(re.search(r"pub const OUTPUT_VERSION: u32 = (\d+);", source).group(1))
+          version = lock["version"]
+          print(f"version={version}")
+          print(f"output_version={output}")
+          print(f"tag=minecraft-{version}-o{output}")
+          PY
+      - id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          asset="horizon-facts-${{ steps.meta.outputs.version }}.zip"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name' 2>/dev/null | grep -qx "$asset"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.exists.outputs.exists != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - if: steps.exists.outputs.exists != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.exists.outputs.exists != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: easy-facts
+      - name: Download Minecraft files and build the facts archive
+        if: steps.exists.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          mc="$RUNNER_TEMP/minecraft"
+          version="${{ steps.meta.outputs.version }}"
+          python3 tools/ci/easy_server_facts.py fetch-minecraft --minecraft-dir "$mc"
+          cargo build --locked --profile fast -p horizon-prepare
+          ./target/fast/horizon-prepare --prepare \
+            --root "$PWD" \
+            --minecraft-dir "$mc" \
+            --server-jar "$mc/versions/$version/$version-server.jar" \
+            --output ".local/horizon-client/$version"
+          ./target/fast/horizon-prepare pack-facts \
+            --resources ".local/horizon-client/$version" \
+            --out "$RUNNER_TEMP/horizon-facts-$version.zip"
+          sha256sum "$RUNNER_TEMP/horizon-facts-$version.zip"
+      - name: Publish the prerelease facts asset
+        if: steps.exists.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          version="${{ steps.meta.outputs.version }}"
+          file="$RUNNER_TEMP/horizon-facts-$version.zip"
+          gh release create "$tag" "$file" --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "Minecraft $version server facts (o${{ steps.meta.outputs.output_version }})" \
+            --notes "Computed Horizon tables for Minecraft $version. No Mojang code or assets."
+      - name: Update server-facts.json on the facts branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.meta.outputs.version }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          file="$RUNNER_TEMP/horizon-facts-$version.zip"
+          if [ ! -f "$file" ]; then
+            curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/horizon-facts-$version.zip" -o "$file"
+          fi
+          git fetch origin facts
+          facts_dir="$RUNNER_TEMP/facts-branch"
+          rm -rf "$facts_dir"
+          git worktree add --detach "$facts_dir" origin/facts
+          python3 tools/ci/easy_server_facts.py update-manifest \
+            --manifest "$facts_dir/server-facts.json" \
+            --version "$version" \
+            --url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/horizon-facts-$version.zip" \
+            --zip "$file" \
+            --output-version "${{ steps.meta.outputs.output_version }}" \
+            --output "$facts_dir/server-facts.json"
+          cd "$facts_dir"
+          if git diff --quiet -- server-facts.json; then
+            echo "server-facts.json is already up to date"
+          else
+            git config user.name "easy-horizon facts"
+            git config user.email "easy-horizon-facts@users.noreply.github.com"
+            git add server-facts.json
+            git commit -m "facts: Minecraft $version (output ${{ steps.meta.outputs.output_version }})"
+            git push origin HEAD:refs/heads/facts
+          fi

@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-addresses/src/lib.rs b/crates/horizon-addresses/src/lib.rs
-index 4e56a6ba75..4686f12427 100644
+index 4e56a6ba75..393684f66f 100644
 --- a/crates/horizon-addresses/src/lib.rs
 +++ b/crates/horizon-addresses/src/lib.rs
 @@ -124,6 +124,18 @@ pub const DIST_BASES: &[&str] = &["https://dl.playhorizon.dev/{tag}/{file}"];
@@ -16,7 +16,7 @@ index 4e56a6ba75..4686f12427 100644
 +
 +/// easy-horizon: published computed tables for `horizon-server`'s Java-free game-file setup.
 +pub const SERVER_FACTS: &str =
-+    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/server-facts.json";
++    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/facts/server-facts.json";
 +
  /// Where the fork publishes each game build's mod SDK (`sdk-<build id>`) and the game releases
  /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`
