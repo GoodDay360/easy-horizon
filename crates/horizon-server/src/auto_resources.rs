@@ -1,0 +1,1139 @@
+//! easy-horizon: automatic game-file setup for `horizon-server`.
+//!
+//! On a start with no prepared game files, the server downloads the pinned Minecraft version from
+//! Mojang's public servers into a cache, checks every file against the sha1/size the version JSON
+//! (itself checked against research-lock.json) lists, downloads Mojang's Java runtime when this
+//! computer has no compatible Java, runs `horizon-prepare` on those files, and swaps the prepared
+//! folder into the first place the server reads game files from. Nothing of Mojang's is bundled;
+//! this only fetches the version the server is already pinned to at runtime.
+
+use crate::import_resources;
+use horizon_server_launch::{self as launch, Install, config::Config};
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const OBJECTS: &str = "https://resources.download.minecraft.net";
+const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const JAVA_RUNTIMES: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+const MAX_METADATA: u64 = 16 << 20;
+const MAX_FILE: u64 = 1 << 30;
+
+/// Ensures the server in `dir` has complete prepared game files. When they are missing or
+/// incomplete, downloads the pinned Minecraft version from Mojang, prepares it and installs it
+/// where the server reads it. Already prepared files make this a no-op.
+pub fn ensure(dir: &Path) -> Result<(), String> {
+    if prepared(dir)?.is_none() {
+        return Ok(());
+    }
+    let _prepare_lock = lock_prepare(dir)?;
+    let Some((config, program)) = prepared(dir)? else {
+        return Ok(());
+    };
+    let (prepare, root) = find_preparer(&program)?;
+    let lock = read_lock(&root)?;
+    let expected = launch::GAME_VERSION;
+    if lock.version != expected {
+        return Err(format!(
+            "research-lock.json pins Minecraft {}, but this server needs {expected}",
+            lock.version
+        ));
+    }
+    let cache = cache_dir(dir, &lock.version);
+    fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    println!(
+        "Game files need preparing: downloading Minecraft {} from Mojang (one time)…",
+        lock.version
+    );
+    let manifest;
+    let java_home;
+    {
+        let _download_lock = lock_cache(&cache)?;
+        manifest = download_minecraft(&lock, &cache)?;
+        java_home = ensure_java(&manifest, &lock, &cache)?;
+    }
+
+    let destination = import_resources::destination(dir);
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("{} has no parent folder", destination.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let name = destination.file_name().map_or_else(
+        || "resources".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let staging = parent.join(format!(".{name}.auto-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let result = run_prepare(
+        &prepare,
+        &root,
+        &cache,
+        &lock,
+        &staging,
+        java_home.as_deref(),
+    );
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let problems = import_resources::problems(&staging);
+    if !problems.is_empty() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "the prepared game files are incomplete:\n  {}",
+            problems.join("\n  ")
+        ));
+    }
+    if let Err(error) = swap_in(&staging, &destination) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let resources = launch::resources(&config, dir, Some(&program))?;
+    crate::engine::check_prepared(&resources)?;
+    println!(
+        "Game files ready in {} (Minecraft {})",
+        resources.display(),
+        lock.version
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Lock {
+    version: String,
+    manifest_sha1: String,
+    accepted_manifest_sha1: Vec<String>,
+    accepted_asset_index_sha1: Vec<String>,
+    client_sha1: String,
+    server_sha1: String,
+    java_major: i64,
+}
+
+impl Lock {
+    fn manifest_accepted(&self, checksum: &str) -> bool {
+        self.manifest_sha1 == checksum
+            || self
+                .accepted_manifest_sha1
+                .iter()
+                .any(|value| value == checksum)
+    }
+}
+
+fn read_lock(root: &Path) -> Result<Lock, String> {
+    let path = root.join("research-lock.json");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let game = json
+        .get("minecraft")
+        .ok_or_else(|| format!("{} has no minecraft section", path.display()))?;
+    let text = |key: &str| -> Result<String, String> {
+        game.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{} has no minecraft.{key}", path.display()))
+    };
+    let list = |key: &str| -> Vec<String> {
+        game.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let java_major = game
+        .get("java_major")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("{} has no minecraft.java_major", path.display()))?;
+    Ok(Lock {
+        version: text("version")?,
+        manifest_sha1: text("manifest_sha1")?,
+        accepted_manifest_sha1: list("accepted_manifest_sha1"),
+        accepted_asset_index_sha1: list("accepted_asset_index_sha1"),
+        client_sha1: text("client_sha1")?,
+        server_sha1: text("server_sha1")?,
+        java_major,
+    })
+}
+
+/// The already resolved config and program when the game files are missing or incomplete; `None`
+/// when they are ready and nothing needs doing.
+fn prepared(dir: &Path) -> Result<Option<(Config, PathBuf)>, String> {
+    let config = Config::load(dir)?;
+    let program = launch::program(&config, dir)?;
+    if let Ok(resources) = launch::resources(&config, dir, Some(&program))
+        && crate::engine::check_prepared(&resources).is_ok()
+    {
+        return Ok(None);
+    }
+    Ok(Some((config, program)))
+}
+
+/// One preparation at a time per server folder: a double-clicked `start` doesn't prepare twice.
+fn lock_prepare(dir: &Path) -> Result<fs::File, String> {
+    let state = dir.join(".horizon");
+    fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    let path = state.join("auto-resources.lock");
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if !announced {
+                    println!(
+                        "Waiting for another horizon-server process to finish preparing the game files…"
+                    );
+                    let _ = std::io::stdout().flush();
+                    announced = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// One download at a time per Minecraft cache: two servers starting together share it.
+fn lock_cache(cache: &Path) -> Result<fs::File, String> {
+    let path = cache.join(".download.lock");
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if !announced {
+                    println!(
+                        "Waiting for another Horizon server to finish downloading Mojang's files…"
+                    );
+                    let _ = std::io::stdout().flush();
+                    announced = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Finds `horizon-prepare` and the release/checkout folder holding `research-lock.json`,
+/// `exporters/` and the exporter sources.
+fn find_preparer(program: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in [&exe, program] {
+        if let Some(parent) = path.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    let prepare_name = format!("horizon-prepare{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = Vec::new();
+    for dir in &dirs {
+        let candidate = dir.join(&prepare_name);
+        if candidate.is_file() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    for candidate in &candidates {
+        let mut roots = Vec::new();
+        if let Some(parent) = candidate.parent() {
+            roots.extend(parent.ancestors().take(5).map(Path::to_path_buf));
+        }
+        if let Some(parent) = exe.parent() {
+            roots.extend(parent.ancestors().take(5).map(Path::to_path_buf));
+        }
+        if let Some(parent) = program.parent() {
+            roots.extend(parent.ancestors().take(5).map(Path::to_path_buf));
+        }
+        for root in roots {
+            if root.join("research-lock.json").is_file()
+                && root.join("mods/horizon/src/test/java").is_dir()
+                && root.join("crates/horizon-prepare").is_dir()
+            {
+                return Ok((candidate.clone(), root));
+            }
+        }
+    }
+    Err(format!(
+        "no horizon-prepare program found (looked beside {} and on PATH); install a Horizon server release or build horizon-prepare",
+        exe.display()
+    ))
+}
+
+fn cache_dir(dir: &Path, version: &str) -> PathBuf {
+    if let Some(cache) =
+        std::env::var_os("HORIZON_SERVER_MINECRAFT_CACHE").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(cache).join(version);
+    }
+    if let Some(install) = Install::find() {
+        return install.root.join("game-files/minecraft").join(version);
+    }
+    dir.join(".horizon/minecraft").join(version)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .user_agent(concat!("horizon-server/", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
+fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match agent.get(url).call() {
+            Ok(response) => {
+                let mut body = Vec::new();
+                response
+                    .into_reader()
+                    .take(MAX_METADATA + 1)
+                    .read_to_end(&mut body)
+                    .map_err(|e| format!("{url}: {e}"))?;
+                if body.len() as u64 > MAX_METADATA {
+                    return Err(format!(
+                        "{url}: metadata is larger than {} MiB",
+                        MAX_METADATA >> 20
+                    ));
+                }
+                return Ok(body);
+            }
+            Err(error) => {
+                last = error.to_string();
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(500 * (attempt + 1) as u64));
+                }
+            }
+        }
+    }
+    Err(format!("{url}: {last}"))
+}
+
+fn fetch_checked(agent: &ureq::Agent, url: &str, sha1: &str) -> Result<Vec<u8>, String> {
+    let body = fetch_bytes(agent, url)?;
+    let actual = sha1_hex(&body);
+    if actual != sha1 {
+        return Err(format!("{url}: checksum is {actual}, expected {sha1}"));
+    }
+    Ok(body)
+}
+
+fn sha1_hex(data: &[u8]) -> String {
+    Sha1::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn sha1_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Clone)]
+struct FileSpec {
+    url: String,
+    sha1: String,
+    size: Option<u64>,
+    path: PathBuf,
+}
+
+impl FileSpec {
+    fn complete(&self) -> bool {
+        self.path.is_file()
+            && self
+                .size
+                .is_none_or(|size| fs::metadata(&self.path).is_ok_and(|m| m.len() == size))
+            && sha1_file(&self.path).as_deref() == Some(self.sha1.as_str())
+    }
+}
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn download_file(agent: &ureq::Agent, spec: &FileSpec) -> Result<(), String> {
+    if spec.complete() {
+        return Ok(());
+    }
+    if let Some(parent) = spec.path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = spec.path.with_extension(format!(
+            "{}.part-{}-{n}",
+            spec.path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("file"),
+            std::process::id()
+        ));
+        let result = (|| -> Result<(), String> {
+            let response = agent
+                .get(&spec.url)
+                .call()
+                .map_err(|e| format!("{}: {e}", spec.url))?;
+            let mut reader = response.into_reader();
+            let mut file =
+                fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+            let mut hash = Sha1::new();
+            let mut total = 0u64;
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let n = reader
+                    .read(&mut buffer)
+                    .map_err(|e| format!("{}: {e}", spec.url))?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > MAX_FILE || spec.size.is_some_and(|size| total > size) {
+                    return Err(format!(
+                        "{}: larger than the {} bytes Mojang lists",
+                        spec.url,
+                        spec.size.unwrap_or(MAX_FILE)
+                    ));
+                }
+                hash.update(&buffer[..n]);
+                file.write_all(&buffer[..n])
+                    .map_err(|e| format!("{}: {e}", temp.display()))?;
+            }
+            let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if actual != spec.sha1 {
+                return Err(format!(
+                    "{}: checksum is {actual}, expected {}",
+                    spec.url, spec.sha1
+                ));
+            }
+            if let Some(size) = spec.size.filter(|&size| size != total) {
+                return Err(format!("{}: {} bytes, expected {size}", spec.url, total));
+            }
+            drop(file);
+            #[cfg(windows)]
+            let _ = fs::remove_file(&spec.path);
+            fs::rename(&temp, &spec.path).map_err(|e| format!("{}: {e}", spec.path.display()))?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&temp);
+        last = result.unwrap_err();
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(500 * (attempt + 1) as u64));
+        }
+    }
+    Err(last)
+}
+
+fn download_all(agent: &ureq::Agent, files: &[FileSpec], label: &str) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let total = files.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let error = Mutex::new(None::<String>);
+    let printed = Mutex::new(0usize);
+    let workers = total.clamp(1, 16);
+    let step = (total / 20).max(1);
+    let agents: Vec<ureq::Agent> = (0..workers).map(|_| agent.clone()).collect();
+    std::thread::scope(|scope| {
+        for worker in &agents {
+            let worker = worker.clone();
+            let next = &next;
+            let done = &done;
+            let error = &error;
+            let printed = &printed;
+            scope.spawn(move || {
+                loop {
+                    if error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(spec) = files.get(index) else {
+                        break;
+                    };
+                    if let Err(why) = download_file(&worker, spec) {
+                        let mut first = error.lock().unwrap_or_else(|e| e.into_inner());
+                        if first.is_none() {
+                            *first = Some(why);
+                        }
+                        break;
+                    }
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let mut last = printed.lock().unwrap_or_else(|e| e.into_inner());
+                    if finished == total || finished == 1 || finished >= *last + step {
+                        *last = finished;
+                        println!("{label}: {finished} / {total} files");
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+            });
+        }
+    });
+    if let Some(error) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn text(value: &Value, key: &str) -> Result<String, String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Mojang's file has no {key}"))
+}
+
+fn safe_relative(path: &str) -> Result<PathBuf, String> {
+    if path.contains('\\')
+        || !Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("unsafe path in Mojang's file: {path:?}"));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn fetch_manifest(agent: &ureq::Agent, lock: &Lock) -> Result<Vec<u8>, String> {
+    let version = &lock.version;
+    let pinned = format!(
+        "https://piston-meta.mojang.com/v1/packages/{}/{version}.json",
+        lock.manifest_sha1
+    );
+    let pinned_error = match fetch_bytes(agent, &pinned) {
+        Ok(bytes) if lock.manifest_accepted(&sha1_hex(&bytes)) => return Ok(bytes),
+        Ok(bytes) => format!(
+            "{pinned}: checksum is {}, not the version research-lock.json pins",
+            sha1_hex(&bytes)
+        ),
+        Err(error) => error,
+    };
+    // A reissued version JSON may live at the URL the live version list gives.
+    let list = fetch_bytes(agent, VERSION_MANIFEST)
+        .and_then(|body| serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string()))?;
+    let entry = list["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v.get("id").and_then(Value::as_str) == Some(version.as_str()));
+    let Some(entry) = entry else {
+        return Err(format!(
+            "Minecraft {version} is not in Mojang's version list ({pinned_error})"
+        ));
+    };
+    let sha1 = text(entry, "sha1")?;
+    if !lock.manifest_accepted(&sha1) {
+        return Err(format!(
+            "Mojang lists a different {version} version file than research-lock.json pins ({pinned_error})"
+        ));
+    }
+    fetch_checked(agent, &text(entry, "url")?, &sha1)
+}
+
+fn download_minecraft(lock: &Lock, cache: &Path) -> Result<Value, String> {
+    let agent = agent();
+    let version = &lock.version;
+    let versions = cache.join("versions").join(version);
+    fs::create_dir_all(&versions).map_err(|e| format!("{}: {e}", versions.display()))?;
+    let manifest_path = versions.join(format!("{version}.json"));
+    let cached_manifest = manifest_path.is_file().then(|| {
+        fs::read(&manifest_path)
+            .ok()
+            .filter(|bytes| lock.manifest_accepted(&sha1_hex(bytes)))
+    });
+    let manifest_bytes = match cached_manifest {
+        Some(Some(bytes)) => bytes,
+        _ => {
+            let bytes = fetch_manifest(&agent, lock)?;
+            fs::write(&manifest_path, &bytes)
+                .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+            bytes
+        }
+    };
+    let manifest: Value =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("{version}.json: {e}"))?;
+    let mut files = Vec::new();
+
+    // Client jar.
+    let client = &manifest["downloads"]["client"];
+    files.push(FileSpec {
+        url: text(client, "url")?,
+        sha1: lock.client_sha1.clone(),
+        size: client.get("size").and_then(Value::as_u64),
+        path: versions.join(format!("{version}.jar")),
+    });
+    // Server jar.
+    let server = &manifest["downloads"]["server"];
+    let server_path = versions.join(format!("{version}-server.jar"));
+    files.push(FileSpec {
+        url: text(server, "url")?,
+        sha1: lock.server_sha1.clone(),
+        size: server.get("size").and_then(Value::as_u64),
+        path: server_path.clone(),
+    });
+    // Every client library in Maven layout. The preparer picks the ones for this OS; fetching all
+    // keeps this downloader independent of launcher rule details in newer version JSONs.
+    if let Some(libraries) = manifest.get("libraries").and_then(Value::as_array) {
+        for library in libraries {
+            let Some(artifact) = library
+                .get("downloads")
+                .and_then(|downloads| downloads.get("artifact"))
+                .filter(|artifact| !artifact.is_null())
+            else {
+                continue;
+            };
+            files.push(FileSpec {
+                url: text(artifact, "url")?,
+                sha1: text(artifact, "sha1")?,
+                size: artifact.get("size").and_then(Value::as_u64),
+                path: cache
+                    .join("libraries")
+                    .join(safe_relative(&text(artifact, "path")?)?),
+            });
+        }
+    }
+    let game_files = files.len();
+    let asset_index = &manifest["assetIndex"];
+    let index_id = text(asset_index, "id")?;
+    let index_sha1 = text(asset_index, "sha1")?;
+    if !lock.accepted_asset_index_sha1.is_empty()
+        && !lock
+            .accepted_asset_index_sha1
+            .iter()
+            .any(|accepted| accepted == &index_sha1)
+    {
+        return Err(format!(
+            "Mojang's asset index checksum {index_sha1} is not one research-lock.json lists for {version}"
+        ));
+    }
+    let index_path = cache
+        .join("assets/indexes")
+        .join(safe_relative(&format!("{index_id}.json"))?);
+    if !index_path.is_file() || sha1_file(&index_path).as_deref() != Some(index_sha1.as_str()) {
+        if let Some(parent) = index_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let body = fetch_checked(&agent, &text(asset_index, "url")?, &index_sha1)?;
+        fs::write(&index_path, body).map_err(|e| format!("{}: {e}", index_path.display()))?;
+    }
+    let index: Value = serde_json::from_slice(
+        &fs::read(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?,
+    )
+    .map_err(|e| format!("{index_id}.json: {e}"))?;
+    let objects = index
+        .get("objects")
+        .and_then(Value::as_object)
+        .ok_or("Mojang's asset index has no objects")?;
+    let mut by_hash: HashMap<String, (Option<u64>, bool)> = HashMap::new();
+    for (name, object) in objects {
+        let hash = text(object, "hash")?;
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("bad asset hash {hash:?} in the asset index"));
+        }
+        let size = object.get("size").and_then(Value::as_u64);
+        // A server has no audio: leave out assets only the sound bank references.
+        let sound_only = name.starts_with("minecraft/sounds/");
+        by_hash
+            .entry(hash)
+            .and_modify(|(kept_size, all_sound)| {
+                if kept_size.is_none() {
+                    *kept_size = size;
+                }
+                *all_sound &= sound_only;
+            })
+            .or_insert((size, sound_only));
+    }
+    let sound_objects = by_hash.values().filter(|(_, sound)| *sound).count();
+    for (hash, (size, sound_only)) in by_hash {
+        if sound_only {
+            continue;
+        }
+        let rel = format!("{}/{}", &hash[..2], hash);
+        files.push(FileSpec {
+            url: format!("{OBJECTS}/{rel}"),
+            sha1: hash,
+            path: cache.join("assets/objects").join(rel),
+            size,
+        });
+    }
+    println!(
+        "Downloading Minecraft {version} files from Mojang: {game_files} game files and {} assets \
+         (skipping {sound_objects} sound files a server doesn't need)",
+        files.len() - game_files
+    );
+    let _ = std::io::stdout().flush();
+    download_all(&agent, &files, &format!("Minecraft {version}"))?;
+    Ok(manifest)
+}
+
+fn java_platform() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "mac-os-arm64",
+        ("macos", "x86_64") => "mac-os",
+        ("linux", "x86_64") => "linux",
+        ("linux", "x86") => "linux-i386",
+        ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "windows-x64",
+        ("windows", "aarch64") => "windows-arm64",
+        ("windows", "x86") => "windows-x86",
+        _ => return None,
+    })
+}
+
+fn java_major_of(java: &Path) -> Option<u32> {
+    let output = Command::new(java).arg("-version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    let version = text
+        .split_whitespace()
+        .skip_while(|w| *w != "version")
+        .nth(1)?;
+    let mut parts = version.trim_matches('"').split(['.', '-', '+', '_']);
+    let first: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some(if first == 1 {
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0)
+    } else {
+        first
+    })
+}
+
+fn system_java(major: i64) -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(home).join("bin").join(exe));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(exe));
+        }
+    }
+    for candidate in candidates {
+        if candidate.is_file()
+            && java_major_of(&candidate).is_some_and(|found| i64::from(found) >= major)
+        {
+            return candidate
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+/// Makes a Java runtime of at least the version's major available: an installed one first, else
+/// Mojang's own runtime component downloaded into the cache. Returns its home when one was
+/// downloaded (so `horizon-prepare` can use it even when it is not on PATH).
+fn ensure_java(manifest: &Value, lock: &Lock, cache: &Path) -> Result<Option<PathBuf>, String> {
+    if system_java(lock.java_major).is_some() {
+        return Ok(None);
+    }
+    let Some(component) = manifest
+        .get("javaVersion")
+        .and_then(|j| j.get("component"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let platform = java_platform().ok_or("Mojang has no Java runtime for this computer")?;
+    let runtime = cache.join("runtime");
+    let home = runtime.join(component).join(platform).join(component);
+    let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+    let candidates = [home.join("jre.bundle/Contents/Home"), home.clone()];
+    for candidate in &candidates {
+        let java = candidate.join("bin").join(java_name);
+        if java.is_file()
+            && java_major_of(&java).is_some_and(|found| i64::from(found) >= lock.java_major)
+        {
+            return Ok(Some(candidate.clone()));
+        }
+    }
+    let agent = agent();
+    let index: Value = serde_json::from_slice(&fetch_bytes(&agent, JAVA_RUNTIMES)?)
+        .map_err(|e| format!("Mojang's Java index: {e}"))?;
+    let entry = index
+        .get(platform)
+        .and_then(|platform| platform.get(component))
+        .and_then(|runtimes| runtimes.get(0))
+        .filter(|entry| !entry.is_null())
+        .ok_or_else(|| format!("Mojang has no {component} runtime for {platform}"))?;
+    let meta = &entry["manifest"];
+    let manifest: Value = serde_json::from_slice(&fetch_checked(
+        &agent,
+        &text(meta, "url")?,
+        &text(meta, "sha1")?,
+    )?)
+    .map_err(|e| format!("Mojang's {component} manifest: {e}"))?;
+    let files = manifest["files"]
+        .as_object()
+        .ok_or_else(|| format!("Mojang's {component} manifest lists no files"))?;
+    let mut downloads = Vec::new();
+    let mut executables = Vec::new();
+    let mut links = Vec::new();
+    for (name, file) in files {
+        let relative = safe_relative(name)?;
+        match file.get("type").and_then(Value::as_str) {
+            Some("file") => {
+                let raw = &file["downloads"]["raw"];
+                let path = home.join(&relative);
+                let in_bin =
+                    relative.starts_with("bin") || relative.to_string_lossy().contains("/bin/");
+                if file.get("executable").and_then(Value::as_bool) == Some(true) || in_bin {
+                    executables.push(path.clone());
+                }
+                downloads.push(FileSpec {
+                    url: text(raw, "url")?,
+                    sha1: text(raw, "sha1")?,
+                    size: raw.get("size").and_then(Value::as_u64),
+                    path,
+                });
+            }
+            Some("link") => {
+                let target = text(file, "target")?;
+                links.push((home.join(relative), target));
+            }
+            _ => {}
+        }
+    }
+    println!(
+        "Downloading Mojang's Java {component} ({} files)",
+        downloads.len()
+    );
+    let _ = std::io::stdout().flush();
+    download_all(&agent, &downloads, "Java runtime")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in &executables {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        }
+        for (path, target) in &links {
+            if !link_stays_inside(&home, path, target) {
+                return Err(format!(
+                    "unsafe link {target:?} in Mojang's {component} manifest"
+                ));
+            }
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::remove_file(path);
+            std::os::unix::fs::symlink(target, path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (executables, links);
+    for candidate in &candidates {
+        let java = candidate.join("bin").join(java_name);
+        if java.is_file()
+            && java_major_of(&java).is_some_and(|found| i64::from(found) >= lock.java_major)
+        {
+            return Ok(Some(candidate.clone()));
+        }
+    }
+    Err(format!(
+        "Mojang's {component} runtime did not provide a working Java {} in {}",
+        lock.java_major,
+        home.display()
+    ))
+}
+
+fn link_stays_inside(home: &Path, link: &Path, target: &str) -> bool {
+    let mut depth = link
+        .strip_prefix(home)
+        .unwrap_or(link)
+        .components()
+        .count()
+        .saturating_sub(1);
+    for component in Path::new(target).components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn run_prepare(
+    prepare: &Path,
+    root: &Path,
+    cache: &Path,
+    lock: &Lock,
+    output: &Path,
+    java_home: Option<&Path>,
+) -> Result<(), String> {
+    let server_jar = cache
+        .join("versions")
+        .join(&lock.version)
+        .join(format!("{}-server.jar", lock.version));
+    let mut command = Command::new(prepare);
+    command
+        .arg("--prepare")
+        .arg("--root")
+        .arg(root)
+        .arg("--minecraft-dir")
+        .arg(cache)
+        .arg("--server-jar")
+        .arg(&server_jar)
+        .arg("--output")
+        .arg(output)
+        .stdin(Stdio::null());
+    if let Some(home) = java_home {
+        command.arg("--java-home").arg(home);
+    }
+    println!("Preparing the server game files with horizon-prepare…");
+    let _ = std::io::stdout().flush();
+    let status = command
+        .status()
+        .map_err(|e| format!("{}: {e}", prepare.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "horizon-prepare failed ({status}) while preparing the server game files"
+        ));
+    }
+    Ok(())
+}
+
+fn swap_in(staging: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("{} has no parent folder", dest.display()))?;
+    let name = dest.file_name().map_or_else(
+        || "resources".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let old = parent.join(format!(".{name}.previous-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&old);
+    let had_old = dest.symlink_metadata().is_ok();
+    if had_old {
+        fs::rename(dest, &old).map_err(|e| {
+            format!(
+                "{}: {e}; the previous game files are untouched",
+                dest.display()
+            )
+        })?;
+    }
+    if let Err(error) = fs::rename(staging, dest) {
+        if had_old {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(format!("{}: {error}", dest.display()));
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&old);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("horizon-auto-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn native_links_must_stay_inside_the_runtime_home() {
+        let home = Path::new("/rt");
+        assert!(link_stays_inside(home, &home.join("bin/java"), "../lib/x"));
+        assert!(!link_stays_inside(
+            home,
+            &home.join("bin/java"),
+            "../../etc/passwd"
+        ));
+        assert!(!link_stays_inside(home, &home.join("a"), "/etc/passwd"));
+    }
+
+    #[test]
+    fn paths_and_checksums_are_checked() {
+        assert!(safe_relative("a/b.txt").is_ok());
+        assert!(safe_relative("../x").is_err());
+        assert!(safe_relative("/abs").is_err());
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    }
+
+    #[test]
+    fn ensure_noops_when_resources_are_already_prepared() {
+        let dir = scratch("ready");
+        fs::write(dir.join("engine"), b"engine").unwrap();
+        let mut config = Config::default();
+        config.engine.path = "engine".into();
+        fs::write(
+            dir.join("server.toml"),
+            horizon_server_launch::config::render(&config),
+        )
+        .unwrap();
+        let resources = dir.join("resources");
+        fs::create_dir_all(&resources).unwrap();
+        for file in [
+            "facts.json",
+            "block-tags.json",
+            "registries.json",
+            "commands.json",
+        ] {
+            fs::write(resources.join(file), b"{}").unwrap();
+        }
+        fs::create_dir_all(resources.join("assets/minecraft/font")).unwrap();
+        fs::create_dir_all(resources.join("assets/minecraft/textures")).unwrap();
+        fs::write(resources.join("assets/minecraft/font/default.json"), b"{}").unwrap();
+        fs::write(resources.join("assets/minecraft/textures/block.png"), b"x").unwrap();
+        fs::write(
+            resources.join("horizon-resources.json"),
+            format!(
+                "{{\"schema\": 1, \"minecraft\": \"{}\"}}",
+                launch::GAME_VERSION
+            ),
+        )
+        .unwrap();
+        ensure(&dir).unwrap();
+        assert!(!dir.join(".horizon/minecraft").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_in_replaces_old_files_and_keeps_them_on_failure() {
+        let root = scratch("swap");
+        let staging = root.join("staging");
+        let destination = root.join("resources");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("new"), b"new").unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("old"), b"old").unwrap();
+        swap_in(&staging, &destination).unwrap();
+        assert_eq!(fs::read(destination.join("new")).unwrap(), b"new");
+        assert!(!destination.join("old").exists());
+        assert!(!staging.exists());
+        let missing = root.join("missing");
+        assert!(swap_in(&missing, &destination).is_err());
+        assert_eq!(fs::read(destination.join("new")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn serve(
+        body: &'static [u8],
+    ) -> (
+        String,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        let (stop_flag, counter) = (stop.clone(), count.clone());
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 1024];
+                        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => request.extend_from_slice(&buffer[..n]),
+                            }
+                        }
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{address}/file"), stop, count, handle)
+    }
+
+    #[test]
+    fn downloader_checks_checksums_and_reuses_complete_files() {
+        let dir = scratch("download");
+        let (url, stop, count, handle) = serve(b"hello");
+        let spec = FileSpec {
+            url: url.clone(),
+            sha1: sha1_hex(b"hello"),
+            size: Some(5),
+            path: dir.join("file"),
+        };
+        let client = agent();
+        download_file(&client, &spec).unwrap();
+        assert_eq!(fs::read(&spec.path).unwrap(), b"hello");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        download_file(&client, &spec).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let wrong = FileSpec {
+            url,
+            sha1: sha1_hex(b"other"),
+            size: Some(5),
+            path: dir.join("wrong"),
+        };
+        let error = download_file(&client, &wrong).unwrap_err();
+        assert!(error.contains("checksum"), "{error}");
+        assert!(!wrong.path.exists());
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
