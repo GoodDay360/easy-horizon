@@ -132,6 +132,10 @@ pub const EASY_REPO: &str = "GoodDay360/easy-horizon";
 /// organization is gone). Every file is still checked against upstream's signing keys.
 pub const UPSTREAM_DOWNLOADS: &str = "https://dl.playhorizon.dev";
 
+/// easy-horizon: published computed tables for `horizon-server`'s Java-free game-file setup.
+pub const SERVER_FACTS: &str =
+    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/main/server-facts.json";
+
 /// Where the fork publishes each game build's mod SDK (`sdk-<build id>`) and the game releases
 /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`
 /// overrides it.
