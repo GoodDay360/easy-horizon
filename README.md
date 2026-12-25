@@ -36,7 +36,8 @@ What Easy Horizon changes from upstream Horizon:
 - **Direct game download:** the Minecraft files come straight from Mojang; no existing install or
   copying from another launcher.
 - **One-command server setup:** `horizon-server start` downloads and prepares the Minecraft server
-  files from Mojang on first start when they're missing, so no manual `import-resources` step is needed.
+  files from Mojang on first start when they're missing, with no manual `import-resources` step and
+  no Java install needed.
 - **Cloudflare Tunnel:** join servers shared through a Cloudflare Tunnel from a built-in bridge;
   no cloudflared install, and the bridge stays up after the launcher closes.
 - **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and

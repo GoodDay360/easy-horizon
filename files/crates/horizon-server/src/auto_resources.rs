@@ -1,16 +1,18 @@
 //! easy-horizon: automatic game-file setup for `horizon-server`.
 //!
 //! On a start with no prepared game files, the server downloads the pinned Minecraft version from
-//! Mojang's public servers into a cache, checks every file against the sha1/size the version JSON
-//! (itself checked against research-lock.json) lists, downloads Mojang's Java runtime when this
-//! computer has no compatible Java, runs `horizon-prepare` on those files, and swaps the prepared
-//! folder into the first place the server reads game files from. Nothing of Mojang's is bundled;
+//! Mojang's public servers into a cache and assembles it without Java from published computed
+//! tables (`horizon-facts-<version>.zip`, verified by SHA-256) plus the client jar and assets.
+//! When tables for that version aren't published, it falls back to downloading the server jar,
+//! libraries and Mojang's Java runtime and running `horizon-prepare`. The prepared folder is
+//! swapped into the first place the server reads game files from. Nothing of Mojang's is bundled;
 //! this only fetches the version the server is already pinned to at runtime.
 
 use crate::import_resources;
 use horizon_server_launch::{self as launch, config::Config};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -25,10 +27,12 @@ const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_m
 const JAVA_RUNTIMES: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 const MAX_METADATA: u64 = 64 << 20;
 const MAX_FILE: u64 = 1 << 30;
+const FACTS_SCHEMA: i64 = 1;
 
 /// Ensures the server in `dir` has complete prepared game files. When they are missing or
-/// incomplete, downloads the pinned Minecraft version from Mojang, prepares it and installs it
-/// where the server reads it. Already prepared files make this a no-op.
+/// incomplete, downloads the pinned Minecraft version from Mojang and installs it where the
+/// server reads it. Uses published no-Java facts when available; otherwise prepares with Java.
+/// Already prepared files make this a no-op.
 pub fn ensure(dir: &Path) -> Result<(), String> {
     if prepared(dir)?.is_none() {
         return Ok(());
@@ -37,33 +41,14 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
     let Some((config, program)) = prepared(dir)? else {
         return Ok(());
     };
-    let (prepare, root) = find_preparer(&program)?;
-    let lock = read_lock(&root)?;
-    let expected = launch::GAME_VERSION;
-    if lock.version != expected {
-        return Err(format!(
-            "research-lock.json pins Minecraft {}, but this server needs {expected}",
-            lock.version
-        ));
-    }
     let program_dir = program
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", program.display()))?;
-    let cache = cache_dir(program_dir, &lock.version);
+    let version = launch::GAME_VERSION;
+    let cache = cache_dir(program_dir, version);
     fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    println!(
-        "Game files need preparing: downloading Minecraft {} from Mojang (one time)…",
-        lock.version
-    );
-    let manifest;
-    let java_home;
-    {
-        let _download_lock = lock_cache(&cache)?;
-        manifest = download_minecraft(&lock, &cache)?;
-        java_home = ensure_java(&manifest, &lock, &cache)?;
-    }
 
-    let destination = destination_for(&config, dir, &program, &lock.version)?;
+    let destination = destination_for(&config, dir, &program, version)?;
     let parent = destination
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", destination.display()))?;
@@ -78,29 +63,64 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
     )?;
     cleanup_before_prepare(&destination, parent, &name);
     let staging = parent.join(format!(".{name}.auto-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    let result = run_prepare(
-        &prepare,
-        &root,
-        &cache,
-        &lock,
-        &staging,
-        java_home.as_deref(),
-    );
+    remove_path(&staging);
+
+    let facts_agent = agent();
+    let mut facts_error = None;
+    let facts = match load_facts_entry(&facts_agent, &cache, version) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!(
+                "Note: could not load published no-Java game tables for Minecraft {version}: {error}"
+            );
+            facts_error = Some(error);
+            None
+        }
+    };
+    let result = match &facts {
+        Some(entry) => match prepare_with_facts(entry, &facts_agent, &cache, version, &staging) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("Could not assemble game files from published tables: {error}");
+                remove_path(&staging);
+                match prepare_with_java(&cache, version, &program, &staging) {
+                    Ok(()) => {
+                        println!("Preparing with Java succeeded instead.");
+                        Ok(())
+                    }
+                    Err(java_error) => Err(format!(
+                        "no-Java setup failed: {error}\nJava preparation also failed: {java_error}"
+                    )),
+                }
+            }
+        },
+        None => {
+            println!(
+                "No published no-Java game tables for Minecraft {version}; preparing with Java…"
+            );
+            match prepare_with_java(&cache, version, &program, &staging) {
+                Ok(()) => Ok(()),
+                Err(java_error) => match facts_error {
+                    Some(error) => Err(format!("{java_error}\nNo-Java setup unavailable: {error}")),
+                    None => Err(java_error),
+                },
+            }
+        }
+    };
     if let Err(error) = result {
-        let _ = fs::remove_dir_all(&staging);
+        remove_path(&staging);
         return Err(error);
     }
     let problems = import_resources::problems(&staging);
     if !problems.is_empty() {
-        let _ = fs::remove_dir_all(&staging);
+        remove_path(&staging);
         return Err(format!(
             "the prepared game files are incomplete:\n  {}",
             problems.join("\n  ")
         ));
     }
     if let Err(error) = swap_in(&staging, &destination) {
-        let _ = fs::remove_dir_all(&staging);
+        remove_path(&staging);
         return Err(error);
     }
     let resources = launch::resources(&config, dir, Some(&program))?;
@@ -108,9 +128,268 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
     println!(
         "Game files ready in {} (Minecraft {})",
         resources.display(),
-        lock.version
+        version
     );
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct FactsEntry {
+    url: String,
+    sha256: String,
+    sha1: String,
+    size: Option<u64>,
+    manifest_sha1: String,
+    client_sha1: String,
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_facts_manifest(bytes: &[u8], version: &str) -> Result<Option<FactsEntry>, String> {
+    let json: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("server-facts.json is not valid JSON: {e}"))?;
+    if json.get("schema").and_then(Value::as_i64) != Some(FACTS_SCHEMA) {
+        return Err("server-facts.json has an unknown schema".into());
+    }
+    let Some(entry) = json
+        .get("versions")
+        .and_then(|versions| versions.get(version))
+    else {
+        return Ok(None);
+    };
+    let field = |key: &str| -> Result<String, String> {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("server-facts.json entry for {version} has no {key}"))
+    };
+    let url = field("url")?;
+    let sha256 = field("sha256")?.to_ascii_lowercase();
+    let sha1 = field("sha1")?.to_ascii_lowercase();
+    let manifest_sha1 = field("manifest_sha1")?.to_ascii_lowercase();
+    let client_sha1 = field("client_sha1")?.to_ascii_lowercase();
+    if !valid_hex(&sha256, 64) {
+        return Err(format!(
+            "server-facts.json {version} sha256 is not 64 hex digits"
+        ));
+    }
+    if !valid_hex(&sha1, 40) || !valid_hex(&manifest_sha1, 40) || !valid_hex(&client_sha1, 40) {
+        return Err(format!(
+            "server-facts.json {version} has an invalid SHA-1 pin"
+        ));
+    }
+    Ok(Some(FactsEntry {
+        url,
+        sha256,
+        sha1,
+        size: entry.get("size").and_then(Value::as_u64),
+        manifest_sha1,
+        client_sha1,
+    }))
+}
+
+fn load_facts_entry(
+    agent: &ureq::Agent,
+    cache: &Path,
+    version: &str,
+) -> Result<Option<FactsEntry>, String> {
+    let cache_file = cache
+        .parent()
+        .map(|parent| parent.join("server-facts.json"));
+    let source = std::env::var("HORIZON_SERVER_FACTS_MANIFEST")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| horizon_addresses::SERVER_FACTS.to_string());
+    let fresh = if source.starts_with("http://") || source.starts_with("https://") {
+        fetch_bytes(agent, &source)
+    } else {
+        fs::read(&source).map_err(|e| format!("{source}: {e}"))
+    };
+    let (bytes, fresh) = match fresh {
+        Ok(bytes) => (bytes, true),
+        Err(error) => match cache_file.as_deref().and_then(|path| fs::read(path).ok()) {
+            Some(cached) => {
+                eprintln!("Using the cached server-facts.json manifest: {error}");
+                (cached, false)
+            }
+            None => return Err(error),
+        },
+    };
+    let entry = parse_facts_manifest(&bytes, version)?;
+    if fresh && let Some(path) = &cache_file {
+        let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if fs::write(&temp, &bytes).is_ok() {
+            #[cfg(windows)]
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&temp, path);
+            let _ = fs::remove_file(&temp);
+        }
+    }
+    Ok(entry)
+}
+
+fn facts_archive_path(cache: &Path, version: &str) -> PathBuf {
+    cache.join(format!("horizon-facts-{version}.zip"))
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn ensure_facts_archive(
+    agent: &ureq::Agent,
+    entry: &FactsEntry,
+    path: &Path,
+) -> Result<(), String> {
+    if path.is_file() && sha256_file(path).as_deref() == Some(entry.sha256.as_str()) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    if entry.url.starts_with("http://") || entry.url.starts_with("https://") {
+        let spec = FileSpec {
+            url: entry.url.clone(),
+            sha1: entry.sha1.clone(),
+            size: entry.size,
+            path: path.to_path_buf(),
+        };
+        download_file(agent, &spec)?;
+    } else if entry.url.contains("://") {
+        return Err(format!("unsupported facts URL scheme: {}", entry.url));
+    } else {
+        let source = Path::new(&entry.url);
+        let metadata = fs::metadata(source).map_err(|e| format!("{}: {e}", entry.url))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a file", entry.url));
+        }
+        if let Some(size) = entry.size.filter(|&size| size != metadata.len()) {
+            return Err(format!(
+                "{}: {} bytes, expected {size}",
+                entry.url,
+                metadata.len()
+            ));
+        }
+        let temp = path.with_extension(format!("zip.part-{}", std::process::id()));
+        if let Err(error) = fs::copy(source, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("{}: {error}", entry.url));
+        }
+        #[cfg(windows)]
+        let _ = fs::remove_file(path);
+        if let Err(error) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("{}: {error}", path.display()));
+        }
+    }
+    let actual = sha256_file(path)
+        .ok_or_else(|| format!("{}: cannot read the facts archive", path.display()))?;
+    if actual != entry.sha256 {
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "{}: sha256 is {actual}, expected {}",
+            entry.url, entry.sha256
+        ));
+    }
+    if sha1_file(path).as_deref() != Some(entry.sha1.as_str()) {
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "{}: sha1 differs from server-facts.json",
+            entry.url
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_with_facts(
+    entry: &FactsEntry,
+    agent: &ureq::Agent,
+    cache: &Path,
+    version: &str,
+    staging: &Path,
+) -> Result<(), String> {
+    println!(
+        "Game files need preparing: downloading Minecraft {version} from Mojang (no Java needed)…"
+    );
+    let (facts, client_jar, asset_index) = {
+        let _download_lock = lock_cache(cache)?;
+        let facts = facts_archive_path(cache, version);
+        ensure_facts_archive(agent, entry, &facts)?;
+        let lock = Lock {
+            version: version.to_string(),
+            manifest_sha1: entry.manifest_sha1.clone(),
+            accepted_manifest_sha1: Vec::new(),
+            accepted_asset_index_sha1: Vec::new(),
+            client_sha1: entry.client_sha1.clone(),
+            server_sha1: String::new(),
+            java_major: 0,
+        };
+        let manifest = download_minecraft(&lock, cache, true)?;
+        let index_id = manifest
+            .get("assetIndex")
+            .and_then(|index| index.get("id"))
+            .and_then(Value::as_str)
+            .ok_or("Mojang's version file has no asset index id")?
+            .to_string();
+        let client_jar = cache
+            .join("versions")
+            .join(version)
+            .join(format!("{version}.jar"));
+        let asset_index = cache
+            .join("assets/indexes")
+            .join(format!("{index_id}.json"));
+        (facts, client_jar, asset_index)
+    };
+    let assets_dir = cache.join("assets");
+    let log = |line: &str| println!("{line}");
+    let progress = |_fraction: f32| {};
+    let sources = horizon_platform::prepare::facts::Sources {
+        facts: &facts,
+        client_jar: &client_jar,
+        asset_index: &asset_index,
+        assets_dir: Some(&assets_dir),
+    };
+    println!("Assembling the server game files without Java…");
+    horizon_platform::prepare::facts::assemble(&sources, staging, &log, &progress)?;
+    Ok(())
+}
+
+fn prepare_with_java(
+    cache: &Path,
+    version: &str,
+    program: &Path,
+    staging: &Path,
+) -> Result<(), String> {
+    let (prepare, root) = find_preparer(program)?;
+    let lock = read_lock(&root)?;
+    if lock.version != version {
+        return Err(format!(
+            "research-lock.json pins Minecraft {}, but this server needs {version}",
+            lock.version
+        ));
+    }
+    let java_home = {
+        let _download_lock = lock_cache(cache)?;
+        println!(
+            "Game files need preparing: downloading Minecraft {version} from Mojang (one time)…"
+        );
+        let manifest = download_minecraft(&lock, cache, false)?;
+        ensure_java(&manifest, &lock, cache)?
+    };
+    run_prepare(&prepare, &root, cache, &lock, staging, java_home.as_deref())
 }
 
 #[derive(Debug)]
@@ -650,7 +929,7 @@ fn fetch_manifest(agent: &ureq::Agent, lock: &Lock) -> Result<Vec<u8>, String> {
     fetch_checked(agent, &text(entry, "url")?, &sha1)
 }
 
-fn download_minecraft(lock: &Lock, cache: &Path) -> Result<Value, String> {
+fn download_minecraft(lock: &Lock, cache: &Path, client_only: bool) -> Result<Value, String> {
     let agent = agent();
     let version = &lock.version;
     let versions = cache.join("versions").join(version);
@@ -682,34 +961,36 @@ fn download_minecraft(lock: &Lock, cache: &Path) -> Result<Value, String> {
         size: client.get("size").and_then(Value::as_u64),
         path: versions.join(format!("{version}.jar")),
     });
-    // Server jar.
-    let server = &manifest["downloads"]["server"];
-    let server_path = versions.join(format!("{version}-server.jar"));
-    files.push(FileSpec {
-        url: text(server, "url")?,
-        sha1: lock.server_sha1.clone(),
-        size: server.get("size").and_then(Value::as_u64),
-        path: server_path.clone(),
-    });
-    // Every client library in Maven layout. The preparer picks the ones for this OS; fetching all
-    // keeps this downloader independent of launcher rule details in newer version JSONs.
-    if let Some(libraries) = manifest.get("libraries").and_then(Value::as_array) {
-        for library in libraries {
-            let Some(artifact) = library
-                .get("downloads")
-                .and_then(|downloads| downloads.get("artifact"))
-                .filter(|artifact| !artifact.is_null())
-            else {
-                continue;
-            };
-            files.push(FileSpec {
-                url: text(artifact, "url")?,
-                sha1: text(artifact, "sha1")?,
-                size: artifact.get("size").and_then(Value::as_u64),
-                path: cache
-                    .join("libraries")
-                    .join(safe_relative(&text(artifact, "path")?)?),
-            });
+    if !client_only {
+        // Server jar.
+        let server = &manifest["downloads"]["server"];
+        let server_path = versions.join(format!("{version}-server.jar"));
+        files.push(FileSpec {
+            url: text(server, "url")?,
+            sha1: lock.server_sha1.clone(),
+            size: server.get("size").and_then(Value::as_u64),
+            path: server_path.clone(),
+        });
+        // Every client library in Maven layout. The preparer picks the ones for this OS; fetching all
+        // keeps this downloader independent of launcher rule details in newer version JSONs.
+        if let Some(libraries) = manifest.get("libraries").and_then(Value::as_array) {
+            for library in libraries {
+                let Some(artifact) = library
+                    .get("downloads")
+                    .and_then(|downloads| downloads.get("artifact"))
+                    .filter(|artifact| !artifact.is_null())
+                else {
+                    continue;
+                };
+                files.push(FileSpec {
+                    url: text(artifact, "url")?,
+                    sha1: text(artifact, "sha1")?,
+                    size: artifact.get("size").and_then(Value::as_u64),
+                    path: cache
+                        .join("libraries")
+                        .join(safe_relative(&text(artifact, "path")?)?),
+                });
+            }
         }
     }
     let game_files = files.len();
@@ -1247,6 +1528,31 @@ mod tests {
         assert!(swap_in(&missing, &destination).is_err());
         assert_eq!(fs::read(destination.join("new")).unwrap(), b"new");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn facts_manifest_entries_are_checked_and_selected_by_version() {
+        let good = br#"{
+            "schema": 1,
+            "versions": {
+                "26.4.1": {
+                    "url": "https://example.test/facts.zip",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 12,
+                    "manifest_sha1": "cccccccccccccccccccccccccccccccccccccccc",
+                    "client_sha1": "dddddddddddddddddddddddddddddddddddddddd"
+                }
+            }
+        }"#;
+        let entry = parse_facts_manifest(good, "26.4.1").unwrap().unwrap();
+        assert_eq!(entry.url, "https://example.test/facts.zip");
+        assert_eq!(entry.size, Some(12));
+        assert!(parse_facts_manifest(good, "99.0").unwrap().is_none());
+        let bad = br#"{"schema": 1, "versions": {"26.4.1": {
+            "url": "u", "sha256": "short", "sha1": "b", "manifest_sha1": "c", "client_sha1": "d"
+        }}}"#;
+        assert!(parse_facts_manifest(bad, "26.4.1").is_err());
     }
 
     #[test]

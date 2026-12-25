@@ -9,7 +9,7 @@ description = "Host a Horizon server: server.toml, the CLI and the supervisor th
 [dependencies]
 horizon-chunk-codec = { path = "../horizon-chunk-codec", default-features = false }
 horizon-chunk-store = { path = "../horizon-chunk-store" }
-horizon-platform = { path = "../horizon-platform", features = ["server-files", "world", "mod-runtime-process", "protocol"] }
+horizon-platform = { path = "../horizon-platform", features = ["server-files", "world", "mod-runtime-process", "protocol", "prepare"] }
 # Shared server configuration and launch command used by the native-mod launcher.
 horizon-server-launch = { path = "../horizon-server-launch" }
 # `horizon-server mcp`: the Model Context Protocol, shared with horizon-ctl and the launcher.
