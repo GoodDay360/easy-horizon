@@ -19,9 +19,14 @@ hidapi = { version = "2.6.7", default-features = false, features = ["linux-stati
 # HD haptics through the pad's own audio device (USB).
 cpal = "0.16"
 
-# Windows.Gaming.Input drives the four motors of a wired Xbox One pad, whose HID endpoint takes
-# no output report, and shares the pad with other programs. The same version gilrs uses.
+# `FF_RUMBLE` on an event device: the kernel's structs and ioctls.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# GameInput drives all four motors of a wired Xbox One pad in one state. WGI remains the
+# fallback on Windows versions without GameInput.
 [target.'cfg(target_os = "windows")'.dependencies]
+libloading = "0.8"
 windows = { version = "0.62", features = ["Gaming_Input", "Foundation_Collections"] }
 
 [lints]

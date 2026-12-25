@@ -8,7 +8,7 @@ use super::dynamic::{
 use super::schema::flat::entity_tree_known;
 use super::schema::{Key, Ty, block_entity_known, key};
 use super::tables as t;
-use super::{Cx, FixFn, drop_typed, items, mark_read, reread, reread_as};
+use super::{Cx, FixFn, drop_typed, items, mark_read, reread, reread_as, uuid_from_string};
 use horizon_core::nbt::{JavaString, Tag};
 
 pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
@@ -285,32 +285,20 @@ fn minecart_identifiers(cx: &mut Cx) {
 
 // ------------------------------------------------------------------ 108
 
-/// `UUID.fromString`.
-fn parse_uuid(s: &str) -> Option<(i64, i64)> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 5 {
-        return None;
-    }
-    let part = |i: usize| i64::from_str_radix(parts[i], 16).ok();
-    let mut most = part(0)? & 0xFFFF_FFFF;
-    most = (most << 16) | (part(1)? & 0xFFFF);
-    most = (most << 16) | (part(2)? & 0xFFFF);
-    let mut least = part(3)? & 0xFFFF;
-    least = (least << 48) | (part(4)? & 0xFFFF_FFFF_FFFF);
-    Some((most, least))
-}
-
 /// `EntityStringUuidFix`: the string UUID becomes a most/least pair.
 fn entity_string_uuid(cx: &mut Cx) {
-    cx.each(Ty::Entity, |e| {
-        if let Some(uuid) = as_str(e.get("UUID"))
-            && let Some((most, least)) = parse_uuid(&uuid)
-        {
-            remove(e, "UUID");
-            set(e, "UUIDMost", Tag::Long(most));
-            set(e, "UUIDLeast", Tag::Long(least));
-        }
-    });
+    cx.each(Ty::Entity, entity_string_uuid_tag);
+}
+
+/// One entity of [`entity_string_uuid`].
+pub(super) fn entity_string_uuid_tag(e: &mut Tag) {
+    if let Some(uuid) = as_str(e.get("UUID"))
+        && let Some((most, least)) = uuid_from_string(&uuid)
+    {
+        remove(e, "UUID");
+        set(e, "UUIDMost", Tag::Long(most));
+        set(e, "UUIDLeast", Tag::Long(least));
+    }
 }
 
 // ------------------------------------------------------------------ 109
@@ -535,14 +523,14 @@ fn zombie_villager_type(cx: &mut Cx) {
             return;
         }
         if e.get("ZombieType").is_none() {
-            let profession = as_int(e.get("VillagerProfession"), -1);
-            // Vanilla picks a random profession for an invalid one: nothing to match there.
-            let profession = if (0..6).contains(&profession) {
+            // 26.4: ZombieType is the profession plus one; an invalid profession gives 0 (a plain zombie).
+            let profession = as_int(e.get("VillagerProfession"), 0);
+            let profession = if (0..=4).contains(&profession) {
                 profession
             } else {
-                0
+                -1
             };
-            set(e, "ZombieType", Tag::Int(profession));
+            set(e, "ZombieType", Tag::Int(profession + 1));
         }
         remove(e, "IsVillager");
     });

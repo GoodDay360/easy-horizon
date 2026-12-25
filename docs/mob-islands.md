@@ -1,6 +1,6 @@
 # Parallel mob tick: reach and acceptance requirements
 
-Design: [#14457](https://gitlab.com/horizon-rust/horizon/-/issues/14457).
+Design: [#14457](https://github.com/horizon-rust/horizon/issues/14457).
 Implementation: `crates/horizon-client/src/game/creatures/mob_islands.rs`.
 The parallel mob loop (`mob_group.rs`, `mob_islands.rs`, `prep.rs`) is currently compiled only with the nondefault
 `upstream-parallel-mobs` feature (`game/mobs/creatures/mod.rs`), so `parallel_tick` does not run mob islands in the
@@ -101,6 +101,10 @@ its motion, is a second place of the pet's island (`Away`), with its reads aroun
 joins the mobs near its owner and no mob between. A pet whose owner isn't in this level gets no
 such place: it cannot teleport. The resource-backed regression teleports a wolf, a cat and a
 parrot from one herd to their owner in the next, with the third herd in a group of its own.
+
+## Villager points of interest
+
+A villager's claims are the points it already holds (its snapshot's `job`, `bed`, `potential_job` and `meeting`, at any distance) plus the POI blocks it could claim this tick: acquisition (`pois_in_range`) searches the world's POI index within 48 blocks (`POI_CLAIM`), so the planner enumerates those blocks (`villager_brain::pois_in_block_box`) once per column of villagers and claims their points, not the whole 48-block box around every villager. With no POI block in range a villager claims nothing and joins no village reader, so herds of villagers with no beds or job blocks tick apart however far a reader's village reads reach (#15519). A column too wide to enumerate (a teleporting meal's body reaches the world's floor) keeps the whole acquisition box instead.
 
 ## Teleport consumables
 
@@ -211,6 +215,11 @@ serial too. While no mod hooks, grouped turns skip the hooks that hand something
 listens) and keep the two notifications, which the server thread tells at the join, ordered by
 turn. A mob carrying a content mod's effect keeps the tick serial while mods
 are loaded. The entity tick Pre's cancellations are heard before the loop and passed to every group.
+
+A lingering potion cloud doses its mobs at its own place in the join order (#12183): a cloud
+that joined before some of the loop's mobs doses before the turn of the first of them, every mob
+in its box, whatever their island. A tick with such a dose runs serially. A cloud that joined after
+every mob doses after the loop, so its dose does not keep the tick serial (another rule still can).
 
 The tick profiler samples on whichever thread runs a mob: each helper samples for whoever
 samples on the server thread, into its own sums, which join the server thread's when it ends.

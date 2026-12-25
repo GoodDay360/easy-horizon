@@ -33,8 +33,9 @@ pub struct State {
     pub celebrating: bool,
     /// The raid is active (`hasActiveRaid`); set by the game every tick.
     pub active_raid: bool,
-    /// A raid is active within 96 blocks (`ServerLevel.isRaided`); set by
-    /// the game every tick for vindicators.
+    /// A raid is active within 96 blocks (`ServerLevel.isRaided`), which
+    /// `Raider.hasRaid` and the vindicator door opening read; set by the
+    /// game every tick for every raider.
     pub raided: bool,
     /// The raid is won or lost (`Raid.isOver`), lost (`isLoss`).
     pub raid_over: bool,
@@ -121,12 +122,25 @@ pub fn in_raid(m: &Mob) -> bool {
 pub fn has_active_raid(m: &Mob) -> bool {
     state(m).is_some_and(|s| s.active_raid)
 }
-/// `Raider.isCaptain`: the banner on the head of a patrol leader.
-///
-/// The worn stack (`extra.equipment`'s head) carries the ominous components so a
-/// client that only got `SetEquipment` (no `PatrolLeader` NBT) still draws
-/// the patterned banner (#4567).
+/// `Raid.getOminousBannerInstance` matches the head stack: the same item,
+/// count and components (`ItemStack.matches` in the two places vanilla asks).
+pub fn wears_ominous_banner(m: &Mob) -> bool {
+    m.extra
+        .slot_stack(horizon_items::equipment::HEAD)
+        .is_some_and(|s| &*s.item == BANNER && s.matches(&ominous_banner()))
+}
+
+/// `Raider.isCaptain`: the head matches the ominous banner instance AND the
+/// mob is a patrol leader. This is the host predicate (captain loot).
 pub fn is_captain(m: &Mob) -> bool {
+    wears_ominous_banner(m) && state(m).is_some_and(|s| s.patrol_leader)
+}
+
+/// Client display approximation of `isCaptain`: a client that only got
+/// `SetEquipment` (no `PatrolLeader` state) still draws the patterned banner
+/// (#4567), and a patrol leader's plain banner still suppresses the plain
+/// head-item drawing. Rendering only; never the host predicate.
+pub fn is_captain_display(m: &Mob) -> bool {
     if m.extra.head_id() != Some(BANNER) {
         return false;
     }
@@ -264,12 +278,6 @@ pub fn heightmap_pos(w: &MobWorld, x: i32, z: i32) -> [i32; 3] {
     [x, y, z]
 }
 
-/// `Vec3.yRot` (the angle is in radians, and the patrol goal passes 90).
-fn y_rot(v: Vec3, angle: f32) -> Vec3 {
-    let (cos, sin) = (f64::from(angle.cos()), f64::from(angle.sin()));
-    Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
-}
-
 /// `PatrollingMonster.LongDistancePatrolGoal`: walk toward the patrol target
 /// in 10 block hops (curving around it), the leader dragging its companions.
 #[derive(Clone, Debug)]
@@ -344,7 +352,8 @@ impl Goal for LongDistancePatrol {
             );
             let own = m.position;
             let distance = own.subtract(to);
-            let to = y_rot(distance, 90.0).scale(0.4).add_vector(to);
+            // `Vec3.yRot` takes radians, and vanilla passes 90.
+            let to = distance.rotate_y(90.0).scale(0.4).add_vector(to);
             let hop = to.subtract(own).normalize().scale(10.0).add_vector(own);
             let at = heightmap_pos(cx.w, hop.x.floor() as i32, hop.z.floor() as i32);
             let speed = if leader {
@@ -399,8 +408,9 @@ pub struct ObtainBanner {
     path_to_banner: Option<super::path::Path>,
 }
 impl ObtainBanner {
-    /// `ObtainRaidLeaderBannerGoal.cannotPickUpBanner`, less the head-banner
-    /// and living-leader checks.
+    /// `ObtainRaidLeaderBannerGoal.cannotPickUpBanner`, less the head's
+    /// ominous-match and living-leader checks (the game supplies `banner_at`
+    /// only when both pass).
     fn can_pick_up_banner(m: &Mob) -> bool {
         state(m).is_some_and(|s| s.active_raid && !s.raid_over && can_be_leader(m.species()))
     }
@@ -843,7 +853,7 @@ mod tests {
                 .and_then(|s| s.data())
                 .is_some_and(|d| d.ominous_banner)
         );
-        assert!(is_captain(&m));
+        assert!(is_captain(&m) && wears_ominous_banner(&m) && is_captain_display(&m));
         let saved = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None);
         let chances = saved.get("drop_chances").unwrap();
         assert_eq!(
@@ -855,19 +865,41 @@ mod tests {
             Some(&horizon_core::nbt::Tag::Float(0.65_f32.to_bits())),
             "equipping the banner preserves other slots' explicit chances"
         );
-        // Client that only saw SetEquipment: no PatrolLeader, still a captain.
+        // Client that only saw SetEquipment: no PatrolLeader. The host
+        // predicate (`is_captain`, for loot) is false; the display
+        // approximation still draws the banner.
         state_mut(&mut m).patrol_leader = false;
-        assert!(is_captain(&m));
+        assert!(!is_captain(&m) && wears_ominous_banner(&m) && is_captain_display(&m));
+        // A patrol leader given a plain white banner (command/data) is no
+        // captain either: the head must match the ominous instance. The
+        // display approximation still treats the leader's banner as worn.
+        state_mut(&mut m).patrol_leader = true;
+        m.extra.set_slot_stack(
+            horizon_items::equipment::HEAD,
+            Some(crate::items::ItemStack::new(BANNER, 1)),
+        );
+        assert!(!is_captain(&m) && !wears_ominous_banner(&m) && is_captain_display(&m));
+        // Saving writes the stack as worn: the plain banner stays plain, so
+        // the leader does not become a captain across a save/reload.
+        let saved = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None);
+        let equipment = horizon_items::equipment::Equipment::read(saved.get("equipment").unwrap());
+        let head = equipment.get(horizon_items::equipment::HEAD).unwrap();
+        assert_eq!(&*head.item, BANNER);
+        assert!(
+            !head.matches(&ominous_banner()),
+            "the saved head is the plain banner the raider holds"
+        );
+        state_mut(&mut m).patrol_leader = false;
+        assert!(!is_captain_display(&m));
         m.extra.set_slot_stack(horizon_items::equipment::HEAD, None);
-        assert!(!is_captain(&m));
+        assert!(!is_captain(&m) && !is_captain_display(&m));
     }
     #[test]
     fn long_distance_patrol_turns_by_ninety_radians() {
-        // PatrollingMonster passes 90.0F to Vec3.yRot (radians).
-        let v = y_rot(Vec3::new(10.0, 3.0, 0.0), 90.0);
-        let (c, s) = (90f64.cos(), 90f64.sin());
-        assert!((v.x - 10.0 * c).abs() < 1e-4 && (v.z + 10.0 * s).abs() < 1e-4);
-        assert_eq!(v.y, 3.0);
+        // PatrollingMonster passes 90.0F to Vec3.yRot (radians); the result is the game's own.
+        let v = Vec3::new(10.0, 3.0, 0.0).rotate_y(90.0);
+        let expected = [-4.480691850185394, 3.0, -8.939988613128662];
+        assert_eq!([v.x, v.y, v.z], expected);
     }
     #[test]
     fn closer_to_center_uses_block_centres() {

@@ -10,7 +10,12 @@ use horizon_core::nbt::Tag;
 use mod_api::{BlockState, TerrainPattern, TerrainView, TerrainViewError};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 pub(super) type Column = (i32, i32);
@@ -26,9 +31,21 @@ pub(super) const FACES: [Pos; 6] = [
     (0, 0, 1),
 ];
 const HORIZONTAL: [Column; 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+/// The columns one hub has with the encoders at a time.
 const IN_FLIGHT: usize = 32;
+const MAX_ENCODERS: usize = 4;
+/// How long a column whose encoding panicked waits before it is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 const CACHE_BYTES: usize = 32 << 20;
 const CACHE_COLUMNS: usize = 512;
+/// How long a prepared column is kept after its last use, so that the players it is sent to share it. Kept until
+/// the cache was full, every region ended up holding [`CACHE_BYTES`] of columns nobody waited for.
+const CACHE_IDLE: Duration = Duration::from_secs(10);
+/// The same for a hub with [`CROWD`] players or more: the next to arrive there needs the same columns.
+const CACHE_IDLE_CROWD: Duration = Duration::from_secs(300);
+const CROWD: usize = 4;
+/// How often the cache is looked through for columns to forget.
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 pub(super) fn column((x, _, z): Pos) -> Column {
     (x >> 4, z >> 4)
@@ -362,14 +379,13 @@ pub(super) struct Selection {
 }
 
 #[derive(Default)]
-pub(super) struct Views {
+pub(super) struct TerrainState {
     rules: FxHashMap<RuleId, Arc<Rules>>,
     generation: u64,
     pub(super) players: FxHashMap<u32, FxHashMap<String, Selection>>,
-    pub(super) resident: Resident,
 }
 
-impl Views {
+impl TerrainState {
     pub(super) fn define(
         &mut self,
         id: RuleId,
@@ -460,6 +476,131 @@ impl Views {
         let selection = self.players.get(&conn)?.get(dimension)?;
         Some((selection, self.rules.get(&selection.id?)?))
     }
+
+    pub(super) fn view_mut(
+        &mut self,
+        conn: u32,
+        dimension: &str,
+    ) -> Option<(&mut Selection, &Arc<Rules>)> {
+        let selection = self.players.get_mut(&conn)?.get_mut(dimension)?;
+        let rules = self.rules.get(&selection.id?)?;
+        Some((selection, rules))
+    }
+}
+
+/// Terrain view definitions and per-player assignments shared across the server hub and every
+/// resident region hub (`lan::Shared`). Each hub keeps its own [`Resident`] encoder cache.
+#[derive(Default)]
+pub(in crate::lan) struct SharedViews {
+    active: AtomicBool,
+    state: RwLock<TerrainState>,
+}
+
+impl SharedViews {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn read(&self) -> RwLockReadGuard<'_, TerrainState> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn write(&self) -> RwLockWriteGuard<'_, TerrainState> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn define(
+        &self,
+        id: RuleId,
+        spec: &TerrainView,
+        resolve: impl Fn(BlockState) -> Option<u32>,
+    ) -> Result<(), TerrainViewError> {
+        let mut state = self.write();
+        state.define(id, spec, resolve)?;
+        self.active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn select(
+        &self,
+        conn: u32,
+        dimension: &str,
+        owner: &'static str,
+        id: Option<u32>,
+    ) -> Result<(), TerrainViewError> {
+        if !self.is_active() {
+            return if id.is_some() {
+                Err(TerrainViewError::UnknownView)
+            } else {
+                Ok(())
+            };
+        }
+        self.write().select(conn, dimension, owner, id)
+    }
+
+    pub(super) fn remove_player(&self, conn: u32) {
+        if !self.is_active() {
+            return;
+        }
+        self.write().players.remove(&conn);
+    }
+
+    pub(super) fn has_views(&self, dimension: &str) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.read().players.values().any(|levels| {
+            levels
+                .get(dimension)
+                .is_some_and(|selection| selection.id.is_some())
+        })
+    }
+
+    pub(super) fn protected(&self, conn: u32, dimension: &str) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.read().view(conn, dimension).is_some()
+    }
+
+    pub(super) fn view_rules(&self, conn: u32, dimension: &str) -> Option<Arc<Rules>> {
+        if !self.is_active() {
+            return None;
+        }
+        self.read()
+            .view(conn, dimension)
+            .map(|(_, rules)| rules.clone())
+    }
+
+    pub(super) fn retain_reveals(
+        &self,
+        conn: u32,
+        dimension: &str,
+        mut keep: impl FnMut(&Pos) -> bool,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        {
+            let state = self.read();
+            if state
+                .players
+                .get(&conn)
+                .and_then(|levels| levels.get(dimension))
+                .is_none_or(|selection| selection.reveals.is_empty())
+            {
+                return;
+            }
+        }
+        if let Some(selection) = self
+            .write()
+            .players
+            .get_mut(&conn)
+            .and_then(|levels| levels.get_mut(dimension))
+        {
+            selection.reveals.retain(|p| keep(p));
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -526,6 +667,7 @@ struct Cached {
     encoder: TerrainEncoder,
     ready: Ready,
     include_far: bool,
+    used: Instant,
 }
 
 impl Cached {
@@ -563,10 +705,14 @@ struct Job {
     encoder: TerrainEncoder,
     rules: Arc<Rules>,
     include_far: bool,
+    #[cfg(test)]
+    panics: bool,
 }
 
 impl Job {
     fn run(self, sections: &mut TerrainSections) -> (Key, Cached) {
+        #[cfg(test)]
+        assert!(!self.panics, "a column that panics");
         let neighbours = [3, 5, 1, 7].map(|i| self.columns[i].clone());
         let mut faces = Faces::new(&neighbours);
         let wires = self
@@ -612,70 +758,136 @@ impl Job {
                 encoder: self.encoder,
                 ready,
                 include_far: self.include_far,
+                used: Instant::now(),
             },
         )
     }
 }
 
-type Done = (Key, Cached);
+/// A column encoded, or None if that panicked.
+type Done = (Key, Option<Cached>);
+
+/// A job, where its result goes and the hub that waits for it.
+struct Task {
+    job: Job,
+    reply: mpsc::Sender<Done>,
+    hub: Weak<()>,
+}
+
+/// The encoder threads every hub shares: each region has a hub, and threads of a hub's own grew with
+/// the regions, nearly all of them asleep. None if no thread could start; the next column asks again.
+fn encoders() -> Option<mpsc::Sender<Task>> {
+    static POOL: Mutex<Option<mpsc::Sender<Task>>> = Mutex::new(None);
+    let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+    if pool.is_none() {
+        let (jobs, work) = mpsc::channel::<Task>();
+        let work = Arc::new(Mutex::new(work));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_ENCODERS));
+        let started = (0..threads)
+            .filter(|index| {
+                let work = work.clone();
+                std::thread::Builder::new()
+                    .name(format!("Terrain view encoder #{index}"))
+                    .spawn(move || encode_loop(&work))
+                    .is_ok()
+            })
+            .count();
+        if started > 0 {
+            *pool = Some(jobs);
+        }
+    }
+    pool.clone()
+}
+
+fn encode_loop(work: &Mutex<mpsc::Receiver<Task>>) {
+    let mut sections = TerrainSections::default();
+    horizon_threads::release_if_asked();
+    loop {
+        let task = work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_timeout(horizon_threads::RELEASE_POLL);
+        match task {
+            // Its region is gone: leave the thread to the others.
+            Ok(task) if task.hub.strong_count() == 0 => {}
+            Ok(Task { job, reply, .. }) => {
+                let key = job.key.clone();
+                // A panic is one column's: the other hubs still need this thread.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.run(&mut sections)
+                }));
+                let done = done.map_or_else(
+                    |_| {
+                        sections = TerrainSections::default();
+                        (key, None)
+                    },
+                    |(key, cached)| (key, Some(cached)),
+                );
+                let _ = reply.send(done);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        horizon_threads::release_if_asked();
+    }
+}
 
 struct Worker {
-    jobs: mpsc::SyncSender<Job>,
+    jobs: mpsc::Sender<Task>,
+    reply: mpsc::Sender<Done>,
     done: mpsc::Receiver<Done>,
+    /// Gone with the hub: its queued jobs are skipped.
+    hub: Arc<()>,
 }
 
 impl Worker {
     fn start() -> Option<Self> {
-        let (jobs, work) = mpsc::sync_channel::<Job>(IN_FLIGHT);
         let (reply, done) = mpsc::channel();
-        let work = Arc::new(Mutex::new(work));
-        let workers =
-            std::thread::available_parallelism().map_or(1, |n| if n.get() >= 4 { 2 } else { 1 });
-        let mut started = false;
-        for index in 0..workers {
-            let (work, reply) = (work.clone(), reply.clone());
-            started |= std::thread::Builder::new()
-                .name(format!("Terrain view encoder #{index}"))
-                .spawn(move || {
-                    let mut sections = TerrainSections::default();
-                    loop {
-                        let Ok(job) = work.lock().unwrap().recv() else {
-                            return;
-                        };
-                        if reply.send(job.run(&mut sections)).is_err() {
-                            return;
-                        }
-                    }
-                })
-                .is_ok();
-        }
-        started.then_some(Self { jobs, done })
+        Some(Self {
+            jobs: encoders()?,
+            reply,
+            done,
+            hub: Arc::new(()),
+        })
     }
 }
 
 #[derive(Default)]
-pub(super) struct Resident {
+pub(in crate::lan) struct Resident {
     #[cfg(test)]
     pub(in crate::lan) submitted: usize,
+    /// Makes the next jobs panic.
+    #[cfg(test)]
+    pub(in crate::lan) panics: usize,
     worker: Option<Worker>,
     dimension: Option<Arc<str>>,
     // Every candidate is checked or queued once per level pass, even while many guests share
     // the same queue at spawn. None means the work is still pending or the queue had no room.
     pass: FxHashMap<Key, Option<Ready>>,
     pending: FxHashSet<Key>,
+    /// The columns whose encoding panicked, with when: not sent until it works.
+    failed: FxHashMap<Key, Instant>,
     cache: FxHashMap<Key, Cached>,
     ordering: VecDeque<Key>,
     bytes: usize,
+    swept: Option<Instant>,
 }
 
 impl Resident {
-    pub(super) fn poll(&mut self) {
+    /// `guests`: the hub's.
+    pub(super) fn poll(&mut self, guests: usize) {
         self.pass.clear();
+        self.drop_unused(guests);
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
         while let Ok((key, result)) = worker.done.try_recv() {
             self.pending.remove(&key);
+            let Some(result) = result else {
+                self.failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
+                self.failed.insert(key, Instant::now());
+                continue;
+            };
             self.bytes += result.bytes();
             self.cache.insert(key.clone(), result);
             self.ordering.push_back(key);
@@ -689,6 +901,51 @@ impl Resident {
                 }
             }
         }
+    }
+
+    /// Forgets the columns that unloaded or changed since, and those not asked for lately; `guests`: the hub's.
+    fn drop_unused(&mut self, guests: usize) {
+        let now = Instant::now();
+        if self
+            .swept
+            .is_some_and(|at| now.duration_since(at) < SWEEP_EVERY)
+        {
+            return;
+        }
+        self.swept = Some(now);
+        let idle = if guests < CROWD {
+            CACHE_IDLE
+        } else {
+            CACHE_IDLE_CROWD
+        };
+        let mut bytes = 0;
+        self.cache.retain(|_, cached| {
+            let keep = cached.chunk.strong_count() > 0
+                && now.saturating_duration_since(cached.used) < idle;
+            if keep {
+                bytes += cached.bytes();
+            }
+            keep
+        });
+        if self.ordering.len() > self.cache.len() {
+            self.ordering.retain(|key| self.cache.contains_key(key));
+        }
+        self.bytes = bytes;
+    }
+
+    /// The columns kept, and their bytes.
+    #[cfg(test)]
+    pub(in crate::lan) fn kept(&self) -> (usize, usize) {
+        (self.cache.len(), self.bytes)
+    }
+
+    /// As if no column had been asked for since `ago`.
+    #[cfg(test)]
+    pub(in crate::lan) fn idle(&mut self, ago: Duration) {
+        for cached in self.cache.values_mut() {
+            cached.used -= ago;
+        }
+        self.swept = None;
     }
 
     pub(super) fn can_queue(&self) -> bool {
@@ -728,6 +985,7 @@ impl Resident {
         let chunk = ctx.world.chunks.get(&at)?;
         if let Some(cached) = self.cache.get_mut(key) {
             if cached.current(ctx, chunk, rules) {
+                cached.used = Instant::now();
                 return Some(cached.ready.clone());
             }
             self.bytes -= cached.bytes();
@@ -736,6 +994,12 @@ impl Resident {
         }
         if self.pending.contains(key) {
             return None;
+        }
+        if let Some(at) = self.failed.get(key) {
+            if at.elapsed() < RETRY_AFTER {
+                return None;
+            }
+            self.failed.remove(key);
         }
         if !ctx.encoder.terrain_eligible(chunk, rules) {
             return Some(Ready::Ordinary);
@@ -755,21 +1019,28 @@ impl Resident {
                 protos[i] = (ctx.protos)(at.0, at.1);
             }
         }
-        if self
-            .worker
-            .as_ref()?
-            .jobs
-            .try_send(Job {
-                key: key.clone(),
-                chunk: chunk.clone(),
-                columns,
-                protos,
-                encoder: ctx.encoder.terrain_encoder(),
-                rules: rules.clone(),
-                include_far: ctx.include_far,
-            })
-            .is_ok()
-        {
+        let worker = self.worker.as_ref()?;
+        let job = Job {
+            key: key.clone(),
+            chunk: chunk.clone(),
+            columns,
+            protos,
+            encoder: ctx.encoder.terrain_encoder(),
+            rules: rules.clone(),
+            include_far: ctx.include_far,
+            #[cfg(test)]
+            panics: {
+                let panics = self.panics > 0;
+                self.panics = self.panics.saturating_sub(1);
+                panics
+            },
+        };
+        let task = Task {
+            job,
+            reply: worker.reply.clone(),
+            hub: Arc::downgrade(&worker.hub),
+        };
+        if worker.jobs.send(task).is_ok() {
             self.pending.insert(key.clone());
             #[cfg(test)]
             {

@@ -10,17 +10,49 @@ static SINE: OnceLock<Box<[f32]>> = OnceLock::new();
 /// Differential validation checks all 65,536 entries on the tested platform.
 pub fn sine_table() -> &'static [f32] {
     SINE.get_or_init(|| {
-        (0..65536)
+        let mut table: Vec<f32> = (0..65536)
             .map(|i| (i as f64 / SCALE).sin() as f32)
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
+            .collect();
+        // 26.4 pins the cardinal entries after generation.
+        table[0] = 0.0;
+        table[16384] = 1.0;
+        table[32768] = 0.0;
+        table[49152] = -1.0;
+        table.into_boxed_slice()
     })
 }
 pub fn sin(angle: f64) -> f32 {
-    sine_table()[((angle * SCALE) as i64 & 65535) as usize]
+    // 26.4 rounds to the nearest table entry and negates for negative angles.
+    if angle >= 0.0 {
+        sine_table()[((angle * SCALE + 0.5) as i64 & 65535) as usize]
+    } else {
+        -sine_table()[(((-angle) * SCALE + 0.5) as i64 & 65535) as usize]
+    }
 }
 pub fn cos(angle: f64) -> f32 {
-    sine_table()[((angle * SCALE + 16384.0) as i64 & 65535) as usize]
+    if angle >= 0.0 {
+        sine_table()[((angle * SCALE + 16384.0 + 0.5) as i64 & 65535) as usize]
+    } else {
+        sine_table()[(((-angle) * SCALE + 16384.0 + 0.5) as i64 & 65535) as usize]
+    }
+}
+/// `(sin(angle), cos(angle))` from one table fetch, with the same index
+/// arithmetic as `sin` and `cos` applied to the shared scaled angle.
+pub fn sin_cos(angle: f64) -> (f32, f32) {
+    let table = sine_table();
+    if angle >= 0.0 {
+        let scaled = angle * SCALE;
+        (
+            table[((scaled + 0.5) as i64 & 65535) as usize],
+            table[((scaled + 16384.0 + 0.5) as i64 & 65535) as usize],
+        )
+    } else {
+        let scaled = (-angle) * SCALE;
+        (
+            -table[((scaled + 0.5) as i64 & 65535) as usize],
+            table[((scaled + 16384.0 + 0.5) as i64 & 65535) as usize],
+        )
+    }
 }
 
 /// `Mth.atan2`: vanilla's table-driven arctangent.
@@ -31,11 +63,11 @@ pub fn atan2(mut y: f64, mut x: f64) -> f64 {
             .map(|i| {
                 let a = fdlibm_asin(f64::from(i) / 256.0);
                 // HotSpot's x86-64 cosine intrinsic rounds entry 61 one ulp
-                // above the correctly rounded value the platform cos gives.
-                let c = if i == 61 {
+                // above the correctly rounded value `jmath::cos` gives.
+                let c = if i == 61 && cfg!(not(target_arch = "aarch64")) {
                     f64::from_bits(0x3fef_140a_0a08_6af1)
                 } else {
-                    a.cos()
+                    crate::jmath::cos(a)
                 };
                 (a, c)
             })
@@ -355,6 +387,32 @@ mod tests {
         assert_eq!(fdlibm_asin(60.0 / 256.0).to_bits(), 0x3fce_481c_0fce_7134);
         assert_eq!(fdlibm_asin(61.0 / 256.0).to_bits(), 0x3fce_cbd7_5b6c_d8f0);
     }
+    /// What 26.4.1 computes on x86-64 HotSpot for angles whose cosine in the
+    /// table an Intel Mac's libm rounds the other way (as HotSpot's own does
+    /// on AArch64).
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn atan2_builds_its_table_with_javas_cosine() {
+        for (y, x, r) in [
+            (
+                0xc012_8229_2bad_12dc_u64,
+                0x4020_4033_4078_7c7a_u64,
+                0xbfe0_90b4_a39d_11a1_u64,
+            ),
+            (
+                0xbfef_c046_9b42_7eca,
+                0xbfec_51f6_1504_5416,
+                0xc002_64a3_4a32_ee22,
+            ),
+            (
+                0x4029_c801_a88f_9084,
+                0xc028_1d97_56e1_e572,
+                0x4002_9524_f0c2_329a,
+            ),
+        ] {
+            assert_eq!(atan2(f64::from_bits(y), f64::from_bits(x)).to_bits(), r);
+        }
+    }
     /// An off-rail minecart summoned at (4103.5, 300, 4103.5) with Motion
     /// [0.1, 0.25, -0.3] saves Rotation 108.43497 after one tick and 108.43496
     /// after the second (0.95F air drag) in 26.3 (#13204); the platform atan2
@@ -373,9 +431,27 @@ mod tests {
         assert_eq!(sin(0.0).to_bits(), 0.0f32.to_bits());
         assert_eq!(sin(f64::NAN), sin(0.0));
         assert_eq!(sin(f64::INFINITY), sine_table()[65535]);
-        assert_eq!(sin(f64::NEG_INFINITY), sine_table()[0]);
+        assert_eq!(sin(f64::NEG_INFINITY), -sine_table()[65535]);
         assert_eq!(cos(0.0), 1.0);
         assert_eq!(sin(std::f64::consts::FRAC_PI_2), 1.0);
+    }
+
+    #[test]
+    fn sin_cos_matches_sin_and_cos() {
+        for angle in [
+            0.0,
+            1.0,
+            -1.0,
+            std::f64::consts::FRAC_PI_2,
+            -std::f64::consts::TAU,
+            100.0,
+            -100.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(sin_cos(angle), (sin(angle), cos(angle)), "angle={angle}");
+        }
     }
 
     #[test]

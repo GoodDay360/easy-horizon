@@ -28,17 +28,15 @@ impl Game<'_> {
             return false;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let hover = match self.slot_at(&batch, self.cursor.0, self.cursor.1) {
+        let hover = match self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) {
             None => Hover::Nothing,
-            Some(slot) if slot >= Creative::DISPLAY => {
-                let first = self.creative_screen.first_row(&self.pack.names);
-                Hover::Display {
-                    filled: self
-                        .creative_screen
-                        .shown(&self.pack.names, first * 9 + slot - Creative::DISPLAY)
-                        .is_some(),
-                }
-            }
+            Some(slot) if slot >= Creative::DISPLAY => Hover::Display {
+                filled: self
+                    .creative_screen
+                    .display_window(&self.pack.names)
+                    .stack(slot)
+                    .is_some(),
+            },
             Some(_) => Hover::Slot,
         };
         search_key_swaps(numeric, true, hover, self.carried.is_some()) && self.inventory_hotkey(key)
@@ -56,7 +54,7 @@ impl Game<'_> {
             return false;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return false;
         };
         let hotbar = HOTBAR_DIGITS
@@ -96,7 +94,7 @@ impl Game<'_> {
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
         let Some(slot) = self
-            .slot_at(&batch, self.cursor.0, self.cursor.1)
+            .slot_at(&batch, self.cursor.input().0, self.cursor.input().1)
             .filter(|_| menu)
         else {
             return;
@@ -107,6 +105,39 @@ impl Game<'_> {
             self.container_changed(key);
         }
     }
+    /// Which mod slot `slot` names now, as the server's snapshot knows it.
+    fn extra_slot_identity(&self, slot: Option<usize>) -> Option<(String, i64)> {
+        let extra = self.inventory_extra_slot(slot?)?;
+        Some((
+            extra.id.clone(),
+            self.remote.as_ref()?.inventory_extra_generation,
+        ))
+    }
+    /// Remembers the mod slot a press landed on, for its release.
+    pub(in crate::game) fn note_extra_press(&mut self, slot: Option<usize>) {
+        if self.inv_clicks.quick_crafting().is_some() {
+            return;
+        }
+        let pressed = self.extra_slot_identity(slot);
+        if let Some(remote) = self.remote.as_mut() {
+            remote.inventory_extra_press = pressed;
+        }
+    }
+    /// Whether a release over `slot` must click nothing: the mod slot under the pointer, or
+    /// the one the press landed on, is not the same one. `dragged` is a quick craft drag that
+    /// collected slots.
+    pub(in crate::game) fn extra_release_refused(
+        &mut self,
+        slot: Option<usize>,
+        dragged: bool,
+    ) -> bool {
+        let released = self.extra_slot_identity(slot);
+        let pressed = self
+            .remote
+            .as_mut()
+            .and_then(|remote| remote.inventory_extra_press.take());
+        !dragged && pressed != released
+    }
     /// The plain inventory mouse press: starts a quick craft drag when a
     /// stack is held, else the normal click. A double click gathers on the
     /// release (`mouseReleased`).
@@ -114,10 +145,10 @@ impl Game<'_> {
         use horizon_client::container_screen::Target;
         use horizon_client::menu::Input;
         self.direct_craft_stop();
+        // A new press is a new physical click: the mods may be asked again (the guard only
+        // stops the fallbacks of one press from asking twice).
+        self.mod_quick_move_declined = None;
         if self.mod_browser_press(right) {
-            return;
-        }
-        if !right && self.sort_press() {
             return;
         }
         // AbstractRecipeBookScreen lets the book handle its buttons before
@@ -132,6 +163,7 @@ impl Game<'_> {
             return;
         }
         let (slot, outside) = self.inventory_target();
+        self.note_extra_press(slot);
         // mouseClicked: `lastClickSlot = slot` for every press that reaches
         // the container, and the double click is the same slot and button
         // within 250 ms. A click outside records no slot, ending the chain.
@@ -143,7 +175,10 @@ impl Game<'_> {
         );
         // mouseClicked: `doubleclick` is the same slot and button again; it
         // sticks until the release decides what the chain does.
-        self.inv_double_click = double;
+        self.inv_double_click = double
+            && !slot.is_some_and(|slot| {
+                self.shows_inventory_extra_slots() && Self::is_inventory_extra_slot(slot)
+            });
         let shift = self.has_shift_down();
         let target = Target::of(slot, outside);
         let input = self.inv_clicks.press(
@@ -163,9 +198,6 @@ impl Game<'_> {
                 }
                 None => {}
             }
-            return;
-        }
-        if self.tweak_press(slot, right, shift) {
             return;
         }
         if let Some(slot) = slot
@@ -225,13 +257,12 @@ impl Game<'_> {
             }
             return;
         }
-        self.click_inventory(right);
+        // The book already saw this press above; a second dispatch could
+        // place the recipe under a just-refused overlay click.
+        self.click_inventory_after_book(right);
     }
     /// Mouse movement while a quick craft drag is running.
     pub(super) fn inventory_drag_move(&mut self) {
-        if self.tweaks_on() && self.tweak_drag_move(self.inventory_target().0) {
-            return;
-        }
         let Some((ty, slots)) = self.inv_drag.clone() else {
             return;
         };
@@ -242,7 +273,7 @@ impl Game<'_> {
             [r.config.width, r.config.height],
             self.settings.gui_scale_inputs(),
         );
-        if let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1)
+        if let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1)
             && slot != 200
             && slot < Creative::DISPLAY
             && !slots.contains(&slot)
@@ -264,7 +295,9 @@ impl Game<'_> {
         });
         allowed
     }
-    /// The hovered slot and whether the cursor is outside the window.
+    /// The hovered slot and whether the cursor is outside the window. A slot a
+    /// mod moved (`set_screen_slot`) is never outside, as a Java screen that
+    /// places slots outside its image widens `hasClickedOutside` over them.
     pub(super) fn inventory_target(&self) -> (Option<usize>, bool) {
         let Some(r) = self.renderer.as_ref() else {
             return (None, false);
@@ -273,10 +306,10 @@ impl Game<'_> {
             [r.config.width, r.config.height],
             self.settings.gui_scale_inputs(),
         );
-        (
-            self.slot_at(&batch, self.cursor.0, self.cursor.1),
-            self.clicked_outside(&batch),
-        )
+        let cursor = self.cursor.input();
+        let slot = self.slot_at(&batch, cursor.0, cursor.1);
+        let moved = slot.is_some_and(|slot| self.moved_slot(slot).is_some());
+        (slot, !moved && self.clicked_outside(&batch))
     }
     pub(super) fn screen_button(right: bool) -> horizon_client::container_screen::Button {
         use horizon_client::container_screen::Button;
@@ -312,6 +345,13 @@ impl Game<'_> {
     /// `hasClickedOutside` of the open screen at the cursor.
     pub(super) fn clicked_outside(&self, batch: &HudBatch) -> bool {
         use horizon_client::container_screen::{Book, clicked_outside};
+        if self.shows_inventory_extra_slots()
+            && self
+                .slot_at(batch, self.cursor.input().0, self.cursor.input().1)
+                .is_some_and(Self::is_inventory_extra_slot)
+        {
+            return false;
+        }
         let image = self.container_image(batch);
         let book = self
             .recipe_book_area(batch)
@@ -319,12 +359,7 @@ impl Game<'_> {
                 visible,
                 selected_tab_hovered: tab_hovered,
             });
-        clicked_outside(
-            f64::from(self.cursor.0),
-            f64::from(self.cursor.1),
-            image,
-            book,
-        )
+        clicked_outside(self.cursor.position.0, self.cursor.position.1, image, book)
     }
     /// The open container screen's window: its place and size.
     pub(super) fn container_image(
@@ -344,14 +379,24 @@ impl Game<'_> {
         let (shift, width, height) = if self.screen == Screen::Creative {
             (0.0, Creative::WIDTH, Creative::HEIGHT)
         } else {
-            let (shift, width) = match self.station.as_ref().map(|s| s.kind) {
-                Some(stations::Kind::Merchant) => (-50.0, 276.0),
-                Some(stations::Kind::Beacon) => (beacon::SHIFT, 230.0),
-                _ => (0.0, self.native_screen_width().unwrap_or(176.0)),
+            let width = match self.station.as_ref().map(|s| s.kind) {
+                Some(stations::Kind::Merchant) => 276.0,
+                Some(stations::Kind::Beacon) => 230.0,
+                _ => self.native_screen_width().unwrap_or(176.0),
             };
-            (shift, width, self.screen_height())
+            (self.left_pos_shift(), width, self.screen_height())
         };
         [ox + shift, oy, width, height]
+    }
+    /// How far the window's `leftPos` is right of the origin `slot_position`
+    /// measures from: the merchant's and the beacon's wider windows start left
+    /// of it.
+    pub(super) fn left_pos_shift(&self) -> f32 {
+        match self.station.as_ref().map(|s| s.kind) {
+            Some(stations::Kind::Merchant) => -50.0,
+            Some(stations::Kind::Beacon) => beacon::SHIFT,
+            _ => 0.0,
+        }
     }
     /// The build's panel as `AbstractContainerScreen`'s `leftPos`/`topPos`/
     /// `imageWidth`/`imageHeight`, the shape `hasClickedOutside` reads.
@@ -409,8 +454,14 @@ impl Game<'_> {
     pub(super) fn inventory_mouse_release(&mut self, right: bool) {
         use horizon_client::container_screen::{Release, Target};
         use horizon_client::menu::Input;
-        self.tweak_release();
         let (slot, outside) = self.inventory_target();
+        let dragged = self.inv_drag.as_ref().is_some_and(|(_, s)| !s.is_empty());
+        if self.extra_release_refused(slot, dragged) {
+            self.inv_drag = None;
+            self.inv_double_click = false;
+            self.inv_clicks.skip_release();
+            return;
+        }
         // mouseReleased's double click: on the release ending the chain, a
         // Shift still held quick-moves every stack of `lastQuickMoved`'s
         // item in this container (the hotkeyless sequence's second press
@@ -420,6 +471,7 @@ impl Game<'_> {
             && !right
             && !outside
             && let Some(slot) = slot
+            && !(self.shows_inventory_extra_slots() && Self::is_inventory_extra_slot(slot))
             && self.pick_all_allowed(slot)
         {
             self.inv_double_click = false;
@@ -445,7 +497,6 @@ impl Game<'_> {
             }
             return;
         }
-        let dragged = self.inv_drag.as_ref().is_some_and(|(_, s)| !s.is_empty());
         let release = self.inv_clicks.release(
             &Target::of(slot, outside),
             Self::screen_button(right),

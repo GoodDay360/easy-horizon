@@ -44,6 +44,8 @@ COMPONENTS = [
     '{"nbt":"foo","storage":"a:b","interpret":true}', '{"keybind":"key.jump"}', "'single'", '{text:"snbt"}', '{text:"a",extra:["b",{text:"c"}]}',
     '{"text":"x","hover_event":{"action":"show_text","value":"y"}}', '{"text":"x","click_event":{"action":"open_url","url":"https://a.b"}}',
     '{"text":"x","click_event":{"action":"run_command","command":"/help"}}', '{"text":"x","font":"minecraft:uniform"}',
+    '{"text":"x","click_event":{"action":"change_page","page":2}}', '{"text":"x","click_event":{"action":"open_url","url":"HTTPS://a.b"}}',
+    '{"text":"x","click_event":{"action":"open_url","url":"http://[::1%eth0]/"}}',
     '{"text":"x","color":"#ff00ff"}', '{"text":"x","shadow_color":-1}', '{"text":"x","insertion":"y"}', '[]', '[1,2]', '""', '{}',
     '{"type":"text","text":"x"}', '{"type":"translatable","translate":"x"}', '{"translate":"x","fallback":"y"}',
     '{"object":"atlas","sprite":"item/porkchop"}', '{"object":"player","player":{"name":"Notch"}}',
@@ -55,6 +57,11 @@ BAD_COMPONENTS = [
     '{"score":{"name":"@s"}}', '{"keybind":5}', '{"text":"x","click_event":{"action":"nope"}}', '{"text":"x","bold":"maybe"}',
     '{"translate":"x","with":5}', '{"text":"x","color":"#gggggg"}', '{"text":"x","hover_event":{"action":"show_text"}}', 'nope',
     '{"text":"x","font":"Bad Font"}', '{"nbt":"a","entity":"@x"}', '{"type":"nope"}', '[{"text":"a"},', '{"text":"a"', '}',
+    '{"text":"x","click_event":{"action":"open_file","path":"a"}}', '{"text":"x","click_event":{"action":"open_url","url":"file:///etc/passwd"}}',
+    '{"text":"x","click_event":{"action":"open_url","url":"a.b"}}', '{"text":"x","click_event":{"action":"change_page","page":0}}',
+    '{"text":"x","click_event":{"action":"change_page","page":"2"}}', '{"text":"x","click_event":{"action":"open_url","url":"http://a b"}}',
+    '{"text":"x","click_event":{"action":"open_url","url":"http://u[v]@[::1]/"}}', '{"text":"x","click_event":{"action":"open_url","url":"http://[::1]:9999999999/"}}',
+    '{"text":"x","click_event":{"action":"open_url","url":"http://[::1%]/"}}',
 ]
 NBT_COMPOUNDS = [
     '{}', '{a:1}', '{a:1b,b:"x",c:[1,2,3]}', '{a:{b:{c:1}}}', '{"quoted key":1}', "{'single':1}", '{a:[I;1,2,3]}', '{a:[B;1b,2b]}',
@@ -249,14 +256,16 @@ def registry_samples(registries, registry, allow_tag, allow_inline=False):
 def pools(parser, props, registries):
     """(valid samples, bad samples) for one argument node."""
     props = props or {}
-    if parser == 'brigadier:bool':
+    if parser in ('brigadier:bool', 'minecraft:bool'):
         return BOOLS, BAD_BOOLS
-    if parser == 'brigadier:integer' or parser == 'brigadier:long':
+    if parser in ('brigadier:integer', 'brigadier:long', 'minecraft:integer', 'minecraft:long'):
         return int_samples(props)
-    if parser in ('brigadier:double', 'brigadier:float'):
+    if parser in ('brigadier:double', 'brigadier:float', 'minecraft:double', 'minecraft:float'):
         return double_samples(props)
-    if parser == 'brigadier:string':
-        kind = props.get('type', 'word')
+    if parser in ('brigadier:string', 'minecraft:word', 'minecraft:quoted_string', 'minecraft:greedy_string'):
+        # 26.4 splits brigadier:string by kind into word/quoted_string/greedy_string arguments.
+        kind = {'minecraft:word': 'word', 'minecraft:quoted_string': 'phrase',
+                'minecraft:greedy_string': 'greedy'}.get(parser, props.get('type', 'word'))
         if kind == 'greedy':
             return ['hello world', 'a', '@a x', '"q" r', ''], []
         if kind == 'phrase':
@@ -368,6 +377,20 @@ def pools(parser, props, registries):
     return ['0'], ['@@bad@@']
 
 
+def argument_info(child):
+    """(parser id, properties) of an argument node in either tree dump format.
+
+    26.3's export was flat ({"parser": id, "properties": {...}}); 26.4's
+    ArgumentUtils.serializeNodeToJson nests the argument codec's encoding:
+    {"argument": {"type": id, ...properties}}.
+    """
+    if 'parser' in child:
+        return child['parser'], child.get('properties')
+    argument = child.get('argument') or {}
+    properties = {k: v for k, v in argument.items() if k != 'type'}
+    return argument.get('type'), properties or None
+
+
 def resolve(tree, path):
     node = tree
     for name in path:
@@ -397,10 +420,11 @@ def walk(tree, registries, limit_per_root=0):
                 tokens.append(name)
                 kinds.append(None)
             else:
-                valid, bad = pools(child['parser'], child.get('properties'), registries)
+                parser, properties = argument_info(child)
+                valid, bad = pools(parser, properties, registries)
                 pick = valid[0]
                 tokens.append(pick)
-                kinds.append((valid, bad, child['parser'], name))
+                kinds.append((valid, bad, parser, name))
             rec(child, tokens, kinds, redirects, counter)
             tokens.pop()
             kinds.pop()

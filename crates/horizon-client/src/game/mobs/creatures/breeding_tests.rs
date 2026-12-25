@@ -83,8 +83,9 @@ fn tick_breeding(
     set_base(&mut partner, Attr::MovementSpeed, 0.3);
     parent.health = 20.0;
     partner.health = 28.0;
-    parent.extra.vector[0] = 0.5;
-    partner.extra.vector[0] = 0.9;
+    // `setOffspringAttribute` reads the jump's attribute base, as the others.
+    set_base(&mut parent, Attr::JumpStrength, 0.5);
+    set_base(&mut partner, Attr::JumpStrength, 0.9);
     // The camel's client animation delay must not add an unrelated draw.
     parent.extra.ints[0] = 1000;
     parent.ai.targets.clear();
@@ -133,6 +134,12 @@ fn tick_breeding(
     );
     let next_random = parent.random.next_int();
     let child = game.mobs.iter().find(|m| m.extra.age < 0).unwrap().clone();
+    // Animal.spawnChildFromBreeding snaps the baby to yaw/pitch 0.0.
+    assert_eq!(
+        (child.yaw, child.body_yaw, child.head_yaw, child.head_pitch),
+        (0.0, 0.0, 0.0, 0.0),
+        "the baby faces south"
+    );
     Bred {
         child,
         next_random,

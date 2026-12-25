@@ -61,6 +61,11 @@ pub struct Index {
     pub mixins: Mixins,
     /// Every asset of the release but the index itself, by file name.
     pub assets: BTreeMap<String, Asset>,
+    /// Assets in `sdk.json` whose `kind` or `codec` this reader does not know, by asset name,
+    /// with the refusal that says so. Skipped during [`Index::read`] so older readers can still
+    /// use the other assets; asking for one of these gets its refusal.
+    #[serde(skip)]
+    pub skipped_assets: BTreeMap<String, Refusal>,
     /// The files each route needs, named before any work starts ([`inputs`]).
     pub inputs: Inputs,
 }
@@ -154,6 +159,8 @@ pub struct Asset {
 pub enum Kind {
     /// `surface.json`: what an API-only mod can name.
     Surface,
+    /// `calls.json`: the wasm boundary used while comparing SDK builds.
+    Calls,
     /// `build-data.tar.xz`: `points.json`, `internals.json`, `loops.json`, `functions.json`.
     BuildData,
     /// The API crates with their generated code written out.
@@ -170,8 +177,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 6] = [
+    const ALL: [Kind; 7] = [
         Kind::Surface,
+        Kind::Calls,
         Kind::BuildData,
         Kind::ApiSource,
         Kind::Runtime,
@@ -183,6 +191,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Surface => "surface",
+            Kind::Calls => "calls",
             Kind::BuildData => "build-data",
             Kind::ApiSource => "api-source",
             Kind::Runtime => "runtime",
@@ -217,12 +226,15 @@ pub enum Side {
 
 impl Asset {
     /// The kind, codec, target and side an asset's file name states:
-    /// `surface.json`, `build-data.tar.xz`, `api-source.tar.xz` and
+    /// `surface.json`, `calls.json`, `build-data.tar.xz`, `api-source.tar.xz` and
     /// `<runtime|api|engine>-<target>[-server].tar.xz`, where a target is made of `a-z`, `0-9`,
     /// `_` and `-` only. `None` for any other name, so a name this accepts is a plain file name.
     pub fn parts_of(name: &str) -> Option<(Kind, Codec, Option<String>, Option<Side>)> {
         if name == "surface.json" {
             return Some((Kind::Surface, Codec::None, None, None));
+        }
+        if name == "calls.json" {
+            return Some((Kind::Calls, Codec::None, None, None));
         }
         let stem = name.strip_suffix(".tar.xz")?;
         let kind = Kind::ALL.into_iter().find(|kind| {
@@ -280,6 +292,9 @@ pub struct Route {
     /// SDK asset kinds, one asset each for the host's target and side.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sdk: Vec<Kind>,
+    /// SDK asset kind names listed for this route that this reader does not know.
+    #[serde(skip)]
+    pub unknown_sdk: Vec<String>,
 }
 
 /// The required inputs of every route.
@@ -440,8 +455,14 @@ impl fmt::Display for Refusal {
                 f,
                 "{INDEX} has package format {format}; this program reads format {PACKAGE_FORMAT}. Update it to use this SDK"
             ),
-            Self::Kind { asset, kind } => write!(f, "{asset}: unknown asset kind {kind:?}"),
-            Self::Codec { asset, codec } => write!(f, "{asset}: unknown codec {codec:?}"),
+            Self::Kind { asset, kind } => write!(
+                f,
+                "{asset}: unknown asset kind {kind:?}. Update this program to use this SDK"
+            ),
+            Self::Codec { asset, codec } => write!(
+                f,
+                "{asset}: unknown codec {codec:?}. Update this program to use this SDK"
+            ),
             Self::AssetName(asset) => write!(f, "{asset:?} is not a valid SDK asset name"),
             Self::Missing(assets) => write!(f, "missing SDK assets: {}", assets.join(", ")),
             Self::Unlisted(asset) => write!(f, "{asset} is not listed in {INDEX}"),
@@ -494,7 +515,25 @@ struct Written {
     surface: Surface,
     mixins: Mixins,
     assets: BTreeMap<String, WrittenAsset>,
-    inputs: Inputs,
+    inputs: WrittenInputs,
+}
+
+#[derive(Deserialize)]
+struct WrittenInputs {
+    routes: BTreeMap<String, WrittenRoute>,
+    how: BTreeMap<String, String>,
+    #[serde(default)]
+    members: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct WrittenRoute {
+    #[serde(default)]
+    program: Vec<String>,
+    #[serde(default)]
+    checkout: Vec<String>,
+    #[serde(default)]
+    sdk: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -566,6 +605,7 @@ impl Index {
                 patch: crate::mixins_tool::patch_hash(),
             },
             assets,
+            skipped_assets: BTreeMap::new(),
             inputs: inputs(),
         })
     }
@@ -659,8 +699,10 @@ impl Index {
         Ok(())
     }
 
-    /// Read `sdk.json` for build `commit`: its schema, build, package format and every asset's
-    /// kind, codec and name are checked here, once.
+    /// Read `sdk.json` for build `commit`: its schema, build, package format and every known
+    /// asset's codec and name are checked here, once. Assets with unknown kinds or codecs are
+    /// skipped and recorded in [`Index::skipped_assets`], and unknown kinds listed in route `sdk` entries are
+    /// kept in [`Route::unknown_sdk`] so only routes that require them are refused.
     pub fn read(bytes: &[u8], commit: &str) -> Result<Index, Refusal> {
         let malformed = |error: serde_json::Error| Refusal::Malformed(error.to_string());
         Self::schema(bytes)?;
@@ -675,22 +717,26 @@ impl Index {
             return Err(Refusal::PackageFormat(written.package_format));
         }
         let mut assets = BTreeMap::new();
+        let mut skipped_assets = BTreeMap::new();
         for (name, asset) in written.assets {
-            let kind = Kind::ALL
-                .into_iter()
-                .find(|kind| kind.name() == asset.kind)
-                .ok_or_else(|| Refusal::Kind {
+            let Some(kind) = Kind::ALL.into_iter().find(|kind| kind.name() == asset.kind) else {
+                let why = Refusal::Kind {
                     asset: name.clone(),
-                    kind: asset.kind.clone(),
-                })?;
+                    kind: asset.kind,
+                };
+                skipped_assets.insert(name, why);
+                continue;
+            };
             let codec = match asset.codec.as_str() {
                 "none" => Codec::None,
                 "xz" => Codec::Xz,
                 _ => {
-                    return Err(Refusal::Codec {
-                        asset: name,
+                    let why = Refusal::Codec {
+                        asset: name.clone(),
                         codec: asset.codec,
-                    });
+                    };
+                    skipped_assets.insert(name, why);
+                    continue;
                 }
             };
             let entry = Asset {
@@ -708,6 +754,35 @@ impl Index {
             }
             assets.insert(name, entry);
         }
+        let routes = written
+            .inputs
+            .routes
+            .into_iter()
+            .map(|(name, route)| {
+                let mut sdk = Vec::new();
+                let mut unknown_sdk = Vec::new();
+                for kind_name in route.sdk {
+                    match Kind::ALL.into_iter().find(|kind| kind.name() == kind_name) {
+                        Some(kind) => sdk.push(kind),
+                        None => unknown_sdk.push(kind_name),
+                    }
+                }
+                (
+                    name,
+                    Route {
+                        program: route.program,
+                        checkout: route.checkout,
+                        sdk,
+                        unknown_sdk,
+                    },
+                )
+            })
+            .collect();
+        let inputs = Inputs {
+            routes,
+            how: written.inputs.how,
+            members: written.inputs.members,
+        };
         Ok(Index {
             schema: SCHEMA,
             build: written.build,
@@ -717,15 +792,35 @@ impl Index {
             surface: written.surface,
             mixins: written.mixins,
             assets,
-            inputs: written.inputs,
+            skipped_assets,
+            inputs,
         })
     }
 
     /// The listed asset `name`, or why there is none.
     pub fn asset(&self, name: &str) -> Result<&Asset, Refusal> {
-        self.assets
-            .get(name)
-            .ok_or_else(|| Refusal::Unlisted(name.to_owned()))
+        self.assets.get(name).ok_or_else(|| {
+            self.unreadable(name)
+                .cloned()
+                .unwrap_or_else(|| Refusal::Unlisted(name.to_owned()))
+        })
+    }
+
+    /// Why `name` can't be read, when the index lists it in a form this reader does not know:
+    /// under that name, or under another extension (a new codec).
+    fn unreadable(&self, name: &str) -> Option<&Refusal> {
+        fn stem(name: &str) -> &str {
+            name.split_once('.').map_or(name, |(stem, _)| stem)
+        }
+        self.skipped_assets.get(name).or_else(|| {
+            if self.assets.contains_key(name) {
+                return None;
+            }
+            let mut skipped = self.skipped_assets.iter();
+            skipped
+                .find(|(listed, _)| stem(listed) == stem(name))
+                .map(|(_, why)| why)
+        })
     }
 
     /// The asset names `route` needs on `target` and `side`, refusing with every missing one.
@@ -735,8 +830,14 @@ impl Index {
         target: &str,
         side: Side,
     ) -> Result<Vec<String>, Refusal> {
-        let route = self.inputs.route(route)?;
-        let names: Vec<String> = route
+        let listed = self.inputs.route(route)?;
+        if let Some(kind) = listed.unknown_sdk.first() {
+            return Err(Refusal::Kind {
+                asset: format!("route {route}"),
+                kind: kind.clone(),
+            });
+        }
+        let names: Vec<String> = listed
             .sdk
             .iter()
             .map(|&kind| Asset::name(kind, target, side))
@@ -746,6 +847,9 @@ impl Index {
             .filter(|name| !self.assets.contains_key(*name))
             .cloned()
             .collect();
+        if let Some(why) = missing.iter().find_map(|name| self.unreadable(name)) {
+            return Err(why.clone());
+        }
         if missing.is_empty() {
             Ok(names)
         } else {
@@ -787,8 +891,12 @@ impl Index {
     }
 
     /// Check a release folder: every listed asset is there and matches, and nothing else is
-    /// there but the index and its sums ([`BESIDE_ASSETS`]).
+    /// there but the index and its sums ([`BESIDE_ASSETS`]). An index with an asset this reader
+    /// can't read is refused: the whole folder can't be checked.
     pub fn verify_folder(&self, folder: &Path) -> Result<(), Refusal> {
+        if let Some(why) = self.skipped_assets.values().next() {
+            return Err(why.clone());
+        }
         let io = |error: std::io::Error| Refusal::Io(format!("{}: {error}", folder.display()));
         let mut present = Vec::new();
         for entry in std::fs::read_dir(folder).map_err(io)? {

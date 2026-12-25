@@ -1,8 +1,8 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 123d900901..2fbd5c5c3a 100644
+index c182273771..aac05c1b47 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -160,8 +160,10 @@ opt-level = 3
+@@ -190,8 +190,10 @@ opt-level = 3
  [profile.release.package.proc-macro2]
  opt-level = 3
  

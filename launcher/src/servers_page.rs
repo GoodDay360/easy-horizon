@@ -20,6 +20,9 @@ use glass_servers::glass_setting_row;
 #[path = "servers_format.rs"]
 mod servers_format;
 use servers_format::{backup_label, bytes, uptime};
+#[path = "servers_settings_state.rs"]
+mod settings_state;
+use settings_state::{ApplyFollowup, SettingsSync};
 
 /// One consent boundary for every launcher-managed start/restart route.
 fn run_managed_server(
@@ -53,6 +56,7 @@ pub(super) enum Field {
     AddPlayer,
     Motd,
     Port,
+    BackupPath,
     Token,
     Email,
     /// The instance dialog's (`instances_page.rs`).
@@ -119,6 +123,7 @@ const DIFFICULTIES: [(&str, &str); 4] = [
 pub(super) enum Event {
     Polled {
         dir: PathBuf,
+        seq: u64,
         status: Box<Status>,
         logs: Option<(u64, Vec<String>)>,
     },
@@ -132,12 +137,17 @@ pub(super) enum Event {
     },
     Details {
         dir: PathBuf,
+        seq: u64,
         config: Option<Value>,
         backups: Vec<Backup>,
         service: bool,
     },
-    Applied(Result<Applied, Problem>),
-    Pvp(Option<bool>),
+    Applied {
+        dir: PathBuf,
+        batch_id: u64,
+        result: Result<Applied, Problem>,
+    },
+    Pvp(PathBuf, u64, Option<bool>),
     UpdateCheck(Result<Value, Problem>),
     Failed(String),
 }
@@ -172,7 +182,7 @@ impl Servers {
     pub(super) fn location_busy(&self) -> bool {
         self.busy.is_some()
             || self.creating
-            || self.applying
+            || self.applying()
             || !self.queued.is_empty()
             || self
                 .statuses
@@ -213,12 +223,18 @@ impl Servers {
     }
 }
 
+/// A player's face, and its picture at each size (and window scale) it was drawn at.
+struct Face {
+    pixels: Option<Vec<[u8; 4]>>,
+    images: HashMap<(u32, u32), std::sync::Arc<gpui::RenderImage>>,
+}
+
 pub(super) struct Servers {
     list: Vec<Entry>,
     loaded: bool,
     pub(super) open: Option<PathBuf>,
     tab: Tab,
-    statuses: HashMap<PathBuf, Status>,
+    pub(super) statuses: HashMap<PathBuf, Status>,
     /// Each listed server's game mode from its `server.toml`, read once while it is listed.
     modes: HashMap<PathBuf, Option<String>>,
     polling: bool,
@@ -236,9 +252,10 @@ pub(super) struct Servers {
     pub(super) create: Option<Create>,
     creating: bool,
     config: Option<Value>,
-    /// Settings waiting for `config set`, and whether one runs.
+    /// Settings waiting for `config set`.
     queued: Vec<(String, String)>,
-    applying: bool,
+    /// Async bookkeeping for settings batches, `Details` reloads, and status polls.
+    sync: SettingsSync,
     /// Settings saved while the server ran that wait for its next start.
     restart_needed: BTreeSet<String>,
     backups: Vec<Backup>,
@@ -259,7 +276,7 @@ pub(super) struct Servers {
     /// A field whose value was refused, and why: shown under it until it's edited.
     invalid: Option<(Field, &'static str)>,
     copied: Option<Instant>,
-    faces: HashMap<String, Option<Vec<[u8; 4]>>>,
+    faces: HashMap<String, Face>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
 }
@@ -289,7 +306,7 @@ impl Servers {
             creating: false,
             config: None,
             queued: Vec::new(),
-            applying: false,
+            sync: SettingsSync::default(),
             restart_needed: BTreeSet::new(),
             backups: Vec::new(),
             confirm_restore: None,
@@ -362,24 +379,15 @@ impl Servers {
             .map(|c| &c[section][key])
             .filter(|v| !v.is_null())
     }
-
-    /// A setting as shown: what was just asked for, else what server.toml holds.
-    fn shown(&self, section: &str, key: &str) -> String {
-        let full = format!("{section}.{key}");
-        if let Some((_, v)) = self.queued.iter().rev().find(|(k, _)| *k == full) {
-            return v.clone();
-        }
-        match self.setting(section, key) {
-            Some(Value::String(s)) => s.clone(),
-            None => String::new(),
-            Some(v) => v.to_string(),
-        }
-    }
 }
 
 /// Stops the servers this launcher started, unless they run in the background as a service.
 pub(super) fn stop_on_quit() {
-    for dir in STARTED_HERE.lock().unwrap().drain(..) {
+    for dir in STARTED_HERE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+    {
         if servers::service_installed(&dir) {
             continue;
         }
@@ -393,7 +401,10 @@ pub(super) fn stop_on_quit() {
 /// new window finds it running, so an update doesn't end anyone's game. It stays up when that new
 /// window closes too, until it is stopped on the Servers page.
 pub(super) fn keep_running_through_update() {
-    STARTED_HERE.lock().unwrap().clear();
+    STARTED_HERE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// The player's own name, to let them in on a friends-only server: the Microsoft account that plays.
@@ -416,6 +427,7 @@ impl Launcher {
         self.servers.busy = Some(label.into());
         self.servers.job_log.clear();
         self.servers.problem = None;
+        self.servers.sync.problem_from_settings = false;
         self.servers.note = None;
         let tx = self.servers.tx.clone();
         std::thread::spawn(move || {
@@ -459,8 +471,8 @@ impl Launcher {
     }
 
     /// Reads the open server's settings, backups and service state again.
-    fn load_details(&self) {
-        let Some(dir) = self.servers.open.clone() else {
+    pub(super) fn load_details(&mut self) {
+        let Some((dir, seq)) = self.servers.begin_details_load() else {
             return;
         };
         let tx = self.servers.tx.clone();
@@ -470,6 +482,7 @@ impl Launcher {
             let service = servers::service_installed(&dir);
             let _ = tx.send(Event::Details {
                 dir,
+                seq,
                 config,
                 backups,
                 service,
@@ -487,18 +500,19 @@ impl Launcher {
         s.modes.clear();
         s.tab = Tab::Overview;
         s.config = None;
+        s.reset_settings_state();
         s.backups.clear();
         s.service = None;
         s.update = None;
-        s.pvp = None;
+        s.set_pvp(None);
         s.problem = None;
         s.note = None;
         s.confirm_restore = None;
         s.confirm_delete = false;
         s.texts.remove(&Field::DeleteServer);
-        s.restart_needed.clear();
         s.texts.remove(&Field::Motd);
         s.texts.remove(&Field::Port);
+        s.texts.remove(&Field::BackupPath);
         s.invalid = None;
         s.polled = None;
         self.load_details();
@@ -512,7 +526,7 @@ impl Launcher {
             && (self.servers.tab == Tab::Overview || self.theme.glass);
         let mut changed = self.internet_tick(overview);
         while let Ok(event) = self.servers.rx.try_recv() {
-            changed |= self.servers_event(event);
+            changed |= self.servers_event_and_ports(event);
         }
         if self.page != Page::Servers || self.servers.polling || !self.servers.loaded {
             return changed;
@@ -530,6 +544,7 @@ impl Launcher {
         let tx = self.servers.tx.clone();
         match self.servers.open.clone() {
             Some(dir) => {
+                let seq = self.servers.begin_poll();
                 let since = if self.servers.log_dir.as_ref() == Some(&dir) {
                     self.servers.log_next
                 } else {
@@ -544,6 +559,7 @@ impl Launcher {
                     let logs = api.and_then(|a| a.logs(since));
                     let _ = tx.send(Event::Polled {
                         dir,
+                        seq,
                         status: Box::new(status),
                         logs,
                     });
@@ -566,42 +582,18 @@ impl Launcher {
         changed
     }
 
-    fn servers_event(&mut self, event: Event) -> bool {
+    pub(super) fn servers_event(&mut self, event: Event) -> bool {
         let s = &mut self.servers;
         match event {
-            Event::Polled { dir, status, logs } => {
-                s.polling = false;
-                let mut changed = false;
-                let was = s.statuses.get(&dir).map(|st| st.phase.clone());
-                if was.as_deref() != Some("running") && status.phase == "running" {
-                    // A fresh start took every saved setting.
-                    s.restart_needed.clear();
-                    s.pvp = None;
-                    changed = true;
-                }
-                if let Some((next, lines)) = logs {
-                    if s.log_dir.as_ref() != Some(&dir) {
-                        s.log.clear();
-                        s.log_dir = Some(dir.clone());
-                        changed = true;
-                    }
-                    if !lines.is_empty() {
-                        s.log.extend(lines);
-                        while s.log.len() > CONSOLE_KEEP {
-                            s.log.pop_front();
-                        }
-                        s.console_scroll.handle.scroll_to_bottom();
-                        changed = true;
-                    }
-                    s.log_next = next;
-                }
-                let read_pvp = status.phase == "running" && s.pvp.is_none();
-                if s.statuses.get(&dir) != Some(&status) {
-                    s.statuses.insert(dir, *status);
-                    changed = true;
-                }
+            Event::Polled {
+                dir,
+                seq,
+                status,
+                logs,
+            } => {
+                let (mut changed, read_pvp) = s.on_polled(dir, seq, *status, logs);
                 if read_pvp {
-                    self.read_pvp();
+                    self.read_pvp(seq);
                     changed = true;
                 }
                 changed
@@ -630,7 +622,7 @@ impl Launcher {
                 match result {
                     Ok(note) if !note.is_empty() => s.note = Some(note),
                     Ok(_) => {}
-                    Err(p) => s.problem = Some(p),
+                    Err(p) => s.set_problem(p),
                 }
                 self.load_details();
                 true
@@ -649,25 +641,17 @@ impl Launcher {
                             entry.name
                         ));
                     }
-                    Err(p) => s.problem = Some(p),
+                    Err(p) => s.set_problem(p),
                 }
                 true
             }
             Event::Details {
                 dir,
+                seq,
                 config,
                 backups,
                 service,
-            } => {
-                if s.open.as_ref() == Some(&dir) {
-                    s.config = config;
-                    s.backups = backups;
-                    s.service = Some(service);
-                    true
-                } else {
-                    false
-                }
-            }
+            } => s.on_details(&dir, seq, config, backups, service),
             Event::Deleted { dir, result } => {
                 s.busy = None;
                 s.confirm_delete = false;
@@ -676,7 +660,7 @@ impl Launcher {
                 s.statuses.remove(&dir);
                 STARTED_HERE
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .retain(|started| started != &dir);
                 if !s.list.iter().any(|entry| entry.dir == dir) {
                     s.open = None;
@@ -684,45 +668,43 @@ impl Launcher {
                 }
                 match result {
                     Ok(()) => s.note = Some("Server moved to the trash.".into()),
-                    Err(e) => s.problem = Some(Problem::plain(e)),
+                    Err(e) => s.set_problem(Problem::plain(e)),
                 }
                 true
             }
-            Event::Applied(result) => {
-                s.applying = false;
-                match result {
-                    Ok(applied) if applied.running => s.restart_needed.extend(applied.restart),
-                    Ok(_) => {}
-                    Err(p) => s.problem = Some(p),
-                }
-                if s.queued.is_empty() {
-                    self.load_details();
-                } else {
+            Event::Applied {
+                dir,
+                batch_id,
+                result,
+            } => match s.on_applied(&dir, batch_id, result) {
+                ApplyFollowup::None => false,
+                ApplyFollowup::ApplyNext => {
                     self.apply_settings();
+                    true
                 }
-                true
-            }
-            Event::Pvp(on) => {
-                s.pvp = on;
-                true
-            }
+                ApplyFollowup::ReloadDetails => {
+                    self.load_details();
+                    true
+                }
+            },
+            Event::Pvp(dir, seq, on) => s.on_pvp(&dir, seq, on),
             Event::UpdateCheck(result) => {
                 s.checking = false;
                 match result {
                     Ok(v) => s.update = Some(v),
-                    Err(p) => s.problem = Some(p),
+                    Err(p) => s.set_problem(p),
                 }
                 true
             }
             Event::Failed(e) => {
-                s.problem = Some(Problem::plain(e));
+                s.set_problem(Problem::plain(e));
                 true
             }
         }
     }
 
     /// The `pvp` game rule, asked of the running game (it's a rule of the world, not a setting).
-    fn read_pvp(&self) {
+    fn read_pvp(&self, seq: u64) {
         let Some(dir) = self.servers.open.clone() else {
             return;
         };
@@ -735,53 +717,39 @@ impl Launcher {
                     let text = text.trim_end();
                     if text.ends_with("true") {
                         Some(true)
-                    } else if text.ends_with("false") {
-                        Some(false)
                     } else {
-                        None
+                        text.ends_with("false").then_some(false)
                     }
                 });
-            let _ = tx.send(Event::Pvp(on));
+            let _ = tx.send(Event::Pvp(dir, seq, on));
         });
     }
 
     /// Queues a setting for `horizon-server config set`; they go one batch at a time.
     fn set_setting(&mut self, key: &str, value: String) {
-        self.servers.queued.retain(|(k, _)| k != key);
-        self.servers.queued.push((key.to_string(), value));
-        self.servers.note = None;
-        if !self.servers.applying {
+        self.servers.queue_setting(key, value);
+        if !self.servers.applying() {
             self.apply_settings();
         }
     }
 
     fn apply_settings(&mut self) {
-        let Some(dir) = self.servers.open.clone() else {
+        let Some(batch) = self.servers.take_apply_batch() else {
             return;
         };
-        let batch = std::mem::take(&mut self.servers.queued);
-        if batch.is_empty() {
-            return;
-        }
-        self.servers.applying = true;
-        // Shown as asked until the file is read back.
-        if let Some(config) = &mut self.servers.config {
-            for (key, value) in &batch {
-                if let Some((section, field)) = key.split_once('.') {
-                    let new = match &config[section][field] {
-                        Value::Bool(_) => Value::Bool(value == "true"),
-                        Value::Number(_) => value.parse::<i64>().map_or(Value::Null, Value::from),
-                        _ => Value::String(value.clone()),
-                    };
-                    config[section][field] = new;
-                }
-            }
-        }
         let tx = self.servers.tx.clone();
         std::thread::spawn(move || {
-            let pairs: Vec<(&str, String)> =
-                batch.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-            let _ = tx.send(Event::Applied(servers::set_config(&dir, &pairs)));
+            let pairs: Vec<(&str, String)> = batch
+                .changes
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
+            let result = servers::set_config(&batch.dir, &pairs);
+            let _ = tx.send(Event::Applied {
+                dir: batch.dir,
+                batch_id: batch.id,
+                result,
+            });
         });
     }
 
@@ -807,7 +775,10 @@ impl Launcher {
         let Some(dir) = self.servers.open.clone() else {
             return;
         };
-        STARTED_HERE.lock().unwrap().push(dir.clone());
+        STARTED_HERE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.clone());
         self.servers.restart_needed.clear();
         let tx = self.tx.clone();
         self.server_job("Starting", move |log| {
@@ -891,7 +862,7 @@ impl Launcher {
                     c.eula_missing = false;
                 } else if let Some(dir) = &self.servers.open {
                     if let Err(e) = backend::agree_eula(dir) {
-                        self.servers.problem = Some(Problem::plain(e));
+                        self.servers.set_problem(Problem::plain(e));
                     }
                 }
             }
@@ -1089,6 +1060,7 @@ impl Launcher {
                             | Field::WardrobeSearch
                             | Field::Motd
                             | Field::Port
+                            | Field::BackupPath
                             | Field::Token
                             | Field::AddPlayer
                             | Field::DeleteServer
@@ -1134,30 +1106,6 @@ impl Launcher {
                         .font_family(theme::MONO)
                         .text_size(px(13.))
                 })
-                // The mockup's focus ring (`:focus-visible`, 2 px of the accent's soft shade) on a
-                // field of its own, drawn inside its edge: GPUI has no outline.
-                .when(
-                    focused && !invalid && !matches!(f, Field::Players | Field::Command),
-                    |d| {
-                        let small = matches!(
-                            f,
-                            Field::InstanceModsFilter
-                                | Field::ConsoleSearch
-                                | Field::WardrobeSearch
-                                | Field::AccentHex
-                                | Field::Motd
-                                | Field::Port
-                                | Field::Token
-                                | Field::AddPlayer
-                                | Field::DeleteServer
-                        );
-                        d.child(crate::glass_ui::focus_ring(if small {
-                            radius::CONTROL
-                        } else {
-                            radius::ROW
-                        }))
-                    },
-                )
         } else {
             div()
                 .flex()
@@ -1166,20 +1114,19 @@ impl Launcher {
                 .px(px(12.))
                 .overflow_hidden()
                 .rounded(px(theme::RADIUS))
-                .border_1()
-                .border_color(if invalid {
-                    t.danger
+                .bg(if invalid {
+                    t.danger.opacity(0.14)
                 } else if focused {
-                    t.accent
+                    t.accent.opacity(0.12)
                 } else {
-                    t.rule
+                    t.surface
                 })
-                .bg(t.surface)
                 .text_size(px(theme::UI.px))
         };
         let field = base
             .id(SharedString::from(format!("field-{f:?}")))
             .track_focus(&handle)
+            .child(crate::pad_nav::field(&handle))
             .w(px(width))
             .cursor_text()
             .child(line_edit::content(
@@ -1263,13 +1210,14 @@ impl Launcher {
             Field::Motd => {
                 let motd = self.servers.value(Field::Motd).trim().to_string();
                 if motd.is_empty() {
-                    self.servers.problem =
-                        Some(Problem::plain("Type the line players see under the name."));
+                    self.servers
+                        .set_problem(Problem::plain("Type the line players see under the name."));
                 } else {
                     self.set_setting("server.motd", motd);
                 }
             }
             Field::Port => self.save_port(),
+            Field::BackupPath => self.save_backup_path(),
             Field::Token => self.save_token(),
             Field::Email => self.invite_friend(),
             Field::InstanceName
@@ -1304,6 +1252,19 @@ impl Launcher {
         }
     }
 
+    fn save_backup_path(&mut self) {
+        let path = self.servers.value(Field::BackupPath).trim().to_string();
+        if path.is_empty() {
+            self.servers.invalid = Some((
+                Field::BackupPath,
+                "Type a folder for backups, like backups or /mnt/backups.",
+            ));
+        } else {
+            self.servers.invalid = None;
+            self.set_setting("backups.path", path);
+        }
+    }
+
     fn add_player(&mut self) {
         let name = self.servers.value(Field::AddPlayer).trim().to_string();
         let valid = (3..=16).contains(&name.len())
@@ -1322,37 +1283,43 @@ impl Launcher {
         );
     }
 
+    /// The corners of a face `size` px wide where the page sets none.
+    fn head_radius(&self, size: f32) -> f32 {
+        if self.theme.glass {
+            size / 4.
+        } else {
+            3.
+        }
+    }
+
     /// A player's face, from the default skin their UUID picks (the server knows no other).
-    pub(super) fn head(&mut self, uuid: &str, size: f32) -> Div {
-        let resources = servers::game_files(&servers::runtime_root(), "26.3");
+    pub(super) fn head(&mut self, uuid: &str, size: f32, r: f32) -> Div {
+        let resources = servers::game_files(
+            &servers::runtime_root(),
+            horizon_platform::version::VERSION_ID,
+        );
+        let scale = self.scale;
         let face = self
             .servers
             .faces
             .entry(uuid.to_string())
-            .or_insert_with(|| heads::default_face(&resources, uuid))
-            .clone();
-        let cell = size / 8.;
-        let mut d = div()
+            .or_insert_with(|| Face {
+                pixels: heads::default_face(&resources, uuid),
+                images: HashMap::new(),
+            });
+        let Face { pixels, images } = face;
+        let image = pixels.as_ref().map(|pixels| {
+            images
+                .entry((size.to_bits(), scale.to_bits()))
+                .or_insert_with(|| art::bake(pixels, 8, 8, size / 8., scale))
+                .clone()
+        });
+        div()
             .flex_none()
-            .flex()
-            .flex_col()
             .size(px(size))
-            .rounded(px(if self.theme.glass { size / 4. } else { 3. }))
-            .overflow_hidden()
-            .bg(self.theme.plate);
-        if let Some(pixels) = face {
-            for row in pixels.chunks(8) {
-                d = d.child(div().flex().children(row.iter().map(|p| {
-                    div().size(px(cell)).bg(Hsla::from(gpui::Rgba {
-                        r: p[0] as f32 / 255.,
-                        g: p[1] as f32 / 255.,
-                        b: p[2] as f32 / 255.,
-                        a: 1.,
-                    }))
-                })));
-            }
-        }
-        d
+            .rounded(px(r))
+            .bg(self.theme.plate)
+            .children(image.map(|image| gpui::img(image).size(px(size)).rounded(px(r))))
     }
 
     /// A row's small button.
@@ -1443,8 +1410,7 @@ impl Launcher {
         {
             page = page.child(self.problem_notice(p, cx));
         }
-        // The banner, with a "Hide" once it has been on screen a while: hiding it hides the
-        // sidebar's card too, for good. Nothing at all once hidden.
+        // The banner, with a "Hide" once it has been on screen a while. Nothing at all once hidden.
         let partner = (!self.settings.partner_hidden).then(|| {
             let mut slot = div().relative().w(px(600.)).child(super::partner::banner(
                 "partner-servers",
@@ -1472,7 +1438,7 @@ impl Launcher {
                 ))
                 .children(partner);
         }
-        let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+        let mut list = div().flex().flex_col();
         for (i, e) in self.servers.list.clone().into_iter().enumerate() {
             let status = self
                 .servers
@@ -1594,7 +1560,7 @@ impl Launcher {
         n.child(
             button("problem-dismiss", "Dismiss", Kind::Ghost, &t).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
-                    this.servers.problem = None;
+                    this.servers.clear_problem();
                     cx.notify();
                 },
             )),
@@ -1711,7 +1677,7 @@ impl Launcher {
             panel.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 match servers::Api::open(&d).map(|a| a.panel_link()) {
                     Some(Ok(url)) => cx.open_url(&url),
-                    Some(Err(e)) => this.servers.problem = Some(Problem::plain(e)),
+                    Some(Err(e)) => this.servers.set_problem(Problem::plain(e)),
                     None => {}
                 }
                 cx.notify();
@@ -1892,11 +1858,7 @@ impl Launcher {
 
     fn overview_tab(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let port = self
-            .servers
-            .setting("server", "port")
-            .and_then(Value::as_u64)
-            .unwrap_or(25565);
+        let port = self.servers.shown_u64("server", "port").unwrap_or(25565);
         let lan = servers::lan_address();
         let address = match lan {
             Some(ip) if port == 25565 => ip.to_string(),
@@ -1958,7 +1920,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(self.head(&p.uuid, 20.))
+                        .child(self.head(&p.uuid, 20., self.head_radius(20.)))
                         .child(text(theme::UI).text_color(t.ink).child(p.name.clone())),
                 );
             }
@@ -1971,7 +1933,7 @@ impl Launcher {
                     .child(row),
             );
         }
-        tab.child(self.internet_panel(port as u16, cx))
+        tab.child(self.router_and_internet_panel(port as u16, cx))
             .child(self.server_console(status.running(), cx))
     }
 
@@ -2015,7 +1977,6 @@ impl Launcher {
                 cx,
             )
             .flex_1()
-            .border_0()
             .bg(t.plate_soft)
             .font_family(theme::MONO)
             .text_size(px(theme::CAPTION.px))
@@ -2034,15 +1995,13 @@ impl Launcher {
         plate(&t)
             .flex()
             .flex_col()
-            .overflow_hidden()
+            .cut_straight()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .h(px(40.))
                     .px(px(20.))
-                    .border_b_1()
-                    .border_color(t.rule)
                     .child(caps(tr("Console")).text_color(t.muted)),
             )
             .child(log)
@@ -2052,8 +2011,6 @@ impl Launcher {
                     .items_center()
                     .px(px(8.))
                     .py(px(4.))
-                    .border_t_1()
-                    .border_color(t.rule)
                     .child(div().text_color(t.accent).ml(px(12.)).child("›"))
                     .child(input),
             )
@@ -2062,11 +2019,6 @@ impl Launcher {
     fn players_tab(&mut self, dir: &Path, status: &Status, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The glass look draws no rules between rows, as the mockup.
-        let rule = if t.glass {
-            gpui::transparent_black()
-        } else {
-            t.rule
-        };
         let running = status.running();
         let idle = self.servers.busy.is_none();
         let ops = servers::names(dir, "ops.json");
@@ -2092,7 +2044,7 @@ impl Launcher {
         };
 
         // Online now.
-        let mut online = div().flex().flex_col().border_t_1().border_color(rule);
+        let mut online = div().flex().flex_col();
         for (i, p) in status.players.clone().into_iter().enumerate() {
             let op = is_op(&p.name);
             let (n1, n2, n3) = (p.name.clone(), p.name.clone(), p.name.clone());
@@ -2143,9 +2095,7 @@ impl Launcher {
                     .min_h(px(theme::ROW))
                     .py(px(8.))
                     .when(glass, |d| d.min_h(px(0.)).py(px(5.)))
-                    .border_b_1()
-                    .border_color(rule)
-                    .child(self.head(&p.uuid, head))
+                    .child(self.head(&p.uuid, head, self.head_radius(head)))
                     .child(
                         div()
                             .flex()
@@ -2183,8 +2133,7 @@ impl Launcher {
         // Who may join.
         let friends_only = self
             .servers
-            .setting("server", "whitelist")
-            .and_then(Value::as_bool)
+            .shown_bool("server", "whitelist")
             .unwrap_or(true);
         let toggle = switch("friends-only", friends_only, &t).on_click(cx.listener(
             move |this, _: &ClickEvent, _, cx| {
@@ -2214,7 +2163,7 @@ impl Launcher {
                 people.push((op.clone(), String::new()));
             }
         }
-        let mut allowed = div().flex().flex_col().border_t_1().border_color(rule);
+        let mut allowed = div().flex().flex_col();
         for (i, (name, uuid)) in people.into_iter().enumerate() {
             let op = is_op(&name);
             let listed = whitelist.iter().any(|(n, _)| n == &name);
@@ -2250,7 +2199,7 @@ impl Launcher {
             let face = if uuid.is_empty() {
                 div().size(px(head)).flex_none()
             } else {
-                self.head(&uuid, head)
+                self.head(&uuid, head, self.head_radius(head))
             };
             let about = match (op, listed) {
                 (true, true) => Some(tr("Operator: can run every command")),
@@ -2265,8 +2214,6 @@ impl Launcher {
                     .min_h(px(theme::ROW))
                     .py(px(8.))
                     .when(glass, |d| d.min_h(px(0.)).py(px(5.)))
-                    .border_b_1()
-                    .border_color(rule)
                     .child(face)
                     .child(
                         div()
@@ -2307,7 +2254,7 @@ impl Launcher {
 
         // Banned.
         if !banned.is_empty() {
-            let mut list = div().flex().flex_col().border_t_1().border_color(rule);
+            let mut list = div().flex().flex_col();
             for (i, name) in banned.into_iter().enumerate() {
                 let n = name.clone();
                 list = list.child(
@@ -2352,12 +2299,22 @@ impl Launcher {
         self.setting_row_checked(name, about, None, control)
     }
 
+    /// A setting row whose text gives way to any saved-setting error for `key`.
+    fn setting_row_key(&self, name: &str, about: String, key: &str, control: AnyElement) -> Div {
+        self.setting_row_checked(
+            name,
+            about,
+            self.servers.setting_error(key).map(str::to_string),
+            control,
+        )
+    }
+
     /// A setting row whose text gives way to `error` when the value was refused.
     fn setting_row_checked(
         &self,
         name: &str,
         about: String,
-        error: Option<&'static str>,
+        error: Option<String>,
         control: AnyElement,
     ) -> Div {
         let t = self.theme;
@@ -2370,8 +2327,6 @@ impl Launcher {
             .gap(px(16.))
             .min_h(px(theme::ROW))
             .py(px(12.))
-            .border_b_1()
-            .border_color(t.rule)
             .child(
                 div()
                     .flex()
@@ -2381,7 +2336,7 @@ impl Launcher {
                     .gap(px(2.))
                     .child(text(theme::UI).text_color(t.ink).child(name.to_string()))
                     .child(match error {
-                        Some(e) => text(theme::CAPTION).text_color(t.danger).child(tr(e)),
+                        Some(e) => text(theme::CAPTION).text_color(t.danger).child(e),
                         None => text(theme::CAPTION).text_color(t.muted).child(about),
                     }),
             )
@@ -2462,11 +2417,6 @@ impl Launcher {
     fn settings_tab(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The glass look draws no rules between rows, as the mockup.
-        let rule = if t.glass {
-            gpui::transparent_black()
-        } else {
-            t.rule
-        };
         let running = status.running();
         if self.servers.config.is_none() {
             return div().child(centered(
@@ -2518,7 +2468,7 @@ impl Launcher {
         let pvp = match (running, self.servers.pvp) {
             (true, Some(on)) => switch("pvp", on, &t)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.servers.pvp = Some(!on);
+                    this.servers.set_pvp(Some(!on));
                     this.api_command(format!("gamerule pvp {}", !on));
                     cx.notify();
                 }))
@@ -2527,8 +2477,7 @@ impl Launcher {
         };
         let accounts = self
             .servers
-            .setting("server", "online_mode")
-            .and_then(Value::as_bool)
+            .shown_bool("server", "online_mode")
             .unwrap_or(false);
         let accounts_switch = switch("online-mode", accounts, &t)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2549,24 +2498,25 @@ impl Launcher {
         let form = div()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(rule)
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "Message in the server list",
                 format!(
-                    "{} {later}",
+                    "{} {live}",
                     tr("What players see under the server's name (the MOTD).")
                 ),
+                "server.motd",
                 motd,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "Game mode",
                 format!("{} {live}", tr("For players who join for the first time.")),
+                "world.game_mode",
                 self.choice("set-mode", "world.game_mode", &MODES, cx),
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "Difficulty",
                 live.into(),
+                "world.difficulty",
                 self.choice("set-difficulty", "world.difficulty", &DIFFICULTIES, cx),
             ))
             .child(self.setting_row(
@@ -2578,25 +2528,28 @@ impl Launcher {
                 },
                 pvp,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "Most players at once",
-                format!("{} {later}", tr("Operators can always join.")),
+                format!("{} {live}", tr("Operators can always join.")),
+                "server.max_players",
                 self.stepper("server.max_players", 1..=100, cx),
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "View distance",
                 format!(
-                    "{} {later}",
+                    "{} {live}",
                     tr("How far players see, in chunks (2 to 32). Lower is lighter.")
                 ),
+                "server.view_distance",
                 self.stepper("server.view_distance", 2..=32, cx),
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "Simulation distance",
                 format!(
-                    "{} {later}",
+                    "{} {live}",
                     tr("How far from players crops grow and mobs move, in chunks.")
                 ),
+                "server.simulation_distance",
                 self.stepper("server.simulation_distance", 2..=32, cx),
             ))
             .child(
@@ -2608,11 +2561,16 @@ impl Launcher {
                     ),
                     self.servers
                         .invalid
-                        .and_then(|(f, e)| (f == Field::Port).then_some(e)),
+                        .and_then(|(f, e)| (f == Field::Port).then(|| tr(e).to_string()))
+                        .or_else(|| {
+                            self.servers
+                                .setting_error("server.port")
+                                .map(str::to_string)
+                        }),
                     port,
                 ),
             )
-            .child(self.setting_row(
+            .child(self.setting_row_key(
                 "Check Minecraft accounts",
                 if accounts {
                     format!(
@@ -2625,6 +2583,7 @@ impl Launcher {
                         tr("Off: anyone can play under any name, so keep Friends only on.")
                     )
                 },
+                "server.online_mode",
                 accounts_switch,
             ))
             .child(self.background_row(cx))
@@ -2651,7 +2610,7 @@ impl Launcher {
             .unwrap_or_default();
         let ready = !status.running()
             && self.servers.busy.is_none()
-            && !self.servers.applying
+            && !self.servers.applying()
             && self.servers.queued.is_empty()
             && self.servers.service == Some(false);
         let hint = if status.running() {
@@ -2798,11 +2757,6 @@ impl Launcher {
     fn updates_section(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The glass look draws no rules between rows, as the mockup.
-        let rule = if t.glass {
-            gpui::transparent_black()
-        } else {
-            t.rule
-        };
         let idle = self.servers.busy.is_none();
         let check = self.servers.update.clone();
         let release = status
@@ -2878,18 +2832,20 @@ impl Launcher {
                 }),
             ),
         };
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .border_t_1()
-            .border_color(rule)
-            .child(self.setting_row("This server's Horizon", about, control.into_any_element()));
+        let mut rows = div().flex().flex_col().child(self.setting_row(
+            "This server's Horizon",
+            about,
+            control.into_any_element(),
+        ));
         if self.servers.setting("updates", "keep").is_some() {
-            rows = rows.child(self.setting_row(
+            rows = rows.child(self.setting_row_checked(
                 "Older versions kept",
                 tr("Downloaded versions kept besides the one in use and the one an update can go back \
                  to.")
                     .into(),
+                self.servers
+                    .setting_error("updates.keep")
+                    .map(str::to_string),
                 self.stepper("updates.keep", 0..=5, cx),
             ));
         }
@@ -2910,11 +2866,6 @@ impl Launcher {
     fn backups_tab(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The glass look draws no rules between rows, as the mockup.
-        let rule = if t.glass {
-            gpui::transparent_black()
-        } else {
-            t.rule
-        };
         let idle = self.servers.busy.is_none();
         let every = self.servers.shown("backups", "every");
         let auto = !every.is_empty() && every != "0";
@@ -2936,7 +2887,7 @@ impl Launcher {
                 cx.notify();
             },
         ));
-        let mut list = div().flex().flex_col().border_t_1().border_color(rule);
+        let mut list = div().flex().flex_col();
         for (i, b) in self.servers.backups.clone().into_iter().enumerate() {
             let (when, kind) = backup_label(&b);
             let confirming = self.servers.confirm_restore.as_deref() == Some(b.name.as_str());
@@ -3021,6 +2972,39 @@ impl Launcher {
                 )))
                 .child(self.updates_section(status, cx));
         }
+        let config_ready = self.servers.config.is_some();
+        if config_ready
+            && self.servers.focused != Some(Field::BackupPath)
+            && !self.servers.texts.contains_key(&Field::BackupPath)
+        {
+            let path = self.servers.shown("backups", "path");
+            let path = if path.is_empty() {
+                "backups".to_string()
+            } else {
+                path
+            };
+            self.servers.text(Field::BackupPath).set(path);
+        }
+        let save_backup_path = button("backup-path-save", "Save", Kind::Secondary, &t);
+        let save_backup_path = if config_ready {
+            save_backup_path.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.field_enter(Field::BackupPath);
+                cx.notify();
+            }))
+        } else {
+            disabled(save_backup_path)
+        };
+        let path_control = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(self.field(Field::BackupPath, "backups", 260., cx))
+            .child(save_backup_path)
+            .into_any_element();
+        if !config_ready {
+            // Drawing the field made an empty text: the configured path goes in once it is known.
+            self.servers.texts.remove(&Field::BackupPath);
+        }
         tab = tab.child(self.toggle_row(
             "Back up automatically",
             if auto {
@@ -3034,6 +3018,22 @@ impl Launcher {
             },
             toggle,
         ));
+        tab = tab.child(
+            self.setting_row_checked(
+                tr("Backup folder"),
+                tr("Relative to the server folder, or an absolute path on another drive.")
+                    .to_string(),
+                self.servers
+                    .invalid
+                    .and_then(|(f, e)| (f == Field::BackupPath).then(|| tr(e).to_string()))
+                    .or_else(|| {
+                        self.servers
+                            .setting_error("backups.path")
+                            .map(str::to_string)
+                    }),
+                path_control,
+            ),
+        );
         if self.servers.confirm_restore.is_some() {
             tab = tab.child(notice(
                 tr(
@@ -3130,9 +3130,7 @@ impl Launcher {
                         .child(
                             div()
                                 .size(px(12.))
-                                .border_1()
-                                .border_color(if chosen { t.accent } else { t.muted })
-                                .when(chosen, |d| d.bg(t.accent)),
+                                .bg(if chosen { t.accent } else { t.well }),
                         )
                         .child(text(theme::UI).text_color(t.ink).child(name))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3201,9 +3199,7 @@ impl Launcher {
                 .id(id)
                 .flex_none()
                 .size(px(18.))
-                .border_1()
-                .border_color(if on { t.accent } else { t.muted })
-                .bg(if on { t.accent } else { t.surface })
+                .bg(if on { t.accent } else { t.well })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3372,8 +3368,6 @@ impl Launcher {
             .max_w(px(640.))
             .max_h_full()
             .bg(t.page)
-            .border_1()
-            .border_color(t.rule)
             .child(self.servers.create_scroll.wrap(body, &t))
             .child(foot);
         Some(
@@ -3421,6 +3415,7 @@ fn setting_name(key: &str) -> &str {
         "server.view_distance" => "view distance",
         "server.simulation_distance" => "simulation distance",
         "server.online_mode" => "account checks",
+        "backups.path" => "the backup folder",
         other => other,
     }
 }

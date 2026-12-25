@@ -3,6 +3,7 @@
 //! pixels, 1024 characters, 100 pages), signing it into a written book,
 //! reading written books, and lecterns (placing a book, turning its pages
 //! with a redstone pulse, the comparator output and taking the book).
+use super::key_focus::editor_typing_allowed;
 use super::{
     Game,
     api_values::TryIntoApi,
@@ -27,6 +28,7 @@ use horizon_core::nbt::Tag;
 use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 use horizon_world::{level::flags as level_flags, registry::BlockStateId};
+use mod_api::client::widgets::byte_index;
 use winit::{
     event::{ElementState, KeyEvent},
     keyboard::{KeyCode, PhysicalKey},
@@ -200,7 +202,7 @@ impl Game<'_> {
     /// `ActiveTextCollector` over the page: the style of the character
     /// under the cursor, for its click and hover events.
     fn book_style_at(&self, page: &Text, left: f32) -> Option<horizon_client::text::Style> {
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         let row = ((my - 32.0) / 9.0).floor();
         if row < 0.0 || row >= LINES as f32 {
             return None;
@@ -405,6 +407,7 @@ impl Game<'_> {
             level: None,
             block: None,
             cart: None,
+            block_name: None,
         };
         self.with_source(source, |g| g.resolve_book_pages(&mut written));
         book.data_mut().written = Some(written);
@@ -542,6 +545,10 @@ impl Game<'_> {
             self.remote_close_container();
         }
         self.book = None;
+        if self.screen == super::Screen::Playing && !self.screen_over_playing() {
+            // Back to no screen (`Gui.setScreen(null)`): resume with the grab.
+            self.audio.resume();
+        }
         self.capture(self.screen == super::Screen::Playing && !self.screen_over_playing());
     }
     /// `BookEditScreen.saveChanges` (Done) and `BookSignScreen.saveChanges`
@@ -570,6 +577,7 @@ impl Game<'_> {
             }));
         }
         self.write_book(slot, pages, title);
+        self.audio.resume();
         self.capture(true);
     }
     /// The book and quill at `slot` takes the pages, or with a title becomes
@@ -591,7 +599,7 @@ impl Game<'_> {
             // quill stays renamed and keeps its other components.
             let mut written = stack.transmute("minecraft:written_book", stack.count);
             let data = written.data_mut();
-            data.writable_pages = Vec::new();
+            data.set_writable_pages(Vec::new());
             data.written = Some(WrittenBook {
                 title,
                 author,
@@ -604,11 +612,13 @@ impl Game<'_> {
             });
             *stack = written;
         } else {
-            stack.data_mut().writable_pages = if pages.iter().all(String::is_empty) {
-                Vec::new()
-            } else {
-                pages
-            };
+            stack
+                .data_mut()
+                .set_writable_pages(if pages.iter().all(String::is_empty) {
+                    Vec::new()
+                } else {
+                    pages
+                });
             stack.tidy();
         }
     }
@@ -616,15 +626,6 @@ impl Game<'_> {
     /// hotbar slot or its off hand (`updateBookContents`, `signBook`).
     pub(super) fn lan_edit_book(&mut self, conn: u32, p: play::EditBook) {
         if !((0..9).contains(&p.slot) || p.slot == super::shield::OFFHAND_SLOT as i32) {
-            return;
-        }
-        if let Some(title) = &p.title
-            && !self.chat_filter_text(
-                conn,
-                &[title],
-                horizon_client::lan::hub::chat_filter::Place::Book,
-            )
-        {
             return;
         }
         let menu_slot = if p.slot == super::shield::OFFHAND_SLOT as i32 {
@@ -647,6 +648,15 @@ impl Game<'_> {
                     p.title.is_some(),
                     &mut cancel,
                 );
+                if !cancel {
+                    g.native_player_edit_book_text(
+                        player,
+                        &name,
+                        &p.pages,
+                        p.title.as_deref(),
+                        &mut cancel,
+                    );
+                }
             }
             if cancel {
                 return true;
@@ -686,6 +696,17 @@ impl Game<'_> {
     /// A key and the text it typed in the open book (the keyboard, or a
     /// controller's on-screen keyboard).
     pub(super) fn book_input(&mut self, key: Option<KeyCode>, text: Option<&str>) {
+        let typing_allowed =
+            editor_typing_allowed(self.pad.menu.keyboard, self.pad.menu.focus.map(|f| f.kind));
+        if let Some(BookScreen::Edit {
+            title_edit,
+            page_edit,
+            ..
+        }) = self.book.as_mut()
+        {
+            title_edit.focused = typing_allowed;
+            page_edit.focused = typing_allowed;
+        }
         match self.book.as_mut() {
             Some(BookScreen::View { .. }) => match key {
                 Some(KeyCode::Escape) => self.close_book(),
@@ -698,19 +719,19 @@ impl Game<'_> {
                 // `shouldCloseOnEsc`: Escape is `Screen.onClose`, which closes
                 // the whole book and saves nothing.
                 Some(KeyCode::Escape) => self.close_book(),
-                // `BookSignScreen.keyPressed` signs whenever the title box is
-                // not empty, blank or not, and trims the title on send.
+                // `BookSignScreen` signs when typing is allowed and title is non-empty.
                 Some(KeyCode::Enter | KeyCode::NumpadEnter) => {
-                    let empty = self.book.as_ref().is_some_and(
-                        |b| matches!(b, BookScreen::Edit { title, .. } if title.is_empty()),
+                    let title_non_empty = self.book.as_ref().is_some_and(
+                        |b| matches!(b, BookScreen::Edit { title, .. } if !title.is_empty()),
                     );
-                    if !empty {
+                    if typing_allowed && title_non_empty {
                         self.save_book(true);
                     }
                 }
+                Some(KeyCode::Backspace | KeyCode::Delete) if !typing_allowed => {}
                 Some(key) if self.book_title_key(key) => {}
                 _ => {
-                    if let Some(typed) = text {
+                    if typing_allowed && let Some(typed) = text {
                         self.book_title_insert(typed);
                     }
                 }
@@ -725,14 +746,19 @@ impl Game<'_> {
                 Some(KeyCode::ArrowUp) => self.book_move_line(-1),
                 Some(KeyCode::ArrowDown) => self.book_move_line(1),
                 // MultilineTextField.keyPressed: Home and End seek the caret's
-                // line; with Ctrl they go to the page's start and end.
-                Some(edge @ (KeyCode::Home | KeyCode::End)) if !self.has_control_down() => {
+                // line; with the quirk modifier they go to the page's start and end.
+                Some(edge @ (KeyCode::Home | KeyCode::End))
+                    if !self.has_control_down_with_quirk() =>
+                {
                     self.book_line_edge(edge == KeyCode::End)
                 }
-                Some(KeyCode::Enter | KeyCode::NumpadEnter) => self.page_insert("\n"),
+                Some(KeyCode::Enter | KeyCode::NumpadEnter) if typing_allowed => {
+                    self.page_insert("\n")
+                }
+                Some(KeyCode::Backspace | KeyCode::Delete) if !typing_allowed => {}
                 Some(key) if self.book_page_key(key) => {}
                 _ => {
-                    if let Some(typed) = text {
+                    if typing_allowed && let Some(typed) = text {
                         self.page_insert(typed);
                     }
                 }
@@ -743,15 +769,34 @@ impl Game<'_> {
     /// Typing for `horizon-ctl type` (`\n` is a line break).
     pub(super) fn book_type(&mut self, text: &str) {
         let text = text.replace("\\n", "\n");
+        let typing_allowed =
+            editor_typing_allowed(self.pad.menu.keyboard, self.pad.menu.focus.map(|f| f.kind));
         match self.book.as_mut() {
-            Some(BookScreen::Edit { signing: true, .. }) => self.book_title_insert(&text),
-            Some(BookScreen::Edit { .. }) => self.page_insert(&text),
+            Some(BookScreen::Edit { signing: true, .. }) => {
+                if typing_allowed {
+                    self.book_title_insert(&text);
+                }
+            }
+            Some(BookScreen::Edit { .. }) if typing_allowed => {
+                self.page_insert(&text);
+            }
             _ => {}
+        }
+        // Sync narratable focused state: typing accepted when focus is not on a Button
+        if let Some(BookScreen::Edit {
+            title_edit,
+            page_edit,
+            ..
+        }) = self.book.as_mut()
+        {
+            title_edit.focused = typing_allowed;
+            page_edit.focused = typing_allowed;
         }
     }
     /// `BookSignScreen.keyPressed` on the title box.
     fn book_title_key(&mut self, key: KeyCode) -> bool {
-        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+        // `EditBox.keyPressed`: the word modifier is `hasControlDownWithQuirk`.
+        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
         let Some(BookScreen::Edit {
             title, title_edit, ..
         }) = self.book.as_mut()
@@ -776,7 +821,9 @@ impl Game<'_> {
     }
     /// `BookEditScreen.keyPressed` on the page, apart from the line moves.
     fn book_page_key(&mut self, key: KeyCode) -> bool {
-        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+        // `MultilineTextField.keyPressed`: the word modifier is
+        // `hasControlDownWithQuirk`.
+        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
         let before = match self.book.as_ref() {
             Some(BookScreen::Edit { page_edit, .. }) => Some((
                 page_edit.value.clone(),
@@ -803,6 +850,15 @@ impl Game<'_> {
     }
     /// Ctrl+A/C/V/X: the title box while signing, else the page.
     pub(super) fn book_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
+        // Cut and Paste change text: gated like typing. Copy and Select All stay.
+        if matches!(
+            shortcut,
+            horizon_client::clipboard::EditShortcut::Cut
+                | horizon_client::clipboard::EditShortcut::Paste
+        ) && !editor_typing_allowed(self.pad.menu.keyboard, self.pad.menu.focus.map(|f| f.kind))
+        {
+            return;
+        }
         let signing = matches!(self.book, Some(BookScreen::Edit { signing: true, .. }));
         if signing {
             if let Some(BookScreen::Edit {
@@ -879,17 +935,16 @@ impl Game<'_> {
                 page,
                 page_edit,
                 ..
-            }) => (pages[*page].clone(), page_edit.cursor),
+            }) => (&pages[*page], page_edit.cursor),
             _ => return,
         };
-        let rows = self.page_rows(&text);
-        let (x, line) = self.caret_on(&text, &rows, cursor);
+        let rows = self.page_rows(text);
+        let (x, line) = self.caret_on(text, &rows, cursor);
         let next = (line as isize + dir).clamp(0, rows.len() as isize - 1) as usize;
         let (start, end) = rows[next];
-        let chars: Vec<char> = text.chars().collect();
-        let slice: String = chars[start..end].iter().collect();
+        let slice = &text[byte_index(text, start)..byte_index(text, end)];
         // MultilineTextField.LINE_SEEK_PIXEL_BIAS: vanilla biases this seek, not the drawn caret.
-        let pos = start + self.gui.atlas.font.fit(&slice, x + 2.0);
+        let pos = start + self.gui.atlas.font.fit(slice, x + 2.0);
         if let Some(BookScreen::Edit { page_edit, .. }) = self.book.as_mut() {
             page_edit.set_cursor(pos, shift);
         }
@@ -904,11 +959,11 @@ impl Game<'_> {
                 page,
                 page_edit,
                 ..
-            }) => (pages[*page].clone(), page_edit.cursor),
+            }) => (&pages[*page], page_edit.cursor),
             _ => return,
         };
-        let rows = self.page_rows(&text);
-        let (_, line) = self.caret_on(&text, &rows, cursor);
+        let rows = self.page_rows(text);
+        let (_, line) = self.caret_on(text, &rows, cursor);
         let (start, stop) = rows[line];
         if let Some(BookScreen::Edit { page_edit, .. }) = self.book.as_mut() {
             page_edit.set_cursor(if end { stop } else { start }, shift);
@@ -961,12 +1016,11 @@ impl Game<'_> {
     }
     /// GUI x of the caret and the row it sits on.
     fn caret_on(&self, page: &str, rows: &[(usize, usize)], cursor: usize) -> (f32, usize) {
-        let chars: Vec<char> = page.chars().collect();
         for (i, &(start, end)) in rows.iter().enumerate() {
             if cursor <= end || i + 1 == rows.len() {
                 let take = cursor.saturating_sub(start).min(end.saturating_sub(start));
-                let prefix: String = chars.iter().skip(start).take(take).collect();
-                return (self.gui.atlas.font.width(&prefix), i);
+                let prefix = &page[byte_index(page, start)..byte_index(page, start + take)];
+                return (self.gui.atlas.font.width(prefix), i);
             }
         }
         (0.0, 0)
@@ -976,9 +1030,8 @@ impl Game<'_> {
         let line = (local_y / 9.0).floor().max(0.0) as usize;
         let line = line.min(rows.len().saturating_sub(1));
         let (start, end) = rows[line];
-        let chars: Vec<char> = page.chars().collect();
-        let slice: String = chars[start..end].iter().collect();
-        start + self.gui.atlas.font.fit(&slice, local_x.max(0.0))
+        let slice = &page[byte_index(page, start)..byte_index(page, end)];
+        start + self.gui.atlas.font.fit(slice, local_x.max(0.0))
     }
     /// A click on the centred title (`EditBox.onClick`).
     fn book_title_click(&mut self, field_x: f32, mx: f32) {
@@ -1005,10 +1058,10 @@ impl Game<'_> {
         }
         let shift = self.has_shift_down();
         let text = match self.book.as_ref() {
-            Some(BookScreen::Edit { pages, page, .. }) => pages[*page].clone(),
+            Some(BookScreen::Edit { pages, page, .. }) => &pages[*page],
             _ => return,
         };
-        let pos = self.page_index_at(&text, mx - origin_x, my - origin_y);
+        let pos = self.page_index_at(text, mx - origin_x, my - origin_y);
         if let Some(BookScreen::Edit { page_edit, .. }) = self.book.as_mut() {
             page_edit.set_cursor(pos, shift);
         }
@@ -1035,8 +1088,7 @@ impl Game<'_> {
                     *page -= 1;
                 }
                 if *page != before {
-                    let text = pages[*page].clone();
-                    page_edit.set_value(&text);
+                    page_edit.set_value(&pages[*page]);
                 }
             }
             Some(BookScreen::View {
@@ -1070,12 +1122,26 @@ impl Game<'_> {
             b.lectern_update_below(level, ticks, p, state);
         });
     }
-    /// `LecternBlock.resetBookState`: the property with the block change event.
-    fn set_lectern_has_book(&mut self, key: (i32, i32, i32), has_book: bool, who: Option<Who>) {
-        // `LecternBlock.resetBookState`: `setBlockAndUpdate` writes the state and
-        // the `block_change` post follows unconditionally, not only when the
-        // state differs.
-        self.set_lectern_property(key, "has_book", has_book);
+    /// `LecternBlock.resetBookState`: `POWERED=false` and `HAS_BOOK` in one
+    /// `setBlockAndUpdate`, the `block_change` post, then `updateBelow` on
+    /// the block below with its orientation. A book placed on a lectern a
+    /// command left powered (`LecternBlock.placeBook` calls this too) loses
+    /// the signal, as a book taken off does.
+    fn reset_lectern_book_state(&mut self, key: (i32, i32, i32), has_book: bool, who: Option<Who>) {
+        let state = self.world.block(key.0, key.1, key.2);
+        let registry = self.pack.assets.registry;
+        if let Some(mut s) = registry.state(state).cloned()
+            && s.properties.contains_key("has_book")
+        {
+            s.properties.insert("powered".into(), "false".into());
+            s.properties.insert("has_book".into(), has_book.to_string());
+            if let Some(new) = registry.id(&s) {
+                let p = BlockPos::new(key.0, key.1, key.2);
+                self.with_level(|b, level, ticks| {
+                    b.set_block(level, ticks, p, new, level_flags::UPDATE_ALL)
+                });
+            }
+        }
         let after = self.world.block(key.0, key.1, key.2);
         self.post_block_game_event(
             "minecraft:block_change",
@@ -1083,6 +1149,10 @@ impl Game<'_> {
             who,
             Some(after),
         );
+        let p = BlockPos::new(key.0, key.1, key.2);
+        self.with_level(|b, level, ticks| {
+            b.lectern_update_below(level, ticks, p, state);
+        });
     }
     fn set_lectern_property(&mut self, key: (i32, i32, i32), name: &str, value: bool) {
         let state = self.world.block(key.0, key.1, key.2);
@@ -1168,8 +1238,7 @@ impl Game<'_> {
         if has_book {
             return false;
         }
-        let mut one = book.clone();
-        one.count = 1;
+        let mut one = self.one_from_hand(book);
         // `LecternBlockEntity.setBook` from `placeBook`: the placer is the context.
         let placer = match self.lan_acting {
             Some(conn) => Some(Target::Guest(conn)),
@@ -1183,9 +1252,9 @@ impl Game<'_> {
                 page: 0,
             }),
         );
-        self.set_lectern_has_book(key, true, self.remote.is_none().then_some(Who::Player));
+        self.reset_lectern_book_state(key, true, self.remote.is_none().then_some(Who::Player));
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         let at = [
             f64::from(pos[0]) + 0.5,
@@ -1200,8 +1269,8 @@ impl Game<'_> {
         }
         true
     }
-    /// `LecternBlock.openScreen`: reading the lectern's book.
-    pub(super) fn open_lectern(&mut self, pos: [i32; 3]) -> bool {
+    /// `LecternBlock.openScreen`: reading the lectern's book (`award_stat` false for a spectator).
+    pub(super) fn open_lectern(&mut self, pos: [i32; 3], award_stat: bool) -> bool {
         let key = (pos[0], pos[1], pos[2]);
         let (stored_page, mut book) = match self.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Lectern(l)) => match l.book.take() {
@@ -1218,7 +1287,9 @@ impl Game<'_> {
         if let Some(BlockEntity::Lectern(l)) = self.world.block_entities.get_mut(&key) {
             l.book = Some(book);
         }
-        self.award_custom_stat("interact_with_lectern", 1);
+        if award_stat {
+            self.award_custom_stat("interact_with_lectern", 1);
+        }
         self.open_book(BookScreen::View {
             pages,
             page,
@@ -1396,8 +1467,7 @@ impl Game<'_> {
         l.book = menu.slot(0).cloned();
         l.page = menu.data[0];
         if had && l.book.is_none() {
-            self.set_lectern_powered(key, false);
-            self.set_lectern_has_book(key, false, None);
+            self.reset_lectern_book_state(key, false, None);
             self.container_changed(key);
         } else if menu.data[0] != before {
             self.set_lectern_powered(key, true);
@@ -1441,13 +1511,7 @@ impl Game<'_> {
             self.world.block_entities.get(&key),
             Some(BlockEntity::Lectern(l)) if l.book.is_some()
         );
-        let in_reach = self.eye_position().is_some_and(|eye| {
-            horizon_client::lan::guest::within_block_range(
-                eye,
-                self.reach() + 4.0,
-                [key.0, key.1, key.2],
-            )
-        });
+        let in_reach = self.within_block_interaction_range([key.0, key.1, key.2], 4.0);
         if !has_book || !in_reach {
             self.close_book();
             return;
@@ -1462,7 +1526,7 @@ impl Game<'_> {
     pub(super) fn book_click(&mut self, size: [u32; 2]) {
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (w, left) = (b.width, ((b.width - 192.0) / 2.0).floor());
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         // MouseHandler: a click within 250 ms of the last one on this screen is a double click.
         let now = std::time::Instant::now();
         let double = self
@@ -1543,10 +1607,22 @@ impl Game<'_> {
         view: Option<&mod_api::ScreenView<'_>>,
     ) {
         let mut hovered = None;
+        // Focus flags follow keyboard focus transitions (Tab), not only input.
+        let typing_allowed =
+            editor_typing_allowed(self.pad.menu.keyboard, self.pad.menu.focus.map(|f| f.kind));
+        if let Some(BookScreen::Edit {
+            title_edit,
+            page_edit,
+            ..
+        }) = self.book.as_mut()
+        {
+            title_edit.focused = typing_allowed;
+            page_edit.focused = typing_allowed;
+        }
         let Some(book) = &self.book else { return };
         let atlas = &self.gui.atlas;
         let w = batch.width;
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.pixel();
         let hover =
             |x: f32, y: f32, bw: f32, bh: f32| mx >= x && my >= y && mx < x + bw && my < y + bh;
         self.render_transparent_background("book", batch);
@@ -1740,12 +1816,17 @@ impl Game<'_> {
                         false,
                     );
                 }
+                let sign_enabled = !horizon_core::java_character::is_blank(title);
+                if sign_enabled {
+                    widgets::target_as([w / 2.0 - 100.0, 196.0, 98.0, 20.0], widgets::Kind::Button);
+                }
+                widgets::target_as([w / 2.0 + 2.0, 196.0, 98.0, 20.0], widgets::Kind::Button);
                 button(
                     batch,
                     w / 2.0 - 100.0,
                     98.0,
                     &tr("book.finalizeButton", "Sign and Close"),
-                    !horizon_core::java_character::is_blank(title),
+                    sign_enabled,
                 );
                 action_button(
                     batch,
@@ -1770,6 +1851,18 @@ impl Game<'_> {
                     let rect = [((w - 114.0) / 2.0).floor() - 8.0, 28.0, 122.0, 134.0];
                     Narratable::edit_box("", pages[*page].clone(), rect).focused(page_edit.focused)
                 });
+                // Page back button: only when page > 0
+                if *page > 0 {
+                    widgets::target_as(
+                        [left + 43.0, top + 157.0, 23.0, 13.0],
+                        widgets::Kind::Button,
+                    );
+                }
+                // Page forward button: always in Edit mode
+                widgets::target_as(
+                    [left + 116.0, top + 157.0, 23.0, 13.0],
+                    widgets::Kind::Button,
+                );
                 page_narratables(*page > 0, true, false);
                 indicator(batch, *page, pages.len());
                 let text = &pages[*page];
@@ -1823,6 +1916,8 @@ impl Game<'_> {
                     );
                 }
                 page_buttons(batch, *page > 0, true);
+                widgets::target_as([w / 2.0 - 100.0, 196.0, 98.0, 20.0], widgets::Kind::Button);
+                widgets::target_as([w / 2.0 + 2.0, 196.0, 98.0, 20.0], widgets::Kind::Button);
                 button(
                     batch,
                     w / 2.0 - 100.0,
@@ -1851,6 +1946,18 @@ impl Game<'_> {
                 // (forward, then back).
                 page_narratables(*page > 0, *page + 1 < pages.len(), true);
                 indicator(batch, *page, pages.len());
+                if *page > 0 {
+                    widgets::target_as(
+                        [left + 43.0, top + 157.0, 23.0, 13.0],
+                        widgets::Kind::Button,
+                    );
+                }
+                if *page + 1 < pages.len() {
+                    widgets::target_as(
+                        [left + 116.0, top + 157.0, 23.0, 13.0],
+                        widgets::Kind::Button,
+                    )
+                }
                 if let Some(text) = pages.get(*page) {
                     for (i, line) in self.page_lines(text).iter().take(LINES).enumerate() {
                         batch.text_styled(
@@ -1864,9 +1971,11 @@ impl Game<'_> {
                     }
                 }
                 page_buttons(batch, *page > 0, *page + 1 < pages.len());
-                // LecternScreen.createMenuControls: Done and Take Book only with
-                // build permission, else BookViewScreen's wide Done.
+                // LecternScreen.createMenuControls: Done and Take Book only with build permission, else BookViewScreen wide Done
                 if lectern.is_some() && self.may_build() {
+                    widgets::target_as([w / 2.0 - 100.0, 196.0, 98.0, 20.0], widgets::Kind::Button);
+                    widgets::target_as([w / 2.0 + 2.0, 196.0, 98.0, 20.0], widgets::Kind::Button);
+                    // Done button
                     action_button(
                         batch,
                         widgets::Action::Done,
@@ -1882,12 +1991,17 @@ impl Game<'_> {
                         true,
                     );
                 } else {
+                    // Wide Done for non-lectern view
                     action_button(
                         batch,
                         widgets::Action::Done,
                         (w - 200.0) / 2.0,
                         200.0,
                         &tr("gui.done", "Done"),
+                    );
+                    widgets::target_as(
+                        [(w - 200.0) / 2.0, 196.0, 200.0, 20.0],
+                        widgets::Kind::Button,
                     );
                 }
                 // HoveredTextEffects.TOOLTIP_AND_CURSOR: the hovered words' hover
@@ -2097,6 +2211,10 @@ mod page_turn_sound_tests {
 #[cfg(test)]
 #[path = "tests/book_escape_tests.rs"]
 mod book_escape_tests;
+
+#[cfg(test)]
+#[path = "tests/book_target_draw_tests.rs"]
+mod book_target_draw_tests;
 
 #[cfg(test)]
 #[path = "tests/lectern_tests.rs"]
@@ -2314,7 +2432,7 @@ mod lectern_book_removal_tests {
         game.set_lectern_property(key, "has_book", true);
         crate::game::sculk::TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = Some(Vec::new()));
 
-        game.set_lectern_has_book(key, false, None);
+        game.reset_lectern_book_state(key, false, None);
 
         let has_book = game
             .pack
@@ -2377,7 +2495,7 @@ mod lectern_reach_tests {
                 page: 0,
             }),
         );
-        assert!(game.open_lectern([8, 64, 8]));
+        assert!(game.open_lectern([8, 64, 8], true));
         assert!(game.book.is_some(), "the lectern screen opened");
 
         game.tick_lecterns();
@@ -2517,7 +2635,8 @@ mod lectern_page_resolution_tests {
     #[test]
     #[ignore = "daily"]
     fn a_lectern_resolves_its_books_pages_from_its_own_position() {
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         game.set_allow_commands(true);
         game.player = Some(
             PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 10.5)).expect("a player position"),
@@ -2562,7 +2681,7 @@ mod lectern_page_resolution_tests {
                 page: 0,
             }),
         );
-        assert!(game.open_lectern([10, 64, 8]));
+        assert!(game.open_lectern([10, 64, 8], true));
         let Some(BlockEntity::Lectern(l)) = game.world.block_entities.get(&saved) else {
             panic!("the saved lectern");
         };
@@ -2583,7 +2702,8 @@ mod lectern_page_resolution_tests {
     #[test]
     #[ignore = "daily"]
     fn a_saved_lecterns_book_resolves_when_its_chunk_loads() {
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         game.set_allow_commands(true);
         game.player = Some(
             PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 10.5)).expect("a player position"),
@@ -2649,5 +2769,80 @@ mod lectern_page_resolution_tests {
             ["", "Player", "7"],
             "the pages resolve from the lectern (2.2 blocks from the player), not from the reader"
         );
+    }
+}
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::{BookScreen, Game, book_page_box, book_title_box};
+    use std::sync::Arc;
+    use winit::keyboard::KeyCode;
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// The edit modifier held as a physical key only, with no modifiers word
+    /// bit: Cmd (Super) on macOS, Control elsewhere — only that one, so the
+    /// test fails if the platform choice is inverted.
+    fn hold_edit_modifier(game: &mut Game<'_>) {
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+    }
+
+    fn edit_book(signing: bool) -> BookScreen {
+        let mut title_edit = book_title_box();
+        title_edit.set_value("hello world");
+        let mut page_edit = book_page_box();
+        page_edit.set_value("hello world");
+        BookScreen::Edit {
+            slot: 0,
+            pages: vec!["hello world".to_owned()],
+            page: 0,
+            signing,
+            title: "hello world".to_owned(),
+            title_edit,
+            page_edit,
+        }
+    }
+
+    /// `MultilineTextField.keyPressed` word-steps on
+    /// `hasControlDownWithQuirk`, so a physically held edit modifier (no
+    /// modifiers word bit) deletes the word, where plain Ctrl would delete
+    /// one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_a_book_page() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        game.book = Some(edit_book(false));
+        hold_edit_modifier(&mut game);
+        game.book_input(Some(KeyCode::Backspace), None);
+        let Some(BookScreen::Edit { page_edit, .. }) = &game.book else {
+            panic!("the book closed");
+        };
+        assert_eq!(page_edit.value, "hello ");
+    }
+
+    /// `EditBox.keyPressed` on the sign screen's title box, likewise.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_a_book_title() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        game.book = Some(edit_book(true));
+        hold_edit_modifier(&mut game);
+        game.book_input(Some(KeyCode::Backspace), None);
+        let Some(BookScreen::Edit { title_edit, .. }) = &game.book else {
+            panic!("the book closed");
+        };
+        assert_eq!(title_edit.value, "hello ");
     }
 }

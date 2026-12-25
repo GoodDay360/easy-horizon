@@ -227,6 +227,8 @@ fn decor(c: &Value, atlas: &HudAtlas) -> Vec<GuiDraw> {
     let d = ItemDecorations {
         count: count as u32,
         count_text: c["countText"].as_str().map(str::to_owned),
+        count_color: None,
+        shrink_wide_count: false,
         bar: hud_overlays::damage_bar(int(c, "damage", 0), max_damage),
         cooldown,
     };
@@ -283,10 +285,22 @@ fn overlays(c: &Value, w: i32, h: i32, state: &mut serde_json::Map<String, Value
             c["portal"][0].as_f64().unwrap_or(0.0) as f32,
             c["portal"][1].as_f64().unwrap_or(0.0) as f32,
         ],
+        // The portal model's particle sprite: a pack may select another
+        // (`portalSprite`), else the vanilla pack's.
+        portal_sprite: c["portalSprite"]
+            .as_str()
+            .unwrap_or("block/nether_portal")
+            .to_owned(),
         nausea: float(c, "nausea", 0.0),
         screen_effect_scale: float(c, "screenEffectScale", 1.0),
     };
     let mut scope = float(c, "scopeScale", 0.5);
+    hud_overlays::update_scope_scale(
+        &mut scope,
+        inputs.first_person,
+        inputs.scoping,
+        inputs.game_time_delta,
+    );
     let mut out = hud_overlays::camera_overlays(w, h, &inputs, &mut scope);
     out.extend(hud_overlays::sleep_overlay(w, h, int(c, "sleepTimer", 0)));
     state.insert("scopeScale".into(), serde_json::json!(scope));

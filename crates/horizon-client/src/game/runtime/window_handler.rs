@@ -85,13 +85,8 @@ impl Game<'_> {
             }
             WindowEvent::CursorMoved { position, .. } if active => {
                 // Keep the pointer current for the returning screen without moving its widgets.
-                if let Some(r) = &self.renderer {
-                    let scale = HudBatch::new(
-                        [r.config.width, r.config.height],
-                        self.settings.gui_scale_inputs(),
-                    )
-                    .scale;
-                    self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if let Some(metrics) = self.pointer_metrics() {
+                    self.cursor = metrics.project(*position);
                 }
                 true
             }
@@ -102,12 +97,17 @@ impl Game<'_> {
         }
     }
 
-    /// A run that a person's stray key, click or mouse move would spoil: a screenshot sequence, a
-    /// `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard, mouse
-    /// and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
+    /// A run that a person's stray key, click or mouse move would spoil: a benchmark, a screenshot
+    /// sequence, a `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard,
+    /// mouse and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
     /// focus stays as the run found it (`held_focus`) and its pointer grab stays inside the game
     /// (`internal_grab`).
     pub(super) fn scripted_run(&self) -> bool {
+        self.options.benchmark.is_some() || self.has_scripted_frames()
+    }
+
+    /// These runs ask for their own frames. Benchmarks use the normal redraw loop.
+    fn has_scripted_frames(&self) -> bool {
         self.export.is_some()
             || self.screenshot_sequence.is_some()
             || self.tick_script.playing()
@@ -256,6 +256,8 @@ impl Game<'_> {
         event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before this event is heard.
+        self.apply_pointer_request(event_loop);
         let input = matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -305,6 +307,16 @@ impl Game<'_> {
             }
         }
         follow_keymap(&mut event);
+        // The button as reported, before Ctrl-click emulation swaps it: the
+        // physical-input queries read this, and it is kept current even for
+        // events the loading-overlay preview then takes.
+        if let WindowEvent::MouseInput { state, button, .. } = &event {
+            if *state == ElementState::Pressed {
+                self.raw_physical_buttons.insert(*button);
+            } else {
+                self.raw_physical_buttons.remove(button);
+            }
+        }
         // MacosUtil.setCtrlClickEmulatesRightClick: Control + left click is a right click.
         if let WindowEvent::MouseInput { state, button, .. } = &mut event
             && *button == MouseButton::Left
@@ -429,9 +441,30 @@ impl Game<'_> {
         }
     }
 
+    /// Delivers the file paths dropped during this event-loop pass once to the
+    /// open screen (`Screen.onFilesDrop`), clearing the batch either way.
+    pub(super) fn flush_dropped_files(&mut self) {
+        if self.pending_dropped_files.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.pending_dropped_files);
+        if !mod_api::__private::listened(mod_api::HookId::ScreenFilesDropped) {
+            return;
+        }
+        if let Some(screen) = self.screen_view_now() {
+            self.native_screen_files_dropped(&screen, &paths);
+        }
+    }
+
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before the next frame.
+        self.apply_pointer_request(event_loop);
+        // This frame's draw has not answered yet; pacing falls back to asking (see
+        // `frame_limit_answer`) only for a frame that never draws.
+        self.framerate_limit_answer = None;
+        self.apply_pending_mod_link();
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest
@@ -440,7 +473,7 @@ impl Game<'_> {
         {
             // A mod hook or a signal requested the normal closing save.
             if let Err(error) = self.begin_closing_save(true) {
-                self.error = Some(error);
+                self.error = Some(error.into());
                 event_loop.exit();
                 return;
             }
@@ -449,6 +482,7 @@ impl Game<'_> {
         // Also runs without a redraw, so a hidden window still handles a server crash.
         self.exit_after_server_crash();
         if self.pending_save.is_some() {
+            self.pending_dropped_files.clear();
             if self
                 .pending_save
                 .as_ref()
@@ -468,15 +502,20 @@ impl Game<'_> {
                     ));
                 }
                 Err(error) => {
-                    self.error = Some(error);
+                    self.error = Some(error.into());
                     self.exit_on_error(event_loop);
                 }
             }
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.window.is_none() && !self.options.headless {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         if let Err(error) = horizon_client::spans::time("world_entry", || self.resume_world_entry())
         {
-            self.error = Some(error);
+            self.error = Some(error.into());
             self.exit_on_error(event_loop);
             return;
         }
@@ -484,13 +523,13 @@ impl Game<'_> {
         if let Some(folder) = self.title.as_mut().and_then(|t| t.take_open_request())
             && let Err(error) = self.open_world(&folder, None, None, false, None)
         {
-            self.error = Some(error);
+            self.error = Some(error.into());
             event_loop.exit();
             return;
         }
         // A native mod's own title page asked for a button's work (`request_title`).
         if let Err(error) = self.drain_native_title_request(event_loop) {
-            self.error = Some(error);
+            self.error = Some(error.into());
             event_loop.exit();
             return;
         }
@@ -498,7 +537,7 @@ impl Game<'_> {
         if let Some(action) = self.title.as_mut().and_then(|t| t.take_connect_request())
             && let Err(error) = self.title_action(event_loop, action)
         {
-            self.error = Some(error);
+            self.error = Some(error.into());
             event_loop.exit();
             return;
         }
@@ -512,8 +551,10 @@ impl Game<'_> {
         }
         horizon_client::spans::time("control", || self.poll_control(event_loop));
         if self.pending_save.is_some() {
+            self.pending_dropped_files.clear();
             return;
         }
+        self.flush_dropped_files();
         self.input_frame();
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
         self.settle_after_run(event_loop);
@@ -535,7 +576,7 @@ impl Game<'_> {
             if synthesizes_the_frame(
                 self.options.offscreen,
                 self.options.paced_by_split,
-                self.scripted_run(),
+                self.has_scripted_frames(),
                 self.frame_drawn,
             ) {
                 // Offscreen frames don't wait for the window to be drawn: an
@@ -576,6 +617,14 @@ impl Game<'_> {
             Instant::now(),
         ));
     }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn reset_android_frame_timing(&mut self) {
+        self.previous = Instant::now();
+        self.frame_drawn = false;
+        self.last_presented
+            .on_skipped(Some(horizon_client::gfx::NotDrawn::Suspended));
+    }
 }
 
 impl ApplicationHandler for Game<'_> {
@@ -583,13 +632,30 @@ impl ApplicationHandler for Game<'_> {
         if self.window.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.resume_android_surface() {
+                Ok(window) => {
+                    window.request_redraw();
+                    self.window = Some(window);
+                    self.reset_android_frame_timing();
+                    self.notify_window_resize();
+                }
+                Err(error) => {
+                    self.error = Some(error.into());
+                    self.exit_on_error(event_loop);
+                }
+            }
+            return;
+        }
         debug_keys::warm_debug_cpu();
         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
         let size = self.options.window_size.map(f64::from);
         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
-        let attributes =
-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
+        let attributes = horizon_client::window::with_icon(
+            Window::default_attributes().with_title(native_window_icon::window_title()),
+        );
         // Wayland names the window by its app id, which the horizon.desktop entry matches.
         #[cfg(target_os = "linux")]
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -611,7 +677,7 @@ impl ApplicationHandler for Game<'_> {
         ) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                self.error = Some(e.into());
+                self.error = Some(e.to_string().into());
                 event_loop.exit();
                 return;
             }
@@ -624,11 +690,13 @@ impl ApplicationHandler for Game<'_> {
         drop(window_step);
         match self.new_renderer(window.clone()) {
             Ok(r) => {
+                self.dynamic_textures.set_max_side(r.max_texture_side());
                 self.renderer = Some(r);
                 self.world_renderer_ready = true;
+                self.apply_first_launch_preset();
             }
             Err(e) => {
-                self.error = Some(e);
+                self.error = Some(e.into());
                 event_loop.exit();
                 return;
             }
@@ -640,6 +708,19 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
+
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.pause_for_android_suspend();
+            self.window = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.suspend_android_surface();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
@@ -687,6 +768,10 @@ impl ApplicationHandler for Game<'_> {
         }
     }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        #[cfg(target_os = "android")]
+        if self.window.is_none() {
+            return;
+        }
         // A mod's own screen that grabbed the pointer reads its motion itself.
         if !self.scripted_run()
             && self.captured
@@ -713,11 +798,15 @@ impl ApplicationHandler for Game<'_> {
             && self.screen == Screen::Playing
             && let DeviceEvent::MouseMotion { delta: (x, y) } = event
         {
+            // winit's X11 confined grab reports every device event twice: the
+            // motion is half of what it says (`device_motion_scale`).
+            let scale = self.device_motion_scale();
+            let (x, y) = (x * scale, y * scale);
             if self.pad_radial_captures() {
                 return;
             }
             // A replay's first-person view belongs to the recording, not to the mouse.
-            if self.replay.playing() && !self.studio.flying() {
+            if self.replay.playing() {
                 return;
             }
             if x != 0.0 || y != 0.0 {
@@ -892,7 +981,9 @@ mod tests {
                     .unwrap();
                 assert!(!(game as &dyn ClientHost).preview_loading_overlay(PREVIEW_MS));
                 game.render_with(|renderer, frame| {
-                    assert_eq!(frame.hud.vertices[0].color, BACKGROUND);
+                    // The reload fades in over Options, unlike the opaque preview.
+                    assert_ne!(frame.hud.vertices[0].color, BACKGROUND);
+                    assert!(frame.hud.vertices.iter().any(|v| v.color == 0x272c_732c));
                     renderer.render(frame)
                 })
                 .unwrap();
@@ -1121,6 +1212,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn benchmark_locks_local_input_without_taking_over_frame_pacing() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.options.benchmark = Some("village".into());
+            let locked = game.scripted_run();
+            for event in inputs() {
+                assert!(locks_out(InputOrigin::User, locked, &event), "{event:?}");
+                assert!(!locks_out(InputOrigin::Agent, locked, &event), "{event:?}");
+            }
+            assert!(!locks_out(
+                InputOrigin::User,
+                locked,
+                &WindowEvent::CloseRequested,
+            ));
+            assert!(synthesizes_the_frame(
+                false,
+                false,
+                game.has_scripted_frames(),
+                false,
+            ));
+        });
+    }
+
+    #[test]
     fn what_the_run_sends_still_plays() {
         for event in inputs() {
             assert!(!locks_out(InputOrigin::Agent, true, &event), "{event:?}");
@@ -1258,5 +1373,102 @@ mod tests {
             assert_eq!(held_focus(InputOrigin::User, false, &event), None);
             assert!(!locks_out(InputOrigin::User, true, &event));
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn dropped_files_reach_a_mod_screen_whole_and_in_order() {
+        use crate::game::native_entity_refs::tests::{run_fresh_cases, with_client_game};
+        use crate::game::native_hooks::particle_count_tests::frame_scene;
+        use mod_api::{ClientHost, Hooks, ModEntry, ScreenFilesDroppedEvent};
+        use std::sync::Mutex;
+
+        let name = concat!(
+            module_path!(),
+            "::dropped_files_reach_a_mod_screen_whole_and_in_order"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        if run_fresh_cases(name, "HORIZON_SCREEN_FILES_DROPPED_CHILD", &["run"]) {
+            return;
+        }
+
+        const PROBE: &str = "drop_probe";
+        struct DropListener(Arc<Mutex<Vec<(String, Vec<PathBuf>)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for DropListener {
+            fn screen_files_dropped(
+                &self,
+                _: &dyn ClientHost,
+                event: &mut ScreenFilesDroppedEvent<'_>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.screen.id.to_owned(), event.paths.to_vec()));
+            }
+        }
+
+        #[cfg(unix)]
+        let second_path = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(OsString::from_vec(b"/tmp/a\xff.png".to_vec()))
+        };
+        #[cfg(not(unix))]
+        let second_path = PathBuf::from("second.png");
+        let first_path = PathBuf::from("/tmp/first.zip");
+        let expected = vec![first_path.clone(), second_path.clone()];
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods =
+            vec![ModEntry::new(PROBE, Box::new(DropListener(heard.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_client_game(|game| {
+                let _event_loop = frame_scene(game);
+                game.title = None;
+                game.native_mod_screen = Some(PROBE.into());
+                game.screen = Screen::Mod;
+
+                let loop_ctl = TestLoop::default();
+                game.handle_window_event_inner(
+                    &loop_ctl,
+                    WindowEvent::DroppedFile(first_path.clone()),
+                );
+                game.handle_window_event_inner(
+                    &loop_ctl,
+                    WindowEvent::DroppedFile(second_path.clone()),
+                );
+                // Nothing delivered until the event-loop pass ends.
+                assert!(heard.lock().unwrap().is_empty());
+
+                game.idle(&loop_ctl);
+                assert_eq!(game.screen, Screen::Mod);
+                assert_eq!(
+                    std::mem::take(&mut *heard.lock().unwrap()),
+                    vec![("mod".to_owned(), expected.clone())]
+                );
+
+                // A second pass with no new drops fires nothing.
+                game.idle(&loop_ctl);
+                assert!(heard.lock().unwrap().is_empty());
+
+                // With no screen open, drops fire nothing and do not leak to a later screen.
+                game.close_mod_screen();
+                assert_eq!(game.screen, Screen::Playing);
+                game.handle_window_event_inner(
+                    &loop_ctl,
+                    WindowEvent::DroppedFile(first_path.clone()),
+                );
+                game.idle(&loop_ctl);
+                assert!(heard.lock().unwrap().is_empty());
+
+                game.native_mod_screen = Some(PROBE.into());
+                game.screen = Screen::Mod;
+                game.idle(&loop_ctl);
+                assert!(heard.lock().unwrap().is_empty());
+            });
+        });
     }
 }

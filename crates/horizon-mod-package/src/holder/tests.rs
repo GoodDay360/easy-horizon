@@ -45,7 +45,13 @@ impl Scene {
             use std::os::windows::ffi::OsStringExt;
             OsString::from_wide(&[110, 0xd800])
         };
-        let path = root.path().canonicalize().unwrap().join(&name);
+        let mut path = root.path().canonicalize().unwrap();
+        // macOS refuses a file name that isn't UTF-8.
+        path.push(if cfg!(target_os = "macos") {
+            "n".as_ref()
+        } else {
+            name.as_os_str()
+        });
         #[cfg(unix)]
         let path = path.join("long-launcher-home-".repeat(8));
         fs::create_dir_all(&path).unwrap();
@@ -247,13 +253,11 @@ fn controller_checks_capability_before_spawn_and_refuses_stale_or_wrong_ack() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // Only the late holder needs a short limit: macOS checks a program copied just now
+        // before its first start, which alone can take a second.
+        let budget = Duration::from_secs(if mode == "late" { 1 } else { 10 });
         let started = Instant::now();
-        let result = launch(
-            command,
-            &scene.marker,
-            &prepared,
-            started + Duration::from_secs(1),
-        );
+        let result = launch(command, &scene.marker, &prepared, started + budget);
         if mode == "legacy" {
             assert!(matches!(result, Ok(Started::Legacy(_))));
             assert!(
@@ -270,10 +274,29 @@ fn controller_checks_capability_before_spawn_and_refuses_stale_or_wrong_ack() {
             assert!(
                 matches!(result, Err(error) if error.kind() == if mode == "late" { io::ErrorKind::TimedOut } else { io::ErrorKind::InvalidData })
             );
-            assert!(started.elapsed() < Duration::from_millis(2500));
+            assert!(started.elapsed() < budget + Duration::from_millis(1500));
             assert!(!scene.ready().exists());
         }
     }
+}
+/// A game that ends without a word, for a missing library for example, is not waited for.
+#[cfg(unix)]
+#[test]
+#[ignore = "daily"]
+fn a_holder_that_ends_before_it_answers_is_reported_at_once() {
+    let scene = Scene::new(false);
+    let prepared = prepared(&scene);
+    let mut command = Command::new(&scene.request.program.executable);
+    command.env("HOLDER_TEST_MODE", "ends");
+    // Long enough for a Mac that still checks the new program before it runs.
+    let (started, limit) = (Instant::now(), Duration::from_secs(600));
+    let Err(error) = launch(command, &scene.marker, &prepared, started + limit) else {
+        panic!("a holder that ended was taken for running")
+    };
+    assert!(started.elapsed() < limit / 10, "{:?}", started.elapsed());
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+    let ended = error.get_ref().and_then(|error| error.downcast_ref());
+    assert!(matches!(ended, Some(Ended(status)) if status.code() == Some(3)));
 }
 #[test]
 #[ignore = "daily"]

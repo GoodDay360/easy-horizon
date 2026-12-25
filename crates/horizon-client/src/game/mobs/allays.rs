@@ -13,12 +13,12 @@ use mod_api::SoundSource;
 
 impl Game<'_> {
     /// `Allay.mobInteract`'s `level().playSound(player, this, sound, NEUTRAL,
-    /// 2, 1)`, bound to allay `allay`. Vanilla leaves the player out because
-    /// their client played it; Horizon's own client plays it from the
-    /// packet, so every player gets it.
+    /// 2, 1)`, bound to allay `allay`: for every player but the one acting,
+    /// whose client played it as it predicted the interaction
+    /// (`predict_allay_interaction`).
     fn play_allay_sound(&mut self, sound: &str, at: [f64; 3], allay: u32) {
         let sound = LevelSound::new(sound, at, 2.0, 1.0).in_source(SoundSource::Neutral);
-        self.play_bound_sound(sound, allay, None);
+        self.play_bound_sound(sound, allay, self.lan_acting);
     }
     /// The client's `Allay.mobInteract` runs before the server's response.
     /// Whether `predict_allay_interaction` would act, on a copy of the allay.
@@ -91,7 +91,7 @@ impl Game<'_> {
     }
     /// `AllayAi.getLikedPlayer`: the player the allay was given an item by,
     /// found by UUID among the host and the guests of the level (the window
-    /// is a guest on the server thread), when they are not a spectator and
+    /// is a guest on the server thread), in survival or creative and
     /// within 64 blocks.
     fn allay_liked_player(&self, i: usize) -> Option<horizon_core::geometry::Vec3> {
         horizon_gameplay::allays::liked_player(self, i)
@@ -134,8 +134,13 @@ impl Game<'_> {
         let acting = self.acting_uuid();
         let holds = m.extra.main_hand_id().is_some();
         if !holds && let Some(mut given) = item.cloned() {
-            let m = &mut self.mobs[index];
             // `Allay.mobInteract` hands over one item, its components and all.
+            // In creative the hand keeps its stack, so the allay's item is a
+            // copy even when the hand holds only one.
+            if self.creative || given.count > 1 {
+                self.provenance_rekey_copy(&mut given);
+            }
+            let m = &mut self.mobs[index];
             given.count = 1;
             m.extra.set_main_hand_stack(Some(given));
             // `Allay.mobInteract` remembers LIKED_PLAYER by UUID.
@@ -143,7 +148,7 @@ impl Game<'_> {
             let id = m.id;
             self.play_allay_sound("minecraft:entity.allay.item_given", at, id);
 
-            self.consume_held();
+            self.consume_held_for_transfer();
             return true;
         }
         // Allay.mobInteract takes the item back only through an empty main hand.
@@ -164,7 +169,17 @@ impl Game<'_> {
             // Allay.mobInteract ends with swing(MAIN_HAND, ...).
             self.mobs[index].swing();
             if let Some(stack) = carried {
-                self.spawn_item(stack, at, [0.0, 0.2, 0.0], 40);
+                // BehaviorUtils.throwItem(this, stack, this.position()): from
+                // 0.3 below the eyes; the vector to its own position is zero,
+                // which normalizes to zero velocity, with the default delay.
+                let from = [at[0], self.mobs[index].eye_y() - f64::from(0.3f32), at[2]];
+                if let Some(thrown_id) = self.spawn_item(stack, from, [0.0; 3], 10) {
+                    // BehaviorUtils.throwItem: ItemEntity.setThrower(this).
+                    let allay = self.mob_uuid(id);
+                    if let Some(thrown) = self.dropped_item_mut(thrown_id) {
+                        thrown.thrower = Some(allay);
+                    }
+                }
             }
             if let Some(rest) = self.add_stack_to_inventory(ItemStack { count: 1, ..held })
                 && let Some(eye) = self.eye_position()
@@ -186,5 +201,77 @@ impl AllayLevel for Game<'_> {
     }
     fn allay_liked_uuid(&self, i: usize) -> [i32; 4] {
         Game::allay_liked_uuid(self, i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::lan::LanSettings;
+    use super::super::native_entity_refs::tests::with_game;
+    use super::super::native_sound_refs::tests::{guest, packets};
+    use horizon_client::items::ItemStack;
+    use horizon_client::lan::{NetConfig, hub::HubConfig};
+    use horizon_client::mobs::Mob;
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::packets::play::Clientbound;
+
+    /// `Allay.mobInteract` plays its sound with the player as `except`: the
+    /// giver's client played its own copy, so the server's goes only to the
+    /// others. Giving an item, then taking it back.
+    #[test]
+    #[ignore = "daily"]
+    fn an_allay_sound_reaches_the_others_but_not_the_actor() {
+        with_game(|game| {
+            let net = NetConfig {
+                listen: false,
+                announce: false,
+                lod_distance: 0,
+                ..NetConfig::lan(0, String::new(), 3)
+            };
+            let config = HubConfig {
+                default_game_mode: 0,
+                guest_commands: false,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: game.dim.id().to_owned(),
+                allow_flight: true,
+                seed: 0,
+                max_players: 3,
+                integrated: true,
+                levels: game.level_shapes,
+                level_seeds: game.levels.runtime.seeds(),
+            };
+            let settings = LanSettings {
+                port: 0,
+                guest_commands: false,
+                force_game_mode: false,
+            };
+            game.lan_host(settings, net, config).unwrap();
+            let (actor, rx_actor) = guest(21, 21, [1.0, 64.0, 2.0]);
+            let (other, rx_other) = guest(22, 22, [4.0, 64.0, 2.0]);
+            game.lan.as_mut().unwrap().hub.guests.extend([actor, other]);
+            let kind = game.res.mob_types().get("minecraft:allay").unwrap().clone();
+            game.mobs
+                .push(Mob::new(50, kind, Vec3::new(2.0, 64.0, 3.0), 0.0));
+            let allay = game.mobs.len() - 1;
+            let sounds = |rx| {
+                packets(rx)
+                    .iter()
+                    .filter(|p| matches!(p, Clientbound::Sound(_) | Clientbound::SoundEntity(_)))
+                    .count()
+            };
+            let stone = ItemStack::new("minecraft:stone", 1);
+            for offered in [Some(&stone), None] {
+                packets(&rx_actor);
+                packets(&rx_other);
+                let acted = game.as_guest(21, |game| game.interact_allay(allay, offered));
+                assert_eq!(acted, Some(true), "offered {offered:?}");
+                game.lan_broadcast_effects();
+                let heard = (sounds(&rx_actor), sounds(&rx_other));
+                assert_eq!(heard, (0, 1), "offered {offered:?}");
+            }
+        });
     }
 }

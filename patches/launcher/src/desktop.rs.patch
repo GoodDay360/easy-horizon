@@ -1,8 +1,8 @@
 diff --git a/launcher/src/desktop.rs b/launcher/src/desktop.rs
-index 87d279ed20..726f2bcb6e 100644
+index 75b0711522..c0cb90e65a 100644
 --- a/launcher/src/desktop.rs
 +++ b/launcher/src/desktop.rs
-@@ -82,9 +82,10 @@ pub fn launcher_entry(exe: &Path) -> String {
+@@ -99,9 +99,10 @@ pub fn launcher_entry(exe: &Path) -> String {
      format!(
          "[Desktop Entry]\n\
           Type=Application\n\
@@ -15,9 +15,9 @@ index 87d279ed20..726f2bcb6e 100644
           Exec={}\n\
           TryExec={}\n\
           Icon=horizon\n\
-@@ -93,7 +94,8 @@ pub fn launcher_entry(exe: &Path) -> String {
+@@ -110,7 +111,8 @@ pub fn launcher_entry(exe: &Path) -> String {
           StartupWMClass=horizon-launcher\n",
-         quote(exe),
+         exec_value(exe),
          exe.display(),
 -        minecraft = horizon_platform::version::VANILLA_VERSION,
 +        comment = crate::easy::description(), // easy-horizon

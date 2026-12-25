@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Renderer, SectionGpu, SectionKey, TerrainVertex, arena, flat, lod, texture_bytes, visbuffer,
+    Renderer, SectionGpu, SectionKey, TerrainVertex, arena, flat, texture_bytes, visbuffer,
 };
 
 /// What the backend's allocator holds (`Renderer::gpu_memory_by_label`).
@@ -39,7 +39,7 @@ impl Renderer {
     /// Tiles and quads of the far terrain tiles with GPU buffers, by level.
     pub fn lod_levels(&self) -> Vec<[u64; 2]> {
         let mut levels = Vec::new();
-        for (key, tile) in &self.lods {
+        for (key, tile) in self.lods.iter() {
             let level = usize::from(key.level);
             if levels.len() <= level {
                 levels.resize(level + 1, [0, 0]);
@@ -60,7 +60,7 @@ impl Renderer {
     /// compact layouts can be seen working.
     pub fn vertex_bytes_split(&self) -> [u64; 2] {
         let stride = std::mem::size_of::<TerrainVertex>() as u64;
-        let used = |s: &SectionGpu| (s.solid_slots + u64::from(s.translucent) * 4) * stride;
+        let used = |s: &SectionGpu| (s.solid_slots + s.translucent_slots) * stride;
         [
             self.sections.values().map(used).sum(),
             self.lods.values().map(|tile| used(&tile.mesh)).sum(),
@@ -74,7 +74,7 @@ impl Renderer {
             .sections
             .values()
             .chain(self.lods.values().map(|tile| &*tile.mesh))
-            .map(|s| s.solid_slots + u64::from(s.translucent) * 4)
+            .map(|s| s.solid_slots + s.translucent_slots)
             .sum();
         let translucent = self.translucent_arena.as_ref();
         let arenas = self.arena.bytes() + translucent.map_or(0, arena::Arena::bytes);
@@ -86,7 +86,7 @@ impl Renderer {
     /// draws' buffers, the visibility buffer's and 4x MSAA's targets.
     pub fn gpu_census(&self) -> Vec<(&'static str, u64)> {
         let stride = std::mem::size_of::<TerrainVertex>() as u64;
-        let used = |s: &SectionGpu| (s.solid_slots + u64::from(s.translucent) * 4) * stride;
+        let used = |s: &SectionGpu| (s.solid_slots + s.translucent_slots) * stride;
         let textures = |t: &[wgpu::Texture]| t.iter().map(texture_bytes).sum::<u64>();
         let translucent = self.translucent_arena.as_ref();
         vec![
@@ -187,18 +187,19 @@ impl Renderer {
             .sum();
         [
             ("resident_sections", self.sections.heap_bytes() + animated),
-            (
-                "far_tiles",
-                self.lods.capacity()
-                    * (size_of::<crate::lod::TileKey>() + size_of::<lod::Tile>() + 1),
-            ),
+            ("far_tiles", self.lods.heap_bytes()),
             ("block_entities", lists(&self.block_entities)),
             (
                 "light_sources",
-                per_section(
-                    self.light_blocks.capacity(),
-                    self.light_blocks.values().map(|l| l.len()).sum::<usize>(),
-                ),
+                self.light_blocks.capacity()
+                    * (size_of::<SectionKey>()
+                        + size_of::<super::block_light::SectionSources>()
+                        + 1)
+                    + self
+                        .light_blocks
+                        .values()
+                        .map(|l| l.len() * 4)
+                        .sum::<usize>(),
             ),
         ]
     }
@@ -210,16 +211,16 @@ mod tests {
     /// small, and a larger buffer gets a block of its own size (#15723).
     #[test]
     fn larger_buffers_get_their_own_block_and_shared_blocks_stay_small() {
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
-        let Ok((device, _queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, _queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 memory_hints: super::super::surface_setup::MEMORY_HINTS,
                 ..Default::default()
-            }))
-        else {
+            },
+        ) else {
             return;
         };
         let buffer = |mb: u64| {
@@ -233,7 +234,9 @@ mod tests {
         // Six-MiB buffers: enough of them to open the largest shared block size.
         let buffers: Vec<_> = (0..12).map(|_| buffer(6)).chain([buffer(40)]).collect();
         let Some(report) = device.generate_allocator_report() else {
-            return; // Metal and OpenGL have none.
+            // Metal and OpenGL have none.
+            crate::gfx::test_gpu::skip_or_fail("adapter provides no allocator report");
+            return;
         };
         for block in &report.blocks {
             let inside = &report.allocations[block.allocations.clone()];

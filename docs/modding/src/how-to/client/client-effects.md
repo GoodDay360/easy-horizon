@@ -117,6 +117,40 @@ A new call replaces the current muffle; `ticks` of 0 ends it immediately. The ef
 
 Play the accompanying sound through `ClientHost::play_local_sound` with a `SoundPlay`.
 
+For interface sounds, `SoundPlay::ui(id)` plays at the listener without distance attenuation, at volume and
+pitch `1.0`. To match an ordinary vanilla button click, use
+`SoundPlay::ui("minecraft:ui.button.click").with_volume(0.25)`.
+
+## Per-sound filters and shared reverbs
+
+`SoundPlay::effects` (`SoundEffects`, defaulting to `SoundEffects::NONE`) lets a client mod shape an individual sound's gain, direct filtering, and sends to three shared reverb buses. Set it through `SoundPlay::with_effects` (for `play_local_sound`) or by editing `sound.effects` in `Hooks::play_sound`.
+
+Every range is inclusive at both ends, and cutoffs are in hertz independent of the output's sample rate:
+
+| Field | Range | Off / open |
+| --- | --- | --- |
+| `gain` | `0.0..=1.0` | `1.0` (unchanged) |
+| `direct` | `0.0..=1.0` | `1.0` (full direct sound) |
+| `lowpass` | `20.0..=20_000.0` Hz | `20_000.0` (open) |
+| `highpass` | `0.0..=20_000.0` Hz | `0.0` (off) |
+| `room`, `hall`, `cavern` | `0.0..=1.0` | `0.0` (no send) |
+| `reverb_lowpass` | `20.0..=20_000.0` Hz | `20_000.0` (open) |
+
+- `SoundEffects::valid` refuses NaN, infinities, and out-of-range values without clamping. Invalid effects refuse a `play_local_sound` or `play_sound` start, or stop the channel on a live refresh.
+- Inside the mixer, direct-sound filter cutoffs are capped at `0.49` × the output sample rate.
+- The first output buffer uses the starting effects, even if an edit arrives before playback. Live edits (`starting == false` in `play_sound`) glide across one output buffer. Ticking sounds refresh periodically. Changing a category's volume also refreshes matching non-ticking sounds, so the hook can change their effects or stop them with an invalid edit.
+- `sound_play` can change volume and pitch or cancel playback. To edit effects, use `sound.effects` in `Hooks::play_sound`.
+- Reverb can ring out after an individual sound stops. Changing levels or reloading resources clears that player's tails without cutting off other splitscreen players.
+- When `effects == SoundEffects::NONE`, the sound runs through the unchanged plain mixing path.
+
+The three shared reverb buses are fixed eight-line feedback delay networks whose tails are muffled with the world while `muffle_sounds` is active:
+
+| Bus | 60 dB decay | Damping |
+| --- | --- | --- |
+| `room` | 0.6 s | 7000 Hz |
+| `hall` | 1.8 s | 4500 Hz |
+| `cavern` | 4.0 s | 3000 Hz |
+
 ## Playing your own samples
 
 `ClientHost::play_local_pcm(&sound, samples, rate, channels, start, after)` plays audio the mod decoded or made
@@ -180,6 +214,63 @@ theirs, and nothing is sent. Rain and thunder count only in a dimension with wea
 keeps the level's value, and the others are clamped to 0..=1. The hook may run more than once a frame, so
 give the same answer each time. Only a client of a world (single player's included) asks it, never the game
 that ticks the world. NeoForge has no counterpart; Java mods change `ClientLevel` with a mixin.
+
+## Replacing the weather effects
+
+`tick_weather_effects` fires once per client tick before vanilla's per-tick weather effects (`ClientLevel.tickWeatherEffects`): rain splash particles around the camera, smoke where rain hits lava, magma blocks and lit campfires, and the ambient rain sound. It supplies the active `dimension`, `game_time`, `camera` position and `rain` level, and runs even when `rain` is `0.0` or Horizon's Weather option is off so a mod can drive its own weather. Return `Flow::Cancel` to skip vanilla's splash scan, particles and ambient rain sound for that tick (leaving the rain sound timer unchanged), and spawn replacement particles with `ClientHost::add_particle` or sounds with `ClientHost::play_local_sound`. The rain and snow columns drawn each frame are not affected; cancel `render_weather` for those.
+
+`render_weather` fires once a frame before vanilla's rain and snow columns are built (`WeatherEffectRenderer.render`) in a level that can have weather. It supplies the active `dimension`, `camera` position, frame `partial` tick and `rain` level, and also runs when dry or with Horizon's Weather option off. Return `Flow::Cancel` to skip the columns for that frame and draw your own precipitation, for example with `submit_custom_geometry`.
+
+## Replacing footstep sounds
+
+`entity_footstep` fires before the client plays a footstep for an entity (today the local player's own
+steps). The event names the `entity` and its `kind`, the block `pos` and `state` it steps on, the `sound`,
+`volume` and `pitch` the game is about to play (the block sound type's step with `sound_type` answers and
+vanilla's step volume factor applied), and the `muffled`, `sneaking` and `swimming` flags. Set `cancelled` to
+drop the vanilla step and play your own with `ClientHost::play_local_sound`, or leave it alone and play an
+extra layer. The amethyst chime and the swim and splash sounds are not affected. NeoForge has no counterpart.
+
+## Adding effects to a vanilla level event
+
+`client_level_event` fires once for each level event the client plays (`LevelEventHandler.levelEvent`), before the
+game's own sound and particles for it, which still play. The event names vanilla's numeric `LevelEvent` id (2001 a
+block destroyed, with `data` the block state id; 2002 splash and 2007 instant-effect splash potions; 2004 a spawner's burst;
+1500 a composter filling; 1501 lava fizzing; 2009 a sponge's steam; 1505 bone meal), the block `pos` and the event's
+`data`. Add particles with `ClientHost::add_particle` or sounds with `ClientHost::play_local_sound`. It covers the
+events in single player (the integrated server sends them like any server) and on a remote server; global
+events (the end portal opening) and block events (a chest lid's open count) are not covered. NeoForge has no
+counterpart.
+
+## Fading or hiding the camera overlays
+
+`camera_overlay_pre` is asked before each overlay `Hud.extractCameraOverlays` draws: `Vignette`, `Equipment` (a worn
+item's `camera_overlay`, such as the carved pumpkin's blur), `PowderSnow`, `Portal` and `Spyglass`. `texture` says what
+it draws. Change `alpha` (0 to 1) to fade it, or cancel the hook to leave it out. To draw your own in its place, use a
+HUD layer registered below `minecraft:crosshair`. The block, water and fire overlays are
+`extract_block_screen_effect`'s, and the nausea swirl is `nausea_distortion_pre`'s.
+
+## Fading or cancelling Nausea's spin and swirl
+
+`nausea_distortion_pre` is asked about `NauseaDistortion::Spin` (the level turning and stretching) and
+`NauseaDistortion::Overlay` (the green swirl, at Distortion Effects below 100% and with no portal overlay showing).
+Lower `strength` (0 to 1) to fade a part, or cancel the hook to leave it out. The player's options and the status effect
+stay, and a nether portal still spins the view as strongly as the portal is.
+
+Horizon does not draw the swirl yet, so fading or cancelling `Overlay` has no visible effect until it does.
+
+## Skipping or changing the totem animation
+
+`item_activation` is asked once before the item activation animation starts: the item that flies up to the screen
+when a totem of undying saves the player (`GameRenderer.displayItemActivation`). `event.stack` is the item the game
+would show; change it to show another one, or cancel the hook to skip the animation. The totem's particles, sound and
+rumble still happen. `ClientHost::show_item_activation(stack)` plays the animation with any item, as Java mods do with
+`GameRenderer.displayItemActivation`; that call is not asked through `item_activation`.
+
+```rust,ignore
+fn item_activation(&self, _: &dyn ClientHost, event: &mut ItemActivationEvent<'_>) -> Flow {
+    Flow::Cancel // no totem animation
+}
+```
 
 ## Pausing and stopping sounds by source
 

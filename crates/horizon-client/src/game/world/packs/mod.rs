@@ -1,10 +1,11 @@
 //! Resource pack selection bound to the game: the pack screen lists, and a
 //! full resource reload after a change, while playing.
 use super::{
-    Game, PackResources, Resources, UiResources, build_renderer, prepare_renderer_textures,
+    Game, PackResources, Resources, Screen, UiResources, build_renderer, prepare_renderer_textures,
 };
 use horizon_client::{
     assets::Assets,
+    creative::Creative,
     datapack::DataPack,
     gfx::PreparedTextures,
     hud::HudAtlas,
@@ -19,7 +20,7 @@ use mod_api::{__private::reload::ReloadFiles, FileToIdConverter, Identifier};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// Where overlay roots are built (beside options.txt).
@@ -64,13 +65,22 @@ pub fn startup_root(
     let mut enabled = packs::enabled(&all, selected);
     enabled.extend_from_slice(server);
     let base = super::mods::content_root(vanilla, mod_sources)?;
-    let source = packs::resources(base.source().clone(), &enabled)?;
+    compose_root(base, &enabled)
+}
+
+fn compose_root(
+    base: horizon_assets::resource_source::ResourceRoot,
+    enabled: &[Pack],
+) -> horizon_client::Result<horizon_assets::resource_source::ResourceRoot> {
+    let (source, overrides_leaves) =
+        packs::resources_with_leaf_overrides(base.source().clone(), enabled)?;
     Ok(horizon_assets::resource_source::ResourceRoot::new(
         base.prepared().to_path_buf(),
         cache_dir(),
         source,
     )
-    .with_data(base.data().clone(), base.data_changes().clone()))
+    .with_data(base.data().clone(), base.data_changes().clone())
+    .with_packs_override_leaves(overrides_leaves))
 }
 fn info(p: &Pack) -> PackInfo {
     if let Some(info) = &p.selection {
@@ -194,6 +204,9 @@ pub(super) fn save_pack_options(
 }
 impl Game<'_> {
     pub(super) fn drop_pack_file(&mut self, path: &Path) {
+        // `MouseHandler.onDrop` logs the input with the framerate tracker, so
+        // a drop resets the inactivity limit like any other input.
+        self.last_input = std::time::Instant::now();
         let size = self.gui_size();
         // `Screen.onFilesDrop` does nothing but on a pack screen.
         if self.screen == super::Screen::Options {
@@ -225,10 +238,7 @@ impl Game<'_> {
     pub(super) fn effective_leaf_culling(&self) -> horizon_client::graphics::LeafCullingMode {
         self.settings
             .horizon
-            .leaf_culling_effective_with_server_packs(
-                self.settings.resource_packs.iter().map(String::as_str),
-                self.server_packs.active.iter().map(|pack| pack.id.as_str()),
-            )
+            .leaf_culling_effective(self.pack.packs_override_leaves)
     }
     /// The packs the pack screen offers and the current selection
     /// (`PackSelectionScreen` makes its `PackSelectionModel` from them).
@@ -312,7 +322,9 @@ impl Game<'_> {
         if packs::able_to_clear_any_pack(&all, &self.settings.resource_packs) {
             // clearResourcePacksOnError.
             log::info!("Caught error loading resourcepacks, removing all selected resourcepacks");
-            self.settings.resource_packs.clear();
+            // The High Contrast option follows the list (render::Settings::
+            // set_resource_packs): a cleared selection turns it off too.
+            self.settings.set_resource_packs(Vec::new());
             self.settings.save(&Self::options_path());
             if self.spawn_pack_reload(ReloadKind::Selection).is_ok() {
                 // addResourcePackLoadFailToast(null), SystemToast.addOrUpdate.
@@ -341,6 +353,10 @@ impl Game<'_> {
     /// progress meanwhile, and the overlay takes no input (`LoadingOverlay`),
     /// so what is held is released (`KeyMapping.releaseAll`).
     pub(super) fn spawn_pack_reload(&mut self, kind: ReloadKind) -> std::io::Result<()> {
+        // A fresh reload shows its overlay until a frame's `reload_overlay`
+        // listener hides it.
+        self.reload_overlay_hidden = false;
+        self.reload_overlay_draw = None;
         self.keys.clear();
         self.physical_keys.clear();
         self.left = false;
@@ -350,6 +366,7 @@ impl Game<'_> {
             self.ui.vanilla_root = vanilla.clone();
         }
         let enabled = self.applied_mods();
+        self.mods.startup_packages = None;
         // Only content-only packages are selectable on reload. Keep code packages' validated
         // startup manifests: changing their content must not install code or registries live.
         let content = horizon_mod_package::selection::content_packages(
@@ -371,14 +388,7 @@ impl Game<'_> {
             .selected
             .iter()
             .filter(|p| p.package.manifest.wasm.is_some())
-            .map(|p| horizon_mod_package::selection::SelectedPackage {
-                path: p.path.clone(),
-                package: horizon_mod_package::Package {
-                    manifest: p.package.manifest.clone(),
-                    icon: p.package.icon.clone(),
-                    layouts: p.package.layouts.clone(),
-                },
-            });
+            .cloned();
         self.mods.selected = content.chain(code).collect();
         self.mods.refused = Default::default();
         let mod_sources = self.mods.clone();
@@ -392,6 +402,9 @@ impl Game<'_> {
             self.pack.context.clone(),
         );
         let (unicode, japanese) = (self.settings.force_unicode, self.settings.japanese_glyphs);
+        // Resource staging runs on a worker, whose hook TLS starts at the host seat. Carry the
+        // requesting game's seat explicitly so its per-seat LabPBR maps are read.
+        let seat = horizon_hooks::seat();
         // The reload's mod listeners register here, on the thread that owns
         // the game, before the staging worker starts: each listener keeps its
         // registering mod for crash attribution.
@@ -400,6 +413,7 @@ impl Game<'_> {
         let texture_atlases = super::client_reload::collect_texture_atlases();
         super::mods::register_fluid_models(self.options.execution_role);
         let stage = move |progress: &crate::game::Progress| {
+            horizon_hooks::engine::set_seat(seat);
             stage_pack(
                 &vanilla,
                 &selected,
@@ -422,14 +436,38 @@ impl Game<'_> {
         self.pack_reload = Some(PackReload::spawn(kind, stage)?);
         Ok(())
     }
+    /// Whether the resource reload overlay (`LoadingOverlay`) is currently showing:
+    /// a reload is in flight and no mod hid it in `reload_overlay`.
+    pub(in crate::game) fn reload_overlay_visible(&self) -> bool {
+        self.reload_overlay_shown()
+    }
+    /// Whether the overlay covers the frame and takes input: a reload is in
+    /// flight and `reload_overlay` was not cancelled on its last frame.
+    pub(in crate::game) fn reload_overlay_shown(&self) -> bool {
+        self.pack_reload.is_some() && !self.reload_overlay_hidden
+    }
     /// `LoadingOverlay.tick` once the reload is done: the staged pack is
     /// applied on the render thread, and its outcome goes to whoever asked
     /// (`reloadResourcePacks`' callback, or `PackReloadConfig.Callbacks`).
     pub(super) fn drive_pack_reload(&mut self) {
-        let Some((kind, staged)) = self.pack_reload.as_mut().and_then(PackReload::finished) else {
+        let Some(reload) = &mut self.pack_reload else {
             return;
         };
-        self.pack_reload = None;
+        let now = Instant::now();
+        if reload.overlay.complete(now) {
+            self.pack_reload = None;
+            self.reload_overlay_hidden = false;
+            self.reload_overlay_draw = None;
+            return;
+        }
+        // A headless client has no overlay to wait for.
+        let Some((kind, staged)) = reload.finished(self.renderer.is_some().then_some(now)) else {
+            return;
+        };
+        let mut applied = self.pack_reload.take().unwrap();
+        let was_hidden = self.reload_overlay_hidden;
+        self.reload_overlay_hidden = false;
+        self.reload_overlay_draw = None;
         let result =
             staged.and_then(|staged| self.apply_staged_pack(staged).map_err(|e| e.to_string()));
         match kind {
@@ -446,6 +484,19 @@ impl Game<'_> {
                 self.finish_pack_reload(result.is_ok());
             }
         }
+        // Both failure paths may have installed a recovery reload instead.
+        if self.renderer.is_some() && self.pack_reload.is_none() {
+            applied.overlay.finish(Instant::now());
+            self.reload_overlay_hidden = was_hidden;
+            self.pack_reload = Some(applied);
+        }
+    }
+    /// A pack reload still up, for a test: its worker is done at once and
+    /// nothing applies it, so the `LoadingOverlay` simply stays up.
+    #[cfg(test)]
+    pub(in crate::game) fn test_pack_reload(&mut self) {
+        self.pack_reload =
+            Some(PackReload::spawn(ReloadKind::Selection, |_| Err("staged".into())).unwrap());
     }
     /// The render-thread half: the renderer on the new pack's textures, then
     /// the swap (`ReloadInstance`'s application listeners).
@@ -454,6 +505,7 @@ impl Game<'_> {
             root,
             root_feature_flags,
             client_applies,
+            creative,
             gui,
             pack,
             textures,
@@ -467,9 +519,6 @@ impl Game<'_> {
             language,
         } = staged;
         let loop_context = self.prepare_loop_context(&root)?;
-        // Refresh modifiers from the newly staged packs, including removals.
-        let tab_modifiers = horizon_client::polytone_creative_tabs::TabModifier::read_all(&root);
-        self.creative_screen.set_pack_modifiers(tab_modifiers);
         let standalone_geometry =
             super::native_block_entity_draw::StandaloneGeometry::new(&pack, &gui);
         // Keep the working GPU resources, and hand its window surface over.
@@ -527,38 +576,42 @@ impl Game<'_> {
         self.armor_stand_assets.apply_resources(armor_stand_assets);
         self.random_tick_sections.clear();
         self.portals.sections.clear();
+        self.portals.travel_sections.clear();
+        self.tick_scratch.sensing_sections.clear();
+        self.tick_scratch.dripleaf_sections.clear();
+        self.end.gateway_sections.clear();
         self.forget_stand_rests();
         // Each level keeps its own portal answers: the parked ones are stale too.
         for level in self.levels.parked.values_mut() {
             level.portal_sections.clear();
+            level.travel_sections.clear();
         }
         self.options.resources = root.clone();
         self.mods.root_feature_flags = root_feature_flags;
         self.falling_vertices.get_mut().clear();
         self.pack = pack;
+        if let Some(remote) = &mut self.remote
+            && let Some(env) = &mut remote.level_environment
+        {
+            env.reload_packs(&remote.level, self.pack.environment_of(&remote.level));
+        }
+        self.settings.packs_override_leaves = Some(self.pack.packs_override_leaves);
         let skip = self
             .settings
             .extras
             .skip_modded_splashes_if_vanilla_modified;
+        let dynamic_sprites = std::mem::take(&mut self.gui.atlas.dynamic_sprites);
         self.gui = gui.with_splashes(&self.pack.source, &self.vanilla_root(), skip);
-        // Client mods' dynamic textures keep their names and places in the new atlas's page,
-        // and their kept pixels upload with the next frame: no mod uploads them again.
-        self.dynamic_textures.rebind(&mut self.gui.atlas);
+        self.gui.atlas.dynamic_sprites = dynamic_sprites;
         self.standalone_geometry = standalone_geometry;
         self.instance_groups.borrow_mut().clear();
-        // The new atlas's skin and map slots are blank: players and maps
-        // upload into it again instead of naming sprites it does not have.
-        self.skin_slots.forget();
+        self.forget_atlas_slots();
         self.skin_downloads
             .borrow_mut()
             .set_resource_root(self.pack.source.clone());
-        self.maps.slots.forget();
-        self.map_patches.clear();
-        self.text_patches.get_mut().clear();
-        // Kept mod block entities name the old atlas's sprites, and their view distances the old
-        // registry's states.
-        self.kept_block_entities.get_mut().clear();
+        // A kept scene names the old atlas's sprites and the old registry's states.
         self.live_scenes.get_mut().clear();
+        self.scene_world_cache.get_mut().clear();
         self.mod_view_distances.take();
         // The atlas's sprites moved: the particle engine re-reads every rect
         // and the packs' sprite sets, or every particle draws a stale region.
@@ -567,7 +620,6 @@ impl Game<'_> {
             &self.gui.atlas.sprites,
             &self.gui.atlas.translucent,
         );
-        horizon_client::ui_theme::reset_atlas();
         // Villager hats come from the pack's texture metadata (shared data, swapped in place).
         *self
             .res
@@ -633,10 +685,16 @@ impl Game<'_> {
         if let Some(mut renderer) = renderer {
             // The old one's size: a splitscreen player's view is smaller than the window the new
             // one was sized from (it drew a window-sized frame into the view, cut off).
-            if let Some(old) = &self.renderer {
+            if let Some(old) = &mut self.renderer {
                 renderer.resize(old.config.width, old.config.height);
+                // A capture accepted before the swap (the keyboard's globals
+                // fire above the reload gate) must not die with the old
+                // renderer: its queued request, running readback and
+                // finished result move to the new one. A failed build
+                // above returned with the old renderer keeping its work.
+                renderer.adopt_screenshot_work(old);
             }
-            self.renderer = Some(renderer);
+            self.install_renderer(renderer, false);
             self.apply_ui_settings();
         }
         // Horizon's own shader pack is built again: its sprite tags name the old atlas's
@@ -645,10 +703,16 @@ impl Game<'_> {
             &mut self.native_shaders.picked,
         ));
         self.ui.chat.rescale(&self.gui.atlas);
-        // The screen survives reload, but names and mod-collected contents may change.
-        self.creative_screen.invalidate_build();
+        // Publish the catalog only after the rest of the new resources won the swap.
+        self.creative_screen
+            .replace_catalog(creative, &self.pack.names);
         super::client_reload::apply_client_reload(&self.mod_phase, client_applies);
         self.install_loop_context(loop_context);
+        if self.screen == Screen::Creative {
+            self.refresh_creative_tabs();
+        } else {
+            self.refresh_creative_catalog();
+        }
         self.resolve_entity_renderers();
         super::native_special_renderers::reload();
         self.texture_atlases_stitched();
@@ -750,11 +814,15 @@ pub(super) fn stage_pack(
     let waypoint_styles = horizon_client::locator_bar::WaypointStyles::load(&source);
     let armor_stand_assets = super::armor_stands::ArmorStandAssets::load(&source, None);
     let frame_models = super::frames::bake_frames(&source);
+    let mut creative = Creative::load(&root)?;
+    creative
+        .set_pack_modifiers(horizon_client::pack_hooks::formats().creative_tab_modifiers(&root));
     progress.set(3);
     Ok(StagedPack {
         root,
         root_feature_flags: mod_sources.candidate_feature_flags(),
         client_applies,
+        creative,
         gui,
         pack,
         textures,
@@ -780,6 +848,7 @@ pub(super) struct StagedPack {
     /// The mod reload listeners' prepared applies, run when the rest of the
     /// staged pack is published.
     pub client_applies: Vec<super::client_reload::PreparedClientReload>,
+    pub creative: Creative,
     pub gui: UiResources,
     pub pack: PackResources,
     pub textures: PreparedTextures,
@@ -793,7 +862,7 @@ pub(super) struct StagedPack {
     pub language: lang::Language,
 }
 
-/// `LoadingOverlay`'s stage lines for a pack reload, indexed by `progress`.
+/// The worker's named checkpoints. The in-game overlay draws only their fraction.
 const RELOAD_LINES: [&str; 4] = [
     "Preparing resources",
     "Loading assets",
@@ -805,6 +874,16 @@ const RELOAD_LINES: [&str; 4] = [
 /// hands back `pendingReload` while a `LoadingOverlay` is up).
 fn reload_waits(world_loading: bool, in_flight: bool) -> bool {
     world_loading || in_flight
+}
+/// The `reload_overlay` stage for a staging checkpoint index: the worker's
+/// `progress.set` calls walk `RELOAD_LINES` in this order.
+fn reload_overlay_stage(index: u32) -> mod_api::ReloadOverlayStage {
+    match index {
+        0 => mod_api::ReloadOverlayStage::Preparing,
+        1 => mod_api::ReloadOverlayStage::LoadingAssets,
+        2 => mod_api::ReloadOverlayStage::LoadingTables,
+        _ => mod_api::ReloadOverlayStage::Applying,
+    }
 }
 /// Who asked for a pack reload: its outcome goes back there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -821,29 +900,12 @@ pub(super) struct PackReload {
     pub(super) progress: super::Progress,
     kind: ReloadKind,
     handle: Option<std::thread::JoinHandle<StageResult>>,
-    /// When the overlay went up. `LoadingOverlay.fadeInStart`, set on the
-    /// first frame it draws.
-    started: Instant,
-    /// How long the overlay stays up before the reload may be applied.
-    hold: Duration,
+    pub(super) overlay: horizon_client::level_loading::ReloadOverlay,
 }
-/// `LoadingOverlay.isReadyToFadeOut`: a reload started from inside the game
-/// (`fadeIn`) is not ready while `Util.getMillis() - fadeInStart < 1000L`, so
-/// a pack that stages in a few frames still shows its overlay for a second
-/// instead of flashing.
-pub(super) const OVERLAY_HOLD: Duration = Duration::from_millis(1000);
 impl PackReload {
     /// Starts `stage` on its own thread and returns at once.
     fn spawn(
         kind: ReloadKind,
-        stage: impl FnOnce(&super::Progress) -> StageResult + Send + 'static,
-    ) -> std::io::Result<Self> {
-        Self::spawn_holding(kind, OVERLAY_HOLD, stage)
-    }
-    /// `spawn` with the overlay's hold spelled out, so a test need not wait it.
-    fn spawn_holding(
-        kind: ReloadKind,
-        hold: Duration,
         stage: impl FnOnce(&super::Progress) -> StageResult + Send + 'static,
     ) -> std::io::Result<Self> {
         let progress = super::Progress::with(&RELOAD_LINES);
@@ -855,17 +917,23 @@ impl PackReload {
             progress,
             kind,
             handle: Some(handle),
-            started: Instant::now(),
-            hold,
+            overlay: Default::default(),
         })
     }
     pub(super) fn kind(&self) -> ReloadKind {
         self.kind
     }
-    /// The staged pack once the worker is done and the overlay has had its
-    /// second (taken once); none while either is outstanding.
-    fn finished(&mut self) -> Option<(ReloadKind, StageResult)> {
-        if self.started.elapsed() < self.hold || !self.handle.as_ref()?.is_finished() {
+    /// The overlay's checkpoint once: its line, fraction and stage describe one value,
+    /// not three loads the staging worker may have moved between.
+    pub(super) fn checkpoint(&self) -> (&'static str, f32, mod_api::ReloadOverlayStage) {
+        let (stage, line, fraction) = self.progress.checkpoint();
+        (line, fraction, reload_overlay_stage(stage))
+    }
+    /// Take the result once both the worker and the visible overlay are ready.
+    fn finished(&mut self, frame_time: Option<Instant>) -> Option<(ReloadKind, StageResult)> {
+        if frame_time.is_some_and(|now| !self.overlay.ready_to_finish(now))
+            || !self.handle.as_ref()?.is_finished()
+        {
             return None;
         }
         let staged = self
@@ -927,6 +995,48 @@ pub(super) fn reload_files(
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    #[ignore = "daily"]
+    fn reloading_a_pack_keeps_tall_columns_cut_out_of_far_terrain() {
+        use crate::game::native_entity_refs::tests::{run_fresh_cases, with_client_game};
+        use horizon_client::{chunk::LevelShape, mesher::SectionMesh};
+
+        if run_fresh_cases(
+            "game::packs::tests::reloading_a_pack_keeps_tall_columns_cut_out_of_far_terrain",
+            "HORIZON_TALL_RELOAD_CHILD",
+            &["reload"],
+        ) {
+            return;
+        }
+        let (_event_loop, window) = crate::game::set_pointer_tests::hidden_window([320, 240]);
+        with_client_game(|game| {
+            game.options.offscreen = true;
+            game.world.shape = LevelShape::new(-64, 816, 816, true, false).unwrap();
+            let mut renderer = game.new_renderer(window.clone()).unwrap();
+            renderer.clear_sections(game.world.layout());
+            game.window = Some(window);
+            game.renderer = Some(renderer);
+
+            game.spawn_pack_reload(ReloadKind::Selection).unwrap();
+            let mut pending = game.pack_reload.take().unwrap();
+            let staged = pending.handle.take().unwrap().join().unwrap().unwrap();
+            game.apply_staged_pack(staged).unwrap();
+
+            // Even empty sections count as meshed. A vanilla column ends at 24,
+            // but this world's column is only complete after all 51 sections.
+            let renderer = game.renderer.as_mut().unwrap();
+            let mesh = SectionMesh::default();
+            for y in 0..51 {
+                assert!(
+                    renderer.lod_detail_columns().next().is_none(),
+                    "covered after only {y} sections"
+                );
+                renderer.upload((0, y, 0), &mesh);
+            }
+            assert!(renderer.lod_detail_columns().eq([(0, 0)]));
+        });
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -1026,10 +1136,10 @@ mod tests {
         );
     }
 
-    fn wait(reload: &mut PackReload) -> (ReloadKind, StageResult) {
+    fn wait_for_worker(reload: &PackReload) {
         for _ in 0..500 {
-            if let Some(done) = reload.finished() {
-                return done;
+            if reload.handle.as_ref().unwrap().is_finished() {
+                return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1041,7 +1151,7 @@ mod tests {
     fn resource_pack_overrides_mod_and_vanilla() {
         use std::fs;
         let vanilla =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         assert!(
             vanilla.join("facts.json").is_file(),
             "prepared vanilla data required"
@@ -1105,6 +1215,69 @@ mod tests {
     }
 
     #[test]
+    fn compose_root_tracks_leaf_overrides_for_server_packs() {
+        use std::{fs, io::Write};
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-compose-root-leaves-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let vanilla = dir.join("vanilla");
+        fs::create_dir_all(&vanilla).unwrap();
+        let mcmeta = br#"{"pack":{"description":"test","pack_format":97}}"#;
+        let make_zip = |name: &str, asset: &str, data: &[u8]| -> Pack {
+            let path = dir.join(name);
+            let file = fs::File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("pack.mcmeta", opts).unwrap();
+            zip.write_all(mcmeta).unwrap();
+            zip.start_file(asset, opts).unwrap();
+            zip.write_all(data).unwrap();
+            zip.finish().unwrap();
+            packs::server_pack(1, &path).unwrap()
+        };
+        let grass = make_zip(
+            "grass.zip",
+            "assets/minecraft/textures/block/grass_block_top.png",
+            b"g",
+        );
+        let leaves = make_zip(
+            "leaves.zip",
+            "assets/minecraft/blockstates/oak_leaves.json",
+            b"{}",
+        );
+        let base = horizon_assets::resource_source::ResourceRoot::directory(vanilla);
+        let g = horizon_client::graphics::Graphics {
+            leaf_culling: horizon_client::graphics::LeafCullingMode::Hollow,
+            ..Default::default()
+        };
+
+        let with_grass = compose_root(base.clone(), std::slice::from_ref(&grass)).unwrap();
+        assert!(!with_grass.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(with_grass.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Hollow
+        );
+
+        let with_leaves = compose_root(base.clone(), &[grass.clone(), leaves]).unwrap();
+        assert!(with_leaves.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(with_leaves.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Off
+        );
+
+        let removed = compose_root(base, &[grass]).unwrap();
+        assert!(!removed.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(removed.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Hollow
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_reload_stages_on_a_worker_while_the_caller_goes_on() {
         // The stage blocks until the caller lets it go: `spawn` returning at
         // all means the window thread is free to draw the overlay.
@@ -1119,21 +1292,25 @@ mod tests {
             Err("staged".into())
         })
         .unwrap();
-        assert!(reload.finished().is_none(), "still staging");
+        assert!(reload.finished(None).is_none(), "still staging");
+        assert_eq!(reload.progress.fraction(), 0.0);
         assert_eq!(reload.progress.line(), "Preparing resources");
         release.send(()).unwrap();
-        let (kind, staged) = wait(&mut reload);
+        wait_for_worker(&reload);
+        let (kind, staged) = reload.finished(None).unwrap();
         assert_eq!(kind, ReloadKind::Selection);
         assert_eq!(staged.err().as_deref(), Some("staged"));
+        assert_eq!(reload.progress.fraction(), 2.0 / 3.0);
         assert_eq!(reload.progress.line(), "Loading pack tables");
         assert_eq!(ran_on.recv().unwrap().as_deref(), Some("pack-reload"));
-        assert!(reload.finished().is_none(), "the outcome is taken once");
+        assert!(reload.finished(None).is_none(), "the outcome is taken once");
     }
 
     #[test]
     fn a_panicking_stage_fails_the_reload() {
         let mut reload = PackReload::spawn(ReloadKind::Server, |_| panic!("bad pack")).unwrap();
-        let (kind, staged) = wait(&mut reload);
+        wait_for_worker(&reload);
+        let (kind, staged) = reload.finished(None).unwrap();
         assert_eq!(kind, ReloadKind::Server);
         assert_eq!(
             staged.err().as_deref(),
@@ -1146,36 +1323,95 @@ mod tests {
     /// does not flash the Mojang logo for a frame or two.
     #[test]
     fn a_fast_reload_keeps_the_overlay_up_before_it_applies() {
-        assert_eq!(OVERLAY_HOLD, Duration::from_millis(1000));
-        let mut quick = PackReload::spawn_holding(ReloadKind::Selection, Duration::ZERO, |_| {
-            Err("staged".into())
-        })
-        .unwrap();
-        assert_eq!(wait(&mut quick).0, ReloadKind::Selection);
-        // A hold no test machine outlasts, however loaded: the worker is done long
-        // before the overlay has had its time.
-        let hold = Duration::from_secs(3600);
-        let mut held =
-            PackReload::spawn_holding(ReloadKind::Selection, hold, |_| Err("staged".into()))
-                .unwrap();
-        for _ in 0..500 {
-            if held.handle.as_ref().is_some_and(|h| h.is_finished()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(held.handle.as_ref().is_some_and(|h| h.is_finished()));
-        assert!(held.finished().is_none(), "the overlay is still up");
-        // Once the hold has passed, the staged pack is handed over.
-        held.hold = Duration::ZERO;
-        assert_eq!(wait(&mut held).0, ReloadKind::Selection);
+        let mut reload =
+            PackReload::spawn(ReloadKind::Selection, |_| Err("staged".into())).unwrap();
+        wait_for_worker(&reload);
+        let start = Instant::now();
+        assert!(reload.finished(Some(start)).is_none());
+        reload.overlay.frame(start, 1.0, 0.0);
+        let before = start + Duration::from_millis(999);
+        assert!(reload.finished(Some(before)).is_none());
+        let ready = start + Duration::from_secs(1);
+        let (kind, result) = reload.finished(Some(ready)).unwrap();
+        assert_eq!(kind, ReloadKind::Selection);
+        assert_eq!(result.err().as_deref(), Some("staged"));
     }
-
     #[test]
     fn a_reload_waits_for_world_resources_and_the_one_in_flight() {
         assert!(!reload_waits(false, false));
         assert!(reload_waits(true, false));
         assert!(reload_waits(false, true));
         assert!(reload_waits(true, true));
+    }
+
+    #[test]
+    fn reload_overlay_stages_follow_the_checkpoint_order() {
+        use mod_api::ReloadOverlayStage;
+        assert_eq!(reload_overlay_stage(0), ReloadOverlayStage::Preparing);
+        assert_eq!(reload_overlay_stage(1), ReloadOverlayStage::LoadingAssets);
+        assert_eq!(reload_overlay_stage(2), ReloadOverlayStage::LoadingTables);
+        assert_eq!(reload_overlay_stage(3), ReloadOverlayStage::Applying);
+        assert_eq!(
+            reload_overlay_stage(u32::MAX),
+            ReloadOverlayStage::Applying,
+            "past the last checkpoint stays Applying"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_reads_whether_the_reload_overlay_is_up() {
+        use mod_api::prelude::ScreensClientHost;
+
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            assert!(!ScreensClientHost::reload_overlay_visible(game));
+
+            let (release, blocked) = mpsc::channel::<()>();
+            game.pack_reload = Some(
+                PackReload::spawn(ReloadKind::Selection, move |_| {
+                    blocked.recv().unwrap();
+                    Err("staged".into())
+                })
+                .unwrap(),
+            );
+            assert!(
+                ScreensClientHost::reload_overlay_visible(game),
+                "true while a reload stages"
+            );
+
+            // Release the worker and wait for it to finish; on a headless game,
+            // drive_pack_reload clears the overlay once staging completes.
+            release.send(()).unwrap();
+            wait_for_worker(game.pack_reload.as_ref().unwrap());
+            game.drive_pack_reload();
+            assert!(
+                !ScreensClientHost::reload_overlay_visible(game),
+                "false once a headless reload finishes"
+            );
+
+            // While a finished overlay is still fading out, it remains visible until complete.
+            let mut fading =
+                PackReload::spawn(ReloadKind::Selection, |_| Err("staged".into())).unwrap();
+            let _ = fading.handle.take().unwrap().join().unwrap();
+            fading.overlay.finish(Instant::now());
+            game.pack_reload = Some(fading);
+            game.drive_pack_reload();
+            assert!(
+                ScreensClientHost::reload_overlay_visible(game),
+                "true while the finished overlay is fading out"
+            );
+
+            // Once the fade completes and drive_pack_reload clears the overlay, it is gone.
+            game.pack_reload
+                .as_mut()
+                .unwrap()
+                .overlay
+                .finish(Instant::now() - Duration::from_secs(2));
+            game.drive_pack_reload();
+            assert!(
+                !ScreensClientHost::reload_overlay_visible(game),
+                "false once the overlay is gone"
+            );
+        });
     }
 }

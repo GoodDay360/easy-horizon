@@ -20,20 +20,93 @@ fn stops_movers(m: &Mob) -> bool {
 }
 
 impl Game<'_> {
+    /// Whether any live collidable mod-declared general entity exists.
+    fn has_collidable_general_entities(&self) -> bool {
+        if let Some(remote) = self.remote.as_ref() {
+            let catalog = super::general::general_type_catalog();
+            return remote
+                .general_entities
+                .shown_iter()
+                .any(|row| row.id > 0 && catalog.collidable(row.type_slot));
+        }
+        self.resident_entities.general.rows.iter().any(|row| {
+            row.id != 0
+                && row.is_collidable()
+                && !self
+                    .persist
+                    .removals
+                    .contains(&super::commands::Target::General(row.id))
+        })
+    }
+    /// Live collidable mod-declared general entities (`Entity.canBeCollidedWith`),
+    /// yielding `(id, root_vehicle, bounds)` from shown remote rows on a remote
+    /// client or resident rows locally/on the server. `root_vehicle` is
+    /// `Some(getRootVehicle)` when the entity rides something.
+    pub(super) fn collidable_general_entities(&self) -> Vec<(u32, Option<u32>, Aabb)> {
+        if let Some(remote) = self.remote.as_ref() {
+            let catalog = super::general::general_type_catalog();
+            return remote
+                .general_entities
+                .shown_iter()
+                .filter(|row| row.id > 0 && catalog.collidable(row.type_slot))
+                .map(|row| {
+                    let (width, height) = catalog.dimensions(row.type_slot);
+                    let half = width / 2.0;
+                    let p = row.position;
+                    let bounds = Aabb::new(
+                        Vec3::new(p[0] - half, p[1], p[2] - half),
+                        Vec3::new(p[0] + half, p[1] + height, p[2] + half),
+                    );
+                    let id = row.id as u32;
+                    let root = remote
+                        .entities
+                        .get(&row.id)
+                        .and_then(|t| t.vehicle)
+                        .map(|_| self.pick_root_vehicle(id));
+                    (id, root, bounds)
+                })
+                .collect();
+        }
+        if self.resident_entities.general.rows.is_empty() {
+            return Vec::new();
+        }
+        use super::entity::Entity as _;
+        self.resident_entities
+            .general
+            .rows
+            .iter()
+            .filter(|row| {
+                row.id != 0
+                    && row.is_collidable()
+                    && !self
+                        .persist
+                        .removals
+                        .contains(&super::commands::Target::General(row.id))
+            })
+            .map(|row| {
+                let root = row.mount.map(|_| self.pick_root_vehicle(row.id));
+                (row.id, root, row.bounds())
+            })
+            .collect()
+    }
     /// Whether any entity stops movers at all (`stand_entity_collisions` would not be empty): a
-    /// boat, a living shulker, a held-still happy ghast.
+    /// boat, a living shulker, a held-still happy ghast, or a collidable mod general entity.
     pub(in crate::game) fn stand_obstacles_exist(&self) -> bool {
-        !self.boats.is_empty() || self.mobs.iter().any(stops_movers)
+        !self.boats.is_empty()
+            || self.mobs.iter().any(stops_movers)
+            || self.has_collidable_general_entities()
     }
     /// Client `EntityGetter.getEntityCollisions` for the player: the
     /// entities that `canBeCollidedWith` it, solid happy ghasts, living
-    /// shulkers (`Shulker.canBeCollidedWith`) and boats
-    /// (`AbstractBoat.canBeCollidedWith`), except the player's own vehicle.
+    /// shulkers (`Shulker.canBeCollidedWith`), boats
+    /// (`AbstractBoat.canBeCollidedWith`), and collidable mod general entities,
+    /// except the player's own vehicle chain.
     pub(super) fn player_entity_collisions(&self) -> Vec<Aabb> {
         let Some(p) = &self.player else {
             return Vec::new();
         };
-        self.mobs
+        let mut boxes: Vec<Aabb> = self
+            .mobs
             .iter()
             .filter(|m| {
                 (m.species() == horizon_client::mobs::Species::HappyGhast
@@ -46,23 +119,34 @@ impl Game<'_> {
                 self.boats
                     .iter()
                     .filter(|b| Some(b.id) != self.riding)
-                    .map(super::boats::Boat::bounds),
+                    .map(|b| self.client_boat_bounds(b)),
             )
-            .collect()
+            .collect();
+        for (id, _, bounds) in self.collidable_general_entities() {
+            if Some(id) != self.riding && !self.same_camera_vehicle_chain(id) {
+                boxes.push(bounds);
+            }
+        }
+        boxes
     }
     /// `EntityGetter.getEntityCollisions` for a mover that is neither a player nor a
     /// happy ghast (a dropped item, an armor stand, primed TNT, a falling block): the
     /// entities whose `canBeCollidedWith(mover)` is true, the same for all of them. A
-    /// boat always, a living shulker, and a happy ghast only while it is held still
-    /// (`isOnStillTimeout`): a player on its back keeps it still, so an item dropped there
-    /// stays on top. A minecart keeps `Entity`'s false (`AbstractMinecart` overrides only
-    /// `canCollideWith`), so an item falls through it.
+    /// boat always, a living shulker, a collidable mod general entity, and a happy ghast
+    /// only while it is held still (`isOnStillTimeout`): a player on its back keeps it
+    /// still, so an item dropped there stays on top. A minecart keeps `Entity`'s false
+    /// (`AbstractMinecart` overrides only `canCollideWith`), so an item falls through it.
     pub(super) fn item_entity_collisions(&self) -> Vec<Aabb> {
         self.mobs
             .iter()
             .filter(|m| stops_movers(m))
             .map(|m| m.bounds())
-            .chain(self.boats.iter().map(super::boats::Boat::bounds))
+            .chain(self.boats.iter().map(|b| self.client_boat_bounds(b)))
+            .chain(
+                self.collidable_general_entities()
+                    .into_iter()
+                    .map(|(_, _, bounds)| bounds),
+            )
             .collect()
     }
     /// Server `EntityGetter.getEntityCollisions` for a guest's move
@@ -71,7 +155,20 @@ impl Game<'_> {
     /// is the still timeout for a player too, so a guest collides with what an item does
     /// ([`Self::item_entity_collisions`]). A passenger's move replays no collision, so no
     /// vehicle is left out (`isPassengerOfSameVehicle`).
-    pub(in crate::game) fn guest_entity_collisions(&self, into: &mut Vec<Aabb>) {
+    /// `ids`: whose each box is.
+    pub(in crate::game) fn guest_entity_collisions(
+        &self,
+        into: &mut Vec<Aabb>,
+        ids: &mut Vec<u32>,
+    ) {
+        ids.clear();
+        ids.extend(
+            self.mobs
+                .iter()
+                .filter(|m| stops_movers(m))
+                .map(|m| m.id)
+                .chain(self.boats.iter().map(|b| b.id)),
+        );
         into.clear();
         into.extend(
             self.mobs
@@ -80,6 +177,21 @@ impl Game<'_> {
                 .map(|m| m.bounds())
                 .chain(self.boats.iter().map(super::boats::Boat::bounds)),
         );
+        if !self.resident_entities.general.rows.is_empty() {
+            use super::entity::Entity as _;
+            for row in self.resident_entities.general.rows.iter() {
+                if row.id != 0
+                    && row.is_collidable()
+                    && !self
+                        .persist
+                        .removals
+                        .contains(&super::commands::Target::General(row.id))
+                {
+                    ids.push(row.id);
+                    into.push(row.bounds());
+                }
+            }
+        }
     }
     /// [`Self::item_entity_collisions`] for an armor stand, which mobs can ride
     /// (`/ride`): each mob's box comes with the vehicle at the bottom of what it rides,
@@ -95,8 +207,12 @@ impl Game<'_> {
             }
         }
         for b in &self.boats {
-            boxes.push(b.bounds());
+            boxes.push(self.client_boat_bounds(b));
             roots.push(None);
+        }
+        for (_, root, bounds) in self.collidable_general_entities() {
+            boxes.push(bounds);
+            roots.push(root);
         }
         horizon_client::entities::ObstacleGrid::with_roots(boxes, roots)
     }
@@ -115,7 +231,7 @@ impl Game<'_> {
         let harnessed = m.extra.body_id().is_some();
         // Equippable.equipOnInteract: a harness goes on a bare adult.
         if item.ends_with("_harness") && item.starts_with("minecraft:") && !harnessed {
-            let held = self.inventory[self.selected].clone().map(|mut stack| {
+            let held = self.held().cloned().map(|mut stack| {
                 stack.count = 1;
                 stack
             });
@@ -126,7 +242,7 @@ impl Game<'_> {
             );
             self.audio
                 .play("minecraft:entity.happy_ghast.equip", Some(at), 1.0, 1.0);
-            self.consume_held();
+            self.consume_held_for_transfer();
             let id = self.mobs[index].id;
             let pos = self.mobs[index].position;
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
@@ -135,7 +251,7 @@ impl Game<'_> {
         // Entity.interact: shears take the harness off again
         // (`Equippable.canBeSheared`), not from a ridden ghast
         // (`canShearEquipment`) nor by a sneaking player.
-        if item == "minecraft:shears"
+        if self.held_shears(super::item_abilities::ability::SHEARS_REMOVE_ARMOR)
             && !sneaking
             && self.mount_passenger_count(m.id) == 0
             && let Some(harness) = m.extra.body_stack()
@@ -160,7 +276,9 @@ impl Game<'_> {
                 return true;
             }
             self.break_leash(id, true, false);
-            let was_empty = self.mobs[index].rider.is_none();
+            // `addPassenger`: the goggles sound is for the first rider aboard
+            // (`!isVehicle` before it joins), whoever rides already.
+            let was_empty = self.mount_passenger_count(id) == 0;
             // addPassenger: the rider is not standing on top, so no still
             // timeout.
             self.mobs[index].extra.counter = 0;
@@ -176,21 +294,116 @@ impl Game<'_> {
     }
     /// Getting off lands on top of it.
     pub(super) fn dismount_happy_ghast(&mut self, id: u32) {
-        // removePassenger: held still for half a second, and with no one
-        // aboard the ghast forgets its home.
+        // `HappyGhast.removePassenger`: held still for half a second either
+        // way, and with no one aboard (`!isVehicle` after the removal) the
+        // ghast forgets its home and the goggles go up.
+        let empty = self.mount_passenger_count(id) == 0;
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
             m.extra.counter = 10;
-            m.ai.clear_home();
+            if empty {
+                m.ai.clear_home();
+            }
         }
         let Some(m) = self.mobs.iter().find(|m| m.id == id) else {
             return;
         };
         let top = super::mounts::on_top(m);
-        let up = happy_ghast::goggles(false, m);
+        let up = empty.then(|| happy_ghast::goggles(false, m)).flatten();
         if let Some(p) = self.player.as_mut() {
             p.position = top;
             p.velocity = Vec3::ZERO;
         }
+        let _ = self.handle_mob_events(up.into_iter().collect());
+    }
+    /// Every passenger aboard `vehicle`, whoever it is: mob riders, general
+    /// rows, armor stands, the riders only the saved-tree slots carry
+    /// (boats, carts, displays), every guest (the acting one included) and
+    /// the host. This is `Entity.isVehicle` for the goggles gates — unlike
+    /// `mount_passenger_count`, a boarding-capacity count that leaves the
+    /// acting player (and the host in its own turn) out and never sees a
+    /// general row, nobody aboard is left out here.
+    pub(in crate::game) fn aboard_passenger_count(&self, vehicle: u32) -> usize {
+        let mut aboard: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        // The stores that carry their riders' vehicle link directly. Their
+        // ids are kept whole so a live slot naming one of them is judged by
+        // the link, never by a slot a stopped ride left behind.
+        let mut direct: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for m in self.mob_objects() {
+            direct.insert(m.id);
+            if m.extra.mount == Some(vehicle) && !m.removed {
+                aboard.insert(m.id);
+            }
+        }
+        for row in &self.resident_entities.general.rows {
+            direct.insert(row.id);
+            if row.mount == Some(vehicle) {
+                aboard.insert(row.id);
+            }
+        }
+        for stand in &self.armor_stands {
+            direct.insert(stand.id);
+            if stand.vehicle == Some(vehicle) {
+                aboard.insert(stand.id);
+            }
+        }
+        // Riders only the slots carry (boats, carts, displays and the like).
+        if let Some(slots) = self.persist.passenger_slots.get(&vehicle) {
+            for slot in slots {
+                if let crate::game::persist::PassengerSlot::Live(id) = slot
+                    && !direct.contains(id)
+                    && self.passenger_present(*id)
+                {
+                    aboard.insert(*id);
+                }
+            }
+        }
+        // Every guest, the acting one included.
+        if let Some(host) = &self.lan {
+            for g in &host.hub.guests {
+                if self.guest_current_vehicle(g.conn) == Some(vehicle) {
+                    aboard.insert(g.entity_id as u32);
+                }
+            }
+        }
+        aboard.len() + usize::from(self.host_current_vehicle() == Some(vehicle))
+    }
+    /// `HappyGhast.addPassenger`: the goggles go down for the first passenger
+    /// aboard (`!isVehicle` before it joins), whoever rides — a player or a
+    /// mob, by click, `/ride` or a mod's `startRiding`. Call before the rider
+    /// is linked to `vehicle`; a click's own emission is in
+    /// [`Self::interact_happy_ghast`].
+    pub(in crate::game) fn happy_ghast_goggles_down(&mut self, vehicle: u32) {
+        let Some(m) = self.mobs.iter().find(|m| m.id == vehicle) else {
+            return;
+        };
+        if m.species() != Species::HappyGhast || self.aboard_passenger_count(vehicle) > 0 {
+            return;
+        }
+        let down = happy_ghast::goggles(true, m);
+        let _ = self.handle_mob_events(down.into_iter().collect());
+    }
+    /// `HappyGhast.removePassenger` for a mob (or general-row) rider getting
+    /// off: held still for half a second either way, and with no one aboard
+    /// (`!isVehicle` after the removal) the ghast forgets its home and the
+    /// goggles go up. Call after the rider is unlinked from `vehicle`; a
+    /// player's own getting-off is [`Self::dismount_happy_ghast`].
+    pub(in crate::game) fn happy_ghast_passenger_left(&mut self, vehicle: u32) {
+        let empty = self.aboard_passenger_count(vehicle) == 0;
+        let up = {
+            let Some(m) = self.mobs.iter_mut().find(|m| m.id == vehicle) else {
+                return;
+            };
+            if m.species() != Species::HappyGhast {
+                return;
+            }
+            m.extra.counter = 10;
+            if empty {
+                m.ai.clear_home();
+                happy_ghast::goggles(false, m)
+            } else {
+                None
+            }
+        };
         let _ = self.handle_mob_events(up.into_iter().collect());
     }
     /// `DriedGhastBlock.spawnGhastling`: a ghastling facing the way the block did.
@@ -260,6 +473,138 @@ mod ghastling_hatch_tests {
                 hatched.is_baby(),
                 "hatched ghastling should start as a baby"
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn collidable_general_entities_join_entity_collision_queries() {
+        use crate::game::general::{GeneralRow, general_type_catalog, with_test_general_catalog};
+        use horizon_core::geometry::{Aabb, Vec3};
+
+        let solid_decl = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "mymod".to_owned(),
+            id: "mymod:chain_collision".to_owned(),
+            width: 0.25,
+            height: 0.375,
+            collidable: true,
+            ..Default::default()
+        };
+        let ghost_decl = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "mymod".to_owned(),
+            id: "mymod:ghost".to_owned(),
+            width: 0.5,
+            height: 0.5,
+            collidable: false,
+            ..Default::default()
+        };
+
+        with_test_general_catalog(&[solid_decl, ghost_decl], || {
+            let catalog = general_type_catalog();
+            let solid_slot = catalog.slot("mymod:chain_collision").unwrap();
+            let ghost_slot = catalog.slot("mymod:ghost").unwrap();
+            assert!(catalog.collidable(solid_slot));
+            assert!(!catalog.collidable(ghost_slot));
+
+            super::super::native_entity_refs::tests::with_game(|game| {
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        Vec3::new(0.5, 65.0, 0.5),
+                    )
+                    .unwrap(),
+                );
+                let make_row = |id: u32, type_slot: usize, position: Vec3| GeneralRow {
+                    id,
+                    uuid: [id as i32, 0, 0, 1],
+                    join: horizon_client::join_seq::JoinSeq::UNJOINED,
+                    type_slot,
+                    position,
+                    previous: position,
+                    velocity: Vec3::ZERO,
+                    rotation: [0.0, 0.0],
+                    previous_rotation: [0.0, 0.0],
+                    age: 0,
+                    dimensions_override: None,
+                    render_bounds_override: None,
+                    pickable_override: None,
+                    fall_distance: 0.0,
+                    payload_version: 1,
+                    payload_bytes: Vec::new(),
+                    custom_name: None,
+                    custom_name_visible: false,
+                    mount: None,
+                    vehicle_order: 0,
+                    boarding_cooldown: 0,
+                    attachment_lifetime: Default::default(),
+                    base: Default::default(),
+                };
+
+                assert!(!game.stand_obstacles_exist());
+
+                let solid_pos = Vec3::new(3.0, 65.0, 3.0);
+                let ghost_pos = Vec3::new(5.0, 65.0, 5.0);
+                game.resident_entities
+                    .general
+                    .rows
+                    .push(make_row(501, solid_slot, solid_pos));
+                game.resident_entities
+                    .general
+                    .rows
+                    .push(make_row(502, ghost_slot, ghost_pos));
+
+                let expected = Aabb::new(
+                    Vec3::new(2.875, 65.0, 2.875),
+                    Vec3::new(3.125, 65.375, 3.125),
+                );
+
+                assert!(game.stand_obstacles_exist());
+                assert_eq!(game.player_entity_collisions(), vec![expected]);
+                assert_eq!(game.item_entity_collisions(), vec![expected]);
+
+                let mut guest_boxes = Vec::new();
+                let mut guest_ids = Vec::new();
+                game.guest_entity_collisions(&mut guest_boxes, &mut guest_ids);
+                assert_eq!(guest_boxes, vec![expected]);
+                assert_eq!(guest_ids, vec![501]);
+
+                let mut near = Vec::new();
+                game.stand_entity_collisions()
+                    .near(expected.inflate(Vec3::new(0.5, 0.5, 0.5)), &mut near);
+                assert_eq!(near, vec![expected]);
+
+                // Riding the collidable entity excludes it from the player's own collisions.
+                game.riding = Some(501);
+                assert!(game.player_entity_collisions().is_empty());
+                game.riding = None;
+
+                // Clients build the box from the declared size, so the server may not override it.
+                let solid = game.entity(501).expect("the solid row resolves");
+                assert!(!game.entity_set_dimensions(solid, 2.0, 2.0));
+                assert_eq!(game.item_entity_collisions(), vec![expected]);
+                let ghost = game.entity(502).expect("the ghost row resolves");
+                assert!(game.entity_set_dimensions(ghost, 2.0, 2.0));
+
+                // Nested vehicle chain: cart (600) -> intermediate general (502) ->
+                // collidable general (501) must not block the cart's own movement.
+                let cart = super::super::minecarts::Minecart::new(
+                    600,
+                    super::super::minecarts::CartKind::Rideable,
+                    solid_pos,
+                );
+                game.carts.push(cart);
+                let cart_ref = game.carts[0].clone();
+                assert!(
+                    game.cart_entity_collisions(&cart_ref).contains(&expected),
+                    "unmounted collidable general entity should block a nearby cart"
+                );
+                game.resident_entities.general.rows[1].mount = Some(600);
+                game.resident_entities.general.rows[0].mount = Some(502);
+                assert!(
+                    !game.cart_entity_collisions(&cart_ref).contains(&expected),
+                    "nested collidable passenger must not block its root cart"
+                );
+            });
         });
     }
 }

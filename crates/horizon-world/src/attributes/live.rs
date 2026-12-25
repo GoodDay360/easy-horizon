@@ -107,7 +107,9 @@ struct Data<G> {
     catalog: Arc<Catalog>,
     bases: Arc<[Option<f64>]>,
     keys: Vec<Key>,
-    by_id: Vec<Option<usize>>,
+    /// Node index per attribute id (`u32::MAX` when no instance was made):
+    /// four bytes a slot, not sixteen for an `Option<usize>`, on every entity.
+    by_id: Vec<u32>,
     owner: Arc<()>,
     nodes: Vec<Node>,
     next_identity: G,
@@ -127,8 +129,12 @@ impl<G: FnMut() -> i32> Data<G> {
             ValueKind::Computed => self.catalog.attribute(id).definition.sanitize(base),
         })
     }
+    fn node_index(&self, id: AttributeId) -> Option<usize> {
+        let idx = self.by_id[id.index()];
+        (idx != u32::MAX).then_some(idx as usize)
+    }
     fn read_by_id(&self, id: AttributeId, kind: ValueKind) -> Result<f64, Error> {
-        if let Some(node_idx) = self.by_id[id.index()] {
+        if let Some(node_idx) = self.node_index(id) {
             let value = &self.nodes[node_idx].value;
             return Ok(match kind {
                 ValueKind::Computed => value.value(),
@@ -204,7 +210,8 @@ impl<G: FnMut() -> i32> Data<G> {
             handle: handle.clone(),
             value,
         });
-        self.by_id[id_index] = Some(idx);
+        debug_assert!(idx < u32::MAX as usize, "node count fits the by_id slot");
+        self.by_id[id_index] = idx as u32;
         Ok(Some(handle))
     }
     fn edit<R>(
@@ -360,7 +367,7 @@ impl<G: FnMut() -> i32> LiveAttributes<G> {
                 hash: holder_hashes[id.index()],
             })
             .collect();
-        let by_id = vec![None; bases.len()];
+        let by_id = vec![u32::MAX; bases.len()];
         Ok(Self {
             map: AttributeMap::default(),
             data: Data {
@@ -424,14 +431,27 @@ impl<G: FnMut() -> i32> LiveAttributes<G> {
         let id = self.data.catalog.id(name).ok_or(Error::MissingAttribute)?;
         self.data.read_by_id(id, kind)
     }
+    /// `value_of(name, Computed)` when the read changes nothing: an instance that is not dirty (its cache is
+    /// current) or none at all (the registered base). None: the name is unknown, or reading would recompute
+    /// a dirty instance, which the caller leaves to `value_of`.
+    pub fn clean_value_of(&self, name: &str) -> Option<f64> {
+        let id = self.data.catalog.id(name)?;
+        match self.data.node_index(id) {
+            Some(node_idx) => {
+                let value = &self.data.nodes[node_idx].value;
+                (!value.is_dirty()).then(|| value.cached_value())
+            }
+            None => self.data.supplier_by_id(id, ValueKind::Computed).ok(),
+        }
+    }
     fn cached_value_by_id(&self, id: AttributeId) -> Result<f64, Error> {
-        if let Some(node_idx) = self.data.by_id[id.index()] {
+        if let Some(node_idx) = self.data.node_index(id) {
             return Ok(self.data.nodes[node_idx].value.cached_value());
         }
         self.data.supplier_by_id(id, ValueKind::Computed)
     }
     fn computed_value_by_id(&self, id: AttributeId) -> Result<f64, Error> {
-        if let Some(node_idx) = self.data.by_id[id.index()] {
+        if let Some(node_idx) = self.data.node_index(id) {
             return Ok(self.data.nodes[node_idx].value.compute_value());
         }
         self.data.supplier_by_id(id, ValueKind::Computed)
@@ -646,6 +666,40 @@ mod tests {
                 .value_of("minecraft:missing", ValueKind::Computed)
                 .is_err()
         );
+    }
+    /// `clean_value_of` answers what `value_of` would, only when the read recomputes nothing; a dirty
+    /// instance is left alone.
+    #[test]
+    fn clean_value_of_reads_only_what_a_read_leaves_unchanged() {
+        let names = ["minecraft:max_health", "minecraft:armor"];
+        let catalog = make_catalog(&names);
+        let mut next = 10;
+        let mut attrs = LiveAttributes::new(catalog, "minecraft:player", &[1, 2], || {
+            next += 1;
+            next
+        })
+        .unwrap();
+        // No instance: the registered base.
+        assert_eq!(attrs.clean_value_of("minecraft:armor"), Some(2.0));
+        assert_eq!(attrs.clean_value_of("minecraft:missing"), None);
+        let hp = attrs.key("minecraft:max_health").unwrap();
+        let h = attrs.get_instance(Some(hp)).unwrap().unwrap();
+        attrs
+            .edit(&h, |inst, obs| {
+                inst.add_permanent(
+                    Modifier::new("test:bonus", 4.0, Operation::AddValue).unwrap(),
+                    obs,
+                )
+            })
+            .unwrap();
+        // Dirty or not after the edit, never a stale answer.
+        let before = attrs.clean_value_of("minecraft:max_health");
+        assert!(before.is_none() || before == Some(6.0));
+        let read = attrs
+            .value_of("minecraft:max_health", ValueKind::Computed)
+            .unwrap();
+        assert_eq!(read, 6.0);
+        assert_eq!(attrs.clean_value_of("minecraft:max_health"), Some(read));
     }
     fn player_attributes() -> LiveAttributes<impl FnMut() -> i32 + Clone> {
         let names = ["minecraft:max_health", "minecraft:movement_speed"];

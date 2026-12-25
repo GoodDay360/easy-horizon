@@ -119,6 +119,55 @@ fn break_progress_waits_for_commit_but_explicit_block_updates_survive_abort() {
     });
 }
 
+/// A change in a chunk loaded for a player's view but past the simulation distance is logged for
+/// the players who hold it (`ChunkHolder.blockChanged` reads the full status): the chunk is never
+/// sent again while it stays in view, so a change kept from it stayed missing there.
+#[test]
+#[ignore = "daily"]
+fn a_change_past_the_simulation_distance_is_sent() {
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.tickets.update(Some(crate::ticket_levels::Sources {
+            players: vec![(0, 0)],
+            view_distance: 8,
+            simulation_distance: 4,
+            ..Default::default()
+        }));
+        let levels = game.tickets.levels();
+        assert!(!levels.block_ticking(7, 0) && levels.loaded_ticking(7, 0));
+        game.world
+            .chunks
+            .insert((7, 0), Arc::new(Chunk::empty(7, 0)));
+        game.world.block_log = Some(Vec::new());
+        // as `setblock` writes it: `Level.setBlock` with `UPDATE_CLIENTS`
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let pos = horizon_core::position::BlockPos::new(7 * 16 + 2, 64, 2);
+        game.with_level(|b, level, ticks| {
+            b.set_block(
+                level,
+                ticks,
+                pos,
+                stone,
+                horizon_world::level::flags::UPDATE_CLIENTS,
+            );
+        });
+        assert_eq!(game.world.block(7 * 16 + 2, 64, 2), stone);
+        assert!(
+            game.world
+                .block_log
+                .as_ref()
+                .unwrap()
+                .contains(&(7 * 16 + 2, 64, 2))
+        );
+        game.world.block_log = None;
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn bone_meal_on_an_invalid_block_changes_nothing() {
@@ -237,7 +286,13 @@ fn biome_writes_roll_back_and_only_the_root_commit_notifies_clients() {
         };
         assert_eq!(packet.chunks.len(), 1);
         assert_eq!(packet.chunks[0].pos, [0, 0]);
-        let sections = packet.chunks[0].biomes(24, 8).unwrap();
+        // 26.4 sends a biome per block; each quart cell's centre block holds the cell's biome.
+        let sections: Vec<_> = packet.chunks[0]
+            .biomes(24, 8)
+            .unwrap()
+            .iter()
+            .map(|b| horizon_protocol::chunk::noise_biomes_of(b, 7))
+            .collect();
         // Y = 64 is section 8 above min-y -64; local quart (0, 0, 0).
         assert_eq!(sections[8].get(0), 1);
         assert_eq!(sections[8].get(1), 0);

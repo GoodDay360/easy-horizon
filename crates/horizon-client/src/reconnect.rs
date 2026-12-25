@@ -2,12 +2,86 @@
 //! connection may be retried, and when. Only lost connections and the
 //! server's own shutdown or restart are retried, never kicks, bans or
 //! refusals; attempts back off and stop after a few.
+//!
+//! It runs on the engine's connection hooks ([`HOOKS`], `horizon_hooks`): the engine
+//! reports a connection's start, join, leave and end, and shows and runs the attempt
+//! this plans. Nothing else in the engine reads it, so it leaves for a Horizon crate
+//! as a file move once its setting can leave too (docs/layers.md, plan M5).
+use horizon_hooks::{Ended, Hooks, Server, seat};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// A planned attempt.
+pub use horizon_hooks::Reconnect as Retry;
 
 /// Seconds before each attempt; there are no more after the last.
 pub const DELAYS: [u64; 5] = [5, 10, 20, 40, 60];
 /// Staying connected this long counts the next drop as a fresh one.
 pub const STABLE: Duration = Duration::from_secs(60);
+
+/// Kicks, bans, whitelists, version refusals and the account's session
+/// refusals (`disconnect.loginFailedInfo.*` but the unreachable session
+/// servers, the server's failed username check, joining an online-mode
+/// server without an account): never.
+pub(crate) const NEVER_WORDS: [&str; 13] = [
+    "ban",
+    "kick",
+    "white-list",
+    "whitelist",
+    "incompatible",
+    "outdated",
+    "another location",
+    "online mode",
+    "invalid server address",
+    "invalid session",
+    "multiplayer is disabled",
+    "failed to verify username",
+    "microsoft account",
+];
+
+/// The server going away for a while: vanilla's shutdown and time-out
+/// reasons, a full server, a slow login, the server's own session
+/// servers being down, and restart messages.
+pub(crate) const RETRY_WORDS: [&str; 6] = [
+    "server closed",
+    "timed out",
+    "the server is full",
+    "took too long to log in",
+    "authentication servers",
+    "restart",
+];
+
+/// The keyword lists as the keys those texts carry: bans, kicks,
+/// whitelists, version refusals, the account's session refusals and
+/// Horizon's own refusals: never. Shutdowns, timeouts, a full server, a
+/// slow login and the session servers being down: retry.
+pub(crate) const NEVER_KEYS: [&str; 17] = [
+    "multiplayer.disconnect.banned",
+    "multiplayer.disconnect.ip_banned",
+    "multiplayer.disconnect.kicked",
+    "multiplayer.disconnect.not_whitelisted",
+    "multiplayer.disconnect.incompatible",
+    "multiplayer.disconnect.outdated_client",
+    "multiplayer.disconnect.outdated_server",
+    "multiplayer.disconnect.duplicate_login",
+    "multiplayer.disconnect.unverified_username",
+    "disconnect.loginFailedInfo.invalidSession",
+    "disconnect.loginFailedInfo.insufficientPrivileges",
+    "disconnect.loginFailedInfo.userBanned",
+    "horizon.multiplayer.not_signed_in",
+    "horizon.multiplayer.invalid_address",
+    "horizon.multiplayer.incoming_too_large",
+    "horizon.multiplayer.peer_state_too_large",
+    crate::build_mismatch::KEY,
+];
+pub(crate) const RETRY_KEYS: [&str; 6] = [
+    "multiplayer.disconnect.server_shutdown",
+    "multiplayer.disconnect.server_full",
+    "multiplayer.disconnect.slow_login",
+    "multiplayer.disconnect.authservers_down",
+    "disconnect.loginFailedInfo.serversUnavailable",
+    "disconnect.timeout",
+];
 
 /// Whether a disconnect may be retried. `from_server`: the server (or a
 /// permanent refusal) gave `reason`, rather than the connection failing.
@@ -22,82 +96,27 @@ pub fn allowed(reason: &str, key: Option<&str>, from_server: bool) -> bool {
         return decision;
     }
     let r = reason.to_lowercase();
-    // Kicks, bans, whitelists, version refusals and the account's session
-    // refusals (`disconnect.loginFailedInfo.*` but the unreachable session
-    // servers, the server's failed username check, joining an online-mode
-    // server without an account): never.
-    const NEVER: [&str; 13] = [
-        "ban",
-        "kick",
-        "white-list",
-        "whitelist",
-        "incompatible",
-        "outdated",
-        "another location",
-        "online mode",
-        "invalid server address",
-        "invalid session",
-        "multiplayer is disabled",
-        "failed to verify username",
-        "microsoft account",
-    ];
-    if NEVER.iter().any(|w| r.contains(w)) {
+    if NEVER_WORDS.iter().any(|w| r.contains(w)) {
         return false;
     }
     if !from_server {
         return true;
     }
-    // The server going away for a while: vanilla's shutdown and time-out
-    // reasons, a full server, a slow login, the server's own session
-    // servers being down, and restart messages.
-    const RETRY: [&str; 6] = [
-        "server closed",
-        "timed out",
-        "the server is full",
-        "took too long to log in",
-        "authentication servers",
-        "restart",
-    ];
-    RETRY.iter().any(|w| r.contains(w))
+    RETRY_WORDS.iter().any(|w| r.contains(w))
 }
 
 /// The key lists' key-based counterpart: `Some` when the key alone
 /// decides. Prefix match, so a key's arguments' variants
 /// (`multiplayer.disconnect.banned.expiration`) share the base's verdict.
 fn classified_key(key: &str) -> Option<bool> {
-    // The keyword lists above, as the keys those texts carry: bans, kicks,
-    // whitelists, version refusals, the account's session refusals and
-    // Horizon's own refusals: never. Shutdowns, timeouts, a full server, a
-    // slow login and the session servers being down: retry.
-    const NEVER: [&str; 16] = [
-        "multiplayer.disconnect.banned",
-        "multiplayer.disconnect.ip_banned",
-        "multiplayer.disconnect.kicked",
-        "multiplayer.disconnect.not_whitelisted",
-        "multiplayer.disconnect.incompatible",
-        "multiplayer.disconnect.outdated_client",
-        "multiplayer.disconnect.outdated_server",
-        "multiplayer.disconnect.duplicate_login",
-        "multiplayer.disconnect.unverified_username",
-        "disconnect.loginFailedInfo.invalidSession",
-        "disconnect.loginFailedInfo.insufficientPrivileges",
-        "disconnect.loginFailedInfo.userBanned",
-        "horizon.multiplayer.not_signed_in",
-        "horizon.multiplayer.invalid_address",
-        "horizon.multiplayer.incoming_too_large",
-        crate::build_mismatch::KEY,
-    ];
-    const RETRY: [&str; 6] = [
-        "multiplayer.disconnect.server_shutdown",
-        "multiplayer.disconnect.server_full",
-        "multiplayer.disconnect.slow_login",
-        "multiplayer.disconnect.authservers_down",
-        "disconnect.loginFailedInfo.serversUnavailable",
-        "disconnect.timeout",
-    ];
-    (key == "disconnect.loginFailedInfo" || NEVER.iter().any(|k| key.starts_with(k)))
+    (key == "disconnect.loginFailedInfo" || NEVER_KEYS.iter().any(|k| key.starts_with(k)))
         .then_some(false)
-        .or_else(|| RETRY.iter().any(|k| key.starts_with(k)).then_some(true))
+        .or_else(|| {
+            RETRY_KEYS
+                .iter()
+                .any(|k| key.starts_with(k))
+                .then_some(true)
+        })
 }
 
 /// Attempts at one address.
@@ -111,43 +130,7 @@ pub struct Tracker {
     attempts: usize,
     joined: Option<Instant>,
 }
-/// A planned attempt.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Retry {
-    pub address: String,
-    pub name: String,
-    pub lan: bool,
-    pub at: Instant,
-    /// 1-based, of `DELAYS.len()`.
-    pub attempt: usize,
-}
-impl Retry {
-    /// Whole seconds left, rounded up.
-    pub fn seconds_left(&self, now: Instant) -> u64 {
-        let left = self.at.saturating_duration_since(now);
-        left.as_secs() + u64::from(left.subsec_nanos() > 0)
-    }
-    pub fn due(&self, now: Instant) -> bool {
-        now >= self.at
-    }
-    pub fn text(&self, now: Instant) -> String {
-        format!(
-            "Reconnecting in {} s (attempt {} of {})",
-            self.seconds_left(now),
-            self.attempt,
-            DELAYS.len()
-        )
-    }
-}
 impl Tracker {
-    /// The server connected to last (splitscreen players join the same one).
-    pub fn address(&self) -> Option<&str> {
-        self.address.as_deref()
-    }
-    /// That server was found on the local network.
-    pub fn lan(&self) -> bool {
-        self.lan
-    }
     /// A connection to `address` as `name` starts: a new address starts
     /// counting anew.
     pub fn connecting(&mut self, address: &str, name: &str, lan: bool) {
@@ -196,6 +179,65 @@ impl Tracker {
             lan: self.lan,
             at: now + delay,
             attempt: self.attempts,
+            attempts: DELAYS.len(),
+        })
+    }
+}
+
+/// Auto-reconnect on the engine's connection hooks: registered at startup with the other
+/// extras (`entry.rs`); it plans nothing while its setting is off. Splitscreen players share
+/// the hooks, so each seat (`horizon_hooks::seat`) has its own tracker and setting, as each
+/// player's game had before.
+pub static HOOKS: AutoReconnect = AutoReconnect {
+    seats: Mutex::new(Vec::new()),
+};
+
+pub struct AutoReconnect {
+    seats: Mutex<Vec<Seat>>,
+}
+
+#[derive(Default)]
+struct Seat {
+    tracker: Tracker,
+    enabled: bool,
+}
+
+impl AutoReconnect {
+    /// The `autoReconnect` setting of the player whose turn it is.
+    pub fn set_enabled(&self, on: bool) {
+        self.with(|s| s.enabled = on);
+    }
+    fn with<T>(&self, f: impl FnOnce(&mut Seat) -> T) -> T {
+        let mut seats = self.seats.lock().unwrap_or_else(|e| e.into_inner());
+        let i = seat();
+        if seats.len() <= i {
+            seats.resize_with(i + 1, Seat::default);
+        }
+        f(&mut seats[i])
+    }
+}
+
+impl Hooks for AutoReconnect {
+    fn connecting(&self, server: &Server<'_>) {
+        self.with(|s| {
+            s.tracker
+                .connecting(server.address, server.name, server.lan)
+        });
+    }
+    fn joined(&self) {
+        self.with(|s| s.tracker.joined(Instant::now()));
+    }
+    fn left(&self) {
+        self.with(|s| s.tracker.reset());
+    }
+    fn ended(&self, end: &Ended<'_>) -> Option<Retry> {
+        self.with(|s| {
+            if !s.enabled {
+                s.tracker.reset();
+                return None;
+            }
+            s.tracker
+                .ended(end.reason, end.key, end.from_server, Instant::now())
         })
     }
 }
@@ -250,6 +292,13 @@ mod tests {
             true
         ));
         assert!(!allowed("Kicked for spamming", None, false));
+        // A peer-state cap refusal (cookies, registries) will hit again on
+        // the next attempt: never retried, whatever published it.
+        assert!(!allowed(
+            "The server sent more state than the game can hold (server stored more than 256 distinct cookies)",
+            Some("horizon.multiplayer.peer_state_too_large"),
+            false
+        ));
     }
 
     #[test]
@@ -258,7 +307,7 @@ mod tests {
         // vanilla's disconnect.loginFailedInfo texts and the inner key).
         let failed = |why: &str| format!("Failed to log in: {why}");
         assert!(!allowed(
-            &failed("Invalid session (Try restarting your game and the launcher)"),
+            &failed("Invalid session (try restarting your game and the launcher)"),
             Some("disconnect.loginFailedInfo.invalidSession"),
             false
         ));
@@ -325,9 +374,14 @@ mod tests {
         let lang = Language::load(&[&mem], "zh_cn");
         let zh = |key: &str| lang.get(key).unwrap_or(key).to_owned();
         assert_eq!(zh("multiplayer.disconnect.server_shutdown"), "服务器已关闭");
+        // Proofreaders change Horizon's own texts at any time, so the file says what to expect.
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../horizon-client/assets/horizon/lang/zh_cn.json");
+        let file: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
         assert_eq!(
             zh("horizon.multiplayer.not_signed_in"),
-            "该服务器为在线模式服务器。请先在 Horizon 启动器中登录 Microsoft 账户再加入。"
+            file["horizon.multiplayer.not_signed_in"]
         );
         // Shutdowns, a full server and a slow login are retried, kicks and
         // bans are not — whatever the resolved text says.
@@ -459,6 +513,33 @@ mod tests {
     }
 
     #[test]
+    fn each_splitscreen_seat_keeps_its_own_attempts_and_setting() {
+        use horizon_hooks::engine::set_seat;
+        let hooks = AutoReconnect {
+            seats: Mutex::new(Vec::new()),
+        };
+        let lost = Ended::new("Timed out", Some("disconnect.timeout"), false);
+        for (seat, on) in [(0, false), (1, true)] {
+            set_seat(seat);
+            hooks.set_enabled(on);
+            hooks.connecting(&Server::new("example.org", "Player", false));
+        }
+        // P2 has it on: an attempt in 5 s. P1 has it off: none, and P2's state stays.
+        set_seat(1);
+        assert_eq!(hooks.ended(&lost).map(|r| r.attempt), Some(1));
+        set_seat(0);
+        assert_eq!(hooks.ended(&lost), None);
+        set_seat(1);
+        hooks.connecting(&Server::new("example.org", "Player", false));
+        assert_eq!(hooks.ended(&lost).map(|r| r.attempt), Some(2));
+        // P2 leaving on purpose starts it over.
+        hooks.left();
+        hooks.connecting(&Server::new("example.org", "Player", false));
+        assert_eq!(hooks.ended(&lost).map(|r| r.attempt), Some(1));
+        set_seat(0);
+    }
+
+    #[test]
     fn the_countdown_rounds_up() {
         let now = Instant::now();
         let r = Retry {
@@ -467,9 +548,9 @@ mod tests {
             lan: false,
             at: now + Duration::from_millis(4200),
             attempt: 2,
+            attempts: DELAYS.len(),
         };
         assert_eq!(r.seconds_left(now), 5);
-        assert_eq!(r.text(now), "Reconnecting in 5 s (attempt 2 of 5)");
         assert!(!r.due(now));
         assert!(r.due(now + Duration::from_secs(5)));
         assert_eq!(r.seconds_left(now + Duration::from_secs(9)), 0);

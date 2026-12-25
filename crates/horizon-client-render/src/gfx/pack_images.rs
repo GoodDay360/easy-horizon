@@ -182,6 +182,7 @@ pub(super) fn resize_images(
                     format: image.format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
@@ -389,6 +390,7 @@ pub(super) fn stand_ins(
                             wgpu::TextureUsages::empty()
                         },
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default());
             // New buffers start zeroed; one texel is at most 16 bytes.
@@ -615,10 +617,7 @@ impl Dump {
             return;
         };
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
+        let _ = super::gpu_wait::wait(device, None, None);
         let Ok(data) = buffer.slice(..).get_mapped_range() else {
             return;
         };

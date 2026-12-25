@@ -92,6 +92,13 @@ fn lists_adds_and_removes_as_the_game_reads_them() {
     let folder = find(&world, "folder pack").unwrap();
     let trash = root.join("trash");
     std::env::set_var(crate::desktop_seams::TRASH_ENV, &trash);
+    // A world that can't be locked keeps its pack: no folder opens as a lock file.
+    let lock = world.join("session.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    remove(&world, &folder).unwrap_err();
+    assert!(folder.path.is_dir());
+    fs::remove_dir(&lock).unwrap();
     remove(&world, &folder).unwrap();
     std::env::remove_var(crate::desktop_seams::TRASH_ENV);
     assert!(trash.join("folder pack/pack.mcmeta").is_file());
@@ -99,6 +106,139 @@ fn lists_adds_and_removes_as_the_game_reads_them() {
         .unwrap()
         .contains("folder pack"));
     assert_eq!(find(&world, "Trades").unwrap().file, "Trades.zip");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The game keeps the lists of a world it has open, so a name they have turned off stays off.
+#[test]
+fn a_pack_added_to_an_open_world_takes_no_name_that_is_off() {
+    let root = scratch("open");
+    let world = root.join("saves/My World");
+    fs::create_dir_all(&world).unwrap();
+    let saved = r#"{"enabled":[],"disabled":["file/Gone.zip"]}"#;
+    fs::write(world.join("datapacks.json"), saved).unwrap();
+    let zip = root.join("Gone.zip");
+    zip_file(&zip, &[("pack.mcmeta", META), ("data/g/tags/x.json", "{}")]);
+    let open = worlds::lock_world(&world).unwrap();
+    let added = add(&world, &zip).unwrap();
+    drop(open);
+    assert_eq!((added.file.as_str(), added.enabled), ("Gone (2).zip", true));
+    let kept = fs::read_to_string(world.join("datapacks.json")).unwrap();
+    assert_eq!(kept, saved);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// When the selection lists cannot be written, the add fails and the pack it
+/// copied is taken back out: the game must not turn on a pack whose add was
+/// reported as failed.
+#[cfg(unix)]
+#[test]
+fn a_failed_add_takes_the_pack_back_out() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root ignores the read-only mode below, so the write would succeed and
+    // this case would test nothing (pattern as in data_location tests).
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } == 0 {
+        eprintln!(
+            "SKIP a_failed_add_takes_the_pack_back_out: root bypasses chmod;              run as an unprivileged user"
+        );
+        return;
+    }
+    let root = scratch("add-cleanup");
+    let world = root.join("saves/My World");
+    zip_file(
+        &world.join("datapacks/Kept.zip"),
+        &[
+            ("pack.mcmeta", META),
+            ("data/k/function/a.mcfunction", "say hi"),
+        ],
+    );
+    fs::write(
+        world.join("datapacks.json"),
+        r#"{"enabled":[],"disabled":["file/Gone.zip"]}"#,
+    )
+    .unwrap();
+    let drops = root.join("drops");
+    zip_file(
+        &drops.join("Gone.zip"),
+        &[
+            ("pack.mcmeta", META),
+            ("data/g/function/a.mcfunction", "say hi"),
+        ],
+    );
+    fs::write(world.join("session.lock"), "").unwrap();
+    fs::set_permissions(&world, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = add(&world, &drops.join("Gone.zip"));
+    fs::set_permissions(&world, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        result.is_err(),
+        "the selection cannot be written: {result:?}"
+    );
+    assert!(
+        !world.join("datapacks/Gone.zip").exists(),
+        "the copied pack is gone again"
+    );
+    assert!(world.join("datapacks/Kept.zip").is_file(), "others stay");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_pack_disabled_in_level_dat_lists_as_off_and_forget_clears_it() {
+    use horizon_platform::world::nbt::{Limits, NamedTag, Tag};
+    let root = scratch("level-dat");
+    let world = root.join("saves/My World");
+    fs::create_dir_all(world.join("datapacks/folder pack")).unwrap();
+    fs::write(
+        world.join("datapacks/folder pack/pack.mcmeta"),
+        r#"{"pack":{"description":"Mine"}}"#,
+    )
+    .unwrap();
+    // No `datapacks.json`: the selection is level.dat's `DataPacks`, as a world
+    // the migrated game (or vanilla) saved it.
+    let ids = |ids: &[&str]| Tag::List(ids.iter().map(|id| Tag::String((*id).into())).collect());
+    let root_tag = Tag::compound([(
+        "Data",
+        Tag::compound([(
+            "DataPacks",
+            Tag::compound([
+                ("Enabled", ids(&["vanilla"])),
+                ("Disabled", ids(&["file/folder pack"])),
+            ]),
+        )]),
+    )]);
+    let bytes = nbt::write_named(
+        &NamedTag {
+            name: "".into(),
+            tag: root_tag,
+        },
+        Limits::default(),
+    )
+    .unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&bytes).unwrap();
+    let saved = gz.finish().unwrap();
+    fs::write(world.join("level.dat"), &saved).unwrap();
+    assert!(!list(&world)[0].enabled);
+    // An open world's level.dat is the game's to write.
+    let forget = || forget(&world, "folder pack", worlds::try_lock_world(&world)?);
+    let open = worlds::lock_world(&world).unwrap();
+    forget().unwrap();
+    assert_eq!(fs::read(world.join("level.dat")).unwrap(), saved);
+    drop(open);
+    // Whoever has the old file open still reads all of it: it is replaced, never emptied.
+    #[cfg(unix)]
+    let mut before = fs::File::open(world.join("level.dat")).unwrap();
+    forget().unwrap();
+    assert!(list(&world)[0].enabled);
+    #[cfg(unix)]
+    {
+        let mut read = Vec::new();
+        before.read_to_end(&mut read).unwrap();
+        assert_eq!(read, saved);
+    }
+    assert!(!world.join("datapacks.json").exists());
     fs::remove_dir_all(&root).unwrap();
 }
 

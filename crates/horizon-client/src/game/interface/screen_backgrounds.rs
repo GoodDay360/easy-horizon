@@ -31,6 +31,17 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|p| p.backdrop == Backdrop::Panorama)
     }
+    /// Map the client's loading reason to the mod API value.
+    pub(super) fn dimension_transition_reason(
+        reason: horizon_client::level_loading::Reason,
+    ) -> mod_api::DimensionTransitionReason {
+        use horizon_client::level_loading::Reason;
+        match reason {
+            Reason::NetherPortal => mod_api::DimensionTransitionReason::NetherPortal,
+            Reason::EndPortal => mod_api::DimensionTransitionReason::EndPortal,
+            Reason::Other => mod_api::DimensionTransitionReason::Other,
+        }
+    }
     /// Draw the presentation retained by the existing load tracker, if one matched at entry.
     pub(super) fn draw_dimension_transition_screen(
         &self,
@@ -44,12 +55,7 @@ impl Game<'_> {
         else {
             return false;
         };
-        use horizon_client::level_loading::Reason;
-        let reason = match tracker.reason {
-            Reason::NetherPortal => mod_api::DimensionTransitionReason::NetherPortal,
-            Reason::EndPortal => mod_api::DimensionTransitionReason::EndPortal,
-            Reason::Other => mod_api::DimensionTransitionReason::Other,
-        };
+        let reason = Self::dimension_transition_reason(tracker.reason);
         self.native_dimension_transition_screen_draw(screen, reason, progress, batch);
         true
     }
@@ -82,7 +88,12 @@ impl Game<'_> {
                 horizon_client::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false)
             }
             Reason::NetherPortal => {
-                let overlay = hud_overlays::portal_overlay(w as i32, h as i32, 1.0);
+                let overlay = hud_overlays::portal_overlay(
+                    w as i32,
+                    h as i32,
+                    1.0,
+                    &self.portal_particle_sprite(),
+                );
                 hud_layout::paint(batch, atlas, &[overlay]);
             }
             Reason::EndPortal => batch.fill(atlas, 0.0, 0.0, w, h, rgba(20, 20, 20, 255)),
@@ -127,13 +138,13 @@ impl Game<'_> {
         self.native_screen_transparent_background(screen, batch, &mut canceled);
         if !canceled {
             let atlas = &self.gui.atlas;
-            batch.fill(
+            // `fillGradient(0, 0, width, height, -1072689136, -804253680)`:
+            // 0xC0101010 at the top to 0xD0101010 at the bottom.
+            batch.fill_gradient(
                 atlas,
-                0.0,
-                0.0,
-                batch.width,
-                batch.height,
-                rgba(16, 16, 16, 160),
+                (0.0, 0.0, batch.width, batch.height),
+                0xC010_1010,
+                0xD010_1010,
             );
         }
     }

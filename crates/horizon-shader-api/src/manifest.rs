@@ -54,6 +54,31 @@ impl Coverage {
     }
 }
 
+/// `[entity] hand`: where the first-person hand and what it holds are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hand {
+    /// Over the finished frame, after the post stages, with its own depth: post effects,
+    /// `[tonemap]` and `scene_depth` do not see it.
+    #[default]
+    Overlay,
+    /// Into the world picture before the post stages, with its own projection and dedicated
+    /// depth (leaving `scene_depth` intact): post effects and `[tonemap]` run over it, and
+    /// `hand_mask` marks its pixels so temporal passes can leave it out of history.
+    /// Engine TAA and frame generation fall back to the overlay.
+    Scene,
+}
+
+impl Hand {
+    /// The `hand` key of `[entity]` in the manifest.
+    fn parse(stage: Option<&Stage>) -> Result<Self, String> {
+        match stage.and_then(|s| s.hand.as_deref()) {
+            None | Some("overlay") => Ok(Hand::Overlay),
+            Some("scene") => Ok(Hand::Scene),
+            Some(h) => Err(format!("entity.hand {h:?}: overlay or scene")),
+        }
+    }
+}
+
 /// `[frame] fog`: who fogs what the pack's stages draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fog {
@@ -86,6 +111,104 @@ enum RawJitter {
     While(String),
 }
 
+/// `[sky] clouds`: whether Minecraft's clouds still draw over the pack's sky.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SkyClouds {
+    /// `true` or absent: Minecraft's clouds draw.
+    #[default]
+    On,
+    /// `false`: Minecraft's clouds do not draw (for a pack whose sky draws its own).
+    Off,
+    /// `"<option>"`: Minecraft's clouds draw while the option is not 0 (a bool on, a number other
+    /// than 0).
+    Option(String),
+    /// `{ option = "<option>", values = [...] }`: Minecraft's clouds draw when the option's value
+    /// is in `values` (for a `choice` option's index or an `int` option's value).
+    Values { option: String, values: Vec<i32> },
+}
+
+impl SkyClouds {
+    /// The option this rule reads, if any.
+    pub fn option_id(&self) -> Option<&str> {
+        match self {
+            SkyClouds::On | SkyClouds::Off => None,
+            SkyClouds::Option(id) | SkyClouds::Values { option: id, .. } => Some(id),
+        }
+    }
+
+    /// Whether Minecraft's clouds draw under `options` and the active pipeline `constants`.
+    /// A missing constant falls back to the option's declared default.
+    pub fn shows(&self, options: &[PackOption], constants: &[(String, f64)]) -> bool {
+        let active = |id: &str| {
+            constants
+                .iter()
+                .find(|(k, _)| k == id)
+                .map(|(_, v)| *v)
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|o| o.id == id)
+                        .map(|o| o.kind.default_constant())
+                })
+        };
+        match self {
+            SkyClouds::On => true,
+            SkyClouds::Off => false,
+            SkyClouds::Option(id) => active(id).is_none_or(|v| v != 0.0),
+            SkyClouds::Values { option, values } => {
+                active(option).is_some_and(|v| values.iter().any(|want| f64::from(*want) == v))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SkyClouds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SkyCloudsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SkyCloudsVisitor {
+            type Value = SkyClouds;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean, option id string, or { option, values } table")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value { SkyClouds::On } else { SkyClouds::Off })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(SkyClouds::Option(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(SkyClouds::Option(value))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RawSkyCloudsValues {
+                    option: String,
+                    values: Vec<i32>,
+                }
+                let raw = RawSkyCloudsValues::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(SkyClouds::Values {
+                    option: raw.option,
+                    values: raw.values,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(SkyCloudsVisitor)
+    }
+}
+
 impl Primaries {
     /// `Frame.luminance`: the weights that give a colour's luminance in these primaries.
     pub const fn luminance(self) -> [f32; 3] {
@@ -100,9 +223,9 @@ impl Primaries {
 /// copy), which takes about 32. Nothing bounds what they cost: `budget.gpu_ms` is metadata a
 /// pack declares, only its range is checked; the post target memory bounds their outputs.
 pub const MAX_POST_PASSES: usize = 40;
-/// Options a pack may declare: a ray-traced pack with pages for water, clouds, sky, lights and
-/// materials declares about 80.
-pub const MAX_OPTIONS: usize = 128;
+/// Options a pack may declare: a port of a full Iris ray-traced pack (camera and lens presets,
+/// colour grading, cloud styles) offers about 810; the pages still bound what one screen lists.
+pub const MAX_OPTIONS: usize = 1024;
 /// Settings pages a pack may declare, and the items one page may hold.
 pub const MAX_PAGES: usize = 32;
 pub const MAX_PAGE_ITEMS: usize = 64;
@@ -113,8 +236,23 @@ pub const MAX_MATERIALS: usize = 1024;
 /// `[[textures]]` a pack may declare, and the side of the largest.
 pub const MAX_TEXTURES: usize = 8;
 pub const MAX_TEXTURE_SIZE: u32 = 2048;
+/// A `[[textures]]` entry with `depth`: its width, slice height and depth are each at most this.
+pub const MAX_TEXTURE_3D_SIZE: u32 = 256;
+/// And its texels, RGBA8, at most this many bytes.
+pub const MAX_TEXTURE_3D_BYTES: u64 = 16 << 20;
+/// A `[[textures]]` entry with `sprites`: the most names it lists, its layers.
+pub const MAX_TEXTURE_SPRITES: usize = 64;
 /// `[[lights]]` entries a manifest may declare.
 pub const MAX_LIGHTS: usize = 256;
+/// `[[entity_materials]]` entries a manifest may declare.
+pub const MAX_ENTITY_MATERIALS: usize = 64;
+/// The highest `[[entity_materials]]` id: the 16 bits the entity entries keep it in (from bit 16
+/// of their flags, above the tier's 8).
+pub const MAX_ENTITY_MATERIAL_ID: u32 = 65535;
+/// `[[biomes]]` entries a manifest may declare.
+pub const MAX_BIOMES: usize = 64;
+/// The highest `[[biomes]]` key: 0 is `frame.biome_key` when no entry names the biome.
+pub const MAX_BIOME_KEY: u32 = 65535;
 /// `[[particle_lights]]` entries a manifest may declare.
 pub const MAX_PARTICLE_LIGHTS: usize = 32;
 /// Sprite tags a pack may declare: the bits of `MaterialInput.tags`.
@@ -151,15 +289,37 @@ pub struct Manifest {
     pub primaries: Primaries,
     /// `[material] coverage`.
     pub material_coverage: Coverage,
+    /// `[material] translucent_coverage`: defaults to `material_coverage` when omitted.
+    pub material_translucent_coverage: Coverage,
     /// `[entity] coverage`.
     pub entity_coverage: Coverage,
+    /// 0.2, `[entity] hand`: where the first-person hand and what it holds are drawn (`overlay`
+    /// by default; `scene` draws into the world picture before post stages and binds `hand_mask`).
+    pub entity_hand: Hand,
     /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
     /// `scene_surface` where an entity shows, as the material stage does for solid terrain.
     pub entity_surface: bool,
+    /// 0.2, `[entity] entity_maps`: the entity stage gets `entity_normal_map` and
+    /// `entity_specular_map`, reading the shared atlas's LabPBR maps.
+    pub entity_maps: bool,
+    /// 0.2, `[material] surface_material`: the material stage gets `set_surface_material`, and
+    /// `set_surface` packs smoothness, reflectance, porosity, emission, `data` and the id into
+    /// the surface target's 128 bits.
+    pub surface_material: bool,
+    /// 0.2, `[material] surface_albedo`: solid terrain, and under `[entity] surface` the entity
+    /// stage, writes the albedo target the post and compute passes read through `albedo_at`.
+    pub surface_albedo: bool,
+    /// 0.2, `[material] translucent_surface`: the material stage's translucent terrain also
+    /// writes a surface target, which the post and compute passes read through
+    /// `translucent_surface_at` where it is the frontmost thing.
+    pub translucent_surface: bool,
     /// `[frame] fog`.
     pub fog: Fog,
     /// `[frame] jitter`.
     pub jitter: Jitter,
+    /// `[frame] antialiasing = "engine"`: the player's TAA resolves (and upscales) the picture the last
+    /// `[[post]]` pass draws, at the world's size, before the pack's tonemap (#16126 steps 6-7).
+    pub engine_antialiasing: bool,
     pub options: Vec<PackOption>,
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
@@ -176,6 +336,12 @@ pub struct Manifest {
     /// Particles that join the frame's coloured lights (`MaterialInput.colored_light`): the first
     /// entry naming a particle wins.
     pub particle_lights: Vec<ParticleLight>,
+    /// `EntityInput.entity_material` by the entity's type, block entity's block, or item id: the
+    /// first entry with a matching pattern wins (`entity_material`).
+    pub entity_materials: Vec<EntityMaterial>,
+    /// `frame.biome_key` by the camera's biome: the first entry with a matching pattern wins
+    /// (`biome_key`).
+    pub biomes: Vec<BiomeEntry>,
     pub budget: Budget,
     /// When the material stage's water mirror (`reflection`) is drawn.
     pub reflection: Option<Reflection>,
@@ -191,6 +357,9 @@ pub struct Manifest {
     pub motion: Option<Motion>,
     /// Whether post passes may read the color and depth before translucent terrain.
     pub post_opaque: bool,
+    /// 0.2: `blocks = true`: the post, compute and `[[before_world]]` stages whose files name
+    /// them get the blocks around the camera (`block_at`, `stages::BLOCK_NAMES`).
+    pub blocks: bool,
     /// 0.2: kept resources and compute passes.
     pub kept: crate::kept::Kept,
 }
@@ -273,6 +442,10 @@ pub struct Shadow {
     /// replaces `distance`.
     #[serde(default)]
     pub distance_option: Option<String>,
+    /// A `bool` option entities cast into the map while it is on, if any: while it is off only
+    /// the terrain is drawn, and entities keep vanilla's round shadows as without a map.
+    #[serde(default)]
+    pub entities_option: Option<String>,
 }
 
 impl Default for Shadow {
@@ -285,6 +458,7 @@ impl Default for Shadow {
             option: None,
             resolution_option: None,
             distance_option: None,
+            entities_option: None,
         }
     }
 }
@@ -323,7 +497,8 @@ fn default_shadow_distance() -> f32 {
 }
 
 /// `[reflection]`: when Horizon draws the water mirror the material stage reads as
-/// `reflection`. Without it, whenever the stage reads that texture.
+/// `reflection`, and at what share of the world's size. Without it, whenever the stage reads
+/// that texture, at half resolution.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Reflection {
@@ -331,19 +506,53 @@ pub struct Reflection {
     /// if any.
     #[serde(default)]
     pub option: Option<String>,
+    /// The share of the world's size the mirror draws at: `1` or `0.5` (`0.5` when absent).
+    #[serde(default)]
+    pub scale: Option<f32>,
+    /// An option that picks the mirror's scale: a `bool` (`false` for `0.5`, `true` for `1.0`),
+    /// or a `choice` whose values are all in `REFLECTION_SCALES`. When set, its value replaces
+    /// `scale`.
+    #[serde(default)]
+    pub scale_option: Option<String>,
 }
 
-/// `[[textures]]`: a PNG of the pack every stage reads, as `<id>` and `<id>_sampler`.
+/// `[[textures]]`: a texture every stage reads, as `<id>` and `<id>_sampler`: a PNG of the pack, or
+/// block sprites of the active resource packs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackTexture {
     /// The WGSL name of the texture.
     pub id: String,
-    /// The PNG, a plain path in the pack.
-    pub file: String,
+    /// Where its texels come from.
+    pub source: TextureSource,
     /// Bilinear filtering (else the nearest texel).
     pub linear: bool,
     /// Coordinates outside 0..1 repeat the image (else they clamp to its edges).
     pub repeat: bool,
+}
+
+/// Where the texels of a `[[textures]]` entry come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextureSource {
+    /// `file`: a PNG, a plain path in the pack.
+    File {
+        file: String,
+        /// `depth = N`: a `texture_3d<f32>` of N slices, the PNG holding them stacked top to
+        /// bottom (slice 0 first); 1, without the key, for a `texture_2d<f32>`.
+        depth: u32,
+    },
+    /// `sprites`: a `texture_2d_array<f32>` whose layer i is the block sprite the i-th name
+    /// (`namespace:path`, as `minecraft:block/ice`) has in the game's resource packs.
+    Sprites(Vec<String>),
+}
+
+impl PackTexture {
+    /// The PNG of a `file` entry.
+    pub fn file(&self) -> Option<&str> {
+        match &self.source {
+            TextureSource::File { file, .. } => Some(file),
+            TextureSource::Sprites(_) => None,
+        }
+    }
 }
 
 /// `[[particle_lights]]`: `particles` (names, as `firefly` or `minecraft:firefly`) light what's
@@ -354,6 +563,63 @@ pub struct ParticleLight {
     pub particles: Vec<String>,
     pub color: [f32; 3],
     pub reach: f32,
+}
+
+/// `[[entity_materials]]`: `EntityInput.entity_material` is `id` on the entities of the types
+/// `entities` names, the block entities of the blocks `block_entities` names and the items
+/// `items` names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EntityMaterial {
+    /// 1 to `MAX_ENTITY_MATERIAL_ID`: 0 is the id of what no entry names.
+    pub id: u32,
+    /// Entity types such as `minecraft:spider` (the namespace defaults to `minecraft`), each with
+    /// any number of `*` matching any run of characters.
+    #[serde(default)]
+    pub entities: Vec<String>,
+    /// Blocks such as `minecraft:chest` or `*_sign`, as `entities`.
+    #[serde(default)]
+    pub block_entities: Vec<String>,
+    /// Items such as `minecraft:diamond_sword` or `*_ingot`, as `entities`.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// The `id` of the first of `materials` naming `name` (`namespace:path`) as what `kind` draws,
+/// numbered as `EntityInput.kind`: an entity type (0), a block entity's block (1) or an item (2);
+/// 0 when none does, and for every other kind.
+pub fn entity_material(materials: &[EntityMaterial], name: &str, kind: u32) -> u32 {
+    let names = |m: &EntityMaterial| {
+        let patterns = match kind {
+            0 => &m.entities,
+            1 => &m.block_entities,
+            2 => &m.items,
+            _ => return false,
+        };
+        patterns.iter().any(|pattern| sprite_matches(pattern, name))
+    };
+    materials.iter().find(|m| names(m)).map_or(0, |m| m.id)
+}
+
+/// `[[biomes]]`: `frame.biome_key` is `key` while the camera is in one of the biomes the entry
+/// names: the first entry with a matching pattern wins.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BiomeEntry {
+    /// 1 to `MAX_BIOME_KEY`: 0 is the key of the biome no entry names, and of an unloaded chunk.
+    pub key: u32,
+    /// Biome names such as `minecraft:swamp` or `*_peaks` (the namespace defaults to
+    /// `minecraft`), each with any number of `*` matching any run of characters.
+    pub biomes: Vec<String>,
+}
+
+/// The `key` of the first `[[biomes]]` entry naming the biome `name` (`namespace:path`), or 0
+/// when none does.
+pub fn biome_key(biomes: &[BiomeEntry], name: &str) -> u32 {
+    biomes
+        .iter()
+        .find(|b| b.biomes.iter().any(|pattern| sprite_matches(pattern, name)))
+        .map_or(0, |b| b.key)
 }
 
 /// `[[lights]]`: the colour of the block light from some blocks, as the material stage reads
@@ -465,14 +731,43 @@ pub struct Stage {
     /// `Manifest::material_coverage` and `Manifest::entity_coverage`.
     #[serde(default)]
     pub coverage: Option<String>,
+    /// The material stage only: overrides `coverage` for translucent terrain (`"engine"` or
+    /// `"pack"`), so solid terrain can keep the depth pre-pass while translucent terrain cuts
+    /// its own holes. Defaults to `coverage` when absent.
+    #[serde(default)]
+    pub translucent_coverage: Option<String>,
+    /// 0.2, the entity stage only: `"overlay"` (when absent) or `"scene"`,
+    /// `Manifest::entity_hand`.
+    #[serde(default)]
+    pub hand: Option<String>,
     /// 0.2, the entity stage only: whether it gets `set_surface` and writes the post stage's
     /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
     #[serde(default)]
     pub surface: Option<bool>,
-    /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
-    /// a pack whose sky draws its own.
+    /// 0.2, the entity stage only: whether it gets `entity_normal_map` and `entity_specular_map`
+    /// to the shared atlas's LabPBR maps (false when absent), `Manifest::entity_maps`.
     #[serde(default)]
-    pub clouds: Option<bool>,
+    pub entity_maps: Option<bool>,
+    /// 0.2, the material stage only: whether its files get `set_surface_material`, and
+    /// `set_surface` writes the surface target's packed layout (false when absent),
+    /// `Manifest::surface_material`.
+    #[serde(default)]
+    pub surface_material: Option<bool>,
+    /// 0.2, the material stage only: whether solid terrain (and, under `[entity] surface = true`,
+    /// entities) writes the albedo target, which post and compute passes read through
+    /// `albedo_at` (false when absent), `Manifest::surface_albedo`.
+    #[serde(default)]
+    pub surface_albedo: Option<bool>,
+    /// 0.2, the material stage only: whether its translucent terrain (water, glass, ice) also
+    /// writes a surface target, which post and compute passes read through
+    /// `translucent_surface_at` (false when absent), `Manifest::translucent_surface`.
+    #[serde(default)]
+    pub translucent_surface: Option<bool>,
+    /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
+    /// a pack whose sky draws its own, an option id while it is not 0, or `{ option, values }`
+    /// when the option's value is in `values`.
+    #[serde(default)]
+    pub clouds: Option<SkyClouds>,
     /// The sky stage only: whether Minecraft's sun still draws over the sky (true when absent);
     /// false for a pack whose sky draws its own.
     #[serde(default)]
@@ -491,8 +786,24 @@ pub struct Stage {
     /// and stars Minecraft draws over the sky. Within `SUN_PATH_ROTATIONS`.
     #[serde(default)]
     pub sun_path_rotation: Option<f32>,
-    /// A post pass only: its target's size against the world's, 1, 0.5 or 0.25 (1 when
-    /// absent); below 1 the pass writes an `output`.
+    /// The sky stage only: an int option, or a choice of numbers, whose value replaces
+    /// `sun_path_rotation` (each within `SUN_PATH_ROTATIONS`), if any: the player picks the tilt.
+    #[serde(default)]
+    pub sun_path_rotation_option: Option<String>,
+    /// The sky stage only: the days the moon takes to fall a whole turn behind the sun, for a
+    /// pack whose moon keeps its own orbit (none when absent: Minecraft's moon, opposite the
+    /// sun). Full at noon of day 0 and new, on the sun, at noon of day `moon_period / 2`. It
+    /// moves `moon_direction`, `light_direction` by night and the shadow camera with it. Within
+    /// `MOON_PERIODS`.
+    #[serde(default)]
+    pub moon_period: Option<f32>,
+    /// The sky stage only: an option `moon_period` holds while it is not 0 (a bool on, a number
+    /// other than 0), if any; while it is 0 the moon is Minecraft's.
+    #[serde(default)]
+    pub moon_period_option: Option<String>,
+    /// A post pass, or the sky stage: its target's size against the world's, 1, 0.5 or 0.25 (1
+    /// when absent); below 1 a post pass writes an `output`, and the sky is drawn that small and
+    /// stretched over the world.
     #[serde(default)]
     pub scale: Option<f32>,
     /// A post pass only: the pack target it writes in place of the chain of passes. The
@@ -515,12 +826,20 @@ pub struct Stage {
     /// 0.2, a compute pass only: the `[[resource]]` names it writes.
     #[serde(default)]
     pub writes: Vec<String>,
+    /// 0.2, a `[[post]]` or `[[before_world]]` entry only: the option that must not be 0 for the
+    /// pass to run.
+    #[serde(default)]
+    pub option: Option<String>,
 }
 
 /// The scales a post pass may draw at.
 pub const POST_SCALES: [f32; 3] = [1.0, 0.5, 0.25];
+/// The scales the water mirror (`[reflection] scale`) may draw at.
+pub const REFLECTION_SCALES: [f32; 2] = [1.0, 0.5];
 /// The tilts `[sky] sun_path_rotation` may take, in degrees.
 pub const SUN_PATH_ROTATIONS: std::ops::RangeInclusive<f32> = -90.0..=90.0;
+/// The days `[sky] moon_period` may take.
+pub const MOON_PERIODS: std::ops::RangeInclusive<f32> = 1.0..=1000.0;
 /// The most `[[post]] output`s a pack may write: bindings 32 to 47, below the scene's.
 pub const MAX_POST_TARGETS: usize = 16;
 /// The memory a pack's post targets may take, in render-size `rgba16float` textures: an
@@ -629,6 +948,10 @@ struct Raw {
     #[serde(default)]
     particle_lights: Vec<ParticleLight>,
     #[serde(default)]
+    entity_materials: Vec<EntityMaterial>,
+    #[serde(default)]
+    biomes: Vec<BiomeEntry>,
+    #[serde(default)]
     budget: RawBudget,
     reflection: Option<Reflection>,
     shadow: Option<Shadow>,
@@ -637,6 +960,8 @@ struct Raw {
     motion: Option<Motion>,
     #[serde(default)]
     post_opaque: bool,
+    #[serde(default)]
+    blocks: bool,
     kept: Option<crate::kept::RawKept>,
     #[serde(default)]
     resource: Vec<crate::kept::RawResource>,
@@ -668,6 +993,7 @@ struct RawFrame {
     primaries: Option<String>,
     fog: Option<String>,
     jitter: Option<RawJitter>,
+    antialiasing: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -680,7 +1006,15 @@ struct RawBudget {
 /// `[ray_tracing]`, by its functions (the light sources' only with `lights = true`, the step's
 /// only with `step = true`), or, under
 /// `[motion]`, by the motion guide's `scene_motion` and `motion_at`, or as a word WGSL reserves.
-pub(crate) fn taken(name: &str, ray_tracing: Option<&RayTracing>, motion: bool) -> bool {
+pub(crate) fn taken(
+    name: &str,
+    ray_tracing: Option<&RayTracing>,
+    motion: bool,
+    surface_material: bool,
+    surface_albedo: bool,
+    translucent_surface: bool,
+    hand_mask: bool,
+) -> bool {
     // The post prelude's functions `[ray_tracing]` brings.
     let traced = [
         "trace",
@@ -714,6 +1048,18 @@ pub(crate) fn taken(name: &str, ray_tracing: Option<&RayTracing>, motion: bool) 
         || (ray_tracing.is_some_and(|r| r.lights) && crate::stages::LIGHT_NAMES.contains(&name))
         || (ray_tracing.is_some_and(|r| r.step) && crate::stages::STEP_NAMES.contains(&name))
         || (motion && guide.contains(&name))
+        || (surface_material && name == "set_surface_material")
+        || (surface_albedo
+            && [
+                "set_surface_albedo",
+                "albedo_at",
+                "AlbedoData",
+                "scene_albedo",
+            ]
+            .contains(&name))
+        || (translucent_surface
+            && ["translucent_surface_at", "scene_translucent_surface"].contains(&name))
+        || (hand_mask && name == "hand_mask")
         || naga::keywords::wgsl::RESERVED.contains(&name)
 }
 
@@ -738,6 +1084,10 @@ fn check_post_targets(
     post: &[Stage],
     ray_tracing: Option<&RayTracing>,
     motion: bool,
+    surface_material: bool,
+    surface_albedo: bool,
+    translucent_surface: bool,
+    hand_mask: bool,
     kept: &[crate::kept::Resource],
 ) -> Result<(), String> {
     let kept_targets = crate::kept::kept_targets(post, kept)?;
@@ -765,7 +1115,24 @@ fn check_post_targets(
         if kept.iter().any(|r| r.name == *name) {
             continue;
         }
-        if !target_name(name) || taken(name, ray_tracing, motion) {
+        let helper = |r: &&crate::kept::Resource| r.is_float_atomic() && r.names().contains(name);
+        if let Some(r) = kept.iter().find(helper) {
+            return Err(format!(
+                "{}: output {name:?} is a function of the atomic<f32> buffer {:?}",
+                p.file, r.name
+            ));
+        }
+        if !target_name(name)
+            || taken(
+                name,
+                ray_tracing,
+                motion,
+                surface_material,
+                surface_albedo,
+                translucent_surface,
+                hand_mask,
+            )
+        {
             return Err(format!(
                 "{}: output {name:?} is not a free WGSL name ([a-z][a-z0-9_]*, at most 32)",
                 p.file
@@ -854,7 +1221,23 @@ impl Manifest {
             Some(p) => return Err(err(format!("frame.primaries {p:?}: bt709 or bt2020"))),
         };
         let material_coverage = Coverage::parse(raw.material.as_ref(), "material").map_err(err)?;
+        let material_translucent_coverage = match raw
+            .material
+            .as_ref()
+            .and_then(|s| s.translucent_coverage.as_deref())
+        {
+            None => material_coverage,
+            Some("engine") => Coverage::Engine,
+            Some("pack") => Coverage::Pack,
+            Some(c) => {
+                return Err(err(format!(
+                    "material.translucent_coverage {c:?}: engine or pack"
+                )));
+            }
+        };
         let entity_coverage = Coverage::parse(raw.entity.as_ref(), "entity").map_err(err)?;
+        let entity_hand = Hand::parse(raw.entity.as_ref()).map_err(err)?;
+        let hand_mask = entity_hand == Hand::Scene;
         let fog = match raw.frame.as_ref().and_then(|f| f.fog.as_deref()) {
             None | Some("engine") => Fog::Engine,
             Some("pack") => Fog::Pack,
@@ -865,6 +1248,17 @@ impl Manifest {
             Some(RawJitter::On(true)) => Jitter::On,
             Some(RawJitter::While(id)) => Jitter::While(id.clone()),
         };
+        let engine_antialiasing = match raw.frame.as_ref().and_then(|f| f.antialiasing.as_deref()) {
+            None => false,
+            Some("engine") => true,
+            Some(a) => return Err(err(format!("frame.antialiasing {a:?}: engine, or no key"))),
+        };
+        if engine_antialiasing && raw.post.is_empty() {
+            return Err(err(
+                "frame.antialiasing needs [[post]]: without it Horizon resolves the world already"
+                    .into(),
+            ));
+        }
         let id_ok = (1..=64).contains(&raw.id.len())
             && raw
                 .id
@@ -933,6 +1327,19 @@ impl Manifest {
             .chain(&raw.post)
             .chain(&raw.tonemap)
             .chain(&raw.before_world)
+            .any(|s| s.hand.is_some())
+        {
+            return Err(err("`hand` is a key of [entity] only".into()));
+        }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
             .any(|s| s.surface.is_some())
         {
             return Err(err("`surface` is a key of [entity] only".into()));
@@ -943,12 +1350,90 @@ impl Manifest {
             .iter()
             .chain(&raw.material)
             .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.entity_maps.is_some())
+        {
+            return Err(err("`entity_maps` is a key of [entity] only".into()));
+        }
+        let entity_maps = raw.entity.as_ref().and_then(|s| s.entity_maps) == Some(true);
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.before_world)
+            .any(|s| s.translucent_coverage.is_some())
+        {
+            return Err(err(
+                "`translucent_coverage` is a key of [material] only".into()
+            ));
+        }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.before_world)
+            .any(|s| {
+                s.surface_material.is_some()
+                    || s.surface_albedo.is_some()
+                    || s.translucent_surface.is_some()
+            })
+        {
+            return Err(err(
+                "`surface_material`, `surface_albedo` and `translucent_surface` are keys of \
+                 [material] only"
+                    .into(),
+            ));
+        }
+        let surface_material = raw.material.as_ref().and_then(|s| s.surface_material) == Some(true);
+        let surface_albedo = raw.material.as_ref().and_then(|s| s.surface_albedo) == Some(true);
+        let translucent_surface =
+            raw.material.as_ref().and_then(|s| s.translucent_surface) == Some(true);
+        if raw
+            .material
+            .iter()
+            .chain(&raw.vertex)
             .chain(&raw.tonemap)
             .chain(&raw.entity)
             .chain(&raw.before_world)
             .any(|s| s.scale.is_some() || s.output.is_some())
+            || raw.sky.iter().any(|s| s.output.is_some())
         {
-            return Err(err("`scale` and `output` are keys of [[post]] only".into()));
+            return Err(err(
+                "`scale` and `output` are keys of [[post]] only (and `scale` of [sky] and [reflection])".into(),
+            ));
+        }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .any(|s| s.option.is_some())
+        {
+            return Err(err(
+                "`option` is a key of [[post]], [[before_world]] and [[resource]] only".into(),
+            ));
+        }
+        // `[sky] scale`: the sky is drawn at that share of the world's size and stretched over it.
+        if let Some(scale) = raw.sky.as_ref().and_then(|s| s.scale)
+            && !POST_SCALES.contains(&scale)
+        {
+            return Err(err(format!(
+                "[sky] scale {scale} is not one of {POST_SCALES:?}"
+            )));
         }
         // Compute keys: `[[post]]` and `[[before_world]]` only, and `reads` the drawn stages'
         // too, which `kept::check` reads.
@@ -986,6 +1471,10 @@ impl Manifest {
             &raw.post,
             traced,
             moving,
+            surface_material,
+            surface_albedo,
+            translucent_surface,
+            hand_mask,
             resets,
         )
         .map_err(err)?;
@@ -994,7 +1483,17 @@ impl Manifest {
                 crate::kept::drawn(s, &kept, draws).map_err(err)?;
             }
         }
-        check_post_targets(&raw.post, traced, moving, &kept.resources).map_err(err)?;
+        check_post_targets(
+            &raw.post,
+            traced,
+            moving,
+            surface_material,
+            surface_albedo,
+            translucent_surface,
+            hand_mask,
+            &kept.resources,
+        )
+        .map_err(err)?;
         let tracer = !raw.post.is_empty()
             || raw.material.is_some()
             || raw.entity.is_some()
@@ -1009,6 +1508,11 @@ impl Manifest {
         if raw.motion.is_some() && raw.post.is_empty() {
             return Err(err(
                 "[motion] needs a [[post]] pass: the motion guide is the post stage's".into(),
+            ));
+        }
+        if raw.blocks && raw.post.is_empty() && kept.before_world.is_empty() {
+            return Err(err(
+                "blocks needs a [[post]] or [[before_world]] pass: `block_at` is theirs".into(),
             ));
         }
         let passes = raw.post.iter().filter(|p| !p.compute).count();
@@ -1045,6 +1549,9 @@ impl Manifest {
                 || s.moon.is_some()
                 || s.stars.is_some()
                 || s.sun_path_rotation.is_some()
+                || s.sun_path_rotation_option.is_some()
+                || s.moon_period.is_some()
+                || s.moon_period_option.is_some()
         };
         if raw
             .material
@@ -1058,7 +1565,8 @@ impl Manifest {
             .any(sky_only)
         {
             return Err(err(
-                "`clouds`, `sun`, `moon`, `stars` and `sun_path_rotation` are keys of [sky] only"
+                "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+                 `moon_period` and `moon_period_option` are keys of [sky] only"
                     .into(),
             ));
         }
@@ -1085,6 +1593,37 @@ impl Manifest {
                 return Err(err(format!("option {id:?} is declared twice")));
             }
             options.push(option);
+        }
+        // `option` names a declared option; the last `[[post]]` entry always draws the picture.
+        let declared = |id: &str| options.iter().any(|o| o.id == id);
+        for (i, p) in raw.post.iter().enumerate() {
+            let Some(id) = &p.option else { continue };
+            if !declared(id) {
+                return Err(err(format!("{}: option: `{id}` is no option", p.file)));
+            }
+            if i + 1 == raw.post.len() {
+                return Err(err(format!(
+                    "{}: the last [[post]] pass draws the picture: no `option`",
+                    p.file
+                )));
+            }
+        }
+        for p in &kept.before_world {
+            if let Some(id) = &p.option
+                && !declared(id)
+            {
+                return Err(err(format!("{}: option: `{id}` is no option", p.file)));
+            }
+        }
+        for r in &kept.resources {
+            if let Some(id) = &r.option
+                && !declared(id)
+            {
+                return Err(err(format!(
+                    "resource {:?}: option: `{id}` is no option",
+                    r.name
+                )));
+            }
         }
         // `RayHit` has a surface's tags and material id, as `MaterialInput` does.
         if !raw.tags.is_empty() && raw.material.is_none() && traced.is_none() {
@@ -1114,13 +1653,16 @@ impl Manifest {
             }
         }
         let solid_ids = raw.shadow.iter().any(|s| !s.solid_materials.is_empty());
-        if !raw.materials.is_empty() && raw.material.is_none() && !solid_ids && traced.is_none() {
-            return Err(err(
-                "materials are read by the material stage, `trace` and \
-                 shadow.solid_materials: give it a [material] or a [ray_tracing], or use \
-                 them there"
-                    .into(),
-            ));
+        if !raw.materials.is_empty()
+            && raw.material.is_none()
+            && !solid_ids
+            && traced.is_none()
+            && !raw.blocks
+        {
+            return Err(err("materials are read by the material stage, `trace`, \
+                 shadow.solid_materials and `block_at`: give it a [material], a [ray_tracing] \
+                 or blocks = true, or use them there"
+                .into()));
         }
         if raw.materials.len() > MAX_MATERIALS {
             return Err(err(format!(
@@ -1135,6 +1677,16 @@ impl Manifest {
             let listed = m.sprites.iter().chain(&m.blocks);
             if m.sprites.is_empty() && m.blocks.is_empty() || listed.clone().any(String::is_empty) {
                 return Err(err(format!("material {}: needs sprites or blocks", m.id)));
+            }
+            if let Some(tag) = m
+                .blocks
+                .iter()
+                .find(|b| b.strip_prefix('#').is_some_and(|t| !resource_name(t)))
+            {
+                return Err(err(format!(
+                    "material {}: the tag {tag:?} is not `#name` or `#namespace:name`",
+                    m.id
+                )));
             }
             if let Some(block) = m.blocks.iter().find(|b| b.contains(char::is_whitespace)) {
                 return Err(err(format!(
@@ -1162,18 +1714,89 @@ impl Manifest {
             // The id is declared in every stage's prelude: a word WGSL reserves would be refused
             // there, at a line of the prelude rather than of the pack.
             let reserved = naga::keywords::wgsl::RESERVED.contains(&t.id.as_str());
-            if !pack_identifier(&t.id) || reserved || textures.iter().any(|o| o.id == t.id) {
+            let api_taken = taken(
+                &t.id,
+                raw.ray_tracing.as_ref(),
+                raw.motion.is_some(),
+                surface_material,
+                surface_albedo,
+                translucent_surface,
+                hand_mask,
+            );
+            if !pack_identifier(&t.id)
+                || reserved
+                || api_taken
+                || textures.iter().any(|o| o.id == t.id)
+            {
                 return Err(err(format!(
                     "texture id {:?} is not a WGSL identifier, or is declared twice",
                     t.id
                 )));
             }
-            if !crate::package::plain_path(&t.file) || !t.file.ends_with(".png") {
-                return Err(err(format!(
-                    "{:?} is not a plain path to a .png file",
-                    t.file
-                )));
-            }
+            let source = match (t.file, t.sprites) {
+                (Some(file), None) => {
+                    if !crate::package::plain_path(&file) || !file.ends_with(".png") {
+                        return Err(err(format!("{file:?} is not a plain path to a .png file")));
+                    }
+                    let depth = match t.depth {
+                        None => 1,
+                        Some(d) if (2..=MAX_TEXTURE_3D_SIZE).contains(&d) => d,
+                        Some(d) => {
+                            return Err(err(format!(
+                                "texture depth {d}: 2 to {MAX_TEXTURE_3D_SIZE} slices"
+                            )));
+                        }
+                    };
+                    TextureSource::File { file, depth }
+                }
+                (None, Some(sprites)) => {
+                    let id = &t.id;
+                    if t.depth.is_some() {
+                        return Err(err(format!("texture {id:?}: depth goes with file only")));
+                    }
+                    if !(1..=MAX_TEXTURE_SPRITES).contains(&sprites.len()) {
+                        return Err(err(format!(
+                            "texture {id:?}: {} sprites; 1 to {MAX_TEXTURE_SPRITES}",
+                            sprites.len()
+                        )));
+                    }
+                    let mut names: Vec<String> = Vec::new();
+                    for sprite in sprites {
+                        if sprite.contains('*') {
+                            return Err(err(format!(
+                                "texture {id:?}: the sprite {sprite:?} has a *; name each \
+                                 sprite, as the list fixes the layers' order and number"
+                            )));
+                        }
+                        if !resource_name(&sprite) {
+                            return Err(err(format!(
+                                "texture {id:?}: the sprite {sprite:?} is not `name` or \
+                                 `namespace:name`"
+                            )));
+                        }
+                        let name = match sprite.contains(':') {
+                            true => sprite,
+                            false => format!("minecraft:{sprite}"),
+                        };
+                        if names.contains(&name) {
+                            return Err(err(format!(
+                                "texture {id:?}: the sprite {name:?} is listed twice"
+                            )));
+                        }
+                        names.push(name);
+                    }
+                    TextureSource::Sprites(names)
+                }
+                (Some(_), Some(_)) => {
+                    return Err(err(format!(
+                        "texture {:?} has file and sprites: give one",
+                        t.id
+                    )));
+                }
+                (None, None) => {
+                    return Err(err(format!("texture {:?} needs file or sprites", t.id)));
+                }
+            };
             let linear = match t.filter.as_deref() {
                 None | Some("linear") => true,
                 Some("nearest") => false,
@@ -1186,7 +1809,7 @@ impl Manifest {
             };
             textures.push(PackTexture {
                 id: t.id,
-                file: t.file,
+                source,
                 linear,
                 repeat,
             });
@@ -1248,6 +1871,48 @@ impl Manifest {
         {
             return Err(err("a [[lights]] entry needs blocks".into()));
         }
+        if !raw.entity_materials.is_empty() && raw.entity.is_none() {
+            return Err(err(
+                "no stage reads the entity materials: give it an [entity]".into(),
+            ));
+        }
+        if raw.entity_materials.len() > MAX_ENTITY_MATERIALS {
+            return Err(err(format!(
+                "{} [[entity_materials]]; a pack may declare {MAX_ENTITY_MATERIALS}",
+                raw.entity_materials.len()
+            )));
+        }
+        for m in &raw.entity_materials {
+            if !(1..=MAX_ENTITY_MATERIAL_ID).contains(&m.id) {
+                return Err(err(format!(
+                    "[[entity_materials]] id {} is not in 1..={MAX_ENTITY_MATERIAL_ID}",
+                    m.id
+                )));
+            }
+            let mut patterns = m.entities.iter().chain(&m.block_entities).chain(&m.items);
+            if patterns.clone().next().is_none() || patterns.any(String::is_empty) {
+                return Err(err(
+                    "an [[entity_materials]] entry needs entities, block_entities or items".into(),
+                ));
+            }
+        }
+        if raw.biomes.len() > MAX_BIOMES {
+            return Err(err(format!(
+                "{} [[biomes]]; a pack may declare {MAX_BIOMES}",
+                raw.biomes.len()
+            )));
+        }
+        for b in &raw.biomes {
+            if !(1..=MAX_BIOME_KEY).contains(&b.key) {
+                return Err(err(format!(
+                    "[[biomes]] key {} is not in 1..={MAX_BIOME_KEY}",
+                    b.key
+                )));
+            }
+            if b.biomes.is_empty() || b.biomes.iter().any(String::is_empty) {
+                return Err(err("a [[biomes]] entry needs biomes".into()));
+            }
+        }
         let gpu_ms = match raw.budget.gpu_ms {
             Some(ms) if !(ms > 0.0 && ms <= f64::from(MAX_GPU_MS)) => {
                 return Err(err(format!(
@@ -1269,6 +1934,31 @@ impl Manifest {
                 && !options.iter().any(|o| o.id == *id)
             {
                 return Err(err(format!("reflection.option: `{id}` is no option")));
+            }
+            if let Some(scale) = r.scale
+                && !REFLECTION_SCALES.contains(&scale)
+            {
+                return Err(err(format!(
+                    "[reflection] scale {scale} is not one of {REFLECTION_SCALES:?}"
+                )));
+            }
+            if let Some(id) = &r.scale_option {
+                let scale_ok = |v: f64| REFLECTION_SCALES.iter().any(|&s| v == f64::from(s));
+                let valid = options.iter().any(|o| {
+                    o.id == *id
+                        && match &o.kind {
+                            OptionKind::Bool { .. } => true,
+                            OptionKind::Choice { values, .. } => (0..values.len())
+                                .all(|i| o.kind.number(i as f64).is_some_and(scale_ok)),
+                            _ => false,
+                        }
+                });
+                if !valid {
+                    return Err(err(format!(
+                        "reflection.scale_option: `{id}` is no bool or choice of scales in \
+                         {REFLECTION_SCALES:?}"
+                    )));
+                }
             }
         }
         if let Some(s) = &raw.shadow {
@@ -1292,6 +1982,15 @@ impl Manifest {
             {
                 return Err(err(format!("shadow.option: `{id}` is no option")));
             }
+            if let Some(id) = &s.entities_option
+                && !options
+                    .iter()
+                    .any(|o| o.id == *id && matches!(o.kind, OptionKind::Bool { .. }))
+            {
+                return Err(err(format!(
+                    "shadow.entities_option: `{id}` is no bool option"
+                )));
+            }
             let resolution = |v: f64| v.fract() == 0.0 && SHADOW_RESOLUTIONS.contains(&(v as u32));
             if let Some(id) = &s.resolution_option
                 && !numbers_in(&options, id, resolution)
@@ -1309,6 +2008,83 @@ impl Manifest {
                     "shadow.distance_option: `{id}` is no int or choice of distances in \
                      {SHADOW_DISTANCES:?}"
                 )));
+            }
+        }
+        if let Some(sky) = &raw.sky {
+            if let Some(clouds) = &sky.clouds {
+                match clouds {
+                    SkyClouds::On | SkyClouds::Off => {}
+                    SkyClouds::Option(id) => {
+                        if !declared(id) {
+                            return Err(err(format!("sky.clouds: `{id}` is no option")));
+                        }
+                    }
+                    SkyClouds::Values { option: id, values } => {
+                        let Some(option) = options.iter().find(|o| o.id == *id) else {
+                            return Err(err(format!("sky.clouds: `{id}` is no option")));
+                        };
+                        if values.is_empty() {
+                            return Err(err("sky.clouds.values: can't be empty".into()));
+                        }
+                        match &option.kind {
+                            OptionKind::Choice {
+                                values: choices, ..
+                            } => {
+                                if let Some(v) = values
+                                    .iter()
+                                    .copied()
+                                    .find(|v| !usize::try_from(*v).is_ok_and(|i| i < choices.len()))
+                                {
+                                    return Err(err(format!(
+                                        "sky.clouds.values: {v} is not an index of choice `{id}` \
+                                         (0..{})",
+                                        choices.len()
+                                    )));
+                                }
+                            }
+                            OptionKind::Int { min, max, .. } => {
+                                if let Some(v) =
+                                    values.iter().copied().find(|v| !(*min..=*max).contains(v))
+                                {
+                                    return Err(err(format!(
+                                        "sky.clouds.values: {v} is not in {min}..={max} for int \
+                                         `{id}`"
+                                    )));
+                                }
+                            }
+                            OptionKind::Bool { .. } | OptionKind::Float { .. } => {
+                                return Err(err(format!(
+                                    "sky.clouds.values: `{id}` is no int or choice option"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            let tilt = |v: f64| SUN_PATH_ROTATIONS.contains(&(v as f32));
+            if let Some(id) = &sky.sun_path_rotation_option
+                && !numbers_in(&options, id, tilt)
+            {
+                return Err(err(format!(
+                    "sky.sun_path_rotation_option: `{id}` is no int or choice of tilts in {}..={}",
+                    SUN_PATH_ROTATIONS.start(),
+                    SUN_PATH_ROTATIONS.end()
+                )));
+            }
+            if let Some(days) = sky.moon_period
+                && !MOON_PERIODS.contains(&days)
+            {
+                return Err(err(format!(
+                    "[sky] moon_period {days} is not in {MOON_PERIODS:?}"
+                )));
+            }
+            if let Some(id) = &sky.moon_period_option {
+                if sky.moon_period.is_none() {
+                    return Err(err("[sky] moon_period_option needs moon_period".into()));
+                }
+                if !options.iter().any(|o| o.id == *id) {
+                    return Err(err(format!("sky.moon_period_option: `{id}` is no option")));
+                }
             }
         }
         let displacement = match raw.displacement {
@@ -1387,10 +2163,17 @@ impl Manifest {
             blend,
             primaries,
             material_coverage,
+            material_translucent_coverage,
             entity_coverage,
+            entity_hand,
             entity_surface,
+            entity_maps,
+            surface_material,
+            surface_albedo,
+            translucent_surface,
             fog,
             jitter,
+            engine_antialiasing,
             options,
             pages,
             tags: raw.tags,
@@ -1398,6 +2181,8 @@ impl Manifest {
             textures,
             lights: raw.lights,
             particle_lights: raw.particle_lights,
+            entity_materials: raw.entity_materials,
+            biomes: raw.biomes,
             budget: Budget { gpu_ms },
             reflection: raw.reflection,
             shadow: raw.shadow,
@@ -1405,6 +2190,7 @@ impl Manifest {
             ray_tracing: raw.ray_tracing,
             motion: raw.motion,
             post_opaque: raw.post_opaque,
+            blocks: raw.blocks,
             kept,
         })
     }
@@ -1453,14 +2239,54 @@ impl Manifest {
             .collect()
     }
 
-    /// The `blocks` lists in `block.properties`' form, for matching them against block states.
-    /// Empty without any.
+    /// The layer of each name of each `[[textures]]` entry with `sprites`, in manifest order, in
+    /// the game's block sprites `(name, layer)`: `None` for a name no sprite has. What the
+    /// renderer copies the entry's layers from.
+    pub fn sprite_textures<'a>(
+        &self,
+        sprites: impl IntoIterator<Item = (&'a str, u32)>,
+    ) -> Vec<Vec<Option<u32>>> {
+        let layers: std::collections::HashMap<&str, u32> = sprites.into_iter().collect();
+        self.textures
+            .iter()
+            .filter_map(|t| match &t.source {
+                TextureSource::Sprites(names) => Some(
+                    names
+                        .iter()
+                        .map(|n| layers.get(n.as_str()).copied())
+                        .collect(),
+                ),
+                TextureSource::File { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The `blocks` lists in `block.properties`' form, for matching them against block states,
+    /// a block tag (`#logs`) as `%logs`. Empty without any.
     pub fn material_blocks(&self) -> String {
+        let word = |b: &String| {
+            b.strip_prefix('#')
+                .map_or_else(|| b.clone(), |t| format!("%{t}"))
+        };
         self.materials
             .iter()
             .filter(|m| !m.blocks.is_empty())
-            .map(|m| format!("block.{}={}\n", m.id, m.blocks.join(" ")))
+            .map(|m| {
+                format!(
+                    "block.{}={}\n",
+                    m.id,
+                    m.blocks.iter().map(word).collect::<Vec<_>>().join(" ")
+                )
+            })
             .collect()
+    }
+
+    /// Whether a `[[materials]] blocks` list names a block tag, which the world's tags resolve.
+    pub fn material_block_tags(&self) -> bool {
+        self.materials
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| b.starts_with('#'))
     }
 
     /// Which of `layers` sprite layers draw in the translucent pass, by `materials` as
@@ -1546,6 +2372,19 @@ fn numbers_in(options: &[PackOption], id: &str, valid: impl Fn(f64) -> bool) -> 
                 _ => false,
             }
     })
+}
+
+/// Whether `name` is `name` or `namespace:name` in a resource location's characters, as the
+/// world's tags and sprites are named: `logs`, `c:ores`, `minecraft:mineable/axe`, not `#logs`,
+/// `:logs` or `a:b:c`. For a `[[materials]] blocks` tag after its `#`, or a `[[textures]]` sprite.
+fn resource_name(name: &str) -> bool {
+    let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
+    let part = |s: &str, slash: bool| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '-') || slash && c == '/')
+    };
+    part(namespace, false) && part(path, true)
 }
 
 /// A WGSL identifier the renderer leaves to packs: ASCII, not starting
@@ -1687,11 +2526,16 @@ fn read_pages(raw: &[RawPage], options: &[PackOption]) -> Result<Vec<OptionPage>
 #[serde(deny_unknown_fields)]
 struct RawTexture {
     id: String,
-    file: String,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    sprites: Option<Vec<String>>,
     #[serde(default)]
     filter: Option<String>,
     #[serde(default)]
     wrap: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
 }
 
 impl RawOption {

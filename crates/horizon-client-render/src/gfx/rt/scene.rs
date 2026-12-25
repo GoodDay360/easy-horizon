@@ -59,9 +59,17 @@ const LOOK: u64 = std::mem::size_of::<QuadLook>() as u64;
 const FIRST_STORE: u64 = 1 << 20;
 /// Vertices the store holds at most: an instance's custom data holds its first quad in 24 bits.
 const MOST_STORE: u64 = 1 << 26;
-/// Chunks around the camera the TLAS spans, unless `HORIZON_RT_CHUNKS` says otherwise. The
-/// #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame at render distance 32.
+/// Vertices a store past this size grows by at a time (48 MB): doubling left up to half of a
+/// large store unused.
+const STORE_STEP: u64 = 1 << 21;
+/// Chunks around the camera the TLAS spans, unless `HORIZON_RT_CHUNKS` says otherwise (at most
+/// `MAX_REACH`). The #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame at render
+/// distance 32.
 const REACH: i32 = 8;
+/// The most chunks around the camera `HORIZON_RT_CHUNKS` may ask for: past this the TLAS spans
+/// more than the render distance can populate, and the margin added to the reach when sections
+/// are evicted would be one extreme value away from overflowing.
+const MAX_REACH: i32 = 64;
 /// Bytes per vertex of the entity stream.
 const ENTITY_STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 /// What the entity vertex buffer needs on top of its own usages for the entity layer: its BLAS
@@ -98,6 +106,7 @@ impl Renderer {
         // A frame still on the submit thread binds the kept resources `take_over` or `retire`
         // destroys: its submission would fail on them.
         self.land_frame();
+        self.pack_loads = self.pack_loads.wrapping_add(1);
         let capabilities = pack.as_ref().and_then(|p| p.capabilities());
         // The size the pack's frames draw at (`NativePack::start_frame`), before its first.
         let window = [self.config.width, self.config.height];
@@ -134,15 +143,19 @@ impl Renderer {
         // The arenas' looks follow before the next frame (`follow_terrain_looks`).
         self.external = pack;
         self.executor = capabilities;
+        // A new pack's guide starts with no last frame.
+        self.motion_guide = None;
         self.pack_metadata = None;
         None
     }
 
-    /// Every section is gone (a new world, a new dimension): so are the pack's kept resources.
+    /// Every section is gone (a new world, a new dimension): so are the pack's kept resources
+    /// and the motion guide's last frame.
     pub(in crate::gfx) fn ray_clear(&mut self) {
         if let Some(pipeline) = &mut self.external {
             pipeline.world_cleared();
         }
+        self.motion_guide = None;
         if let Some(rt) = &mut self.ray_scene {
             rt.clear();
         }
@@ -247,7 +260,9 @@ impl Renderer {
 
     /// The entity vertex buffer's usages, `ENTITY_INPUT` among them with the entity layer.
     pub(in crate::gfx) fn entity_usage(&self) -> wgpu::BufferUsages {
-        let usage = crate::gfx::entity_skin::EntitySkin::usage(self.entity_skin.is_some());
+        let usage = crate::gfx::entity_skin::EntitySkin::usage(
+            self.entity_skin.is_some() || self.particle_expand.is_some(),
+        );
         match self.traces_entities() {
             true => usage | ENTITY_INPUT,
             false => usage,
@@ -279,6 +294,21 @@ fn grown_for_ray_prep(
         }
         None => false,
     }
+}
+
+/// `HORIZON_RT_CHUNKS` parsed: its value trimmed, only `0..=MAX_REACH` taken, and `REACH` for a
+/// missing, non-integer, negative or larger one. Pure, so tests never set the environment.
+fn parse_reach(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|reach| (0..=MAX_REACH).contains(reach))
+        .unwrap_or(REACH)
+}
+
+/// The reach a section keeps its BLAS to: `reach` plus the margin past it a walking camera
+/// would build again (`prepare`), saturated so no `reach` overflows it.
+fn keep_reach(reach: i32) -> i32 {
+    reach.saturating_add(2)
 }
 
 /// The camera-relative corners of the columns within `reach` chunks of `camera`'s, which the
@@ -482,6 +512,8 @@ type Part = (SectionKey, Layer);
 pub struct RayScene {
     /// Each part's BLAS, while it has quads within reach.
     blas: FxHashMap<Part, wgpu::Blas>,
+    /// This frame's encoder holds commands the scene counts as run (`forget`).
+    recorded: bool,
     /// Parts meshed again or emptied since their BLAS was built.
     dirty: Vec<Part>,
     /// Cached slots that need looks without rebuilding their geometry.
@@ -573,14 +605,12 @@ impl RayScene {
         if !super::query::on(device) {
             return None;
         }
-        let reach = std::env::var("HORIZON_RT_CHUNKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(REACH);
+        let reach = parse_reach(std::env::var("HORIZON_RT_CHUNKS").ok().as_deref());
         let most = largest_store(&device.limits());
         let slots = Slots::new(FIRST_STORE.min(most), most);
         Some(Self {
             blas: FxHashMap::default(),
+            recorded: false,
             dirty: Vec::new(),
             look_retries: VecDeque::new(),
             look_retry_limit: BUILDS_PER_FRAME,
@@ -675,6 +705,26 @@ impl RayScene {
         self.anchor = None;
     }
 
+    /// A frame starts with nothing recorded, once `forget` has dealt with the last one.
+    pub(in crate::gfx) fn begin_frame(&mut self) {
+        self.recorded = false;
+    }
+
+    /// After a frame given up whose commands never ran (`Renderer::upload_again`): its BLAS and
+    /// TLAS were never built, nor its slots of the stores written. The next `prepare` queues
+    /// every section in reach again, and nothing traces the scene before (`traced`). A frame
+    /// given up before it recorded any of that leaves the scene as the GPU has it.
+    pub(in crate::gfx) fn forget(&mut self, device: &wgpu::Device) {
+        if !std::mem::take(&mut self.recorded) {
+            return;
+        }
+        // The dropped encoder let go of the last TLAS's BLAS (`prepare`'s `traced`), which wgpu
+        // itself keeps only until that TLAS is built again: frames that trace them end first.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        self.clear();
+        self.entities = None;
+    }
+
     /// Compacts BLAS built on earlier frames: built with room to spare, a compacted copy (made
     /// once the GPU has measured it) takes about a quarter. Whether a BLAS was replaced.
     fn compact(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
@@ -709,7 +759,6 @@ impl RayScene {
     /// entered another chunk column, or every frame with the entity layer (from `stream`).
     /// `translucent` is the arena the sections' translucent quads are in
     /// (`SectionGpu::translucent_at`).
-    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -721,6 +770,8 @@ impl RayScene {
         camera: DVec3,
         stream: Option<Stream<'_>>,
     ) {
+        // The two returns below that record nothing take this back.
+        let recorded = std::mem::replace(&mut self.recorded, true);
         let retained = stream.as_ref().map_or(&[][..], |s| s.retained);
         match (&mut self.entities, stream) {
             (_, None) => self.entities = None,
@@ -746,7 +797,7 @@ impl RayScene {
         // Only sections within `reach` get a BLAS (at render distance 32 all of them took 1.3 GB
         // of video memory); those past `reach + 2` lose theirs, so walking along a chunk border
         // doesn't build the same ones over and over.
-        let keep = self.reach + 2;
+        let keep = keep_reach(self.reach);
         let mut changed = self.compact(device, queue) | std::mem::take(&mut self.rebuild);
         if self.removals != sections.removals() {
             self.removals = sections.removals();
@@ -807,9 +858,28 @@ impl RayScene {
                 }
                 self.rebuild = true;
                 self.dirty.truncate(dirty_before);
+                self.recorded = recorded || self.entities.is_some();
                 return;
             }
         }
+        // One growth a frame, for all it builds: each store before the last one stays in memory
+        // until the frame is submitted.
+        let mut counted = FxHashSet::default();
+        let added = (self.dirty.iter())
+            .filter(|part| counted.insert(**part))
+            .filter_map(|&(key, layer)| {
+                let s = sections.find(key).filter(|_| near(&(key, layer)))?;
+                let vertices = u64::from(layer.quads(s)) * 4;
+                let old = self.slots.slot((key, layer)).map_or(0, |slot| slot.1);
+                (vertices > 0).then(|| vertices.saturating_sub(old))
+            })
+            .take(BUILDS_PER_FRAME)
+            .sum();
+        let mut grew = self.slots.reserve(added, |vertices| {
+            let grown = (self.unpacker).fit(device, encoder, vertices, look_buffer);
+            self.generation += u64::from(grown);
+            grown
+        });
         let mut builds: Vec<Build<'_>> = Vec::new();
         let mut deferred = Vec::new();
         // A part with nothing to build (most sections have no translucent quads) costs a
@@ -828,6 +898,12 @@ impl RayScene {
             {
                 Some(s) => {
                     let quads = layer.quads(s);
+                    // No free range left takes it: it waits for the next frame, which may grow
+                    // the store again.
+                    if grew && !self.slots.fits(u64::from(quads) * 4) {
+                        taken -= 1;
+                        break;
+                    }
                     // A part meshed again leaves its old slot: its old BLAS goes from the
                     // TLAS below, before anything traces the part written over it. A store
                     // too small grows here, before this frame's unpack pass writes into it.
@@ -837,6 +913,7 @@ impl RayScene {
                         // Asked only for a larger store: true is a new one.
                         let grown = unpacker.fit(device, encoder, vertices, look_buffer);
                         *generation += u64::from(grown);
+                        grew |= grown;
                         grown
                     });
                     // Only with a slot: a full store makes no BLAS each frame a part waits.
@@ -876,10 +953,12 @@ impl RayScene {
         }
         self.dirty.drain(..taken);
         self.dirty.extend(deferred);
+        let looks_due = !self.look_retries.is_empty();
         self.upload_looks(encoder, sections, &builds, |records| {
             stage_looks(device, records)
         });
         if builds.is_empty() && !changed && self.anchor == Some(column) && self.entities.is_none() {
+            self.recorded = recorded || grew || looks_due;
             return;
         }
         self.unpacker
@@ -902,6 +981,13 @@ impl RayScene {
                 + retained_count
                 <= self.tlas.get().len()
         );
+        // Frames that only traced the last TLAS may still run, and wgpu keeps its BLAS for none of
+        // them once it is built again: freed under their rays, they lose the device.
+        let last = 0..self.tlas.get().len();
+        let traced: Vec<_> = (self.tlas.get_mut_slice(last).into_iter().flatten())
+            .map_while(Option::take)
+            .collect();
+        encoder.on_submitted_work_done(move || drop(traced));
         let min_y = sections.min_y();
         let mut n = 0;
         // The solid layer's instances first: a hit tells its layer by its instance's index.
@@ -918,6 +1004,8 @@ impl RayScene {
                     ],
                     first_quad,
                     layer.mask(),
+                    0,
+                    wgpu::AccelerationStructureInstanceFlags::empty(),
                 ));
                 n += 1;
             }
@@ -931,7 +1019,14 @@ impl RayScene {
             let ([x, y, z], _) = scene_space(camera, column, self.reach);
             let transform = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z];
             let mask = RAY_ENTITY as u8;
-            self.tlas[n] = Some(wgpu::TlasInstance::new(&e.blas, transform, 0, mask));
+            self.tlas[n] = Some(wgpu::TlasInstance::new(
+                &e.blas,
+                transform,
+                0,
+                mask,
+                0,
+                wgpu::AccelerationStructureInstanceFlags::empty(),
+            ));
             n += 1;
         }
         self.retained_instances = n as u32;
@@ -1554,10 +1649,36 @@ impl<K: Copy + Eq + std::hash::Hash> Slots<K> {
         }
     }
 
+    /// A store larger by at least `vertices`, made by `grow`: twice as large, past `STORE_STEP`
+    /// that much more. False where it is at its largest or `grow` found no video memory.
+    fn grow_by(&mut self, vertices: u64, grow: impl FnOnce(u64) -> bool) -> bool {
+        let capacity = (self.capacity + self.capacity.min(STORE_STEP))
+            .max(self.capacity + vertices)
+            .min(self.most);
+        if capacity <= self.capacity || !grow(capacity) {
+            return false;
+        }
+        self.release((self.capacity, capacity - self.capacity));
+        self.capacity = capacity;
+        true
+    }
+
+    /// Grows the store once where its free ranges together hold fewer than `vertices`. Without
+    /// the video memory for that it stays, and `alloc` asks for what one part needs. Whether it
+    /// grew.
+    fn reserve(&mut self, vertices: u64, grow: impl FnOnce(u64) -> bool) -> bool {
+        let free: u64 = self.free.iter().map(|r| r.1).sum();
+        vertices > free && self.grow_by(vertices - free, grow)
+    }
+
+    /// Whether a free range takes a slot of `vertices`.
+    fn fits(&self, vertices: u64) -> bool {
+        self.free.iter().any(|r| r.1 >= vertices)
+    }
+
     /// A slot of `vertices` for part `key` in place of its old one, the first that fits, in
-    /// a store twice as large (at least large enough) when none does: `grow` makes that store,
-    /// and false from it (no video memory) makes the current size the largest. None at the
-    /// largest: `key` then keeps its old slot.
+    /// a larger store when none does (`grow_by`): false from `grow` (no video memory) makes the
+    /// current size the largest. None at the largest: `key` then keeps its old slot.
     fn alloc(&mut self, key: K, vertices: u64, grow: impl FnOnce(u64) -> bool) -> Option<u64> {
         let old = self.taken.remove(&key);
         if let Some(old) = old {
@@ -1566,15 +1687,10 @@ impl<K: Copy + Eq + std::hash::Hash> Slots<K> {
         let fits = |free: &[(u64, u64)]| free.iter().find(|r| r.1 >= vertices).map(|r| r.0);
         let mut at = fits(&self.free);
         if at.is_none() {
-            let capacity = (self.capacity * 2)
-                .max(self.capacity + vertices)
-                .min(self.most);
-            if capacity > self.capacity && !grow(capacity) {
-                self.most = self.capacity;
-            } else if capacity > self.capacity {
-                self.release((self.capacity, capacity - self.capacity));
-                self.capacity = capacity;
+            if self.grow_by(vertices, grow) {
                 at = fits(&self.free);
+            } else {
+                self.most = self.capacity;
             }
         }
         let slot = match at {
@@ -1685,6 +1801,33 @@ mod tests {
         assert_eq!(distance, 131.25);
         // A reach of no chunks is the anchor column alone.
         assert_eq!(scene_space(camera, (1_875_000, -1_875_000), 0).1, 3.25);
+    }
+
+    #[test]
+    fn horizon_rt_chunks_reach_accepts_only_zero_through_sixty_four() {
+        assert_eq!(parse_reach(Some("0")), 0);
+        assert_eq!(parse_reach(Some("64")), 64);
+        assert_eq!(parse_reach(Some(" 16 ")), 16);
+        // Missing, empty, non-integer, negative and over the cap all fall back to the default.
+        for value in [
+            None,
+            Some(""),
+            Some("abc"),
+            Some("-1"),
+            Some("65"),
+            Some("2147483647"),
+        ] {
+            assert_eq!(parse_reach(value), 8, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_keep_reach_adds_its_margin_without_overflowing() {
+        assert_eq!(keep_reach(0), 2);
+        // At the cap the eviction margin still fits, and past any reach it saturates.
+        assert_eq!(keep_reach(64), 66);
+        assert_eq!(keep_reach(parse_reach(Some("64"))), 66);
+        assert_eq!(keep_reach(i32::MAX), i32::MAX);
     }
 
     const A: Part = ((0, 0, 0), Layer::Solid);
@@ -1828,6 +1971,42 @@ mod tests {
     }
 
     #[test]
+    fn a_large_store_grows_by_a_step() {
+        let first = 2 * STORE_STEP;
+        let mut slots = Slots::new(first, MOST_STORE);
+        slots.alloc(A, first, grows);
+        assert_eq!(slots.alloc(B, 8, grows), Some(first));
+        assert_eq!(slots.capacity, first + STORE_STEP);
+    }
+
+    #[test]
+    fn a_store_reserved_for_a_frame_grows_once() {
+        let mut slots = Slots::new(2 * STORE_STEP, MOST_STORE);
+        assert!(slots.reserve(5 * STORE_STEP, grows));
+        for part in [A, B, C, A_CLEAR] {
+            let at = slots.alloc(part, STORE_STEP, |_| panic!("grown again"));
+            assert!(at.is_some());
+        }
+        // Refused, it may still grow for a single part.
+        assert!(!slots.reserve(9 * STORE_STEP, |_| false));
+        let more = slots.alloc(((3, 0, 0), Layer::Solid), 2 * STORE_STEP, grows);
+        assert_eq!(more, Some(4 * STORE_STEP));
+    }
+
+    #[test]
+    fn room_in_pieces_does_not_fit_a_part() {
+        let mut slots = Slots::new(32, 32);
+        for part in [A, B, C] {
+            slots.alloc(part, 8, grows);
+        }
+        slots.free(B);
+        // 8 free between A and C, 8 after C.
+        assert!(!slots.reserve(16, |_| panic!("enough in all")));
+        assert!(slots.fits(8));
+        assert!(!slots.fits(16));
+    }
+
+    #[test]
     fn at_the_largest_store_a_section_waits_in_its_old_slot() {
         let mut slots = Slots::new(16, 32);
         slots.alloc(A, 16, grows);
@@ -1941,12 +2120,7 @@ mod tests {
     #[test]
     fn without_ray_queries_there_is_no_scene() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, _)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, _)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         assert!(!super::super::query::on(&device));
@@ -1961,8 +2135,7 @@ mod tests {
     #[test]
     fn the_scene_follows_a_pack_that_traces() {
         use super::super::query::{Switch, experimental, pick, wanted};
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         let features = pick(true, adapter.features());
@@ -1972,10 +2145,11 @@ mod tests {
             experimental_features: experimental(features),
             ..Default::default()
         };
-        let Ok((device, _)) = pollster::block_on(adapter.request_device(&desc)) else {
+        let Some((device, _)) = crate::gfx::test_gpu::request_device(&adapter, &desc) else {
             return;
         };
         if features.is_empty() {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks EXPERIMENTAL_RAY_QUERY");
             return;
         }
         let mut scene = None;

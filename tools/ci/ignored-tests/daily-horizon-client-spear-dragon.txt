@@ -1,0 +1,3 @@
+# A player's spear jab and charge on the Ender Dragon: prepared-resource tests.
+horizon-client game::spear_dragon_tests::a_charge_stabs_the_dragon_once_through_its_body lib daily resources
+horizon-client game::spear_dragon_tests::a_jab_stabs_every_part_of_the_dragon_it_meets lib daily resources

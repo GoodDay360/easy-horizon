@@ -6,10 +6,18 @@ use std::{
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether spans recorded for every thread also read the thread's CPU clock (two syscalls a span).
+/// Off while only the dedicated server's slow ring wants them: wall time is what a lag spike needs.
+static CPU: AtomicBool = AtomicBool::new(true);
 thread_local! {
     static SPANS: RefCell<Vec<Span>> = const { RefCell::new(Vec::new()) };
     /// Spans recorded on this thread alone, wall time only ([`record_here`]).
     static HERE: Cell<bool> = const { Cell::new(false) };
+    /// The profiler's pie chart wants this thread's spans ([`record_for_chart`]): its own
+    /// request, so opening or closing the chart never changes a capture's [`record_here`].
+    static CHART: Cell<bool> = const { Cell::new(false) };
+    /// A resident tick in a server-only capture, including beside an integrated client.
+    static WORKER_CPU: Cell<bool> = const { Cell::new(false) };
     /// How many timed spans the thread is inside: the next span's [`Span::depth`].
     static DEPTH: Cell<u8> = const { Cell::new(0) };
     /// What this thread's slowest steps were busy with since it last took them ([`note`]).
@@ -26,17 +34,22 @@ pub const NOTE_MS: f32 = 10.0;
 /// The notes a thread keeps between two [`take_notes`]: its slowest steps.
 const NOTES_KEPT: usize = 3;
 
-/// A named timing: wall milliseconds and the thread's CPU milliseconds in it.
+/// A named timing: wall milliseconds and the thread's CPU milliseconds in it (`None` when unmeasured).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Span {
     pub name: &'static str,
     pub ms: f32,
-    pub cpu_ms: f32,
+    pub cpu_ms: Option<f32>,
     /// How many timed spans it ran inside (0: none): `tick_mobs` is inside `tick`.
     pub depth: u8,
 }
 
 pub fn enable(on: bool) {
+    enable_with(on, true);
+}
+/// [`enable`], with the spans' CPU time measured only when `cpu`.
+pub fn enable_with(on: bool, cpu: bool) {
+    CPU.store(cpu, Ordering::Relaxed);
     ENABLED.store(on, Ordering::Relaxed);
 }
 /// Whether spans are being recorded.
@@ -49,10 +62,23 @@ pub fn enabled() -> bool {
 pub fn record_here(on: bool) {
     HERE.with(|h| h.set(on));
 }
-/// Whether this thread records spans: all of them on, or [`record_here`].
+/// [`record_here`] for the profiler's pie chart (F3+1), kept apart from it: each turns off
+/// only its own request.
+pub fn record_for_chart(on: bool) {
+    CHART.with(|c| c.set(on));
+}
+/// Request both clocks on this worker alone without turning on the render thread.
+pub fn record_worker(on: bool) {
+    WORKER_CPU.set(on);
+}
+/// Whether this thread records spans: all of them on, or a local recording.
 #[inline]
 pub fn recording_here() -> bool {
-    ENABLED.load(Ordering::Relaxed) || HERE.with(Cell::get) || timeline::on()
+    ENABLED.load(Ordering::Relaxed)
+        || HERE.with(Cell::get)
+        || CHART.with(Cell::get)
+        || WORKER_CPU.get()
+        || timeline::on()
 }
 /// Whether a [`guard`] here would be seen by anything: this thread records spans, the
 /// sampler runs, or a heap-census build tags allocations. A caller that boxes its guard
@@ -65,7 +91,7 @@ pub fn observed() -> bool {
 /// by `record_here` alone keep wall time only.
 #[inline]
 fn cpu_if_enabled() -> Option<Duration> {
-    if ENABLED.load(Ordering::Relaxed) {
+    if (ENABLED.load(Ordering::Relaxed) && CPU.load(Ordering::Relaxed)) || WORKER_CPU.get() {
         thread_cpu()
     } else {
         None
@@ -83,14 +109,21 @@ pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 pub struct Guard {
     open: Option<(&'static str, Instant, Option<Duration>, u8)>,
     _heap: Option<horizon_threads::heap_census::Tag>,
-    /// The sampler's span before this one.
+    /// The sampler's span before this one; [`NOT_SAMPLED`] when no sampling session ran at the start.
     outer: u16,
 }
+/// `Guard::outer` of a span entered while no sampling session ran: the thread's span cell
+/// (which only the sampler reads) was left alone, so leaving restores nothing.
+const NOT_SAMPLED: u16 = u16::MAX;
 /// Start a span named `name` that ends when the returned [`Guard`] is dropped.
 #[inline]
 pub fn guard(name: &'static str) -> Guard {
     let _heap = horizon_threads::heap_tag(name);
-    let outer = horizon_threads::work::enter_span(name);
+    let outer = if horizon_threads::work::sampling() {
+        horizon_threads::work::enter_span(name)
+    } else {
+        NOT_SAMPLED
+    };
     if !recording_here() {
         return Guard {
             open: None,
@@ -107,7 +140,9 @@ pub fn guard(name: &'static str) -> Guard {
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        horizon_threads::work::leave_span(self.outer);
+        if self.outer != NOT_SAMPLED {
+            horizon_threads::work::leave_span(self.outer);
+        }
         let Some((name, started, cpu, depth)) = self.open.take() else {
             return;
         };
@@ -115,7 +150,7 @@ impl Drop for Guard {
         let ms = elapsed.as_secs_f32() * 1000.0;
         let cpu_ms = cpu
             .and_then(|start| Some((thread_cpu()?, start)))
-            .map_or(ms, |(end, start)| (end - start).as_secs_f32() * 1000.0);
+            .map(|(end, start)| end.saturating_sub(start).as_secs_f32() * 1000.0);
         DEPTH.with(|d| d.set(depth));
         timeline::span(name, started, elapsed, depth);
         push(Span {
@@ -204,7 +239,7 @@ impl Laps {
         let ms = elapsed.as_secs_f32() * 1000.0;
         let cpu_ms = now_cpu
             .zip(*cpu)
-            .map_or(ms, |(end, start)| (end - start).as_secs_f32() * 1000.0);
+            .map(|(end, start)| end.saturating_sub(start).as_secs_f32() * 1000.0);
         let depth = DEPTH.with(Cell::get);
         timeline::span(name, *started, elapsed, depth);
         nest_since(*mark, depth);
@@ -216,6 +251,32 @@ impl Laps {
         });
         (*started, *cpu, *mark) = (now, now_cpu, recorded());
     }
+    /// Leave out the time since the previous lap (a step timed as a span of its own, which
+    /// stays where it is) and start the next.
+    #[inline]
+    pub fn skip(&mut self) {
+        let Some((started, cpu, mark)) = &mut self.0 else {
+            return;
+        };
+        let now_cpu = cpu.and_then(|_| thread_cpu());
+        (*started, *cpu, *mark) = (Instant::now(), now_cpu, recorded());
+    }
+}
+/// Record a step that is already timed (`ms` wall, `cpu_ms` CPU when measured) as a span inside the span
+/// open now, when this thread records spans: the steps of a loop summed by kind, one span
+/// for each kind instead of one for each step.
+#[inline]
+pub fn record_inside(name: &'static str, ms: f32, cpu_ms: Option<f32>) {
+    if !recording_here() {
+        return;
+    }
+    let depth = DEPTH.with(Cell::get);
+    push(Span {
+        name,
+        ms,
+        cpu_ms,
+        depth,
+    });
 }
 /// The CPU time this thread has used, where the platform tells it: a tick
 /// with more wall time than CPU time waited (for a lock, or for a core on a
@@ -289,7 +350,9 @@ pub fn merge(spans: &[Span]) -> Vec<Span> {
         match sums.iter_mut().find(|s| s.name == span.name) {
             Some(sum) => {
                 sum.ms += span.ms;
-                sum.cpu_ms += span.cpu_ms;
+                if let Some(cpu_ms) = span.cpu_ms {
+                    sum.cpu_ms = Some(sum.cpu_ms.unwrap_or(0.0) + cpu_ms);
+                }
             }
             None => sums.push(span),
         }
@@ -483,10 +546,14 @@ pub mod timeline {
                 HELD.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
+            // The end is cut to whole microseconds as the start is, and the length is what lies
+            // between: cutting the length on its own could end a span 1 us before one inside it.
+            let start = started.saturating_duration_since(*origin);
+            let dur = (start + elapsed).as_micros() - start.as_micros();
             let event = Event {
                 name,
-                start_us: started.saturating_duration_since(*origin).as_micros() as u64,
-                dur_us: elapsed.as_micros().min(u128::from(u32::MAX)) as u32,
+                start_us: start.as_micros() as u64,
+                dur_us: dur.min(u128::from(u32::MAX)) as u32,
                 depth,
             };
             let mut thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
@@ -529,10 +596,29 @@ pub mod startup {
     pub fn init(origin: Instant) {
         ORIGIN.get_or_init(|| origin);
         let sink = SINK.get_or_init(|| {
-            let path = std::env::var_os("HORIZON_STARTUP_TRACE")?;
+            let mut path = std::env::var_os("HORIZON_STARTUP_TRACE")?;
+            // `{pid}` in the name: a restarted server does not overwrite the old process's trace.
+            if let Some(text) = path.to_str()
+                && text.contains("{pid}")
+            {
+                path = text
+                    .replace("{pid}", &std::process::id().to_string())
+                    .into();
+            }
             std::fs::File::create(&path).ok().map(Mutex::new)
         });
         ON.store(sink.is_some(), Ordering::Relaxed);
+        if sink.is_some() {
+            // Places this trace's times on the wall clock, beside another process's.
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(origin.elapsed());
+            write(format_args!(
+                r#""ph":"i","name":"trace.origin","ts":0,"s":"p","args":{{"unix_us":{}}}"#,
+                unix.as_micros()
+            ));
+        }
     }
 
     /// Whether a trace is being written.
@@ -602,9 +688,31 @@ pub mod startup {
         }
     }
 
+    /// What a platform runs where the start's long steps begin (see [`set_tick`]).
+    static TICK: OnceLock<fn(&'static str)> = OnceLock::new();
+
+    /// Registers the platform's tick, once: called with the name of each [`step`] as it starts
+    /// and at the [`tick`]s of the start-up's long single-threaded stretches, on whichever thread
+    /// reaches them. A platform whose event loop must be served while the game starts
+    /// (Android: the UI thread waits for the thread that polls) serves it there, on that
+    /// thread. False when one is set already.
+    pub fn set_tick(tick: fn(&'static str)) -> bool {
+        TICK.set(tick).is_ok()
+    }
+
+    /// A point of the start where a long stretch of work is about to run on this thread, named
+    /// `at`: the platform's tick, if one is set; otherwise nothing.
+    #[inline]
+    pub fn tick(at: &'static str) {
+        if let Some(tick) = TICK.get() {
+            tick(at);
+        }
+    }
+
     /// Starts a step named `name` (a literal: no quotes or backslashes).
     #[inline]
     pub fn step(name: &'static str) -> Option<Step> {
+        tick(name);
         let traced = on();
         (traced || horizon_threads::HEAP_CENSUS).then(|| Step {
             name,
@@ -618,6 +726,26 @@ pub mod startup {
     #[inline]
     pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
         let _step = step(name);
+        f()
+    }
+
+    /// [`step`] without the platform's [`tick`], for play and the stop: there a step only
+    /// records, and with tracing off does nothing.
+    #[inline]
+    pub fn quiet_step(name: &'static str) -> Option<Step> {
+        let traced = on();
+        (traced || horizon_threads::HEAP_CENSUS).then(|| Step {
+            name,
+            started: Instant::now(),
+            traced,
+            _heap: horizon_threads::heap_tag(name),
+        })
+    }
+
+    /// Runs `f` as a [`quiet_step`] named `name`.
+    #[inline]
+    pub fn quiet_time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+        let _step = quiet_step(name);
         f()
     }
 
@@ -697,12 +825,56 @@ mod tests {
     use super::Span;
     use std::sync::{Mutex, MutexGuard};
 
+    thread_local! {
+        /// The names this thread's ticks were called with.
+        static TICKED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn a_platform_tick_hears_each_step_and_each_tick_on_the_thread_that_reaches_them() {
+        fn record(at: &'static str) {
+            TICKED.with(|ticked| ticked.borrow_mut().push(at));
+        }
+        // One tick per process: another test may have set the same one first.
+        let _ = super::startup::set_tick(record);
+        assert!(
+            !super::startup::set_tick(|_| {}),
+            "a second tick is refused"
+        );
+        TICKED.with(|ticked| ticked.borrow_mut().clear());
+        super::startup::tick("mods.verify");
+        drop(super::startup::step("core.assets"));
+        let here = TICKED.with(|ticked| ticked.borrow().clone());
+        assert_eq!(here, ["mods.verify", "core.assets"]);
+        // A tick on another thread is not heard here.
+        std::thread::spawn(|| super::startup::tick("worker"))
+            .join()
+            .unwrap();
+        assert_eq!(TICKED.with(|ticked| ticked.borrow().len()), 2);
+    }
+
     /// Spans on for every thread ([`super::enable`]) is process-wide: a test that turns them on
     /// would make another, run beside it, record what it expects left out. Those tests take
     /// this lock.
     fn spans_switch() -> MutexGuard<'static, ()> {
         static SWITCH: Mutex<()> = Mutex::new(());
         SWITCH.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Spans on without CPU time keep their wall time and leave the CPU time unmeasured.
+    #[test]
+    fn wall_only_spans_leave_cpu_unmeasured() {
+        let _switch = spans_switch();
+        super::take_raw();
+        super::enable_with(true, false);
+        super::time("wall_only", || ());
+        super::enable(true);
+        super::time("with_cpu", || ());
+        super::enable(false);
+        let spans = super::take_raw();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].cpu_ms, None);
+        assert_eq!(spans[1].cpu_ms.is_some(), super::thread_cpu().is_some());
     }
 
     /// Samples taken inside a named span carry its id, with spans off, and the span is left after it.
@@ -793,25 +965,25 @@ mod tests {
                 Span {
                     name: "tick",
                     ms: 2.0,
-                    cpu_ms: 2.0,
+                    cpu_ms: Some(2.0),
                     depth: 0,
                 },
                 Span {
                     name: "submit",
                     ms: 30.0,
-                    cpu_ms: 0.2,
+                    cpu_ms: Some(0.2),
                     depth: 0,
                 },
                 Span {
                     name: "tick",
                     ms: 3.0,
-                    cpu_ms: 2.9,
+                    cpu_ms: Some(2.9),
                     depth: 0,
                 },
                 Span {
                     name: "hud",
                     ms: 0.3,
-                    cpu_ms: 0.3,
+                    cpu_ms: Some(0.3),
                     depth: 0,
                 },
             ]);
@@ -822,12 +994,93 @@ mod tests {
             Span {
                 name: "submit",
                 ms: 30.0,
-                cpu_ms: 0.2,
+                cpu_ms: Some(0.2),
                 depth: 0,
             }
         );
         assert_eq!((spans[1].name, spans[1].ms), ("tick", 5.0));
         assert!(super::take().is_empty());
+    }
+
+    /// Unmeasured spans stay `None` through `Guard`, `Laps`, and `merge`, distinct from measured
+    /// `0.0`; mixing measured and unmeasured spans sums only the measured values.
+    #[test]
+    fn unmeasured_cpu_stays_none_and_distinct_from_zero() {
+        let _switch = spans_switch();
+        super::enable(false);
+        std::thread::spawn(|| {
+            super::record_here(true);
+            super::time("guarded_wait", || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            });
+            let mut laps = super::laps();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            laps.lap("lap_wait");
+            let raw = super::take_raw();
+            assert_eq!(raw.len(), 2);
+            assert!(raw[0].ms >= 2.0 && raw[0].cpu_ms.is_none(), "{:?}", raw[0]);
+            assert!(raw[1].ms >= 2.0 && raw[1].cpu_ms.is_none(), "{:?}", raw[1]);
+        })
+        .join()
+        .unwrap();
+
+        let merged = super::merge(&[
+            Span {
+                name: "unmeasured",
+                ms: 5.0,
+                cpu_ms: None,
+                depth: 0,
+            },
+            Span {
+                name: "unmeasured",
+                ms: 3.0,
+                cpu_ms: None,
+                depth: 0,
+            },
+            Span {
+                name: "zero_cpu",
+                ms: 10.0,
+                cpu_ms: Some(0.0),
+                depth: 0,
+            },
+            Span {
+                name: "zero_cpu",
+                ms: 4.0,
+                cpu_ms: Some(0.0),
+                depth: 0,
+            },
+            Span {
+                name: "mixed",
+                ms: 6.0,
+                cpu_ms: None,
+                depth: 0,
+            },
+            Span {
+                name: "mixed",
+                ms: 4.0,
+                cpu_ms: Some(2.5),
+                depth: 0,
+            },
+            Span {
+                name: "mixed",
+                ms: 2.0,
+                cpu_ms: None,
+                depth: 0,
+            },
+        ]);
+        let by_name = |name| merged.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(
+            (by_name("zero_cpu").ms, by_name("zero_cpu").cpu_ms),
+            (14.0, Some(0.0))
+        );
+        assert_eq!(
+            (by_name("mixed").ms, by_name("mixed").cpu_ms),
+            (12.0, Some(2.5))
+        );
+        assert_eq!(
+            (by_name("unmeasured").ms, by_name("unmeasured").cpu_ms),
+            (8.0, None)
+        );
     }
 
     /// A thread that records on its own keeps its spans with spans off, each with how many
@@ -900,7 +1153,7 @@ mod tests {
         let span = |name, ms, depth| Span {
             name,
             ms,
-            cpu_ms: ms,
+            cpu_ms: Some(ms),
             depth,
         };
         let frame = [
@@ -962,6 +1215,48 @@ mod tests {
         assert_eq!(depths, [("inner", 1), ("first", 0), ("second", 0)]);
     }
 
+    /// A skipped stretch is left out: the span timed in it stays beside the laps, and the next
+    /// lap times only what follows it.
+    #[test]
+    fn a_skip_leaves_out_a_step_timed_on_its_own() {
+        let _switch = spans_switch();
+        let _ = super::take_raw();
+        super::enable(true);
+        let mut laps = super::laps();
+        laps.lap("before");
+        super::time("own", || {
+            std::thread::sleep(std::time::Duration::from_millis(5))
+        });
+        laps.skip();
+        laps.lap("after");
+        super::enable(false);
+        let spans = super::take_raw();
+        let depths: Vec<_> = spans.iter().map(|s| (s.name, s.depth)).collect();
+        assert_eq!(depths, [("before", 0), ("own", 0), ("after", 0)]);
+        assert!(spans[2].ms < 5.0, "{:?}", spans[2]);
+        // Off, a skip reads nothing.
+        let mut off = super::laps();
+        off.skip();
+        off.lap("unseen");
+        assert!(super::take_raw().is_empty());
+    }
+
+    /// A step timed by its caller is recorded inside the span open now, and not at all while
+    /// spans are off.
+    #[test]
+    fn a_recorded_step_sits_inside_the_open_span() {
+        let _switch = spans_switch();
+        let _ = super::take_raw();
+        super::record_inside("unseen", 1.0, Some(1.0));
+        super::enable(true);
+        super::time("outer", || super::record_inside("Attack", 3.0, Some(2.5)));
+        super::enable(false);
+        let spans = super::take_raw();
+        let rows: Vec<_> = spans.iter().map(|s| (s.name, s.depth)).collect();
+        assert_eq!(rows, [("Attack", 1), ("outer", 0)]);
+        assert_eq!((spans[0].ms, spans[0].cpu_ms), (3.0, Some(2.5)));
+    }
+
     /// The thread's CPU clock moves with work done on it, not with time
     /// spent asleep.
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -983,6 +1278,41 @@ mod tests {
         };
         assert!(slept.as_millis() < 25, "{slept:?} while asleep");
         assert!(worked.as_millis() >= 10, "{worked:?} while busy");
+    }
+
+    #[test]
+    fn a_span_never_ends_after_the_one_it_ran_inside() {
+        use super::timeline;
+        use std::time::{Duration, Instant};
+        let _switch = spans_switch();
+        let origin = Instant::now();
+        assert!(timeline::start(origin));
+        std::thread::Builder::new()
+            .name("tl-round".into())
+            .spawn(move || {
+                // Parent and child end together, the child starting at every part of a microsecond.
+                let at = |ns| origin + Duration::from_nanos(ns);
+                for start in 1_000..2_000 {
+                    timeline::span("child", at(start), at(6_200) - at(start), 1);
+                    timeline::span("parent", at(700), at(6_200) - at(700), 0);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let mut threads = timeline::finish();
+        threads.retain(|t| t.thread == "tl-round");
+        let [thread] = &threads[..] else {
+            panic!("{} threads", threads.len());
+        };
+        assert_eq!(thread.events.len(), 2_000);
+        for pair in thread.events.chunks(2) {
+            let [child, parent] = pair else {
+                unreachable!()
+            };
+            let end = |e: &timeline::Event| e.start_us + u64::from(e.dur_us);
+            assert!(end(child) <= end(parent), "{child:?} {parent:?}");
+        }
     }
 
     /// Each thread's finished spans reach the timeline with their depth and nesting in time; threads alive together under one name get labels of their own, ones after another share a lane.

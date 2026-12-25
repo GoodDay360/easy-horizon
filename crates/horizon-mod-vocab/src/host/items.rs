@@ -1,5 +1,6 @@
 //! Host method declarations; access defaults and game forwarders are generated.
 #![allow(unused_variables)]
+pub use crate::StorageSlot;
 use crate::*;
 /// The host's methods both sides share of the `items` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -21,6 +22,13 @@ pub trait ItemsHost {
     #[access(Metadata)]
     fn item_key(&self, id: &Identifier) -> Option<ItemKey>;
     /// Side: both.
+    /// Every item id the completed registry holds, in registry order: vanilla's first, mod
+    /// items after them, each id once (`Material.values()`, as Bukkit lists the materials). A
+    /// mod uses it to offer item names, such as tab completion; it reads no stack and changes
+    /// nothing.
+    #[access(Metadata)]
+    fn item_ids(&self) -> Vec<Identifier>;
+    /// Side: both.
     /// Item `item`'s default value of component `component`, in its prototype
     /// (`Item.components().get`): `minecraft:max_damage` on an iron sword is `250`, data
     /// packs' and native mods' changes included. Read from the item report's JSON, so a
@@ -28,6 +36,44 @@ pub trait ItemsHost {
     /// hasn't the component, and for an unknown item.
     #[access(Metadata)]
     fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag>;
+    /// Side: both.
+    /// `Item.getDefaultAttributeModifiers(slot)`: item `item`'s prototype
+    /// `minecraft:attribute_modifiers` list, after data-pack processing, filtered to the
+    /// modifiers whose slot group applies in `slot` (`EquipmentSlotGroup.test`). Each entry
+    /// is an [`ItemAttributeModifier`] with its attribute, modifier and slot group; rows the
+    /// API cannot name are left out. None for an item the registry does not hold. This is the
+    /// item type's default list, not a stack's component override and without the
+    /// `item_attribute_modifier` hook.
+    #[access(Metadata)]
+    fn item_default_attribute_modifiers(
+        &self,
+        item: ItemKey,
+        slot: EquipmentSlot,
+    ) -> Option<Vec<ItemAttributeModifier>>;
+    /// Side: both.
+    /// `ItemStack.forEachModifier(EquipmentSlot, ...)` (the effective per-slot
+    /// `getAttributeModifiers(slot)`): the attribute modifiers `stack` grants in `slot`,
+    /// in order: its own `minecraft:attribute_modifiers` component or its item type's,
+    /// after `item_attribute_modifier` edits, filtered by slot group (a mod group's
+    /// covered slots included), then its enchantments' `minecraft:attributes` effects
+    /// whose slot groups match `slot`, with vanilla's `/<slot>` modifier id suffix. Each
+    /// entry is an [`ItemAttributeModifier`]; rows the API cannot name are left out. None
+    /// for an item the registry does not hold.
+    #[access(WorldOnly)]
+    fn item_stack_attribute_modifiers(
+        &self,
+        stack: &ItemStack,
+        slot: EquipmentSlot,
+    ) -> Option<Vec<ItemAttributeModifier>>;
+    /// Side: both.
+    /// `damage` after `stack`'s enchantments, for a melee blow at no particular target
+    /// (`EnchantmentHelper.modifyDamage`): the `minecraft:damage` effects run over it in order.
+    /// An effect that asks for a victim, an attacker or a damage source does not apply, so
+    /// Sharpness counts and Smite, Bane of Arthropods, Impaling and Power do not. The mace's
+    /// smash bonus is not included. The level random does not advance. None for an item the
+    /// registry does not hold.
+    #[access(WorldOnly)]
+    fn item_modify_damage(&self, stack: &ItemStack, damage: f32) -> Option<f32>;
     /// Side: both.
     /// Item `item`'s cooking-fuel burn time in ticks (`FuelValues.burnDuration` of its `cooking_fuel`
     /// component, the data pack's context int provider resolved), None where it is no fuel. API
@@ -50,6 +96,29 @@ pub trait ItemsHost {
     #[access(Metadata)]
     fn entity_type_in_tag(&self, entity_type: &str, tag: &str) -> bool;
     /// Side: both.
+    /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
+    /// value of `attribute`, clamped to the attribute's range, without spawning an entity.
+    /// Returns the supplier base before any saved values or modifiers; mods' declared entity
+    /// rows and attribute additions are included. `None` before the attribute catalog is built,
+    /// for an unknown entity type, a type with no supplier (such as `minecraft:item`), an
+    /// attribute the type lacks, an unknown attribute, or an invalid identifier. Names follow
+    /// [`Identifier::parse`]: `zombie` and `:zombie` are in `minecraft`.
+    #[access(Metadata)]
+    fn entity_type_default_attribute(&self, entity_type: &str, attribute: &str) -> Option<f64>;
+    /// Side: both.
+    /// The registered dimensions of entity type `entity_type` (`EntityType.getDimensions()`):
+    /// its default `width`, `height`, and `eye_height` before any live-entity modifiers
+    /// (baby scaling, scale attributes, poses, or `entity_size` hooks). The id is normalized
+    /// as `Identifier.parse` does (`zombie` is `minecraft:zombie`). Returns `None` for an
+    /// unregistered type or one with no dimension row.
+    ///
+    /// This is `getDimensions()` and does not apply `EntityType.spawnDimensionsScale`; for
+    /// `EntityType.getSpawnAABB`, apply `spawnDimensionsScale * width / 2` on x and z and
+    /// `spawnDimensionsScale * height` up from y (scale `4.0` for slime and magma cube, `2.0`
+    /// for sulfur cube, `1.0` otherwise).
+    #[access(Metadata)]
+    fn entity_type_dimensions(&self, entity_type: &str) -> Option<EntityTypeDimensions>;
+    /// Side: both.
     /// The stack an SNBT item compound stands for, read as `ItemStack.CODEC` reads a saved
     /// item: `{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":5}}`
     /// (`count` 1 when missing, `stone` is `minecraft:stone`). This API refuses with None:
@@ -62,6 +131,74 @@ pub trait ItemsHost {
     /// overflow the parser.
     #[access(WorldOnly)]
     fn item_from_snbt(&self, snbt: &str) -> Option<ItemStack>;
+    /// Side: both.
+    /// `stack` written as an SNBT item compound (`id`, `count` and, when it has any,
+    /// `components`), as `ItemStack.CODEC` saves an item and `Tag.toString` prints it — the
+    /// inverse of [`item_from_snbt`](Self::item_from_snbt). Components the item has by
+    /// default are left out (for example a zero damage on a durable item is not written), so
+    /// it reads back to that normalized stack. Returns None for what the codec does not write
+    /// or this world cannot read back: air, an item this world does not have, a count outside
+    /// 1 to 99, and components the text cannot carry (a string that is not valid UTF-16, an
+    /// infinity, NaN or negative zero anywhere in them, text over 2 MiB, or nesting past 512
+    /// levels).
+    #[access(WorldOnly)]
+    fn item_to_snbt(&self, stack: &ItemStack) -> Option<String>;
+    /// Side: both.
+    /// The item ability names this game asks of `ItemPart::can_perform_action`, sorted
+    /// (`ItemAbility.getActions`). A mod's own abilities are not listed.
+    #[access(Metadata)]
+    fn item_abilities(&self) -> Vec<String>;
+    /// Side: both.
+    /// The jukebox song facts (`JukeboxSong`) resolved from `stack`'s effective
+    /// `minecraft:jukebox_playable` component (per-stack override, else item default),
+    /// looked up in the loaded `minecraft:jukebox_song` registry (vanilla, data packs,
+    /// mods, and on a remote client the server's synced registry). Returns `None` when
+    /// the stack has no song, the component was removed (`!minecraft:jukebox_playable`),
+    /// the component is an inline song without a registry id, or the song id is unknown.
+    #[access(WorldOnly)]
+    fn jukebox_song(&self, stack: &ItemStack) -> Option<JukeboxSongInfo>;
+    /// Side: both.
+    /// The active creative catalog before code hooks, with declared stacks and pack overrides.
+    /// The server uses its own resources and a player-independent, non-operator view.
+    #[access(PublishedResources)]
+    fn creative_tabs(&self) -> Result<CreativeModeTabs, CreativeTabReadError> {
+        Err(CreativeTabReadError::Unavailable)
+    }
+    /// Side: both.
+    /// The last completed catalog with code-hook edits. On the client, the legacy append hook
+    /// contributes after the creative screen has run its normal refresh.
+    #[access(PublishedResources)]
+    fn built_creative_tabs(&self) -> Result<CreativeModeTabs, CreativeTabReadError> {
+        Err(CreativeTabReadError::Unavailable)
+    }
+    /// Side: both.
+    /// Encodes an optional [`ItemStack`] as vanilla JSON matching `ItemStack.OPTIONAL_CODEC`
+    /// over `JsonOps`: `None` encodes as `{}`; a non-empty stack writes `"id"`, `"count"`
+    /// (`1..=99`), and `"components"` when non-empty (with `"!id": {}` for explicit removals,
+    /// eliding prototype defaults and transient components). Returns [`ItemJsonError`] when
+    /// unavailable or when the stack cannot be represented by the codec.
+    #[access(WorldOnly)]
+    fn item_to_json(&self, stack: Option<&ItemStack>) -> Result<String, ItemJsonError>;
+    /// Side: both.
+    /// Decodes an optional [`ItemStack`] from vanilla JSON matching `ItemStack.OPTIONAL_CODEC`
+    /// over `JsonOps`: `{}` decodes as `Ok(None)`; a non-empty object requires `"id"` (a valid
+    /// non-air registered item identifier, bare names defaulting to `minecraft:`), optional
+    /// `"count"` (`1..=99`, defaulting to 1; JSON `null` treated as absent), and optional
+    /// `"components"` (with `"!id": {}` for removals). Returns [`ItemJsonError`] naming the
+    /// failing field on decode or validation failure.
+    #[access(WorldOnly)]
+    fn item_from_json(&self, json: &str) -> Result<Option<ItemStack>, ItemJsonError>;
+    /// Side: both.
+    /// `ItemStack.getHoverName()` as a text component, in vanilla order: the custom name as
+    /// written, else a written book's non-blank title, else the item's own name (potion or
+    /// tipped-arrow contents, a shield's base colour, a lodestone compass, a player head's
+    /// owner), else the `item_name` component (a removed one reads empty), else the ominous
+    /// banner's name, else the item's default `minecraft:item_name` or description key as a
+    /// translatable (`block.*` for a block item, `item.*` otherwise). No rarity colour or
+    /// italics. Each viewer renders a translatable in their own language; a caller that wants
+    /// a plain string calls `text_string` on it.
+    #[access(Metadata)]
+    fn hover_name_text(&self, stack: &ItemStack) -> Result<Text, TextFormError>;
 }
 /// The server host's methods of the `items` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -131,6 +268,18 @@ pub trait ItemsServerHost {
         stack: ItemStack,
         remainder: ItemStack,
     ) -> Result<Option<ItemStack>, StackWriteError>;
+    /// Side: server.
+    /// Registered enchantments, in registry order, from the current world tables.
+    #[access(WorldOnly)]
+    fn enchantments(&self) -> Vec<EnchantmentInfo>;
+    /// Side: server.
+    /// `Enchantment.getMinCost(level)`: the enchanting power needed, or None for an unknown id.
+    #[access(WorldOnly)]
+    fn enchantment_min_cost(&self, id: &str, level: u32) -> Option<i32>;
+    /// Side: server.
+    /// Whether enchantment `id` can go on `item` (`Enchantment.isSupportedItem`).
+    #[access(WorldOnly)]
+    fn enchantment_supports(&self, id: &str, item: ItemKey) -> bool;
 }
 /// The client host's methods of the `items` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -142,6 +291,16 @@ pub trait ItemsClientHost {
     /// hotbar, then the inventory. The count is cut to one stack.
     #[access(WorldOnly)]
     fn give(&mut self, item: ItemKey, count: u32) -> Result<(), String>;
+    /// Side: client.
+    /// Creative mode only: gives the player `stack` as taking it from the creative inventory does
+    /// (`ServerboundSetCreativeModeSlot`), preserving components, damage, and the stack's own
+    /// `minecraft:max_stack_size`. Inserts in `Inventory.add` order (selected slot, off hand,
+    /// hotbar, main inventory, then first empty slot), syncs changed slots immediately on a remote
+    /// client (including while a server menu is open), and returns any remainder that did not fit.
+    #[access(WorldOnly)]
+    #[forward_api_inputs]
+    #[forward_api_output]
+    fn give_stack(&mut self, stack: &ItemStack) -> Result<Option<ItemStack>, CreativeGiveError>;
     /// Side: client.
     /// `ItemStack.getHoverName()` as plain text: the custom name, else a written book's non-blank
     /// title, else the item's name in the client's language (potion contents, a head's owner and
@@ -161,6 +320,12 @@ pub trait ItemsClientHost {
     /// Whether enchantment `id` can go on `item` (`Enchantment.isSupportedItem`).
     #[access(ClientSetup)]
     fn enchantment_supports(&self, id: &str, item: ItemKey) -> bool;
+    /// Side: client.
+    /// The unfiltered Search tab stacks, in the same order as the built creative catalog.
+    /// Empty if no creative catalog has been published.
+    #[access(PublishedResources)]
+    #[default_on_unavailable]
+    fn creative_search_items(&self) -> Vec<ItemStack>;
 }
 /// The handles' reads of the `items` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -180,6 +345,10 @@ pub trait ItemsBackend {
     /// Side: both. ItemResource's effective use duration, including its Part.
     #[access(WorldOnly)]
     fn item_resource_use_duration(&self, stack: &ItemStack) -> Option<i32>;
+    /// Side: both. `ItemStack.getUseAnimation`, including consumable, shield,
+    /// kinetic data and the item's `ItemPart::use_animation`. None for an unknown item.
+    #[access(WorldOnly)]
+    fn item_stack_use_animation(&self, stack: &ItemStack) -> Option<UseAnimation>;
     /// Side: both. The mod that made the stack, including its Part.
     #[access(WorldOnly)]
     fn item_resource_creator_mod_id(&self, stack: &ItemStack) -> Option<String>;
@@ -216,6 +385,24 @@ pub trait ItemsBackend {
         target: EntityRef,
         base_damage: f32,
     ) -> Option<f32>;
+    /// Side: server.
+    /// `EnchantmentHelper.modifyKnockback`: run the stack's `minecraft:knockback` effects
+    /// over `base` against `victim` under a damage source built from `damage_type`, `direct`
+    /// and `causing`. Requirements read a copy of the level's random and values apply on a
+    /// copy of the victim's own random, so neither stream advances. `victim`, `direct` and
+    /// `causing` (when live) must be in the level in place; a stale `direct` or `causing`
+    /// counts as absent. None on a client, for an unknown item, a stale victim, an
+    /// unregistered damage type, or an entity in another level.
+    #[access(WorldOnly)]
+    fn item_resource_modify_knockback(
+        &self,
+        stack: &ItemStack,
+        victim: EntityRef,
+        damage_type: &str,
+        direct: Option<EntityRef>,
+        causing: Option<EntityRef>,
+        base: f32,
+    ) -> Option<f32>;
     /// Side: client. The item's inventory tooltip lines (including mod callbacks, or base lines when
     /// called re-entrantly from inside a tooltip callback).
     #[access(WorldOnly)]
@@ -236,6 +423,14 @@ pub trait ItemsBackend {
     /// The stack in slot `slot` of those `at`'s side reaches (`container_size`).
     #[access(WorldOnly)]
     fn container_stack(&self, at: BlockSide, slot: usize) -> Option<ItemStack>;
+    /// Side: server.
+    /// The canonical backing slot reached by `at` at side-local `slot` (`container_size`):
+    /// the owning block entity's position and local slot index, so each double-chest slot
+    /// reports the half that owns it and shared furnace faces resolve to the same slot.
+    /// None for transient containers without a block entity (such as composters), out-of-range
+    /// slots, levels not in place, or a client's copy of the world.
+    #[access(WorldOnly)]
+    fn container_slot_backing(&self, at: BlockSide, slot: usize) -> Option<StorageSlot>;
     /// Side: server.
     /// How many of `stack` slot `slot` of those `at`'s side reaches holds when empty, as
     /// NeoForge's `isValid` and `getCapacityAsLong` answer: none where it may not go in (a
@@ -365,6 +560,60 @@ pub trait ItemsBackend {
         slot: usize,
         max: u32,
     ) -> Option<(Option<ItemStack>, ItemStack)>;
+    /// Side: both.
+    /// The stacks in one item of `stack`'s configured bundle component, front first (the
+    /// stack the bundle gives back next is slot 0). `Ok(None)` for an item without the component.
+    #[access(WorldOnly)]
+    fn item_bundle_slots_configured(
+        &self,
+        stack: &ItemStack,
+        config: &BundleConfig,
+    ) -> Result<Option<Vec<Option<ItemStack>>>, BundleReadError>;
+    /// Side: both.
+    /// `ResourceHandler.isValid` and `getCapacityAsLong` for a bundle: how many of `item` one
+    /// item of `stack` still takes, by `BundleContents.getMaxAmountToAdd` (weight left, nested
+    /// bundles' weight); `Ok(0)` for an item the bundle refuses, or without the component.
+    #[access(WorldOnly)]
+    fn item_bundle_capacity_configured(
+        &self,
+        stack: &ItemStack,
+        config: &BundleConfig,
+        slot: usize,
+        item: &ItemStack,
+    ) -> Result<u32, BundleReadError>;
+    /// Side: both.
+    /// `ResourceHandler.insert` for a bundle: as much of `item` as the bundle takes goes in at
+    /// the front, as the bundle screen inserts. Gives how many went in and the changed bundle;
+    /// `Ok(None)` without the component.
+    #[access(WorldOnly)]
+    fn item_bundle_insert_slot_configured(
+        &self,
+        stack: &ItemStack,
+        config: &BundleConfig,
+        slot: usize,
+        item: &ItemStack,
+    ) -> Result<Option<(u32, ItemStack)>, BundleReadError>;
+    /// Side: both.
+    /// `ResourceHandler.extract` for a bundle: up to `max` of the front stack (slot 0 only), as
+    /// the bundle screen takes out. Gives the taken stack, if any, and the changed bundle;
+    /// `Ok(None)` without the component.
+    #[access(WorldOnly)]
+    fn item_bundle_extract_configured(
+        &self,
+        stack: &ItemStack,
+        config: &BundleConfig,
+        slot: usize,
+        max: u32,
+    ) -> Result<Option<(Option<ItemStack>, ItemStack)>, BundleReadError>;
+    /// Side: both.
+    /// Fullness and bar metrics computed from `stack`'s configured bundle component.
+    /// `Ok(None)` without the component.
+    #[access(WorldOnly)]
+    fn item_bundle_metrics(
+        &self,
+        stack: &ItemStack,
+        config: &BundleConfig,
+    ) -> Result<Option<BundleMetrics>, BundleReadError>;
     /// Side: server.
     /// How many slots the inventory of entity `entity` in the level in place has, as
     /// `entity_slots` reaches them: none for an entity without one, and on a client.
@@ -403,6 +652,22 @@ pub trait ItemsBackendMut {
         power: i32,
         pool: &Identifier,
     ) -> Result<Option<ItemStack>, StackWriteError>;
+    /// Side: server. Wear `stack` through the game's durability logic (enchantments,
+    /// breakage, `ItemPart::damage_item`, and optional responsible player).
+    #[access(WorldOnly)]
+    fn item_stack_hurt_and_break(
+        &mut self,
+        stack: &ItemStack,
+        level: LevelRef,
+        amount: i32,
+        player: Option<PlayerRef>,
+    ) -> Result<Option<ItemStack>, StackWriteError>;
+    /// Side: server.
+    /// `EnchantmentHelper.modifyDurabilityToRepairFromXp`: durability points `stack`'s
+    /// `minecraft:repair_with_xp` enchantment effects repair for `points` of experience,
+    /// using the active server level's random source, floored at 0.
+    #[access(WorldOnly)]
+    fn item_durability_to_repair_from_xp(&mut self, stack: &ItemStack, points: u32) -> u32;
     /// Side: server.
     /// Puts up to `amount` of `resource` into slot `slot` of those `at`'s side reaches, as a hopper
     /// would (`canPlaceItem`, the slot's limit, the same item and components), in transaction
@@ -501,4 +766,9 @@ pub trait ItemsBackendMut {
     /// what it can't put back.
     #[access(WorldOnly)]
     fn drop_at(&mut self, pos: [i32; 3], stack: ItemStack) -> Result<(), StackWriteError>;
+    /// Side: server.
+    /// Records a committed-if-root mod-place write for `place` (`ItemPlace::Mod` or nested within
+    /// one) in `tx` so open menus backed by `MenuSlotPlace::ModItem` can refresh after commit.
+    #[access(WorldOnly)]
+    fn notice_place_write(&mut self, place: &ItemPlace, tx: &Transaction);
 }

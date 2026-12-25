@@ -22,6 +22,7 @@ pub mod tree_extra;
 pub mod tree_misc;
 pub mod tree_scoreboard;
 pub mod tree_world;
+mod uri;
 pub mod vanilla;
 mod vanilla_order;
 
@@ -128,35 +129,9 @@ impl CommandError {
 }
 pub type CmdResult<T> = Result<T, CommandError>;
 
-/// `cursor` moved back to the start of the character it falls in, and kept inside `input`.
-fn char_floor(input: &str, cursor: usize) -> usize {
-    let mut end = cursor.min(input.len());
-    while !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-/// A byte `cursor` into `input` as a Java `String` index: the UTF-16 units before it, which
-/// is how Brigadier counts the positions it reports.
-pub fn java_index(input: &str, cursor: usize) -> usize {
-    input[..char_floor(input, cursor)].encode_utf16().count()
-}
-
-/// The byte where the context of an error at `cursor` starts: ten Java chars (UTF-16 units)
-/// back, as Brigadier's `substring(Math.max(0, cursor - 10), cursor)`. Where that falls inside
-/// a surrogate pair, the half character is left out instead of shown broken.
-pub fn context_start(input: &str, cursor: usize) -> usize {
-    let target = java_index(input, cursor).saturating_sub(10);
-    let mut units = 0;
-    for (i, c) in input.char_indices() {
-        if units >= target {
-            return i;
-        }
-        units += c.len_utf16();
-    }
-    input.len()
-}
+mod cursor;
+use cursor::char_floor;
+pub use cursor::{context_start, java_index};
 
 /// Brigadier StringReader over a command line (byte cursor on char boundaries).
 #[derive(Clone, Debug)]
@@ -304,6 +279,9 @@ impl<'a> Reader<'a> {
     }
     pub fn read_int(&mut self) -> CmdResult<i32> {
         self.number("int")
+    }
+    pub fn read_long(&mut self) -> CmdResult<i64> {
+        self.number("long")
     }
     pub fn read_double(&mut self) -> CmdResult<f64> {
         self.number("double")
@@ -955,6 +933,42 @@ impl Dispatcher {
         }
         tree
     }
+    /// This tree without the command paths a player is refused (each path is the node names from
+    /// the root): the node ending a path stops running its command, and it leaves its parent once
+    /// nothing is below it, walking back up the same way. A node other usages still reach stays.
+    /// A path the tree lacks is skipped. It is the pruning a player's sent tree gets, for the
+    /// completions the server answers with.
+    pub fn without_paths(&self, paths: &[Vec<String>]) -> Self {
+        let mut tree = self.clone();
+        for path in paths {
+            let mut chain: Vec<(usize, usize)> = Vec::new();
+            let mut current = 0;
+            for name in path {
+                let next = tree.nodes[current]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&child| tree.nodes[child].name() == name);
+                let Some(next) = next else {
+                    chain.clear();
+                    break;
+                };
+                chain.push((current, next));
+                current = next;
+            }
+            if chain.is_empty() {
+                continue;
+            }
+            tree.nodes[current].command = None;
+            for &(parent, child) in chain.iter().rev() {
+                if !tree.nodes[child].children.is_empty() || tree.nodes[child].command.is_some() {
+                    break;
+                }
+                tree.nodes[parent].children.retain(|&c| c != child);
+            }
+        }
+        tree
+    }
     fn add(&mut self, parent: usize, kind: NodeKind) -> usize {
         let name = match &kind {
             NodeKind::Literal(l) => l.clone(),
@@ -1044,23 +1058,26 @@ impl Dispatcher {
         for action in ["start", "stop"] {
             let action_node = d.literal(command, action);
             d.executes(action_node, PROFILER_COMMAND);
-            for side in ["client", "server"] {
-                let side = d.literal(action_node, side);
-                d.executes(side, PROFILER_COMMAND);
-                if action == "start" {
+            let client = d.literal(action_node, "client");
+            let server = d.literal(action_node, "server");
+            d.executes(client, PROFILER_COMMAND);
+            d.executes(server, PROFILER_COMMAND);
+            if action == "start" {
+                for parent in [action_node, client, server] {
                     for gpu in PROFILER_GPU {
-                        let gpu = d.literal(side, gpu);
+                        let gpu = d.literal(parent, gpu);
                         d.executes(gpu, PROFILER_COMMAND);
                     }
-                }
-            }
-            if action == "start" {
-                for gpu in PROFILER_GPU {
-                    let gpu = d.literal(action_node, gpu);
-                    d.executes(gpu, PROFILER_COMMAND);
+                    let detail = d.literal(parent, "detailed");
+                    d.executes(detail, PROFILER_COMMAND);
+                    let seconds =
+                        d.argument(detail, "seconds", ArgType::Integer { min: 1, max: 60 });
+                    d.executes(seconds, PROFILER_COMMAND);
                 }
             }
         }
+        let compare = d.literal(command, "compare");
+        d.executes(compare, PROFILER_COMMAND);
         let status = d.literal(command, "status");
         d.executes(status, PROFILER_COMMAND);
         for action in ["open", "share"] {
@@ -1396,12 +1413,12 @@ impl Dispatcher {
     /// node of a chain of single children and prefixes each level's text on the way back; this
     /// walks the chain in a loop and joins the parts once, and stops after
     /// [`MAX_USAGE_CHAIN`] nodes with "...".
-    fn smart_usage_of(&self, node: usize, optional: bool, deep: bool, level: u8) -> Option<String> {
+    fn smart_usage_of(&self, mut node: usize, mut optional: bool, level: u8) -> Option<String> {
         if self.nodes[node].permission > level {
             return None;
         }
         let mut parts: Vec<String> = Vec::new();
-        let (mut node, mut optional, mut deep) = (node, optional, deep);
+        let mut deep = false;
         loop {
             if parts.len() >= MAX_USAGE_CHAIN {
                 parts.push("...".to_owned());
@@ -1445,35 +1462,22 @@ impl Dispatcher {
                 continue;
             }
             if children.len() > 1 {
-                // Each child's usage here is deep: its own text only, no further recursion.
-                let mut child_usage: Vec<String> = Vec::new();
-                for &c in &children {
-                    if let Some(u) = self.smart_usage_of(c, child_optional, true, level)
-                        && !child_usage.contains(&u)
-                    {
-                        child_usage.push(u);
-                    }
-                }
-                if child_usage.len() == 1 {
-                    let usage = &child_usage[0];
-                    parts.push(format!(
-                        "{this} {}",
-                        if child_optional {
-                            format!("[{usage}]")
-                        } else {
-                            usage.clone()
-                        }
-                    ));
-                    break;
-                }
-                if child_usage.len() > 1 {
-                    let alternatives: Vec<String> = children
-                        .iter()
-                        .map(|&c| self.nodes[c].usage_text())
-                        .collect();
+                let alternatives: Vec<_> = children
+                    .iter()
+                    .map(|&c| self.nodes[c].usage_text())
+                    .collect();
+                let first = &alternatives[0];
+                if alternatives.iter().all(|text| text == first) {
+                    // Brigadier brackets both the optional child and its single choice.
+                    parts.push(if child_optional {
+                        format!("{this} [[{first}]]")
+                    } else {
+                        format!("{this} {first}")
+                    });
+                } else {
                     parts.push(format!("{this} {open}{}{close}", alternatives.join("|")));
-                    break;
                 }
+                break;
             }
             parts.push(this);
             break;
@@ -1486,10 +1490,7 @@ impl Dispatcher {
         self.nodes[node]
             .children
             .iter()
-            .filter_map(|&c| {
-                self.smart_usage_of(c, optional, false, level)
-                    .map(|u| (c, u))
-            })
+            .filter_map(|&c| self.smart_usage_of(c, optional, level).map(|u| (c, u)))
             .collect()
     }
 }

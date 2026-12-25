@@ -2,6 +2,50 @@ use super::*;
 use crate::testing::FakeHost;
 
 #[test]
+fn minimap_collect_bounds_the_payload_before_the_next_listener() {
+    use std::sync::Mutex;
+    struct Many;
+    #[mod_api::__subscriptions]
+    impl Hooks for Many {
+        fn minimap_markers(&self, _: &dyn ClientHost, event: &mut MinimapMarkersEvent) {
+            let mut marker = MinimapMarker::new([1.0, 2.0]);
+            marker.sprite = Some("s".repeat(257));
+            event.markers.push(marker.clone());
+            marker.sprite = None;
+            marker.dimension = Some("d".repeat(257));
+            event.markers.push(marker.clone());
+            marker.dimension = None;
+            marker.label = "🦀".repeat(100);
+            event.markers.extend(vec![marker; 1100]);
+        }
+    }
+    struct Next(Arc<Mutex<Vec<MinimapMarker>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Next {
+        fn minimap_markers(&self, _: &dyn ClientHost, event: &mut MinimapMarkersEvent) {
+            *self.0.lock().unwrap() = event.markers.clone();
+            event.markers.clear();
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut markers = Vec::new();
+    testing::with_dispatch(
+        vec![
+            ModEntry::new("many", Box::new(Many)),
+            ModEntry::new("next", Box::new(Next(seen.clone()))),
+        ]
+        .into(),
+        || {
+            dispatch_minimap_markers(&FakeHost::new(), &mut markers);
+        },
+    );
+    let mut expected = MinimapMarker::new([1.0, 2.0]);
+    expected.label = "🦀".repeat(24);
+    assert_eq!(*seen.lock().unwrap(), vec![expected; 256]);
+    assert_eq!(markers, *seen.lock().unwrap());
+}
+
+#[test]
 fn chat_line_exposes_text_conversion_failure() {
     // This function must type-check for every client host, so callers can
     // propagate a refused text conversion instead of losing the error.
@@ -637,8 +681,20 @@ fn server_inventory_operations_take_a_server_host(
 #[allow(dead_code)]
 fn delayed_tasks_take_a_server_host(
     host: &mut dyn ServerHost,
-) -> (Result<TaskId, ScheduleError>, bool) {
-    (host.schedule_task(20, 7), host.cancel_task(TaskId(1)))
+    entity: EntityRef,
+    chunk: ChunkRef,
+) -> (
+    Result<TaskId, ScheduleError>,
+    Result<Option<TaskId>, ScheduleError>,
+    Result<TaskId, ScheduleError>,
+    bool,
+) {
+    (
+        host.schedule_task(20, 7),
+        host.schedule_entity_task(entity, 20, 8),
+        host.schedule_chunk_task(chunk, 20, 9),
+        host.cancel_task(TaskId(1)),
+    )
 }
 
 /// Compile-only: a mod reads a level's dimension type, and registers a dimension with its own.
@@ -679,16 +735,31 @@ fn sea_level_takes_a_host(host: &dyn Host, level: LevelRef) -> Option<i32> {
     level.sea_level(host)
 }
 
+/// Compile-only: a mod reads positional temperature and precipitation from a handle on a shared host.
+#[allow(dead_code)]
+fn level_climate_takes_a_host(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> (Option<f32>, Option<crate::BiomePrecipitation>) {
+    (
+        level.temperature_at(host, pos),
+        level.precipitation_at(host, pos),
+    )
+}
+
 /// Compile-only: a client mod reads column heights of the world its window shows.
 #[allow(dead_code)]
 fn client_heights_take_a_client_host(host: &dyn ClientHost) -> Result<Vec<Option<i32>>, String> {
     host.client_surface_heights(&[(0, 0), (16, -16)], Heightmap::MotionBlocking)
 }
 
-/// Compile-only: a corner HUD asks whether F3 takes its corner.
+/// Compile-only: a corner HUD asks whether F3 takes its corner or whether the debug overlay draws,
+/// and decodes a packed map pixel to shaded RGBA bytes on any host.
 #[allow(dead_code)]
-fn corner_hud_asks_for_its_corner(host: &dyn ClientHost) -> bool {
-    host.native_corner_shown(Corner::TopLeft)
+fn corner_hud_asks_for_its_corner(host: &dyn ClientHost, any: &dyn Host, packed: u8) -> bool {
+    let _: Option<[u8; 4]> = any.block_states().map_color_rgba(packed);
+    host.native_corner_shown(Corner::TopLeft) && !host.debug_overlay_visible()
 }
 
 /// Compile-only: an official extra's port reads its old `horizon-extras.txt` settings.
@@ -706,13 +777,19 @@ fn camera_entity_takes_a_client_host(host: &mut dyn ClientHost, mob: EntityRef) 
     moved && own.is_some()
 }
 
-/// Compile-only: a client mod reads the open inventory screen's slot boxes through its menu handle.
+/// Compile-only: a client mod reads the open inventory or creative screen's slot boxes, creative
+/// catalog cells and hovered stack through its menu handle and the client host.
 #[allow(dead_code)]
 fn menu_slot_boxes_take_a_client_host(
     host: &dyn ClientHost,
     menu: MenuRef,
-) -> Option<Vec<Option<[f32; 4]>>> {
-    menu.slot_boxes(host)
+) -> (
+    Option<Vec<Option<[f32; 4]>>>,
+    Option<Vec<([f32; 4], Option<ItemStack>)>>,
+) {
+    let _: Option<ItemKey> = host.screen_hovered_item();
+    let _: Option<ItemStack> = host.screen_hovered_stack();
+    (menu.slot_boxes(host), menu.creative_catalog(host))
 }
 
 /// Compile-only: the world data, tick, sky and sight queries as a mod calls them, the reads on any
@@ -726,6 +803,8 @@ fn world_data_and_tick_queries_take_their_hosts(
     let _: Option<RespawnData> = level.respawn_data(read);
     let _: Option<MapState> = level.map_data(read, 0);
     let _: Option<bool> = level.can_see_sky(read, [0, 64, 0]);
+    let _: Option<bool> =
+        level.block_face_sturdy(read, [0, 64, 0], BlockFace::Up, SupportType::Full);
     let _: Option<bool> = level.line_of_sight(read, [0.0, 65.0, 0.0], [8.0, 65.0, 0.0]);
     let _: bool = level.set_respawn_data(server, [0, 64, 0], 90.0, 0.0);
     let _: bool = level.set_map_data(server, 0, &[0; 128 * 128]);
@@ -763,6 +842,11 @@ fn level_queries_take_their_hosts(
     let _: Option<bool> =
         level.fluid_can_be_replaced_with(read, [0, 64, 0], FluidKey(0), Direction::Down);
     let _: Option<bool> = level.has_collisions(read, [0.0, 64.0, 0.0, 1.0, 65.0, 1.0]);
+    let _: Result<bool, LevelReadError> = level.is_unobstructed(
+        read,
+        [0, 64, 0],
+        BlockState::from(BlockStateRecord::new(BlockKey(0), 0)),
+    );
     let _: Option<Vec<EntityRayHit>> =
         level.ray_trace_entities(read, [0.0; 3], [8.0, 0.0, 0.0], 0.3, Some(shooter));
     let _: Result<Option<Vec<ItemStack>>, StackWriteError> =
@@ -784,8 +868,10 @@ fn entity_queries_take_a_shared_host(read: &dyn Host, entity: EntityRef) {
     let _: Option<[f64; 3]> = entity.up_vector(read);
     let _: Option<[i32; 3]> = entity.on_block(read);
     let _: Option<ClipHit> = entity.pick(read, 4.5);
+    let _: Option<ClipHit> = entity.pick_with_fluids(read, 4.5, true);
     let _: Option<bool> = entity.is_multipart(read);
     let _: Option<Vec<EntityRef>> = entity.parts(read);
+    let _: Option<ItemStack> = entity.pick_result(read);
 }
 
 /// Compile-only: what a spawn-control mod's rules read, the entity type's class, the sky from
@@ -867,6 +953,8 @@ fn level_world_controls_take_a_server_host(server: &mut dyn ServerHost, level: L
     let _ = level.set_world_border_size(server, 100.0, 20);
     let _ = level.set_world_border_damage(server, 0.2, 5.0);
     let _ = level.set_world_border_warning(server, 5, 300);
+    let _: Option<(f64, f64)> = level.world_border_damage(server);
+    let _: Option<(i32, i32)> = level.world_border_warning(server);
     let _ = level.set_weather(server, 0, 6000, true, false);
     let _ = level.set_weather_levels(server, 1.0, 0.0);
     let _ = server.set_tick_rate(40.0);
@@ -951,5 +1039,537 @@ fn set_spawn_limit_changes_one_category_and_refuses_misc() {
             creature: 3,
             ..SpawnLimits::VANILLA
         }
+    );
+}
+
+#[test]
+fn level_host_face_sturdy_and_can_see_sky_default_none() {
+    struct Unavailable;
+    impl LevelHost for Unavailable {}
+    let host = Unavailable;
+    assert_eq!(
+        host.face_sturdy([0, 64, 0], BlockFace::Up, SupportType::Full),
+        None
+    );
+    assert_eq!(host.can_see_sky([0, 64, 0]), None);
+}
+
+#[test]
+fn level_clip_without_backend_is_stale_level() {
+    struct NoBackendHost;
+    impl Host for NoBackendHost {}
+    crate::impl_host_areas!(NoBackendHost);
+
+    let host = NoBackendHost;
+    let epoch = WorldEpoch::new(1);
+    let level = LevelRef::new(epoch, DimensionKey(0));
+    let entity = EntityRef::new(epoch, 1);
+
+    assert_eq!(
+        level.clip_typed(
+            &host,
+            [0.0, 64.0, 0.0],
+            [2.0, 64.0, 0.0],
+            ClipBlock::Collider,
+            ClipFluid::None,
+            CollisionContext::Empty,
+        ),
+        Err(ClipError::StaleLevel)
+    );
+    assert_eq!(
+        level.clip_typed(
+            &host,
+            [0.0, 64.0, 0.0],
+            [2.0, 64.0, 0.0],
+            ClipBlock::Outline,
+            ClipFluid::None,
+            CollisionContext::Entity(entity),
+        ),
+        Err(ClipError::StaleLevel)
+    );
+}
+
+/// The leave carries vanilla's reason and, for an item entity, the stack it held.
+#[test]
+fn entity_leave_level_carries_the_reason_and_the_item_stack() {
+    use crate::prelude::ItemsHost;
+    use std::sync::{Arc, Mutex};
+
+    let heard: Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>> = Arc::default();
+    struct Observer(Arc<Mutex<Vec<(u32, LeaveReason, Option<u32>)>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Observer {
+        fn entity_leave_level(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut EntityLeaveLevelEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push((
+                event.entity,
+                event.reason,
+                event.stack.map(|stack| stack.count()),
+            ));
+        }
+    }
+
+    testing::with_dispatch(
+        vec![ModEntry::new(
+            "leave_observer",
+            Box::new(Observer(heard.clone())),
+        )]
+        .into(),
+        || {
+            let mut host = FakeHost::new();
+            let diamond = Identifier::parse("minecraft:diamond").unwrap();
+            host.registries.resolve_items([diamond.clone()]).unwrap();
+            let stack = ItemStack::new(host.item_key(&diamond).unwrap(), 3).unwrap();
+            dispatch_entity_leave_level(
+                &mut host,
+                "minecraft:overworld",
+                9,
+                "minecraft:item",
+                LeaveReason::UnloadedToChunk,
+                Some(&stack),
+            );
+            dispatch_entity_leave_level(
+                &mut host,
+                "minecraft:overworld",
+                10,
+                "minecraft:zombie",
+                LeaveReason::Killed,
+                None,
+            );
+        },
+    );
+    assert_eq!(
+        *heard.lock().unwrap(),
+        vec![
+            (9, LeaveReason::UnloadedToChunk, Some(3)),
+            (10, LeaveReason::Killed, None)
+        ]
+    );
+    assert!(LeaveReason::Killed.should_destroy());
+    assert!(!LeaveReason::UnloadedToChunk.should_destroy());
+    assert!(LeaveReason::UnloadedToChunk.should_save());
+    assert!(!LeaveReason::ChangedDimension.should_save());
+}
+
+#[test]
+fn serverbound_packet_body_packet_selection_filters_only_matching_listeners() {
+    use std::sync::{Arc, Mutex};
+    type Heard = Arc<Mutex<Vec<(&'static str, Vec<u8>, bool)>>>;
+
+    struct Before(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Before {
+        #[listener(priority = 10)]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("before", event.body.clone(), event.cancelled));
+            event.body.push(1);
+            let other = ClientPacket::new(
+                Identifier::parse("minecraft:move_player_rot").unwrap(),
+                None,
+            );
+            event.packet = Box::leak(Box::new(other));
+            Flow::Continue
+        }
+    }
+
+    struct Selected(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Selected {
+        #[listener(packets = ["minecraft:sign_update"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("selected", event.body.clone(), event.cancelled));
+            event.body.push(2);
+            Flow::Continue
+        }
+    }
+
+    struct After(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for After {
+        #[listener(priority = -5)]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("after", event.body.clone(), event.cancelled));
+            Flow::Continue
+        }
+    }
+
+    let heard = Heard::default();
+    let mods = vec![
+        ModEntry::new("after", Box::new(After(heard.clone()))),
+        ModEntry::new("selected", Box::new(Selected(heard.clone()))),
+        ModEntry::new("before", Box::new(Before(heard.clone()))),
+    ]
+    .into();
+    testing::with_dispatch(mods, || {
+        let mut host = FakeHost::new();
+        let sign_update =
+            ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+        let movement = ClientPacket::new(
+            Identifier::parse("minecraft:move_player_rot").unwrap(),
+            None,
+        );
+
+        let mut body = vec![0];
+        let mut canceled = false;
+        dispatch_serverbound_packet_body(&mut host, 7, &sign_update, &mut body, &mut canceled);
+        assert!(!canceled);
+        assert_eq!(body, [0, 1, 2]);
+        assert_eq!(
+            std::mem::take(&mut *heard.lock().unwrap()),
+            [
+                ("before", vec![0], false),
+                ("selected", vec![0, 1], false),
+                ("after", vec![0, 1, 2], false),
+            ]
+        );
+
+        let mut body = vec![0];
+        let mut canceled = false;
+        dispatch_serverbound_packet_body(&mut host, 7, &movement, &mut body, &mut canceled);
+        assert!(!canceled);
+        assert_eq!(body, [0, 1]);
+        assert_eq!(
+            std::mem::take(&mut *heard.lock().unwrap()),
+            [("before", vec![0], false), ("after", vec![0, 1], false)]
+        );
+    });
+}
+
+#[test]
+fn packet_selection_follows_cfg_gated_listeners() {
+    struct Platform;
+    #[mod_api::__subscriptions]
+    impl Hooks for Platform {
+        #[cfg(windows)]
+        #[listener(packets = ["minecraft:move_player_rot"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+
+        #[cfg(not(windows))]
+        #[listener(packets = ["minecraft:sign_update"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+    }
+
+    let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+    let movement =
+        ClientPacket::new(Identifier::parse("minecraft:move_player_rot").unwrap(), None);
+    testing::with_dispatch(vec![ModEntry::new("platform", Box::new(Platform))].into(), || {
+        #[cfg(windows)]
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+        #[cfg(windows)]
+        assert!(!crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(!crate::runtime::serverbound_packet_body_listened(&movement));
+    });
+}
+
+#[test]
+fn an_unfiltered_cfg_gated_listener_on_another_platform_hears_every_packet() {
+    struct Platform;
+    #[mod_api::__subscriptions]
+    impl Hooks for Platform {
+        #[cfg(windows)]
+        #[listener(packets = ["minecraft:move_player_rot"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+
+        #[cfg(not(windows))]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+    }
+
+    let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+    let movement =
+        ClientPacket::new(Identifier::parse("minecraft:move_player_rot").unwrap(), None);
+    testing::with_dispatch(vec![ModEntry::new("platform", Box::new(Platform))].into(), || {
+        #[cfg(windows)]
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+        #[cfg(windows)]
+        assert!(!crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(crate::runtime::serverbound_packet_body_listened(&sign_update));
+        #[cfg(not(windows))]
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+    });
+}
+
+#[test]
+fn filtered_body_listeners_keep_cancel_and_receive_cancelled_semantics() {
+    use std::sync::{Arc, Mutex};
+    type Heard = Arc<Mutex<Vec<(&'static str, bool)>>>;
+
+    struct Canceller(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Canceller {
+        #[listener(priority = 10, packets = ["minecraft:sign_update"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0.lock().unwrap().push(("canceller", event.cancelled));
+            Flow::Cancel
+        }
+    }
+
+    struct Skipped(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Skipped {
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0.lock().unwrap().push(("skipped", event.cancelled));
+            Flow::Continue
+        }
+    }
+
+    struct Watcher(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Watcher {
+        #[listener(receive_cancelled, packets = ["minecraft:sign_update"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0.lock().unwrap().push(("watcher", event.cancelled));
+            event.cancelled = false;
+            Flow::Continue
+        }
+    }
+
+    struct OtherWatcher(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for OtherWatcher {
+        #[listener(receive_cancelled, packets = ["minecraft:move_player_rot"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0.lock().unwrap().push(("other", event.cancelled));
+            Flow::Continue
+        }
+    }
+
+    let heard = Heard::default();
+    let mods = vec![
+        ModEntry::new("canceller", Box::new(Canceller(heard.clone()))),
+        ModEntry::new("skipped", Box::new(Skipped(heard.clone()))),
+        ModEntry::new("watcher", Box::new(Watcher(heard.clone()))),
+        ModEntry::new("other", Box::new(OtherWatcher(heard.clone()))),
+    ]
+    .into();
+    testing::with_dispatch(mods, || {
+        let mut host = FakeHost::new();
+        let sign_update =
+            ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+        let movement = ClientPacket::new(
+            Identifier::parse("minecraft:move_player_rot").unwrap(),
+            None,
+        );
+
+        let mut body = Vec::new();
+        let mut canceled = false;
+        dispatch_serverbound_packet_body(&mut host, 7, &sign_update, &mut body, &mut canceled);
+        assert!(!canceled, "the watcher clears the filtered cancel");
+        assert_eq!(
+            std::mem::take(&mut *heard.lock().unwrap()),
+            [("canceller", false), ("watcher", true)]
+        );
+
+        let mut body = Vec::new();
+        let mut canceled = false;
+        dispatch_serverbound_packet_body(&mut host, 7, &movement, &mut body, &mut canceled);
+        assert!(!canceled);
+        assert_eq!(
+            std::mem::take(&mut *heard.lock().unwrap()),
+            [("skipped", false), ("other", false)]
+        );
+    });
+}
+
+#[test]
+fn a_filtered_cancel_drops_only_its_packet() {
+    use std::sync::{Arc, Mutex};
+    type Heard = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Stopper(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Stopper {
+        #[listener(packets = "minecraft:sign_update")]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0.lock().unwrap().push("stopper");
+            if event.packet.id.path() == "sign_update" {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    struct Rest(Heard);
+    #[mod_api::__subscriptions]
+    impl Hooks for Rest {
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            self.0.lock().unwrap().push("rest");
+            Flow::Continue
+        }
+    }
+
+    let heard = Heard::default();
+    let mods = vec![
+        ModEntry::new("stopper", Box::new(Stopper(heard.clone()))),
+        ModEntry::new("rest", Box::new(Rest(heard.clone()))),
+    ]
+    .into();
+    testing::with_dispatch(mods, || {
+        let mut host = FakeHost::new();
+        let sign_update =
+            ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+        let movement = ClientPacket::new(
+            Identifier::parse("minecraft:move_player_rot").unwrap(),
+            None,
+        );
+
+        let mut body = Vec::new();
+        let mut canceled = false;
+        dispatch_serverbound_packet_body(&mut host, 7, &sign_update, &mut body, &mut canceled);
+        assert!(canceled, "the selected cancel reaches the game");
+        assert_eq!(*heard.lock().unwrap(), ["stopper"]);
+        heard.lock().unwrap().clear();
+
+        let mut canceled = false;
+        dispatch_serverbound_packet_body(&mut host, 7, &movement, &mut body, &mut canceled);
+        assert!(!canceled, "the filtered canceller skips another packet");
+        assert_eq!(*heard.lock().unwrap(), ["rest"]);
+    });
+}
+
+#[test]
+fn body_packet_selection_is_reported_per_packet_and_for_the_hub() {
+    struct Selected;
+    #[mod_api::__subscriptions]
+    impl Hooks for Selected {
+        #[listener(packets = ["minecraft:sign_update", "set_carried_item"])]
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+    }
+
+    struct Every;
+    #[mod_api::__subscriptions]
+    impl Hooks for Every {
+        fn serverbound_packet_body(
+            &self,
+            _: &mut dyn ServerHost,
+            _: &mut ServerboundPacketBodyEvent<'_>,
+        ) -> Flow {
+            Flow::Continue
+        }
+    }
+
+    let sign_update = ClientPacket::new(Identifier::parse("minecraft:sign_update").unwrap(), None);
+    let carried = ClientPacket::new(
+        Identifier::parse("minecraft:set_carried_item").unwrap(),
+        None,
+    );
+    let movement = ClientPacket::new(
+        Identifier::parse("minecraft:move_player_rot").unwrap(),
+        None,
+    );
+
+    testing::with_dispatch(
+        vec![ModEntry::new("selected", Box::new(Selected))].into(),
+        || {
+            assert!(crate::runtime::serverbound_packet_body_listened(
+                &sign_update
+            ));
+            assert!(crate::runtime::serverbound_packet_body_listened(&carried));
+            assert!(!crate::runtime::serverbound_packet_body_listened(&movement));
+            assert_eq!(
+                crate::runtime::serverbound_packet_body_filters(),
+                (false, vec!["minecraft:sign_update", "set_carried_item"])
+            );
+        },
+    );
+    testing::with_dispatch(vec![ModEntry::new("every", Box::new(Every))].into(), || {
+        assert!(crate::runtime::serverbound_packet_body_listened(&movement));
+        let (all, filters) = crate::runtime::serverbound_packet_body_filters();
+        assert!(all);
+        assert!(filters.is_empty());
+    });
+    testing::with_dispatch(
+        vec![
+            ModEntry::new("selected", Box::new(Selected)),
+            ModEntry::new("every", Box::new(Every)),
+        ]
+        .into(),
+        || {
+            let (all, filters) = crate::runtime::serverbound_packet_body_filters();
+            assert!(all, "an unfiltered listener hears every packet");
+            assert!(filters.is_empty());
+        },
     );
 }

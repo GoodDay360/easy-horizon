@@ -1,12 +1,12 @@
 SectionStorage.unpackPendingLoads	missing		minor: POI region files are written but never read back; POI come from blocks (poi_sections.rs), so saved POI claims are not restored
-SectionStorage.flushAll	inline	crates/horizon-client/src/game/saving.rs::Game::save_level	saves modified chunks with their POI and flushes the writer
+SectionStorage.flushAll	inline	crates/horizon-client/src/game/world/saving.rs::Game::save_level	save_level(wait) runs save_level_pass with drain and durable both set: modified chunks are saved and the writer is flushed
 SectionStorage.getOrLoad	port	crates/horizon-client-render/src/poi_sections.rs::PoiSections::get	gap: minor: the section's POI list is derived from its blocks, not loaded from the POI file
 SectionStorage.getOrCreate	skip:other		no POI record to create; PoiSections::get derives each section's list from its blocks
 SectionStorage.prefetch	skip:java		async prefetch of POI files; nothing is loaded from disk, so there is nothing to prefetch
 SectionStorage.unpackChunk	missing		minor: POI region files are never read back; POI come from blocks (poi_sections.rs), so saved POI claims are not restored
 SectionStorage.tryRead	missing		minor: POI region files are never read back; POI come from blocks (poi_sections.rs), so saved POI claims are not restored
-SectionStorage.writeChunk	port	crates/horizon-client/src/save.rs::SaveDir::save_poi	queues the chunk's POI records to the region writer; claims kept by resolve_poi
-SectionStorage.setDirty	inline	crates/horizon-client/src/game/world_update.rs::Game::update_world	the chunk modified list marks chunks to save together with their POI
+SectionStorage.writeChunk	port	crates/horizon-client/src/save/writes.rs::SaveDir::queue_with_poi	queues POI snapshots with their terrain; the writer resolves claims in resolve_poi and writes only the POI of chunks saved to disk
+SectionStorage.setDirty	port	crates/horizon-client-render/src/world.rs::World::mark_dirty	dirty-set insert plus eager-save queue order through mark_dirty: loaded columns are marked, a column with no data loaded is dropped with the no-data warning, as vanilla
 SectionStorage.PackedChunk.parse	missing		minor: POI region files are never read back, so POI ticket claims are not restored on load
 SerializableChunkData.parse	port	crates/horizon-client/src/save.rs::decode_column	gap: minor: entity tags are read by Persistent::load (load_entities), not here
 SerializableChunkData.logErrors	skip:debug		logs load problems; Horizon warns with log::warn where a problem is found
@@ -18,7 +18,7 @@ SerializableChunkData.packStructureData	inline	crates/horizon-client/src/save.rs
 SerializableChunkData.unpackStructureStart	skip:other		starts are written but not read back; worldgen regenerates them from the seed (vanillagen.rs)
 SerializableChunkData.unpackStructureReferences	inline	crates/horizon-client/src/save.rs::decode_column	gap: minor: reads the references but does not drop ones more than 8 chunks away
 SerializableChunkData.packOffsets	inline	crates/horizon-client/src/save.rs::encode_proto	packs the PostProcessing marks per section
-SimpleRegionStorage.write	port	crates/horizon-client/src/save.rs::SaveDir::queue	queues the record for the region writer thread
+SimpleRegionStorage.write	port	crates/horizon-client/src/save/writes.rs::SaveDir::queue	queues Tag/Delete records for the writer thread, which writes region files in submission order; wait=true flushes (vanilla's returned future)
 DimensionType.<init>	skip:data		validates a dimension type's numbers when datapack data loads; Horizon uses fixed dimension data
 DimensionType.createDirectCodec	skip:java		codec for the dimension type JSON
 EnderDragonFight.createDefault	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::load_fight	the defaults load_fight uses when no saved fight exists (scan on, no gateways yet)
@@ -35,7 +35,7 @@ EnderDragonFight.updateCrystalCount	port	crates/horizon-client/src/game/mobs/dra
 EnderDragonFight.spawnNewGateway	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_killed	gap: minor: pops the next gateway and its position; placing it is place_gateway_at (end.rs)
 EnderDragonFight.spawnExitPortal	port	crates/horizon-client/src/game/world/end.rs::Game::activate_exit_portal	gap: minor: places the active podium only; try_respawn places the inactive one
 EnderDragonFight.createNewDragon	inline	crates/horizon-client/src/game/mobs/dragon.rs::Game::tick_fight	creates the dragon over the podium with a random yaw; Dragon::new builds it
-EnderDragonFight.updateDragon	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_boss_progress	gap: minor: returns the health fraction for the bar; the dragon's custom name is not used
+EnderDragonFight.updateDragon	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::dragon_boss_progress	returns the health fraction for the bar; the dragon's custom name is applied by Game::update_dragon_bar_name
 EnderDragonFight.abortRespawnSequence	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::abort_respawn	clears the respawn, resets the spike crystals and reactivates the portal
 EnderDragonFight.respawnDragon	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::try_respawn	turns the portal bedrock back to end stone, takes the crystals and starts the respawn
 EnderDragonFight.resetSpikeCrystals	port	crates/horizon-client/src/game/mobs/dragon.rs::Game::reset_spike_crystals	makes spike crystals vulnerable again and clears their beams
@@ -94,9 +94,10 @@ IcebergFeature.signedDistanceCircle	inline	crates/horizon-world/src/worldgen/ice
 IcebergFeature.signedDistanceEllipse	port	crates/horizon-world/src/worldgen/iceberg.rs::signed_ellipse	the rotated ellipse distance
 IcebergFeature.heightDependentRadiusEllipse	inline	crates/horizon-world/src/worldgen/iceberg.rs::IcebergFeature::place	the ellipse radius per height, in the ellipse branch of place
 IcebergFeature.isIcebergState	port	crates/horizon-world/src/worldgen/iceberg.rs::IcebergFeature::iceberg_state	packed ice, snow block or blue ice
-LargeDripstoneFeature.makeDripstone	inline	crates/horizon-world/src/worldgen/dripstone.rs::LargeDripstoneFeature::place	samples bluntness and height scale and builds the column
-LargeDripstoneFeature.placeDebugMarkers	skip:debug		debug markers (diamond, gold and creeper head blocks) for the wind offset
-LargeDripstoneFeature.LargeDripstone.isSuitableForWind	inline	crates/horizon-world/src/worldgen/dripstone.rs::LargeDripstoneFeature::place	the radius and bluntness test that enables wind
+BelowHeightmapPredicate.test	inline	crates/horizon-world/src/worldgen/block_predicate.rs::BlockPredicate::test_inner	strictly below the requested heightmap at the origin column
+LargeSpeleothemFeature.makeSpeleothem	inline	crates/horizon-world/src/worldgen/dripstone.rs::LargeSpeleothemFeature::place	samples bluntness and height scale and builds the column
+LargeSpeleothemFeature.placeDebugMarkers	skip:debug		debug markers (diamond, gold and creeper head blocks) for the wind offset
+LargeSpeleothemFeature.LargeSpeleothem.isSuitableForWind	inline	crates/horizon-world/src/worldgen/dripstone.rs::LargeSpeleothemFeature::place	the radius and bluntness test that enables wind
 MultifaceGrowthFeature.validateBlock	skip:java		codec check that the block is a multiface block
 MultifaceGrowthFeature.validDirections	port	crates/horizon-world/src/worldgen/vegetation.rs::MultifaceGrowthFeature::decode	the directions from the ceiling, floor and horizontal flags, built once at decode
 MultifaceGrowthFeature.getShuffledDirectionsExcept	inline	crates/horizon-world/src/worldgen/vegetation.rs::MultifaceGrowthFeature::place	the shuffled list without the excluded direction
@@ -112,7 +113,7 @@ SpeleothemClusterFeature.replaceBlocksWithBaseBlocks	port	crates/horizon-world/s
 SpeleothemClusterFeature.getChanceOfStalagmiteOrStalactite	inline	crates/horizon-world/src/worldgen/dripstone.rs::SpeleothemClusterFeature::place	the chance from the distance to the cluster edge
 SpeleothemFeature.getTipDirection	inline	crates/horizon-world/src/worldgen/speleothem.rs::SpeleothemFeature::place	picks up or down from the base blocks above and below
 SpeleothemFeature.createPatchOfBaseBlocks	inline	crates/horizon-world/src/worldgen/speleothem.rs::SpeleothemFeature::place	the base block patch with its directional spread
-SpeleothemUtils.isCircleMostlyEmbeddedInStone	port	crates/horizon-world/src/worldgen/dripstone.rs::LargeDripstoneFeature::circle_embedded	the ring of the circle that must be inside stone
+SpeleothemUtils.isCircleMostlyEmbeddedInStone	port	crates/horizon-world/src/worldgen/dripstone.rs::LargeSpeleothemFeature::circle_embedded	the ring of the circle that must be inside stone
 SpeleothemUtils.buildBaseToTipColumn	port	crates/horizon-world/src/worldgen/dripstone.rs::Speleothem::grow	builds the base, middle, frustum and tip blocks in order
 SpeleothemUtils.placeBaseBlockIfPossible	port	crates/horizon-world/src/worldgen/dripstone.rs::Speleothem::place_base_if_possible	sets the base block where a replaceable block is
 SpeleothemUtils.createPointedBlock	port	crates/horizon-world/src/worldgen/dripstone.rs::Speleothem::pointed_state	the pointed block for a direction and thickness

@@ -1,4 +1,7 @@
 """Descriptive ignores cannot vanish between normal and exact-selected daily tests."""
+import json
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +10,30 @@ from tools.ci import ignored_inventory, ignored_tests
 
 
 class IgnoredInventory(unittest.TestCase):
+    def test_explicit_targets_use_conventional_roots_without_discovery(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            fixtures = {
+                "Cargo.toml": ('[package]\nname = "fixture"\nversion = "0.1.0"\n'
+                               'edition = "2024"\nautotests = false\n'
+                               '[workspace]\nmembers = []\n[[test]]\nname = "smoke"\n'),
+                "launcher/Cargo.toml": '[workspace]\nmembers = []\n',
+                "src/lib.rs": "",
+                "tests/smoke/main.rs": "#[test] fn smoke() {}\n",
+                "tests/undeclared.rs": "#[test] fn undeclared() {}\n",
+            }
+            for path, content in fixtures.items():
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(content, encoding="utf-8")
+
+            self.assertEqual(ignored_inventory.target_roots(root), [
+                ("fixture", "lib", "src/lib.rs", "."),
+                ("fixture", "test:smoke", "tests/smoke/main.rs", "."),
+            ])
+
+    @unittest.skipUnless(shutil.which("cargo") or os.environ.get("HORIZON_GAME_DISCOVERY"),
+                         "needs cargo, or HORIZON_GAME_DISCOVERY set to a built horizon-game-discovery")
     def test_unselected_descriptive_ignore_and_flattened_daily_selection(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -14,7 +41,7 @@ class IgnoredInventory(unittest.TestCase):
             def put(path, text):
                 file = root / path
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(text)
+                file.write_text(text, encoding="utf-8")
 
             put("Cargo.toml", '[workspace]\nmembers = ["crates/horizon-client", "crates/horizon-relay"]\n')
             put("launcher/Cargo.toml", '[package]\nname = "horizon-launcher"\n[workspace]\nmembers = []\n')
@@ -25,28 +52,35 @@ class IgnoredInventory(unittest.TestCase):
             put("crates/horizon-client/src/game/blocks/widget.rs",
                 'mod tests { include!("widget_parts/tests.rs"); }\n')
             put("crates/horizon-client/src/game/blocks/widget_parts/tests.rs",
-                '#[test] #[ignore = "daily"] fn daily_test() { assert_eq!(1, 1); }\n')
+                '#[test] #[ignore = "daily"] fn daily_tāst() { assert_eq!(1, 1); }\n')
             put("crates/horizon-relay/Cargo.toml",
-                '[package]\nname = "horizon-relay"\n[lib]\npath = "../relay-shared/lib.rs"\n')
-            put("crates/relay-shared/lib.rs",
+                '[package]\nname = "horizon-relay"\n[lib]\npath = "../relāy-shared/lib.rs"\n')
+            put("crates/relāy-shared/lib.rs",
                 'const EXAMPLE: &str = r#"#[test] #[ignore = "example"] fn not_a_test() {}"#;\n'
                 '/* #[test] #[ignore = "comment"] fn also_not_a_test() {} */\n'
                 'mod tests { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ignored_case.rs")); }\n')
             put("crates/horizon-relay/src/ignored_case.rs",
-                '#[test] #[ignore = "needs prepared resources"] fn otherwise_unselected() {}\n')
+                '#[test] #[ignore = "needs prepared dāta"] fn otherwise_unselected() {}\n')
+            put("exceptions.json", json.dumps([{
+                "package": "horizon-relay",
+                "target": "lib",
+                "test": "tests::otherwise_unselected",
+                "reason": "needs prepared dāta",
+                "rationale": "An external runner supplies this private fixture.",
+            }], ensure_ascii=False))
             # Exercise the real source-only traversal: flattened game modules, explicit lib paths,
-            # both include! forms, and fake tests in strings/comments. It never builds the game.
+            # both include! forms, fake tests in strings/comments, and Unicode target paths and
+            # test identities. It never builds the game.
             functions = ignored_inventory.tests(root)
             self.assertEqual(len(functions), 2)
-            daily = ignored_tests.Row("horizon-client", "game::widget::tests::daily_test", "lib", "daily",
+            daily = ignored_tests.Row("horizon-client", "game::widget::tests::daily_tāst", "lib", "daily",
                                       "daily-horizon-client.txt", "resources")
             failures = ignored_inventory.problems([daily], functions, {})
             self.assertEqual(len(failures), 1)
             self.assertIn("horizon-relay tests::otherwise_unselected", failures[0])
-            wrong = daily._replace(test="game::blocks::widget::tests::daily_test")
+            wrong = daily._replace(test="game::blocks::widget::tests::daily_tāst")
             self.assertEqual(len(ignored_inventory.problems([wrong], functions, {})), 3)
-            allowed = {("horizon-relay", "lib", "tests::otherwise_unselected", "needs prepared resources"): {
-                "rationale": "An external runner supplies this private fixture."}}
+            allowed = ignored_inventory.exceptions(root / "exceptions.json")
             self.assertEqual(ignored_inventory.problems([daily], functions, allowed), [])
             changed = [function._replace(reason="new descriptive ignore")
                        if function.package == "horizon-relay" else function for function in functions]

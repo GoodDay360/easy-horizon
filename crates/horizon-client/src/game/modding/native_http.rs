@@ -1,9 +1,12 @@
 //! `http_get`: a server mod's HTTP GET, run on a thread of its own and answered through the `http_response` hook
 //! at the start of a later server tick, so the tick never waits for the network. What a mod may reach is the
 //! server admin's `[mod_http]` table in `server.toml` (`horizon_server_files::mod_http`) together with the `[native]
-//! http` of the mod's own loaded package; both must say yes, and by default neither does.
+//! http` of the mod's own loaded package; both must say yes, and by default neither does. A client mod needs only the
+//! package's `[native] http`, and reaches public addresses only.
 use super::Game;
-use horizon_server_files::mod_http::{Allowed, ModHttp, ModHttpRule, Target, UrlRefusal};
+use horizon_server_files::mod_http::{
+    Allowed, DEFAULT_MAX_BODY_KIB, ModHttp, ModHttpRule, Target, UrlRefusal, allow_public,
+};
 use mod_api::{HttpFailure, HttpOutcome, HttpRefusal, HttpTicket, MAX_PENDING_HTTP};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
@@ -44,27 +47,33 @@ pub(super) fn rule_for(owner: &str) -> Option<ModHttpRule> {
 }
 
 /// The process-wide count of active requests, in all and per mod.
-struct ActiveLimit {
+pub(super) struct ActiveLimit {
     max: usize,
+    per_mod: usize,
     /// Active requests in all, and each mod's.
     now: Mutex<(usize, HashMap<&'static str, usize>)>,
 }
 
 impl ActiveLimit {
-    fn new(max: usize) -> Self {
+    pub(super) fn new(max: usize) -> Self {
+        Self::with_per_mod(max, MAX_PENDING_HTTP)
+    }
+
+    pub(super) fn with_per_mod(max: usize, per_mod: usize) -> Self {
         Self {
             max,
+            per_mod,
             now: Mutex::new((0, HashMap::new())),
         }
     }
 
     /// A place for one of `owner`'s requests, or None when every place is taken or the mod holds
     /// `MAX_PENDING_HTTP` already: one mod's stuck resolvers cannot take the other mods' places.
-    fn take(self: &Arc<Self>, owner: &'static str) -> Option<Arc<Slot>> {
+    pub(super) fn take(self: &Arc<Self>, owner: &'static str) -> Option<Arc<Slot>> {
         let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
         let (all, mods) = &mut *now;
         let mine = mods.entry(owner).or_insert(0);
-        if *all >= self.max || *mine >= MAX_PENDING_HTTP {
+        if *all >= self.max || *mine >= self.per_mod {
             return None;
         }
         *all += 1;
@@ -79,7 +88,7 @@ impl ActiveLimit {
 }
 
 /// A request's place in its [`ActiveLimit`], shared by its threads and its answer: free once all are gone.
-struct Slot(Arc<ActiveLimit>, &'static str);
+pub(super) struct Slot(Arc<ActiveLimit>, &'static str);
 
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -165,17 +174,53 @@ impl HttpQueue {
         // An absent table allows nothing, but a bad URL is still reported as one.
         let none = ModHttpRule::default();
         let rule = rule.unwrap_or(&none);
-        let allowed = rule.allow(url).map_err(|refusal| match refusal {
-            UrlRefusal::Invalid => HttpRefusal::InvalidUrl,
-            UrlRefusal::HostNotAllowed => HttpRefusal::HostNotAllowed,
-        })?;
+        let allowed = rule.allow(url).map_err(url_refusal)?;
+        self.start_allowed(owner, token, allowed, rule.max_body_bytes(), rule.timeout())
+    }
+
+    /// Starts `url` for a client mod: public addresses only, with the default time limit and the body limit the mod
+    /// asked for.
+    pub(super) fn start_public(
+        &mut self,
+        owner: &'static str,
+        url: &str,
+        token: u64,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        let allowed = allow_public(url).map_err(url_refusal)?;
+        self.start_client(owner, token, allowed, max_body_kib)
+    }
+
+    /// A client mod's request to `allowed`: `max_body_kib` counts within the hard maximum, as an admin's does.
+    fn start_client(
+        &mut self,
+        owner: &'static str,
+        token: u64,
+        allowed: Allowed,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        let rule = ModHttpRule {
+            max_body_kib,
+            ..ModHttpRule::default()
+        };
+        self.start_allowed(owner, token, allowed, rule.max_body_bytes(), rule.timeout())
+    }
+
+    fn start_allowed(
+        &mut self,
+        owner: &'static str,
+        token: u64,
+        allowed: Allowed,
+        max_body: u64,
+        timeout: std::time::Duration,
+    ) -> Result<HttpTicket, HttpRefusal> {
         let waiting = self.pending.entry(owner).or_insert(0);
         if *waiting >= MAX_PENDING_HTTP {
             return Err(HttpRefusal::TooMany);
         }
         let slot = self.active.take(owner).ok_or(HttpRefusal::TooMany)?;
         // One deadline for the whole request, from now: resolving, connecting, TLS and the body.
-        let (max_body, deadline) = (rule.max_body_bytes(), Instant::now() + rule.timeout());
+        let deadline = Instant::now() + timeout;
         let ticket = HttpTicket(self.next_id + 1);
         let (send, resolve) = (self.send.clone(), self.resolve);
         std::thread::Builder::new()
@@ -224,6 +269,52 @@ impl HttpQueue {
             *waiting = waiting.saturating_sub(1);
         }
         Some(done)
+    }
+}
+
+/// The HTTP queue as every game of a server holds it: a region game shares the server game's
+/// (`share_world_from`), so requests started on a worker region are drained and delivered by the
+/// server's tick start.
+#[derive(Clone, Default)]
+pub(super) struct SharedHttpQueue(Arc<Mutex<HttpQueue>>);
+
+impl SharedHttpQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HttpQueue> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub(super) fn start(
+        &self,
+        owner: &'static str,
+        url: &str,
+        token: u64,
+        rule: Option<&ModHttpRule>,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        self.lock().start(owner, url, token, rule)
+    }
+
+    pub(super) fn start_public(
+        &self,
+        owner: &'static str,
+        url: &str,
+        token: u64,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        self.lock().start_public(owner, url, token, max_body_kib)
+    }
+
+    pub(super) fn take_arrived(&self) {
+        self.lock().take_arrived();
+    }
+
+    pub(super) fn pop_ready(&self) -> Option<Done> {
+        self.lock().pop_ready()
     }
 }
 
@@ -362,7 +453,16 @@ fn get(url: &str, addresses: Vec<SocketAddr>, max_body: u64, deadline: Instant) 
     if body.len() as u64 > max_body {
         return HttpOutcome::Failed(HttpFailure::TooLarge);
     }
+    // The answer can wait some ticks for its turn: without the room `read_to_end` grew past it.
+    body.shrink_to_fit();
     HttpOutcome::Response { status, body }
+}
+
+fn url_refusal(refusal: UrlRefusal) -> HttpRefusal {
+    match refusal {
+        UrlRefusal::Invalid => HttpRefusal::InvalidUrl,
+        UrlRefusal::HostNotAllowed => HttpRefusal::HostNotAllowed,
+    }
 }
 
 /// A timeout anywhere in the error's chain is `Timeout`, anything else `Connection`.
@@ -383,6 +483,42 @@ fn failure(error: &(dyn std::error::Error + 'static)) -> HttpFailure {
 }
 
 impl Game<'_> {
+    /// `http_get` on a client: a public host, granted by the loaded package, answered through
+    /// `client_http_response` later.
+    pub(in crate::game) fn client_http_get(
+        &mut self,
+        url: &str,
+        token: u64,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        self.client_http_get_with_limit(url, token, DEFAULT_MAX_BODY_KIB)
+    }
+
+    /// `http_get_with_limit` on a client: [`Self::client_http_get`] with a body limit of the mod's choosing.
+    pub(in crate::game) fn client_http_get_with_limit(
+        &mut self,
+        url: &str,
+        token: u64,
+        max_body_kib: u32,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        let owner = mod_api::content::crash::current_native_mod().ok_or(HttpRefusal::NotInMod)?;
+        if !self.options.execution_role.is_client()
+            || self.native_grant(|native| native.http).is_none()
+        {
+            log::warn!(
+                "mod {owner}: client http_get: refused (no `[native] http` in its loaded package)"
+            );
+            return Err(HttpRefusal::NotPermitted);
+        }
+        let result =
+            self.native_lifecycle
+                .client_http
+                .start_public(owner, url, token, max_body_kib);
+        if let Err(refusal) = &result {
+            log::warn!("mod {owner}: client http_get: refused ({refusal:?})");
+        }
+        result
+    }
+
     /// `http_get`: check the request now, run it on a thread, answer it through `http_response` later.
     pub(in crate::game) fn http_get(
         &mut self,
@@ -468,6 +604,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("no answer in 10 s");
+    }
+
+    /// Waits for one owner's answer without assuming which request's network reply wins the race.
+    fn wait_for_owner(queue: &mut HttpQueue, owner: &'static str) -> Done {
+        let mut later = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = match queue
+                .receive
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(done) => done,
+                Err(RecvTimeoutError::Timeout) => panic!("no {owner} answer in 10 s"),
+                Err(RecvTimeoutError::Disconnected) => panic!("HTTP answer channel closed"),
+            };
+            if done.owner == owner {
+                queue.ready.push_back(done);
+                queue.ready.extend(later);
+                return queue.pop_ready().unwrap();
+            }
+            later.push_back(done);
+        }
     }
 
     /// `fetch` of a URL to a literal local address, which the table lists.
@@ -581,6 +739,70 @@ mod tests {
         assert!(queue.pop_ready().is_none());
     }
 
+    /// A client request reaches public addresses only, whatever body limit it asks for; the listener below is never
+    /// contacted.
+    #[test]
+    fn a_client_request_never_dials_a_local_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let mut queue = HttpQueue::default();
+        let url = format!("http://127.0.0.1:{port}/");
+        for max_body_kib in [1024, 8192] {
+            queue.start_public("mod_a", &url, 1, max_body_kib).unwrap();
+            let done = wait(&mut queue);
+            assert!(listener.accept().is_err(), "a connection was made");
+            assert_eq!(done.outcome, HttpOutcome::Failed(HttpFailure::Connection));
+        }
+    }
+
+    /// A client mod's body limit is the one it asked for, never above 8 MiB. Past `allow_public`, which a test's own
+    /// server cannot pass.
+    #[test]
+    fn a_client_request_gets_the_body_limit_it_asked_for_up_to_8_mib() {
+        const MIB: usize = 1 << 20;
+        // The limit asked for, the body's length and whether it is answered.
+        let cases = [
+            (0, 1024, true),
+            (0, 1025, false),
+            (1024, MIB, true),
+            (1024, MIB + 1, false),
+            (4096, 4 * MIB, true),
+            (4096, 4 * MIB + 1, false),
+            (8192, 8 * MIB, true),
+            (u32::MAX, 8 * MIB, true),
+            (u32::MAX, 8 * MIB + 1, false),
+        ];
+        let (host, server) = serve(
+            cases
+                .iter()
+                .map(|&(_, length, _)| (reply("200 OK", "", &vec![b'x'; length]), Duration::ZERO))
+                .collect(),
+        );
+        let url = format!("http://{host}/");
+        let mut queue = queue();
+        for (max_body_kib, length, answered) in cases {
+            let allowed = rule(&[&host]).allow(&url).unwrap();
+            queue
+                .start_client("mod_a", 1, allowed, max_body_kib)
+                .unwrap();
+            // Lengths only: a failed comparison must not print megabytes.
+            let got = match wait(&mut queue).outcome {
+                HttpOutcome::Response { status: 200, body } => Ok(body.len()),
+                HttpOutcome::Response { status, .. } => panic!("status {status}"),
+                HttpOutcome::Failed(failure) => Err(failure),
+                _ => panic!("another outcome"),
+            };
+            let wanted = if answered {
+                Ok(length)
+            } else {
+                Err(HttpFailure::TooLarge)
+            };
+            assert_eq!(got, wanted, "{max_body_kib} KiB, a body of {length}");
+        }
+        server.join().unwrap();
+    }
+
     /// A listed name is not a listed address: `localhost` resolves to loopback, which only a literal address or an
     /// explicit opt-in may reach. The listener below is never contacted.
     #[test]
@@ -658,6 +880,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn the_time_limit_covers_a_slow_resolver() {
         fn slow(_: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> {
             std::thread::sleep(Duration::from_millis(2500));
@@ -770,6 +993,7 @@ mod tests {
     /// The time limit covers the TLS handshake too: a peer that starts a handshake record and then sends one byte at
     /// a time, each within a read's own limit, still fails the request at the deadline.
     #[test]
+    #[ignore = "daily"]
     fn the_time_limit_covers_a_tls_handshake_that_trickles() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -800,6 +1024,7 @@ mod tests {
     /// A refusal's log line names the mod, the host, the port and the reason, never the URL's path, query or
     /// fragment, which may carry a token. Its own process: it installs the process's logger.
     #[test]
+    #[ignore = "daily"]
     fn a_refusal_logs_no_path_query_or_fragment() {
         crate::game::in_own_process(
             "game::native_http::tests::a_refusal_logs_no_path_query_or_fragment",
@@ -906,9 +1131,10 @@ mod tests {
             HttpOutcome::Failed(HttpFailure::Timeout)
         );
         server.join().unwrap();
-        // The listener is gone: nothing accepts there.
+        // Windows can take just over two seconds to refuse a closed loopback
+        // port. Let the refusal arrive before the request deadline.
         assert_eq!(
-            fetch_now(&url, 1024, Duration::from_secs(2)),
+            fetch_now(&url, 1024, Duration::from_secs(5)),
             HttpOutcome::Failed(HttpFailure::Connection)
         );
     }
@@ -933,7 +1159,9 @@ mod tests {
         );
         // Another mod's count is its own.
         assert!(queue.start("other", &url, 0, Some(&rule)).is_ok());
-        let _ = wait(&mut queue);
+        // The other mod's delayed reply may arrive first. Consume a busy answer specifically so this checks that
+        // the per-mod waiting count is released for the mod whose answer was handed over.
+        let _ = wait_for_owner(&mut queue, "busy");
         assert!(queue.start("busy", &url, 0, Some(&rule)).is_ok());
     }
 
@@ -1039,5 +1267,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         queue.take_arrived();
         assert!(queue.pop_ready().is_none());
+    }
+
+    /// A request started on a worker region's cloned `SharedHttpQueue` arrives in and is drained by
+    /// the server's global `SharedHttpQueue`.
+    #[test]
+    fn worker_http_request_is_drained_by_shared_global_queue() {
+        let (host, server) = serve(vec![(reply("200 OK", "", b"from-worker"), Duration::ZERO)]);
+        let rule = rule(&[&host]);
+        let global = SharedHttpQueue(Arc::new(Mutex::new(queue_with(4, system_resolve))));
+        let worker = global.clone();
+        let ticket = worker
+            .start("worker_mod", &format!("http://{host}/"), 99, Some(&rule))
+            .unwrap();
+        let mut got = None;
+        for _ in 0..500 {
+            global.take_arrived();
+            if let Some(done) = global.pop_ready() {
+                got = Some(done);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        let done = got.expect("global queue must drain worker-initiated HTTP response");
+        assert_eq!(done.owner, "worker_mod");
+        assert_eq!(done.ticket, ticket);
+        assert_eq!(done.token, 99);
+        assert!(matches!(
+            done.outcome,
+            HttpOutcome::Response { status: 200, body, .. } if body == b"from-worker"
+        ));
     }
 }

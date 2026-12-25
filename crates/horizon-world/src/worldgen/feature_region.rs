@@ -67,6 +67,7 @@ pub struct TerrainRegion<'r, B: TerrainBlockStates> {
     next_tick_order: i64,
     block_queries: Option<RegionBlockQueries>,
     world_seed: Option<i64>,
+    dimension: Option<String>,
     /// `schedule_block_tick`'s recent states and their blocks' default states
     /// (the registry resolves those by name).
     tick_defaults: Vec<(BlockStateId, BlockStateId)>,
@@ -118,7 +119,9 @@ impl ChunkIndex {
             cells,
         })
     }
-    #[inline]
+    /// Forced: every block read and write of a generation region asks, and
+    /// left to itself the compiler calls it.
+    #[inline(always)]
     fn get(&self, x: i32, z: i32) -> Option<usize> {
         match self {
             Self::Grid {
@@ -173,6 +176,7 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
             next_tick_order: 0,
             block_queries: None,
             world_seed: None,
+            dimension: None,
             tick_defaults: Vec::new(),
             min_y,
             height,
@@ -203,6 +207,11 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
     /// Supply the world seed (WorldGenLevel.getSeed) for seed-derived features.
     pub fn with_world_seed(mut self, seed: i64) -> Self {
         self.world_seed = Some(seed);
+        self
+    }
+    /// Supply the dimension id (`minecraft:overworld`) for features that query it.
+    pub fn with_dimension(mut self, dimension: impl Into<String>) -> Self {
+        self.dimension = Some(dimension.into());
         self
     }
     /// Supply the owning world's current time and region-local next tick order.
@@ -334,6 +343,9 @@ impl<B: TerrainBlockStates> WorldGenTickContainers for RegionTickContainers<'_, 
     }
 }
 impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        self.chunks.first().map(|chunk| chunk.registry())
+    }
     fn fluid_state(
         &mut self,
         position: [i32; 3],
@@ -410,7 +422,7 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
         self.request_tick(
             TickKind::Fluid,
             position,
-            TickTypeId(fluid.tick_id()),
+            TickTypeId(fluid.tick_type_id()),
             delay,
         )
         .map_err(Into::into)
@@ -421,6 +433,11 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
     }
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.world_seed.ok_or(PlacementQueryError::Unavailable)
+    }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.dimension
+            .as_deref()
+            .ok_or(PlacementQueryError::Unavailable)
     }
 
     fn mark_postprocessing(&mut self, [x, y, z]: [i32; 3]) -> Result<(), PlacementQueryError> {
@@ -559,6 +576,9 @@ impl<'r, B: TerrainBlockStates, F> PlacementContext for TerrainFeatureAccess<'_,
 where
     F: FnMut(&mut TerrainRegion<'r, B>, [i32; 3], BlockStateId, i32) -> Result<bool, RegionError>,
 {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        self.region.block_registry()
+    }
     fn destroy_block_without_entity(
         &mut self,
         position: [i32; 3],
@@ -651,6 +671,9 @@ where
     }
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.region.world_seed()
+    }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.region.dimension()
     }
 
     fn mark_postprocessing(&mut self, position: [i32; 3]) -> Result<(), PlacementQueryError> {

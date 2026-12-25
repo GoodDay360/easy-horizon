@@ -11,17 +11,45 @@ use mod_vocab::__private::native::BuiltMod;
 /// Validated once before installing hooks. Vanilla explicitly supplies an empty inventory.
 #[derive(Debug, Default)]
 pub struct Runtime {
-    built: &'static [BuiltMod],
+    built: Vec<BuiltMod>,
     packages: Vec<AdjacentManifest>,
+    refused: Vec<AdjacentManifest>,
 }
 
 impl Runtime {
-    pub fn built(&self) -> &'static [BuiltMod] {
-        self.built
+    pub fn built(&self) -> &[BuiltMod] {
+        &self.built
     }
 
     pub fn packages(&self) -> &[AdjacentManifest] {
         &self.packages
+    }
+
+    /// Takes the mods `ids` out for this run: compiled in, but a dependency on the other target didn't load.
+    /// Neither their code nor their content counts as installed from here on.
+    pub fn refuse(&mut self, ids: &[String]) {
+        self.built
+            .retain(|mod_| !ids.iter().any(|id| id == mod_.id));
+        let out = |package: &mut AdjacentManifest| ids.contains(&package.manifest.id);
+        self.refused.extend(self.packages.extract_if(.., out));
+    }
+
+    /// The mods [`Self::refuse`] took out, for the Mods page.
+    pub fn refused(&self) -> &[AdjacentManifest] {
+        &self.refused
+    }
+
+    /// Add a built-in mod compiled directly into the game executable (no adjacent folder on disk).
+    pub fn push_builtin(&mut self, built: BuiltMod, manifest: Manifest) {
+        if self.built.iter().any(|existing| existing.id == built.id) {
+            return;
+        }
+        self.built.push(built);
+        self.packages.push(AdjacentManifest {
+            path: PathBuf::new(),
+            manifest,
+            icon: None,
+        });
     }
 
     pub fn load(executable: &Path, built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {
@@ -53,7 +81,11 @@ impl Runtime {
             }
         }
         if refused.is_empty() {
-            Ok(Self { built, packages })
+            Ok(Self {
+                built: built.to_vec(),
+                packages,
+                refused: Vec::new(),
+            })
         } else {
             Err(RuntimeError { refused })
         }
@@ -180,6 +212,22 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn a_refused_mod_counts_as_not_installed() {
+        let f = Fixture::new("refused");
+        for expected in BUILT {
+            f.package(*expected, true);
+        }
+        let mut runtime = f.load().unwrap();
+        runtime.refuse(&["machines".into(), "a_wasm_mod".into()]);
+        assert_eq!(runtime.built().len(), 1);
+        assert_eq!(runtime.built()[0].id, "local");
+        assert_eq!(runtime.packages().len(), 1);
+        assert_eq!(runtime.packages()[0].manifest.id, "local");
+        assert_eq!(runtime.refused().len(), 1);
+        assert_eq!(runtime.refused()[0].manifest.id, "machines");
     }
 
     #[test]

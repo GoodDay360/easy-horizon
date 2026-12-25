@@ -1,8 +1,8 @@
 diff --git a/launcher/src/sources.rs b/launcher/src/sources.rs
-index 9153f3b25e..397c77c797 100644
+index 302da5ca9a..4c85029c48 100644
 --- a/launcher/src/sources.rs
 +++ b/launcher/src/sources.rs
-@@ -386,6 +386,11 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
+@@ -407,6 +407,11 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
      )
  }
  
@@ -14,7 +14,7 @@ index 9153f3b25e..397c77c797 100644
  /// What Home says when the only folders with the game lack one of its libraries (`file`).
  pub fn incomplete(version: &str, file: &str) -> String {
      crate::i18n::trf(
-@@ -420,6 +425,10 @@ pub fn resolve(
+@@ -441,6 +446,10 @@ pub fn resolve(
      let mut repairable = None;
      let mut look = |name: &'static str, dir: &Path| {
          let found = find(dir, pins)?;

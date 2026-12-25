@@ -64,6 +64,9 @@ impl Game<'_> {
             && self.book.is_none()
             && let Ok((ox, oy)) = self.gui_origin()
         {
+            // Draw-time slot targets are pad focus only; the slot-{i} nodes
+            // below are the one authoritative source here, with game ids.
+            nodes.retain(|n| n.kind != Kind::Slot);
             nodes.extend(self.slots().into_iter().map(|i| {
                 let (x, y) = self.slot_position(i);
                 Node {
@@ -97,9 +100,10 @@ impl Game<'_> {
                         self.craft_result()
                     } else if slot >= Creative::DISPLAY {
                         // An item tab's display slot shows the tab's list.
-                        let first = self.creative_screen.first_row(&self.pack.names);
                         self.creative_screen
-                            .shown(&self.pack.names, first * 9 + slot - Creative::DISPLAY)
+                            .display_window(&self.pack.names)
+                            .stack(slot)
+                            .cloned()
                     } else {
                         self.slot_mut(slot).clone()
                     };
@@ -139,10 +143,9 @@ impl Game<'_> {
             return Ok(Handled::No);
         }
         if self.ui_wait.stale() {
-            self.ui_wait.waiting.push(Request {
-                line: line.to_owned(),
-                reply: reply.clone(),
-            });
+            self.ui_wait
+                .waiting
+                .push(Request::new(line.to_owned(), reply.clone()));
             return Ok(Handled::Deferred);
         }
         let id = || words.get(1).copied().ok_or("missing the widget id; see ui");

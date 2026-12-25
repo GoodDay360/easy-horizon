@@ -6,10 +6,20 @@ use horizon_client::chunk::Chunk;
 use horizon_core::position::ChunkPos;
 
 fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
-    let root = PathBuf::from(
+    game_at(prepared_root(), resources)
+}
+
+fn prepared_root() -> PathBuf {
+    PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
-    );
+    )
+}
+
+fn game_at<'a>(
+    root: PathBuf,
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> Game<'a> {
     let settings = Settings::default();
     let loaded = load_resources(
         horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
@@ -59,13 +69,9 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
 fn the_rain_at_a_block_is_the_same_with_the_level_alone_or_with_its_guests() {
     let mut resources = None;
     let mut game = game(&mut resources);
+    assert!(game.run_command("setblock 8 66 4 minecraft:stone"));
     for weather in ["clear", "rain", "thunder"] {
-        for command in [
-            format!("weather {weather}"),
-            "setblock 8 66 4 minecraft:stone".to_owned(),
-        ] {
-            assert!(game.run_command(&command), "{command}");
-        }
+        assert!(game.run_command(&format!("weather {weather}")), "{weather}");
         for at in [[4, 64, 4], [8, 64, 4], [12, 70, 12]] {
             let p = horizon_core::position::BlockPos::new(at[0], at[1], at[2]);
             let up = p.offset(0, 1, 0);
@@ -77,4 +83,144 @@ fn the_rain_at_a_block_is_the_same_with_the_level_alone_or_with_its_guests() {
             assert_eq!(alone, with_guests, "{weather} at {at:?}");
         }
     }
+}
+
+/// `LevelHost::face_sturdy` of the level a block part reads: a full block, a bottom slab, a top
+/// slab, a fence post (centre support only) and air, as `BlockState.isFaceSturdy` answers them.
+#[test]
+#[ignore = "daily"]
+fn a_part_s_level_answers_the_face_support_of_its_blocks() {
+    use mod_api::{BlockFace, LevelHost, SupportType};
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    for command in [
+        "setblock 2 64 2 minecraft:stone_slab[type=bottom]",
+        "setblock 4 64 4 minecraft:stone_slab[type=top]",
+        "setblock 6 64 6 minecraft:oak_fence",
+    ] {
+        assert!(game.run_command(command), "{command}");
+    }
+    game.with_level_alone(|_, level, _| {
+        let sturdy = |pos, support| level.face_sturdy(pos, BlockFace::Up, support);
+        assert_eq!(sturdy([0, 63, 0], SupportType::Full), Some(true), "stone");
+        assert_eq!(
+            sturdy([2, 64, 2], SupportType::Full),
+            Some(false),
+            "bottom slab"
+        );
+        assert_eq!(
+            sturdy([2, 64, 2], SupportType::Center),
+            Some(false),
+            "bottom slab"
+        );
+        assert_eq!(
+            sturdy([4, 64, 4], SupportType::Full),
+            Some(true),
+            "top slab"
+        );
+        assert_eq!(
+            sturdy([6, 64, 6], SupportType::Center),
+            Some(true),
+            "fence post"
+        );
+        assert_eq!(
+            sturdy([6, 64, 6], SupportType::Full),
+            Some(false),
+            "fence post"
+        );
+        assert_eq!(sturdy([0, 70, 0], SupportType::Center), Some(false), "air");
+        assert_eq!(
+            sturdy([1600, 64, 1600], SupportType::Full),
+            None,
+            "an unloaded position"
+        );
+    });
+}
+
+/// `LevelHost::is_solid_render` of the level a block part reads: stone is solid-render, glass
+/// (a full face, but see-through), a bottom slab, leaves and air are not; an unloaded column
+/// answers None.
+#[test]
+#[ignore = "daily"]
+fn a_part_s_level_answers_whether_a_block_is_solid_render() {
+    use mod_api::LevelHost;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    for command in [
+        "setblock 2 64 2 minecraft:glass",
+        "setblock 4 64 4 minecraft:stone_slab[type=bottom]",
+        "setblock 6 64 6 minecraft:oak_leaves",
+        "setblock 8 64 8 minecraft:stone",
+        "setblock 10 64 10 minecraft:tinted_glass",
+    ] {
+        assert!(game.run_command(command), "{command}");
+    }
+    game.with_level_alone(|_, level, _| {
+        let solid = |pos| level.is_solid_render(pos);
+        assert_eq!(solid([8, 64, 8]), Some(true), "stone");
+        assert_eq!(solid([2, 64, 2]), Some(false), "glass");
+        assert_eq!(solid([10, 64, 10]), Some(false), "tinted glass");
+        assert_eq!(solid([4, 64, 4]), Some(false), "bottom slab");
+        assert_eq!(solid([6, 64, 6]), Some(false), "leaves");
+        assert_eq!(solid([0, 70, 0]), Some(false), "air");
+        assert_eq!(solid([8, 64, 3_000_000]), None, "unloaded");
+    });
+}
+
+/// A mod block on a template whose shape changes (a shulker box) answers the live question from
+/// the shape it declares; without one of its own it still answers as its template does.
+#[test]
+#[ignore = "daily"]
+fn a_declared_shape_answers_face_support_on_a_changing_template() {
+    use mod_api::{BlockFace, LevelHost, SupportType};
+    let scratch = tempfile::tempdir().unwrap();
+    let module = scratch.path().join("module");
+    let blocks = module.join("data/shelf/horizon/block");
+    std::fs::create_dir_all(&blocks).unwrap();
+    std::fs::write(
+        module.join("horizon-mod.toml"),
+        "id = 'shelf'\nname = 'Shelf'\nversion = '1.0'\napi = '0.2'\nside = 'both'\ncapabilities = ['registries']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        blocks.join("tray.json"),
+        r#"{"template": "minecraft:shulker_box", "shapes": {"default": [[0, 0, 0, 1, 0.25, 1]]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        blocks.join("box.json"),
+        r#"{"template": "minecraft:shulker_box"}"#,
+    )
+    .unwrap();
+    let package = horizon_mod_package::Package::read(&module).unwrap();
+    let content = horizon_mod_package::Content::read(&module, &package.manifest).unwrap();
+    let root = scratch.path().join("resources");
+    horizon_client::mod_content::build(
+        &prepared_root(),
+        std::path::Path::new(""),
+        &[horizon_client::mod_content::ContentMod {
+            id: "shelf".into(),
+            content,
+            jars: Vec::new(),
+        }],
+        &root,
+        &horizon_mod_package::enabled::EnabledMods::new([("shelf".into(), mod_api::Side::Both)]),
+    )
+    .unwrap();
+    let mut resources = None;
+    let mut game = game_at(root, &mut resources);
+    for command in [
+        "setblock 2 64 2 shelf:tray",
+        "setblock 4 64 4 shelf:box",
+        "setblock 6 64 6 minecraft:shulker_box",
+    ] {
+        assert!(game.run_command(command), "{command}");
+    }
+    game.with_level_alone(|_, level, _| {
+        let full = |pos, face| level.face_sturdy(pos, face, SupportType::Full);
+        assert_eq!(full([2, 64, 2], BlockFace::Up), Some(false), "tray");
+        assert_eq!(full([2, 64, 2], BlockFace::Down), Some(true), "tray");
+        assert_eq!(full([4, 64, 4], BlockFace::Up), Some(true), "box");
+        assert_eq!(full([6, 64, 6], BlockFace::Up), Some(true), "vanilla");
+    });
 }

@@ -2,7 +2,10 @@
 //! apart near a village 32 blocks from a player standing in it.
 use crate::custom_spawner::{CustomSpawnerLevel, section, sections_to_village};
 use horizon_client::mobs::{Species, spawn_rules};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Vec3, trig::Mth},
+    random::RandomSource,
+};
 use std::collections::HashSet;
 
 /// `VillageSiege`: whether tonight is a siege, whether the spot is chosen,
@@ -43,14 +46,23 @@ pub trait SiegeLevel: CustomSpawnerLevel {
 
 /// `VillageSiege.tick`.
 pub fn tick<L: SiegeLevel + ?Sized>(l: &mut L) {
+    if night(l) {
+        run(l);
+    }
+}
+
+/// The level-wide half of `VillageSiege.tick`: the day ends a siege, and at midnight one night in ten is
+/// a siege night. True while tonight is one. With regions it is the global tick's, and the first region
+/// with a player standing in a village claims the night and runs [`run`].
+pub fn night<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
     if !l.overworld() {
-        return;
+        return false;
     }
     if l.sky_darken() < 4 || !l.spawn_mobs_and_monsters() {
         let siege = l.siege();
         siege.tonight = false;
         siege.set_up = false;
-        return;
+        return false;
     }
     // ClockTimeMarkers.ROLL_VILLAGE_SIEGE: tick 18000 of the 24000 tick day.
     let world = l.parts().world;
@@ -58,11 +70,47 @@ pub fn tick<L: SiegeLevel + ?Sized>(l: &mut L) {
         let tonight = world.random.next_int_bound(10).unwrap_or(1) == 0;
         l.siege().tonight = tonight;
     }
-    if !l.siege().tonight {
-        return;
+    l.siege().tonight
+}
+
+impl VillageSiege {
+    /// Tonight is a siege night, as the global tick decided it (a region's copy of the state).
+    pub fn set_tonight(&mut self, tonight: bool) {
+        self.tonight = tonight;
+        if !tonight {
+            self.set_up = false;
+        }
     }
+    /// The spot is chosen: this region runs the siege.
+    pub fn is_set_up(&self) -> bool {
+        self.set_up
+    }
+    /// A region that lost the claim on the night drops what its failed setup chose.
+    pub fn abandon(&mut self) {
+        self.tonight = false;
+        self.set_up = false;
+        self.zombies_to_spawn = 0;
+    }
+    /// The siege has no zombies left to spawn and is over for tonight.
+    pub fn is_over(&self) -> bool {
+        !self.tonight
+    }
+}
+
+/// What `VillageSiege.tick` does on a siege night: the spot, then the zombies.
+pub fn run<L: SiegeLevel + ?Sized>(l: &mut L) {
+    run_claiming(l, &mut || true);
+}
+
+/// [`run`], asking `claim` once the spot is chosen: with regions only one region may run tonight's siege.
+/// When the claim is refused the setup is dropped and the siege is not this level's to run.
+pub fn run_claiming<L: SiegeLevel + ?Sized>(l: &mut L, claim: &mut dyn FnMut() -> bool) {
     if !l.siege().set_up {
         if !l.try_to_setup_siege() {
+            return;
+        }
+        if !claim() {
+            l.siege().abandon();
             return;
         }
         l.siege().set_up = true;
@@ -96,12 +144,7 @@ pub fn try_to_setup<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
             continue;
         }
         for _ in 0..10 {
-            let angle = l.parts().world.random.next_float() * std::f32::consts::TAU;
-            let spot = [
-                center[0] + (angle.cos() * 32.0).floor() as i32,
-                center[1],
-                center[2] + (angle.sin() * 32.0).floor() as i32,
-            ];
+            let spot = random_spot(center, &mut l.parts().world.random);
             if let Some(attempted_pos) = l.find_siege_spawn_pos(&centers, spot) {
                 if l.village_siege_cancelled(player.uuid, attempted_pos) {
                     return false;
@@ -116,6 +159,16 @@ pub fn try_to_setup<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
         return true;
     }
     false
+}
+
+/// The spot a siege tries: 32 blocks from `center`, at a random angle.
+fn random_spot(center: [i32; 3], random: &mut impl RandomSource) -> [i32; 3] {
+    let angle = random.next_float() * std::f32::consts::TAU;
+    [
+        center[0] + (angle.mcos() * 32.0).floor() as i32,
+        center[1],
+        center[2] + (angle.msin() * 32.0).floor() as i32,
+    ]
 }
 
 /// `VillageSiege.trySpawn`: one zombie, finalized where `new Zombie` stands
@@ -166,4 +219,18 @@ pub fn find_spawn_pos<L: SiegeLevel + ?Sized>(
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+
+    /// The spot the game's own `RandomSource`, `Mth.cos` and `Mth.sin` give for this seed. The
+    /// angle, 4.7436514, is one where a plain sine ends up a block further along x.
+    #[test]
+    fn a_siege_draws_its_spot_from_the_games_sine_table() {
+        let spot = random_spot([100, 64, 200], &mut LegacyRandom::new(276));
+        assert_eq!(spot, [100, 64, 168]);
+    }
 }

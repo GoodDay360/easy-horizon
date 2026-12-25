@@ -1,0 +1,11 @@
+ids = [
+    "call:Registrar::menu_screen_extras",
+    "method:MenusRegistrar::inventory_slot",
+    "trait:InventorySlot",
+    "type:ScreenExtras",
+    "type:ScreenExtras.armor",
+    "type:ScreenExtras.offhand",
+]
+why = "None of these is in a published SDK. inventory_slot says why it refused a slot with InventorySlotRefusal, InventorySlot::place names its provider and key in a ModPlace, and a screen can leave the player's armour or off-hand slots out instead of drawing them in its corner."
+migrate = "Code for a build of main since the last SDK: return ModPlace::new(provider, key) from InventorySlot::place, and set ScreenExtras.armor and offhand to Some(position) or use ScreenExtras::equipment."
+refuses_wasm = "No published SDK or Nightly had ScreenExtras, so only mods built from main since the last SDK that call menu_screen_extras are refused. Screens of mods built with a published SDK are read in the form they send, with both slots where they put them."

@@ -3,8 +3,9 @@
 //! build on their own computer, and the launcher brings the compiler.
 //!
 //! It downloads only the official Rust components a build needs (`rustc`, `cargo`, `rust-std`, and
-//! on Windows `rust-mingw`) from static.rust-lang.org, each pinned by its SHA-256 below, and
-//! unpacks them into the launcher's data folder. No rustup or player-installed compiler is used.
+//! on Windows `rust-mingw`) from static.rust-lang.org (or the mirror `RUSTUP_DIST_SERVER` names),
+//! each pinned by its SHA-256 below, and unpacks them into the launcher's data folder. No rustup or
+//! player-installed compiler is used.
 //! Windows also gets a pinned C/link toolchain: WinLibs for x64 and LLVM-MinGW for ARM64.
 use crate::backend;
 use std::ffi::OsStr;
@@ -15,9 +16,26 @@ use std::process::Command;
 
 /// The Rust release native mods build with: the one pin CI builds the game with and wasm mods
 /// build with (`tools/ci/rust-version`; horizon-mixins needs 1.95 or newer). Bumping it also
-/// updates [`DIST`] and each platform's component checksums below.
+/// updates [`DIST_DATE`] and each platform's component checksums below.
 pub const VERSION: &str = include_str!("../../tools/ci/rust-version").trim_ascii();
-const DIST: &str = "https://static.rust-lang.org/dist/2026-10-15";
+const DIST_SERVER: &str = "https://static.rust-lang.org";
+const DIST_DATE: &str = "2026-10-15";
+
+/// The base of Rust's `dist/<date>` tree: the official server, or the mirror named by
+/// `RUSTUP_DIST_SERVER` (as rustup uses). Every archive is still checked against its pinned
+/// SHA-256 and byte length, so a mirror can only serve the pinned bytes.
+fn dist_base() -> String {
+    dist_base_from(std::env::var("RUSTUP_DIST_SERVER").ok().as_deref())
+}
+
+fn dist_base_from(server: Option<&str>) -> String {
+    let server = server
+        .map(str::trim)
+        .map(|server| server.trim_end_matches('/'))
+        .filter(|server| !server.is_empty())
+        .unwrap_or(DIST_SERVER);
+    format!("{server}/dist/{DIST_DATE}")
+}
 
 /// One platform's components: (name, SHA-256, compressed bytes) of `<name>-<VERSION>-<target>.tar.gz`.
 #[derive(Debug, PartialEq)]
@@ -392,6 +410,9 @@ impl Toolchain {
         }
         if let Some(proxy) = proxy {
             cmd.env("CARGO_HTTP_PROXY", proxy);
+            if let Some(cert) = crate::proxy::cert_for_programs() {
+                cmd.env("CARGO_HTTP_CAINFO", cert);
+            }
         }
         // These are the launcher's own settings, so add them after removing the player's Cargo
         // target overrides. The ARM64 target's linker is LLVM-MinGW's Clang driver; Rust and cc
@@ -558,9 +579,205 @@ pub fn root() -> PathBuf {
     backend::build_dir().join("rust")
 }
 
-/// The Cargo home of native builds (downloaded crates, horizon-mixins), never the player's own.
+/// The Cargo home of native builds (downloaded crates, horizon-mixins), never the player's own:
+/// `<build dir>/cargo`, unless files there can't take the times Cargo unpacks some crates with
+/// ([`takes_cargo_times`], which only Windows refuses): then [`moved_cargo_home`], when there is one.
 pub fn cargo_home() -> PathBuf {
-    backend::build_dir().join("cargo")
+    let build = backend::build_dir();
+    if !cfg!(windows) || takes_cargo_times(&build) {
+        return build.join("cargo");
+    }
+    moved_cargo_home().unwrap_or_else(|| build.join("cargo"))
+}
+
+/// Where native builds keep their Cargo home when the build folder's drive can't take Cargo's
+/// file times (#16702): `%LOCALAPPDATA%\horizon-launcher\cargo`, this account's own folder on the
+/// system drive. Only this account (and the administrators) can write there, so another account
+/// can't plant a Cargo configuration in it, and it is the same folder wherever the data is, so
+/// `rust remove`, uninstalling and the Storage page find it after the data moves on. None off
+/// Windows, and when the build tools couldn't read the path ([`moved_cargo_home_in`]).
+pub(crate) fn moved_cargo_home() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    // A unit test never reaches the player's own folders: its scratch build folder stands in, a
+    // path the build tools can read. The real folder is resolved as `backend::build_dir` resolves
+    // the data folder, so the tools are never handed a link (a profile moved behind a junction).
+    let local = if cfg!(test) {
+        backend::build_dir().join("local")
+    } else {
+        let local = dirs::data_local_dir()?;
+        local.canonicalize().map(backend::plain).unwrap_or(local)
+    };
+    moved_cargo_home_in(&local)
+}
+
+/// [`moved_cargo_home`] in the local app data folder `local`: None when the build tools couldn't
+/// read it, with a space or a letter outside ASCII in the profile's folder name, the rule a build
+/// folder is held to (`data_location::tool_safe`). MinGW-w64's tools open paths through ANSI calls
+/// (#5189), and a crate's build script can hand them folders inside the crate, as
+/// `windows_x86_64_gnu` hands the linker its import libraries.
+fn moved_cargo_home_in(local: &Path) -> Option<PathBuf> {
+    let home = local.join("horizon-launcher").join("cargo");
+    (local.is_absolute() && crate::data_location::tool_safe(&home).is_ok()).then_some(home)
+}
+
+/// The lock beside the moved Cargo home `home` that keeps it whole while a build uses it. Every
+/// build folder of this account sends Cargo there, while each build's lease
+/// (`native_cache::Cache`) only covers its own build folder. A build holds the lock shared from its
+/// lease until its cleanup ([`share_moved_cargo_home`]); whatever deletes the home claims it alone,
+/// without waiting ([`claim_moved_cargo_home`]), and leaves the home while a build holds it.
+fn lock_moved_cargo_home(
+    home: &Path,
+    mode: crate::native_cache::LockMode,
+) -> Result<crate::native_cache::Locked, crate::native_cache::Error> {
+    let holder = matches!(mode, crate::native_cache::LockMode::Shared);
+    let file = open_moved_cargo_home_lock(home, holder)?;
+    crate::native_cache::locked(file, mode)
+}
+
+/// [`lock_moved_cargo_home`]'s file, opened, for a `holder` or a claim. On Windows a holder's open
+/// doesn't share deletion, so [`remove_moved_cargo_home_lock`] can't unlink the file while a build
+/// has it open, even before the build has locked it.
+fn open_moved_cargo_home_lock(
+    home: &Path,
+    holder: bool,
+) -> Result<fs::File, crate::native_cache::Error> {
+    let lock = moved_cargo_home_lock(home);
+    if let Some(folder) = lock.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    crate::native_cache::checked(&lock, false)?;
+    let mut options = fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    if holder {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    #[cfg(not(windows))]
+    let _ = holder;
+    Ok(options.open(&lock)?)
+}
+
+/// [`lock_moved_cargo_home`]'s file, beside the moved Cargo home `home`.
+pub(crate) fn moved_cargo_home_lock(home: &Path) -> PathBuf {
+    home.with_file_name(".cargo-home.lock")
+}
+
+/// The moved Cargo home's lock, shared, when this build folder's builds run Cargo there now
+/// ([`cargo_home`]); None when they use the build folder's own `cargo`, which the build lease
+/// covers. `Error::Busy` while something is deleting the home.
+pub(crate) fn share_moved_cargo_home(
+) -> Result<Option<crate::native_cache::Locked>, crate::native_cache::Error> {
+    match moved_cargo_home() {
+        Some(home) if cargo_home() == home => hold_moved_cargo_home(&home).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// [`share_moved_cargo_home`] for the moved Cargo home `home`.
+pub(crate) fn hold_moved_cargo_home(
+    home: &Path,
+) -> Result<crate::native_cache::Locked, crate::native_cache::Error> {
+    lock_moved_cargo_home(home, crate::native_cache::LockMode::Shared)
+}
+
+/// The moved Cargo home `home`'s lock, alone, for deleting the home: `Error::Busy` while a build
+/// of any build folder holds it.
+pub(crate) fn claim_moved_cargo_home(
+    home: &Path,
+) -> Result<crate::native_cache::Locked, crate::native_cache::Error> {
+    lock_moved_cargo_home(home, crate::native_cache::LockMode::Exclusive)
+}
+
+/// [`claim_moved_cargo_home`] for removing the home with its lock, when either is there; None,
+/// with nothing made, when neither is.
+pub(crate) fn claim_moved_cargo_home_to_remove(
+    home: &Path,
+) -> Result<Option<crate::native_cache::Locked>, crate::native_cache::Error> {
+    if !home.exists() && !moved_cargo_home_lock(home).exists() {
+        return Ok(None);
+    }
+    claim_moved_cargo_home(home).map(Some)
+}
+
+/// Once the moved Cargo home `home` is removed under `claim`, its lock file and its folder when
+/// nothing else is in it, removed before the claim lets go: no build holds that lock file then,
+/// and a build that comes after makes a new one. A build that has opened it but not yet locked it
+/// keeps it there ([`open_moved_cargo_home_lock`]), so its hold is on the file later claims see.
+/// Let go first, a build could take the lock file in between and keep a hold on a file no later
+/// claim sees.
+pub(crate) fn remove_moved_cargo_home_lock(home: &Path, claim: crate::native_cache::Locked) {
+    let _ = fs::remove_file(moved_cargo_home_lock(home));
+    if let Some(folder) = home.parent() {
+        let _ = fs::remove_dir(folder);
+    }
+    drop(claim);
+}
+
+/// Whether files in `dir` take the time Cargo sets on the files it generated into a crate it unpacks
+/// (`Cargo.toml`, `.cargo_vcs_info.json`): 1970-01-01, one second in, in crates an older Cargo
+/// packaged (`itoa` 0.4.8, `cargo-platform` 0.1.9; newer ones carry 2006-07-24). FAT32's and
+/// exFAT's times start in 1980, and Windows refuses an earlier one ("The parameter is incorrect",
+/// os error 87), so no such crate unpacks on a drive formatted so, as portable drives often are
+/// (#16702). Asked of a scratch file in `dir`, named for this call alone: threads asking at once
+/// would otherwise share one file, and a name another call is deleting can't be created. A folder
+/// where none can be made is taken to take it.
+fn takes_cargo_times(dir: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(taken) = TIMES_TAKEN.with(std::cell::Cell::get) {
+        return taken;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".cargo-time-probe-{}-{}",
+        std::process::id(),
+        PROBES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let Ok(file) = fs::File::create(&probe) else {
+        return true;
+    };
+    let set = file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    time_taken(set)
+}
+
+/// What setting the probe's time says about its folder: only Windows' answer for a time the
+/// volume can't store (os error 87, what FAT32 and exFAT give) moves the Cargo home. A probe that
+/// fails for another reason keeps it in the build folder, so a folder only the player can write
+/// to never sends Cargo's configuration to a shared one.
+fn time_taken(set: std::io::Result<()>) -> bool {
+    !matches!(set, Err(error) if error.raw_os_error() == Some(87))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`takes_cargo_times`] answers on this test's thread instead of asking the drive: a
+    /// test can't make a FAT32 or exFAT folder.
+    static TIMES_TAKEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`takes_cargo_times`] answer `taken` on this test's thread until it is dropped.
+#[cfg(test)]
+pub(crate) struct TimesTaken;
+
+#[cfg(test)]
+impl TimesTaken {
+    pub(crate) fn answer(taken: bool) -> Self {
+        TIMES_TAKEN.with(|answer| answer.set(Some(taken)));
+        TimesTaken
+    }
+}
+
+#[cfg(test)]
+impl Drop for TimesTaken {
+    fn drop(&mut self) {
+        TIMES_TAKEN.with(|answer| answer.set(None));
+    }
 }
 
 fn dir_for(host: &Host) -> PathBuf {
@@ -720,7 +937,7 @@ fn unpack_all(
         let step = |f: f32| progress((i as f32 + f) / count);
         let what = format!("Rust {VERSION} ({name})");
         download_archive(
-            &format!("{DIST}/{file}"),
+            &format!("{}/{file}", dist_base()),
             bytes,
             sha256,
             &archive,
@@ -936,11 +1153,20 @@ fn link(full: bool) -> Result<(), String> {
     };
     match std::env::consts::OS {
         // `xcode-select -p` only says where they are; running `cc` without them would open
-        // Apple's install dialog by surprise.
-        "macos" if !ok("xcode-select", &["-p"]) => Err(
-            "Native mods need Apple's Command Line Tools to link the game. Run `xcode-select --install` in Terminal, then build again."
-                .into(),
-        ),
+        // Apple's install dialog by surprise, so the build opens it itself, and says so.
+        "macos" if !ok("xcode-select", &["-p"]) => Err(if ok("xcode-select", &["--install"]) {
+            crate::i18n::tr(
+                "Native mods need Apple's Command Line Tools to link the game. \
+                     Apple's installer is open: finish it, then build again.",
+            )
+        } else {
+            crate::i18n::tr(
+                "Native mods need Apple's Command Line Tools to link the game, and \
+                     Apple's installer didn't open. Install Xcode or its Command Line \
+                     Tools from the App Store, then build again.",
+            )
+        }
+        .to_string()),
         "linux" => linux_needs(
             ok,
             &fs::read_to_string("/etc/os-release").unwrap_or_default(),
@@ -966,8 +1192,21 @@ no build and work with it on.")
     .to_string()
 }
 
-/// Whether `text` (a build's output, or the error starting one of its programs) is Windows
-/// refusing a program under an Application Control policy, Smart App Control's.
+/// What to do when Windows refused the game itself as it started (#10354). Os error 4551 is Smart
+/// App Control or an organization's own App Control policy; it doesn't say which.
+pub fn app_control_game() -> String {
+    crate::i18n::tr("Windows blocked the game (os error 4551). Smart App Control did it, or a rule of the organization \
+that manages this PC. On a work or school PC, ask its administrator. On your own PC, Smart App \
+Control may block this build because it isn't signed and Microsoft doesn't know it. One option is \
+to turn Smart App Control off in Windows Security > App & browser control > Smart App Control \
+settings, then press Play again. It protects the whole PC from every unknown program, not only \
+from this one, and turning it off ends that protection. On some Windows versions it can't be \
+turned back on without reinstalling Windows.")
+    .to_string()
+}
+
+/// Whether `text` (a build's output, or the error starting one of its programs or the game) is
+/// Windows refusing a program under an Application Control policy, Smart App Control's.
 pub fn blocked_by_app_control(text: &str) -> bool {
     text.contains("os error 4551")
 }
@@ -993,8 +1232,11 @@ fn linux_needs(ok: impl Fn(&str, &[&str]) -> bool, os: &str, full: bool) -> Resu
         "/dev/null",
     ];
     let mut missing: Vec<&str> = [
-        (cc, "a C compiler (cc)"),
-        (!cc || ok("cc", &headers), "the C library's headers"),
+        (cc, crate::i18n::tr("a C compiler (cc)")),
+        (
+            !cc || ok("cc", &headers),
+            crate::i18n::tr("the C library's headers"),
+        ),
     ]
     .into_iter()
     .filter(|(found, _)| !found)
@@ -1006,8 +1248,11 @@ fn linux_needs(ok: impl Fn(&str, &[&str]) -> bool, os: &str, full: bool) -> Resu
         missing.extend(
             [
                 (pkg_config, "pkg-config"),
-                (has("alsa"), "ALSA's development files"),
-                (has("libudev"), "libudev's development files"),
+                (has("alsa"), crate::i18n::tr("ALSA's development files")),
+                (
+                    has("libudev"),
+                    crate::i18n::tr("libudev's development files"),
+                ),
             ]
             .into_iter()
             .filter(|(found, _)| !found)
@@ -1029,30 +1274,30 @@ fn linux_needs(ok: impl Fn(&str, &[&str]) -> bool, os: &str, full: bool) -> Resu
             .chain(like.split_whitespace())
             .any(|n| names.contains(&n))
     };
-    let apt = if full {
-        "sudo apt install build-essential pkg-config libasound2-dev libudev-dev"
-    } else {
-        "sudo apt install build-essential"
-    };
+    // Each runs without questions: the system's password prompt (pkexec) is the player's yes.
     let command = if family(&["debian", "ubuntu"]) {
-        Some(apt)
+        Some(if full {
+            "apt-get install -y build-essential pkg-config libasound2-dev libudev-dev"
+        } else {
+            "apt-get install -y build-essential"
+        })
     } else if family(&["fedora", "rhel"]) {
         Some(if full {
-            "sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel systemd-devel"
+            "dnf install -y gcc pkgconf-pkg-config alsa-lib-devel systemd-devel"
         } else {
-            "sudo dnf install gcc glibc-devel"
+            "dnf install -y gcc glibc-devel"
         })
     } else if family(&["arch"]) && id != "steamos" {
         Some(if full {
-            "sudo pacman -S --needed base-devel alsa-lib systemd-libs"
+            "pacman -S --needed --noconfirm base-devel alsa-lib systemd-libs"
         } else {
-            "sudo pacman -S --needed base-devel"
+            "pacman -S --needed --noconfirm base-devel"
         })
     } else if family(&["suse", "opensuse"]) {
         Some(if full {
-            "sudo zypper install gcc pkg-config alsa-devel libudev-devel"
+            "zypper --non-interactive install gcc pkg-config alsa-devel libudev-devel"
         } else {
-            "sudo zypper install gcc glibc-devel"
+            "zypper --non-interactive install gcc glibc-devel"
         })
     } else {
         None
@@ -1062,903 +1307,123 @@ fn linux_needs(ok: impl Fn(&str, &[&str]) -> bool, os: &str, full: bool) -> Resu
     // changes nothing for a build started from the desktop (#5248). Its shell is the launcher's
     // `shell.nix`, so point at that rather than at a package manager that would not help.
     let how = match command {
-        _ if id == "nixos" => {
-            "On NixOS they are only visible inside a shell that provides them: run `nix-shell` in the launcher's folder (its shell.nix has these packages), then build again."
-                .to_owned()
-        }
-        _ if id == "steamos" => "SteamOS ships without them and its system is read-only, so native mods can't be built on it yet.".to_owned(),
-        Some(command) => format!("Install them in a terminal, then build again:\n{command}"),
-        None => format!("Install them with your distribution's package manager, then build again (on Debian, Ubuntu or Mint: {apt})."),
+        _ if id == "nixos" => crate::i18n::tr(
+            "On NixOS they are only visible inside a shell that provides them: run \
+             `nix-shell` in the launcher's folder (its shell.nix has these packages), \
+             then build again.",
+        )
+        .to_string(),
+        _ if id == "steamos" => crate::i18n::tr(
+            "SteamOS ships without them and its system is read-only, so native mods \
+             can't be built on it yet.",
+        )
+        .to_string(),
+        // The `Install runs:` line after it is not display text: `tools_install_command`
+        // reads the command there, so it stays untranslated in every language.
+        Some(command) => format!(
+            "{}\n{INSTALL_RUNS}{command}",
+            crate::i18n::tr(
+                "Install adds them (your system asks for your password), then the build \
+                 starts again.",
+            )
+        ),
+        None => crate::i18n::tr(
+            "Install them with your distribution's package manager, then build again.",
+        )
+        .to_string(),
     };
-    Err(format!(
-        "Native mods need these to build the game on Linux, and this computer lacks them: {}. {how}",
-        missing.join(", ")
+    Err(crate::i18n::trf(
+        "Native mods need these to build the game on Linux, and this computer lacks \
+         them: {missing}. {how}",
+        &[("missing", &missing.join(", ")), ("how", &how)],
     ))
 }
 
-/// Removes every toolchain, the native builds' Cargo home and their scratch folder.
+/// What starts the line of [`linux_needs`]' refusal that names the command its Install button
+/// runs. The line is command metadata, kept untranslated on purpose (`linux_needs`): the
+/// refusal around it is translated, and this prefix is the same in every language, so
+/// translation never disables Install.
+const INSTALL_RUNS: &str = "Install runs: ";
+
+/// The package manager command a refusal of [`linux_needs`] offers to run, if it names one.
+pub fn tools_install_command(error: &str) -> Option<&str> {
+    error.lines().last()?.strip_prefix(INSTALL_RUNS)
+}
+
+/// Runs `command` (from [`tools_install_command`]) as root through pkexec, which asks for the
+/// player's password in the desktop's own prompt. Blocks until the package manager ends.
+pub fn install_tools(command: &str) -> Result<(), String> {
+    let output = Command::new("pkexec")
+        .args(command.split_whitespace())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            crate::i18n::trf(
+                "The system's password prompt (pkexec) didn't start: {error}",
+                &[("error", &e.to_string())],
+            )
+        })?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        // pkexec: the prompt was dismissed (126) or the password not accepted (127).
+        Some(126 | 127) => Err(crate::i18n::tr(
+            "The build tools weren't installed: the password prompt was closed.",
+        )
+        .into()),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let last = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            Err(crate::i18n::trf(
+                "The build tools weren't installed: {status} {last}",
+                &[("status", &output.status.to_string()), ("last", last)],
+            ))
+        }
+    }
+}
+
+/// Removes every toolchain, the native builds' Cargo homes and their scratch folder: the build
+/// folder's `cargo` and [`moved_cargo_home`] both, whichever the build folder's drive uses now.
 pub fn remove() -> Result<(), String> {
-    for dir in [root(), cargo_home(), backend::build_dir().join("tmp")] {
+    remove_in(&backend::build_dir(), moved_cargo_home().as_deref())
+}
+
+/// [`remove`] for the build folder `build` and the Cargo home `moved` keeps outside it. The moved
+/// home is claimed first ([`claim_moved_cargo_home_to_remove`]): while a build of any build folder
+/// uses it, nothing is removed. Its lock and its folder in `%LOCALAPPDATA%` go last, as
+/// uninstalling removes them ([`remove_moved_cargo_home_lock`]).
+fn remove_in(build: &Path, moved: Option<&Path>) -> Result<(), String> {
+    let claim = match moved {
+        Some(home) => claim_moved_cargo_home_to_remove(home)
+            .map_err(|error| {
+                format!(
+                    "{}: {}",
+                    home.display(),
+                    crate::native_mods::cache_error(error)
+                )
+            })?
+            .map(|claim| (home, claim)),
+        None => None,
+    };
+    let dirs = [
+        Some(build.join("rust")),
+        Some(build.join("cargo")),
+        claim.as_ref().map(|(home, _)| home.to_path_buf()),
+        Some(build.join("tmp")),
+    ];
+    for dir in dirs.into_iter().flatten() {
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+    }
+    if let Some((home, claim)) = claim {
+        remove_moved_cargo_home_lock(home, claim);
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn archive_download_checks_pinned_length_as_well_as_hash() {
-        let directory = tempfile::tempdir().unwrap();
-        let archive = directory.path().join("archive");
-        let mut oversized = vec![b'x'; 1 << 20];
-        oversized[..4].copy_from_slice(b"rust");
-        for (body, bytes, accepted) in [
-            (b"rust".to_vec(), 4, true),
-            (b"rust".to_vec(), 5, false),
-            (oversized, 4, false),
-            (b"oops".to_vec(), 4, false),
-        ] {
-            let mut reader = std::io::Cursor::new(body);
-            let result = save_archive(
-                &mut reader,
-                "fixture",
-                bytes,
-                "521fe5c9ece1aa1f8b66228171598263574aefc6fa4ba06a61747ec81ee9f5a3",
-                &archive,
-                &|_| {},
-                &|| Ok(()),
-            );
-            assert_eq!(result.is_ok(), accepted, "{result:?}");
-            assert_eq!(archive.exists(), accepted);
-            if reader.get_ref().len() > 5 {
-                assert_eq!(reader.position(), 5);
-            }
-            if accepted {
-                fs::remove_file(&archive).unwrap();
-            }
-            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
-        }
-    }
-
-    #[test]
-    fn every_host_pins_each_component_once_with_a_sha256() {
-        for host in HOSTS {
-            let names: Vec<&str> = host.components.iter().map(|(name, ..)| *name).collect();
-            assert_eq!(
-                &names[..3],
-                ["rustc", "cargo", "rust-std"],
-                "{}",
-                host.target
-            );
-            for &(name, sha, _) in host.components {
-                assert!(
-                    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "{name} {}",
-                    host.target
-                );
-            }
-        }
-        let x64 = HOSTS
-            .iter()
-            .find(|h| h.target == WINDOWS_X64_TARGET)
-            .unwrap();
-        let arm64 = HOSTS
-            .iter()
-            .find(|h| h.target == WINDOWS_ARM64_TARGET)
-            .unwrap();
-        assert!(x64.target.ends_with("-gnu"), "preserve the x64 toolchain");
-        assert!(x64
-            .components
-            .iter()
-            .any(|(name, ..)| *name == "rust-mingw"));
-        assert!(arm64
-            .components
-            .iter()
-            .any(|(name, ..)| *name == "rust-mingw"));
-        // Only Windows brings a C toolchain; macOS and Linux use the system's.
-        for host in HOSTS {
-            assert_eq!(
-                host.c_toolchain.is_some(),
-                host.target.contains("windows"),
-                "{}",
-                host.target
-            );
-        }
-        assert_eq!(x64.c_toolchain.unwrap().kind, CToolchainKind::WinLibs);
-        assert_eq!(arm64.c_toolchain.unwrap().kind, CToolchainKind::LlvmMingw);
-        for compiler in [x64.c_toolchain.unwrap(), arm64.c_toolchain.unwrap()] {
-            assert!(
-                compiler.sha256.len() == 64
-                    && compiler.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-                "{}",
-                compiler.version
-            );
-            assert!(compiler.url.starts_with("https://") && compiler.url.ends_with(".zip"));
-        }
-        assert!(x64.c_toolchain.unwrap().url.contains("msvcrt"));
-        assert!(arm64.c_toolchain.unwrap().url.contains("ucrt"));
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            assert_eq!(host().unwrap().target, "aarch64-apple-darwin");
-        }
-        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            assert_eq!(host().unwrap().target, "x86_64-apple-darwin");
-        }
-    }
-
-    #[test]
-    fn every_system_horizon_ships_for_can_build_native_mods() {
-        // An Intel Mac had a game and a launcher but no compiler (#1161): native builds stopped
-        // with "the launcher has none for macos x86_64".
-        for (os, arch, game, _) in backend::PLATFORMS {
-            let host = host_for(os, arch).unwrap_or_else(|| panic!("no Rust for {game}"));
-            let expected_arch = if arch == "aarch64" {
-                "aarch64-"
-            } else {
-                "x86_64-"
-            };
-            assert!(
-                host.target.starts_with(expected_arch),
-                "{game}: {}",
-                host.target
-            );
-        }
-        assert_eq!(
-            host_for("macos", "x86_64").unwrap().target,
-            "x86_64-apple-darwin"
-        );
-    }
-
-    #[test]
-    fn game_pe_architecture_selects_only_a_matching_managed_host() {
-        assert_eq!(
-            host_for("windows", "x86_64").unwrap().target,
-            WINDOWS_X64_TARGET,
-            "an x64 process under ARM64 emulation stays on the x64 compiler"
-        );
-        assert_eq!(
-            host_for("windows", "aarch64").unwrap().target,
-            WINDOWS_ARM64_TARGET
-        );
-        assert_eq!(windows_target_for_machine(0x8664), Some(WINDOWS_X64_TARGET));
-        assert_eq!(
-            windows_target_for_machine(0xaa64),
-            Some(WINDOWS_ARM64_TARGET)
-        );
-        assert_eq!(
-            windows_target_for_machine(0xa641),
-            None,
-            "ARM64EC is unsupported"
-        );
-        assert_eq!(
-            windows_target_for_host(WINDOWS_X64_TARGET, WINDOWS_X64_MACHINE),
-            Some(WINDOWS_X64_TARGET)
-        );
-        assert_eq!(
-            windows_target_for_host(WINDOWS_ARM64_TARGET, WINDOWS_ARM64_MACHINE),
-            Some(WINDOWS_ARM64_TARGET)
-        );
-        assert_eq!(
-            windows_target_for_host(WINDOWS_X64_TARGET, WINDOWS_ARM64_MACHINE),
-            None
-        );
-        assert_eq!(
-            windows_target_for_host(WINDOWS_ARM64_TARGET, WINDOWS_X64_MACHINE),
-            None
-        );
-    }
-
-    #[test]
-    fn the_players_compiler_settings_stay_out_of_builds() {
-        for name in [
-            "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS",
-            "RUSTDOCFLAGS",
-            "CARGO_INCREMENTAL",
-            "CARGO_PROFILE_RELEASE_LTO",
-            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
-            "CARGO_BUILD_TARGET",
-            "CARGO_BUILD_RUSTFLAGS",
-            "CARGO_BUILD_RUSTC_WRAPPER",
-            "CARGO_TARGET_DIR",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-            "RUSTC_WRAPPER",
-            "RUSTUP_TOOLCHAIN",
-            "cargo_profile_release_debug",
-        ] {
-            assert!(scrubbed(name), "{name}");
-        }
-        for name in [
-            "CARGO_BUILD_JOBS",
-            "PATH",
-            "HOME",
-            "CARGO_HOME",
-            "CARGO_NET_OFFLINE",
-            "CARGO_HTTP_PROXY",
-            "HTTPS_PROXY",
-            "SSL_CERT_FILE",
-        ] {
-            assert!(!scrubbed(name), "{name}");
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn builds_run_at_the_lowest_priority() {
-        // Read back from the running child itself: its niceness and its I/O priority.
-        let mut cmd = Command::new("sleep");
-        cmd.arg("5");
-        let mut child = low_priority(&mut cmd).spawn().unwrap();
-        let pid = child.id();
-        // The priority is set between fork and exec; wait for the exec.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        // SAFETY: plain system calls on a child process of this test.
-        let (nice, io) = unsafe {
-            let nice = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
-            let io = libc::syscall(
-                libc::SYS_ioprio_get,
-                IOPRIO_WHO_PROCESS,
-                pid as libc::c_long,
-            );
-            (nice, io)
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(nice, 19);
-        assert_eq!(io, LOW_IO);
-    }
-
-    #[test]
-    fn component_files_land_under_the_prefix_and_nothing_else_does() {
-        let at = |p: &str| component_path(Path::new(p));
-        assert_eq!(
-            at("rustc-1.99.1-x/rustc/bin/rustc"),
-            Some(PathBuf::from("bin/rustc"))
-        );
-        assert_eq!(
-            at("rust-std-1.99.1-x/rust-std-x/lib/rustlib/x/lib/libstd.rlib"),
-            Some(PathBuf::from("lib/rustlib/x/lib/libstd.rlib"))
-        );
-        for skipped in [
-            "rustc-1.99.1-x/install.sh",
-            "rustc-1.99.1-x/components",
-            "rustc-1.99.1-x/rustc/manifest.in",
-            "rustc-1.99.1-x/rustc",
-            "rustc-1.99.1-x/../../etc/passwd",
-            "/rustc-1.99.1-x/rustc/bin/rustc",
-        ] {
-            assert_eq!(at(skipped), None, "{skipped}");
-        }
-    }
-
-    /// A stop during an unpack ends it before the next file, with the stop's own words (#19300).
-    #[test]
-    fn a_stopped_unpack_writes_no_further_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("cargo.tar.gz");
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            fs::File::create(&archive).unwrap(),
-            flate2::Compression::fast(),
-        ));
-        for path in [
-            "cargo-1.99.1-x/cargo/bin/one",
-            "cargo-1.99.1-x/cargo/bin/two",
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(1);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, path, &b"x"[..]).unwrap();
-        }
-        tar.into_inner().unwrap().finish().unwrap().flush().unwrap();
-        let prefix = dir.path().join("prefix");
-        let asked = std::cell::Cell::new(0);
-        let stop = || {
-            asked.set(asked.get() + 1);
-            match asked.get() > 1 {
-                true => Err("stopped".to_string()),
-                false => Ok(()),
-            }
-        };
-        assert_eq!(unpack(&archive, &prefix, &stop).unwrap_err(), "stopped");
-        assert!(prefix.join("bin/one").is_file());
-        assert!(!prefix.join("bin/two").exists());
-    }
-
-    #[test]
-    fn a_component_archive_unpacks_as_its_installer_would() {
-        let dir = std::env::temp_dir().join(format!("horizon-rust-unpack-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("cargo.tar.gz");
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            fs::File::create(&archive).unwrap(),
-            flate2::Compression::fast(),
-        ));
-        for (path, body, mode) in [
-            ("cargo-1.99.1-x/install.sh", "#!/bin/sh", 0o755),
-            ("cargo-1.99.1-x/cargo/manifest.in", "file:bin/cargo", 0o644),
-            ("cargo-1.99.1-x/cargo/bin/cargo", "binary", 0o755),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(body.len() as u64);
-            header.set_mode(mode);
-            header.set_cksum();
-            tar.append_data(&mut header, path, body.as_bytes()).unwrap();
-        }
-        tar.into_inner().unwrap().finish().unwrap().flush().unwrap();
-        let prefix = dir.join("prefix");
-        unpack(&archive, &prefix, &|| Ok(())).unwrap();
-        assert_eq!(
-            fs::read_to_string(prefix.join("bin/cargo")).unwrap(),
-            "binary"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(prefix.join("bin/cargo"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o111, 0o111, "cargo stays executable");
-        }
-        assert!(!prefix.join("install.sh").exists() && !prefix.join("manifest.in").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_command_uses_only_the_launchers_toolchain() {
-        for host in HOSTS {
-            let toolchain = Toolchain {
-                dir: PathBuf::from("/rust/1.99.1-x"),
-                host,
-            };
-            the_command_uses_only(&toolchain);
-        }
-    }
-
-    fn the_command_uses_only(toolchain: &Toolchain) {
-        let cmd = toolchain.command(&toolchain.cargo());
-        let env: Vec<(String, Option<String>)> = cmd
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|v| v.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-        assert_eq!(get("RUSTUP_TOOLCHAIN"), Some(None));
-        assert_eq!(get("RUSTC_WRAPPER"), Some(None));
-        assert_eq!(
-            PathBuf::from(get("RUSTC").flatten().unwrap()),
-            toolchain.dir.join("bin").join(exe("rustc"))
-        );
-        assert_eq!(
-            std::env::split_paths(&get("PATH").flatten().unwrap()).next(),
-            Some(toolchain.dir.join("bin"))
-        );
-        assert!(get("CARGO_HOME").flatten().unwrap().ends_with("cargo"));
-    }
-
-    /// #16718: the Settings page's proxy reaches the build's Cargo, which downloads the crates and
-    /// horizon-mixins itself; without one Cargo is left to the environment's, like the launcher.
-    #[test]
-    fn the_settings_proxy_reaches_cargo() {
-        let toolchain = Toolchain {
-            dir: PathBuf::from("/rust/1.99.1-x"),
-            host: &HOSTS[0],
-        };
-        let proxy = |setting: Option<&str>| {
-            let cmd = toolchain.command_through(&toolchain.cargo(), setting.map(String::from));
-            cmd.get_envs()
-                .find(|(name, _)| *name == "CARGO_HTTP_PROXY")
-                .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
-        };
-        assert_eq!(
-            proxy(Some("socks5h://127.0.0.1:7891")),
-            Some(Some("socks5h://127.0.0.1:7891".into()))
-        );
-        assert_eq!(proxy(None), None, "the player's own CARGO_HTTP_PROXY stays");
-    }
-
-    /// The tools' scratch dir is the build's own (#5189): MinGW-w64's gcc, as and ld can't
-    /// open a non-ASCII %TEMP%, like the one under a Cyrillic user name.
-    #[test]
-    fn the_command_uses_the_builds_own_temp_dir() {
-        let tmp = backend::build_dir().join("tmp");
-        for host in HOSTS {
-            let toolchain = Toolchain {
-                dir: PathBuf::from("/rust/1.99.1-x"),
-                host,
-            };
-            let cmd = toolchain.command(&toolchain.cargo());
-            for name in ["TMPDIR", "TMP", "TEMP"] {
-                let value = cmd
-                    .get_envs()
-                    .find(|(k, _)| *k == name)
-                    .and_then(|(_, v)| v)
-                    .map(PathBuf::from);
-                assert_eq!(
-                    value.as_deref(),
-                    Some(tmp.as_path()),
-                    "{}: {name}",
-                    host.target
-                );
-            }
-        }
-    }
-
-    /// #16889: MinGW-w64's windres runs gcc through the command processor `ComSpec` names, so one
-    /// that names no file ended the game's build at its icon. The build then gets Windows' own; a
-    /// `ComSpec` that names a file stays the player's.
-    #[test]
-    fn a_build_gets_windows_command_processor_when_comspec_names_no_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let windows_shell = root.join("System32").join("cmd.exe");
-        fs::create_dir_all(windows_shell.parent().unwrap()).unwrap();
-        fs::write(&windows_shell, b"").unwrap();
-        let other_shell = root.join("tcc.exe");
-        fs::write(&other_shell, b"").unwrap();
-        let chosen = |comspec: Option<&Path>| {
-            command_processor(comspec.map(Path::as_os_str), Some(root.as_os_str()))
-        };
-
-        assert_eq!(chosen(None), Some(windows_shell.clone()));
-        assert_eq!(
-            chosen(Some(&root.join("gone").join("cmd.exe"))),
-            Some(windows_shell.clone())
-        );
-        // The registry's value, read without its variable expanded.
-        assert_eq!(
-            chosen(Some(Path::new("%SystemRoot%\\system32\\cmd.exe"))),
-            Some(windows_shell.clone())
-        );
-        // A folder is no program.
-        assert_eq!(chosen(Some(root)), Some(windows_shell));
-        assert_eq!(chosen(Some(&other_shell)), None);
-
-        // Without Windows' own there is nothing to hand over.
-        assert_eq!(command_processor(None, None), None);
-        assert_eq!(
-            command_processor(None, Some(root.join("gone").as_os_str())),
-            None
-        );
-    }
-
-    #[test]
-    fn mingw_files_land_under_mingw64_without_the_documentation() {
-        let at = |p: &str| mingw_path(Path::new(p));
-        assert_eq!(
-            at("mingw64/bin/gcc.exe"),
-            Some(PathBuf::from("mingw64/bin/gcc.exe"))
-        );
-        assert_eq!(
-            at("mingw64/libexec/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe"),
-            Some(PathBuf::from(
-                "mingw64/libexec/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe"
-            ))
-        );
-        for skipped in [
-            "mingw64",
-            "mingw64/share/doc/gcc.html",
-            "other/bin/gcc.exe",
-            "mingw64/../evil.exe",
-            "/mingw64/bin/gcc.exe",
-        ] {
-            assert_eq!(at(skipped), None, "{skipped}");
-        }
-    }
-
-    #[test]
-    fn a_mingw_zip_unpacks_its_programs_and_not_its_documentation() {
-        let dir = std::env::temp_dir().join(format!("horizon-mingw-unpack-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("mingw.zip");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        zip.add_directory("mingw64/bin/", options).unwrap();
-        for (path, body) in [
-            ("mingw64/bin/gcc.exe", "gcc"),
-            ("mingw64/share/doc/readme.txt", "docs"),
-            ("licenses/readme.txt", "outside"),
-        ] {
-            zip.start_file(path, options).unwrap();
-            zip.write_all(body.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-        let prefix = dir.join("prefix");
-        unpack_mingw(&archive, &prefix, &|| Ok(())).unwrap();
-        assert_eq!(
-            fs::read_to_string(prefix.join("mingw64/bin/gcc.exe")).unwrap(),
-            "gcc"
-        );
-        assert!(!prefix.join("mingw64/share").exists() && !prefix.join("licenses").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn llvm_mingw_paths_are_safe_with_or_without_a_versioned_root() {
-        let at = |p: &str| llvm_mingw_path(Path::new(p));
-        assert_eq!(at("bin/clang.exe"), Some(PathBuf::from("bin/clang.exe")));
-        assert_eq!(
-            at("llvm-mingw-20261104-ucrt-aarch64/bin/clang.exe"),
-            Some(PathBuf::from("bin/clang.exe"))
-        );
-        assert_eq!(at("llvm-mingw-20261104-ucrt-aarch64"), None);
-        assert_eq!(at("../outside.exe"), None);
-        assert_eq!(at("/bin/clang.exe"), None);
-    }
-
-    #[test]
-    fn an_llvm_mingw_zip_unpacks_to_its_managed_folder() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-llvm-mingw-unpack-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("llvm-mingw.zip");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        for (path, body) in [
-            ("llvm-mingw-20261104-ucrt-aarch64/bin/clang.exe", "clang"),
-            ("llvm-mingw-20261104-ucrt-aarch64/LICENSE.txt", "license"),
-            ("../outside.exe", "unsafe"),
-        ] {
-            zip.start_file(path, options).unwrap();
-            zip.write_all(body.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-        let prefix = dir.join("prefix");
-        unpack_llvm_mingw(&archive, &prefix, &|| Ok(())).unwrap();
-        assert_eq!(
-            fs::read_to_string(prefix.join("llvm-mingw/bin/clang.exe")).unwrap(),
-            "clang"
-        );
-        assert_eq!(
-            fs::read_to_string(prefix.join("llvm-mingw/LICENSE.txt")).unwrap(),
-            "license"
-        );
-        assert!(!prefix.join("outside.exe").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn arm64_toolchain_is_incomplete_without_each_required_c_and_link_tool() {
-        let dir = std::env::temp_dir().join(format!("horizon-arm64-tools-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let host = HOSTS
-            .iter()
-            .find(|h| h.target == WINDOWS_ARM64_TARGET)
-            .unwrap();
-        let toolchain = Toolchain {
-            dir: dir.clone(),
-            host,
-        };
-        let bin = toolchain.mingw_bin();
-        fs::create_dir_all(&bin).unwrap();
-        for name in [
-            "aarch64-w64-mingw32-clang",
-            "aarch64-w64-mingw32-clang++",
-            "llvm-ar",
-            "llvm-ranlib",
-            "llvm-dlltool",
-            "aarch64-w64-mingw32-ar",
-            "aarch64-w64-mingw32-windres",
-        ] {
-            assert!(!toolchain.compiler_available(), "missing {name}");
-            fs::write(bin.join(exe(name)), "tool").unwrap();
-        }
-        assert!(toolchain.compiler_available());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_command_puts_mingw_after_rust_when_the_toolchain_has_it() {
-        let dir = std::env::temp_dir().join(format!("horizon-mingw-path-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let host = HOSTS
-            .iter()
-            .find(|h| h.target == WINDOWS_X64_TARGET)
-            .unwrap();
-        let toolchain = Toolchain {
-            dir: dir.clone(),
-            host,
-        };
-        fs::create_dir_all(toolchain.mingw_bin()).unwrap();
-        let mut cmd = toolchain.command(&toolchain.cargo());
-        toolchain.configure_cargo(&mut cmd);
-        let path = cmd
-            .get_envs()
-            .find(|(k, _)| *k == "PATH")
-            .and_then(|(_, v)| v)
-            .unwrap();
-        let first: Vec<PathBuf> = std::env::split_paths(path).take(2).collect();
-        assert_eq!(first, [dir.join("bin"), toolchain.mingw_bin()]);
-        assert!(!cmd
-            .get_envs()
-            .any(|(key, _)| matches!(key.to_string_lossy().as_ref(), "AR" | "WINDRES")));
-        assert!(cmd.get_args().next().is_none());
-        assert!(!cmd
-            .get_envs()
-            .any(|(key, _)| key == "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER"));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_arm64_command_selects_managed_llvm_c_and_link_tools() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-arm64-toolchain-{} with spaces",
-            std::process::id()
-        ));
-        let host = HOSTS
-            .iter()
-            .find(|h| h.target == WINDOWS_ARM64_TARGET)
-            .unwrap();
-        let toolchain = Toolchain { dir, host };
-        let cmd = toolchain.command(&toolchain.cargo());
-        let env: Vec<(String, Option<String>)> = cmd
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|v| v.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        let value = |name: &str| {
-            env.iter()
-                .find(|(key, _)| key == name)
-                .and_then(|(_, value)| value.as_deref())
-        };
-        let compiler = toolchain.mingw_bin().join(exe("aarch64-w64-mingw32-clang"));
-        assert_eq!(
-            value("CC_aarch64_pc_windows_gnullvm"),
-            Some(compiler.to_str().unwrap())
-        );
-        assert_eq!(
-            value("AR_aarch64_pc_windows_gnullvm"),
-            Some(toolchain.mingw_bin().join(exe("llvm-ar")).to_str().unwrap())
-        );
-        let mut cargo = toolchain.command(&toolchain.cargo());
-        toolchain.configure_cargo(&mut cargo);
-        let args: Vec<String> = cargo
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let dlltool = toolchain.mingw_bin().join(exe("llvm-dlltool"));
-        let rustflags = toml::Value::Array(vec![
-            toml::Value::String("-C".into()),
-            toml::Value::String("target-feature=+crt-static".into()),
-            toml::Value::String("-C".into()),
-            toml::Value::String(format!("dlltool={}", dlltool.display())),
-        ]);
-        assert_eq!(
-            args[1],
-            format!("target.{WINDOWS_ARM64_TARGET}.rustflags={rustflags}")
-        );
-        assert_eq!(
-            value("CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER"),
-            Some(
-                toolchain
-                    .mingw_bin()
-                    .join(exe("aarch64-w64-mingw32-clang"))
-                    .to_str()
-                    .unwrap()
-            )
-        );
-        assert_eq!(
-            value("AR"),
-            Some(
-                toolchain
-                    .mingw_bin()
-                    .join(exe("aarch64-w64-mingw32-ar"))
-                    .to_str()
-                    .unwrap()
-            )
-        );
-        assert_eq!(
-            value("WINDRES"),
-            Some(
-                toolchain
-                    .mingw_bin()
-                    .join(exe("aarch64-w64-mingw32-windres"))
-                    .to_str()
-                    .unwrap()
-            )
-        );
-    }
-
-    #[test]
-    fn a_linux_build_names_what_is_missing_and_the_distributions_command() {
-        // A system with `cc` and `pkg-config` but no development files, as Linux Mint ships.
-        let no_dev =
-            |program: &str, args: &[&str]| program != "pkg-config" || args[0] != "--exists";
-        let mint = "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n";
-        let e = linux_needs(no_dev, mint, true).unwrap_err();
-        assert!(
-            e.contains("lacks them: ALSA's development files, libudev's development files."),
-            "{e}"
-        );
-        assert!(
-            e.ends_with("\nsudo apt install build-essential pkg-config libasound2-dev libudev-dev")
-        );
-        // The headless server build needs none of those: only a C compiler and its headers.
-        assert_eq!(
-            linux_needs(no_dev, mint, false),
-            Ok(()),
-            "headless links none"
-        );
-        // Nothing to check through without pkg-config, and nothing at all on SteamOS.
-        let nothing = |_: &str, _: &[&str]| false;
-        let deck = "ID=steamos\nID_LIKE=arch\n";
-        let e = linux_needs(nothing, deck, true).unwrap_err();
-        assert!(e.contains("a C compiler (cc), pkg-config, ALSA's"), "{e}");
-        assert!(e.contains("SteamOS") && !e.contains("pacman"), "{e}");
-        // Headless, the same system names only what it lacks: cc and the C library's headers.
-        let e = linux_needs(nothing, deck, false).unwrap_err();
-        assert!(e.contains("lacks them: a C compiler (cc)."), "{e}");
-        assert!(!e.contains("pkg-config") && !e.contains("ALSA"), "{e}");
-        // A C compiler alone is enough for the headless build.
-        let cc_only = |program: &str, _: &[&str]| program == "cc";
-        assert_eq!(linux_needs(cc_only, mint, false), Ok(()));
-        // SteamOS 3's GCC runs but finds no `stdint.h` (#4770).
-        let headless = |program: &str, args: &[&str]| program != "cc" || args == ["--version"];
-        let e = linux_needs(headless, deck, false).unwrap_err();
-        assert!(
-            e.contains("lacks them: the C library's headers. SteamOS"),
-            "{e}"
-        );
-        let arch = linux_needs(nothing, "ID=endeavouros\nID_LIKE=arch\n", true).unwrap_err();
-        assert!(arch.contains("pacman -S --needed base-devel"), "{arch}");
-        let fedora = linux_needs(nothing, "ID=fedora\n", true).unwrap_err();
-        assert!(fedora.contains("dnf install"), "{fedora}");
-        let other = linux_needs(nothing, "ID=gentoo\n", true).unwrap_err();
-        assert!(
-            other.contains("package manager") && other.contains("apt install"),
-            "{other}"
-        );
-        // NixOS's packages are in the store: a shell that lists them is the only way in (#5248).
-        let nixos = linux_needs(nothing, "NAME=NixOS\nID=nixos\n", true).unwrap_err();
-        assert!(nixos.contains("nix-shell"), "{nixos}");
-        assert!(
-            nixos.contains("lacks them: a C compiler (cc), pkg-config"),
-            "{nixos}"
-        );
-        assert!(!nixos.contains("apt install"), "{nixos}");
-        assert_eq!(linux_needs(|_: &str, _: &[&str]| true, mint, true), Ok(()));
-    }
-
-    /// The Windows ARM64 CI invokes this ignored integration test on its real ARM64 runner. It
-    /// exercises the downloaded host compiler, C dependencies, Windows imports and final linker.
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    #[test]
-    #[ignore = "downloads the managed Windows ARM64 toolchain and builds Horizon"]
-    fn managed_arm64_toolchain_builds_the_game() {
-        let home = std::env::var_os("HORIZON_LAUNCHER_HOME").map_or_else(
-            || {
-                std::env::temp_dir().join(format!(
-                    "horizon-managed-native-arm64-{}",
-                    std::process::id()
-                ))
-            },
-            PathBuf::from,
-        );
-        let _ = fs::create_dir_all(&home);
-        std::env::set_var("HORIZON_LAUNCHER_HOME", &home);
-        let target_dir = std::env::var_os("HORIZON_NATIVE_TARGET_DIR").map_or_else(
-            || backend::build_dir().join("managed-native-target"),
-            PathBuf::from,
-        );
-
-        let rust = install(|_| {}).expect("managed ARM64 Rust and LLVM-MinGW install");
-        assert_eq!(rust.host.target, WINDOWS_ARM64_TARGET);
-        assert!(rust.compiler_available(), "managed LLVM-MinGW is complete");
-
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut cargo = rust.command(&rust.cargo());
-        low_priority(&mut cargo);
-        rust.configure_cargo(&mut cargo);
-        cargo
-            .current_dir(workspace)
-            .args([
-                "build",
-                "--locked",
-                "--profile",
-                "fast",
-                // The game's `horizon-client` bin is in the horizon-game package.
-                "-p",
-                "horizon-game",
-                "--bin",
-                "horizon-client",
-            ])
-            .env("CARGO_TARGET_DIR", &target_dir)
-            .env(
-                "CARGO_BUILD_JOBS",
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .to_string(),
-            );
-        let output = cargo.output().expect("managed cargo starts on ARM64");
-        assert!(
-            output.status.success(),
-            "managed ARM64 native-mod build failed\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let executable = target_dir.join("fast").join(crate::backend::CLIENT);
-        assert_eq!(
-            crate::native_mods::pe_machine(&executable).unwrap(),
-            WINDOWS_ARM64_MACHINE,
-            "managed native-mod game must be ARM64"
-        );
-    }
-
-    #[test]
-    fn ensure_tool_links_links_libllvm_for_apple_darwin() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-toolchain-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let host = HOSTS
-            .iter()
-            .find(|h| h.target == "aarch64-apple-darwin")
-            .unwrap();
-        let toolchain = Toolchain {
-            dir: dir.clone(),
-            host,
-        };
-        let lib = dir.join("lib");
-        fs::create_dir_all(&lib).unwrap();
-        let llvm = lib.join("libLLVM.dylib");
-        fs::write(&llvm, b"mock libLLVM").unwrap();
-
-        toolchain.ensure_tool_links().unwrap();
-
-        let target_lib = dir.join("lib/rustlib/aarch64-apple-darwin/lib");
-        let link = target_lib.join("libLLVM.dylib");
-        assert!(
-            link.is_file(),
-            "libLLVM.dylib must be present in target lib"
-        );
-        #[cfg(unix)]
-        {
-            let symlink_target = fs::read_link(&link).unwrap();
-            assert_eq!(symlink_target, Path::new("../../../libLLVM.dylib"));
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn ensure_tool_links_noop_for_non_darwin() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-toolchain-non-darwin-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let host = HOSTS
-            .iter()
-            .find(|h| h.target == WINDOWS_X64_TARGET)
-            .unwrap();
-        let toolchain = Toolchain {
-            dir: dir.clone(),
-            host,
-        };
-        let lib = dir.join("lib");
-        fs::create_dir_all(&lib).unwrap();
-        fs::write(lib.join("libLLVM.dylib"), b"mock libLLVM").unwrap();
-
-        toolchain.ensure_tool_links().unwrap();
-
-        let target_lib = dir.join("lib/rustlib").join(WINDOWS_X64_TARGET).join("lib");
-        assert!(!target_lib.join("libLLVM.dylib").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod tests;

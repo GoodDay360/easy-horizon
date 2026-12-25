@@ -184,7 +184,13 @@ fn only_can_equip_changes_when_prepared_marker_is_removed() {
                 .map(|hook| hook.name.clone())
                 .collect::<std::collections::HashSet<_>>();
             let mut surface = super::surface(&root, &included).unwrap();
-            let host = super::host::generate(&mut surface, &markers, &isolated).unwrap();
+            let host = super::host::generate(
+                &mut surface,
+                &markers,
+                &isolated,
+                &std::collections::BTreeSet::new(),
+            )
+            .unwrap();
             let guest = super::calls::dispatch(&surface.types, &surface.methods, &markers).0;
             (
                 syn::parse_file(&host).unwrap(),
@@ -334,6 +340,7 @@ fn guest_exports_pack_the_pointer_high_and_the_length_low() {
         owner: "Hooks",
         via: None,
         name: "can_equip".to_owned(),
+        wire: None,
         access: None,
         receiver: Some(false),
         params: Vec::new(),

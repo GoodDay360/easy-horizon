@@ -1,5 +1,4 @@
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +6,7 @@ from unittest import mock
 
 from tools import pr_ready
 from tools.ci import pr_labels as pl
+from tests.environment import patched_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -182,7 +182,8 @@ class SizeTests(unittest.TestCase):
     def test_counted_is_pr_readys_rule(self):
         for path in ("crates/a/src/lib.rs", "docs/a.md", "README.md", "tests/test_a.py", "crates/a/tests/it.rs",
                      "crates/a/src/test/x.rs", "tools/test_a_parity.py", "test_root.py", "tools/ci/pr_labels.py",
-                     "Cargo.lock", "mods/horizon/src/test/java/A.java", "crates/a/src/tests.rs", "attest/a.rs"):
+                     "Cargo.lock", "mods/horizon/src/test/java/A.java", "crates/a/src/tests.rs", "attest/a.rs",
+                     "launcher/lang/zh.json", "crates/a/src/lang/mod.rs"):
             self.assertEqual(pl.counted(path), pr_ready.reviewed(path), path)
 
     def test_one_size_replaces_the_old(self):
@@ -198,7 +199,7 @@ class SizeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "event.json")
             path.write_text(json.dumps(ev))
-            with mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(path)}), mock.patch("builtins.print"):
+            with patched_environment({"GITHUB_EVENT_PATH": str(path)}), mock.patch("builtins.print"):
                 pl.event(api)
 
     def test_event_reads_the_labels_now(self):

@@ -1,11 +1,13 @@
-//! The debug keys in the game (26.3 `KeyboardHandler.keyPress`,
+//! The debug keys in the game (26.4 `KeyboardHandler.keyPress`,
 //! `handleDebugKeys` and `tick`): F3 combinations, F3+Escape, the held
 //! debug-crash keys, and the debug renderers they switch on.
 use super::{Game, Screen};
 use horizon_client::{
     Result,
     command::args::GameMode,
+    debug_entries::Status,
     debug_keys::{CrashNotice, DebugAction, DebugHost, KeyAction, OpenScreen},
+    debug_layout::{Displayer, Fact, Group},
     debug_overlay,
     gizmos::Gizmos,
     hud::HudBatch,
@@ -34,6 +36,24 @@ pub(super) fn warm_debug_cpu() {
         .spawn(|| {
             DEBUG_CPU.get_or_init(horizon_client::crash::cpu);
         });
+}
+
+/// `InputConstants.Key.getNumericKeyValue`: the digit of a top-row or keypad number key.
+fn numeric_key_value(key: KeyCode) -> Option<u8> {
+    use KeyCode::*;
+    Some(match key {
+        Digit0 | Numpad0 => 0,
+        Digit1 | Numpad1 => 1,
+        Digit2 | Numpad2 => 2,
+        Digit3 | Numpad3 => 3,
+        Digit4 | Numpad4 => 4,
+        Digit5 | Numpad5 => 5,
+        Digit6 | Numpad6 => 6,
+        Digit7 | Numpad7 => 7,
+        Digit8 | Numpad8 => 8,
+        Digit9 | Numpad9 => 9,
+        _ => return None,
+    })
 }
 
 /// The game as `KeyboardHandler` sees it while it runs one key event.
@@ -67,6 +87,12 @@ impl DebugHost for Host<'_, '_> {
 }
 
 impl Game<'_> {
+    /// `DebugScreenOverlay.showLightmapTexture`.
+    fn lightmap_shown(&self) -> bool {
+        self.debug_entries
+            .enabled("lightmap_texture", self.debug, self.reduced_debug_info())
+    }
+
     /// `DebugScreenEntryList.setOverlayVisible`: rebuild on each visibility transition.
     fn set_debug_overlay(&mut self, visible: bool) {
         if self.debug != visible {
@@ -186,6 +212,14 @@ impl Game<'_> {
         if !pressed {
             return false;
         }
+        // A number key (top row or keypad) opens a section of the profiler's pie chart while
+        // it shows and the debug modifier is up; the key still reaches the game (the hotbar).
+        if !modifier_was_down
+            && self.debug_charts.profiler.collects(self.debug)
+            && let Some(digit) = numeric_key_value(key)
+        {
+            self.debug_charts.profiler.key_press(digit);
+        }
         // The debug modifier does nothing else.
         if name == binds.get("key.debug.modifier") || name == binds.get("key.debug.overlay") {
             return true;
@@ -231,6 +265,18 @@ impl Game<'_> {
     /// The network charts' samples each tick: `PingDebugMonitor.tick` while
     /// they show, `BandwidthDebugMonitor.tick` always.
     pub(super) fn tick_debug_charts(&mut self) {
+        // ClientDebugSubscriber.tick: purge expired values every tick, and
+        // tell a remote server when the requested set changes. In the
+        // integrated server there is no wire to send it on (the values the
+        // renderers read are computed locally), so only the purge runs.
+        let requested = horizon_client::debug_subscriber::DebugSubscriber::requested_subscriptions(
+            self.debug_charts.fps,
+        );
+        if let Some(request) = self.debug_subscriber.tick(self.world.game_time, &requested)
+            && self.remote.is_some()
+        {
+            self.send(Serverbound::DebugSubscriptionRequest(request));
+        }
         let shown = self.debug && self.debug_charts.network;
         let Some(r) = &self.remote else {
             // The integrated server answers within the tick.
@@ -285,7 +331,7 @@ impl Game<'_> {
         [
             format!(
                 "Debug charts: {}; {};",
-                chart("key.debug.profilingChart", "Profiler", false),
+                chart("key.debug.profilingChart", "Profiler", c.profiler.shown),
                 chart(
                     "key.debug.fpsCharts",
                     if remote { "fps" } else { "fps + tps" },
@@ -299,7 +345,11 @@ impl Game<'_> {
                     if remote { "Bandwidth + Ping" } else { "Ping" },
                     c.network
                 ),
-                chart("key.debug.lightmapTexture", "Lightmap", c.lightmap),
+                chart(
+                    "key.debug.lightmapTexture",
+                    "Lightmap",
+                    self.lightmap_shown()
+                ),
             ),
             format!("To edit: press {}", key("key.debug.debugOptions")),
         ]
@@ -316,14 +366,11 @@ impl Game<'_> {
     /// the overlay is open. F1 hides it unless a screen is open. Horizon paints
     /// it 20 times a second and copies those vertices in between.
     pub(super) fn draw_debug_overlay_under(&self, batch: &mut HudBatch, size: [u32; 2]) {
-        let screen_open = self.title.is_some() || self.screen != Screen::Playing;
-        let reduced = self.reduced_debug_info();
-        if !self.debug_entries.any_enabled(self.debug, reduced)
-            || (self.ui.hide_gui && !screen_open)
-        {
+        if !self.debug_overlay_visible() {
+            self.debug_columns.borrow_mut().clear();
             // Nothing reads the server's lines now: it stops computing them each tick.
             if let Some(server) = &self.integrated {
-                server.request_debug(None);
+                server.request_debug(None, false);
             }
             return;
         }
@@ -342,17 +389,29 @@ impl Game<'_> {
             self.settings.force_unicode,
             [batch.width as i32, batch.height as i32],
         );
-        let mut d = debug_overlay::Displayer::default();
+        let mut d = Displayer::default();
         self.debug_entry_lines(&mut d, framebuffer);
         // The chart keys and the charts only while the overlay is open.
-        let footer = if self.debug {
-            self.debug_chart_lines().to_vec()
-        } else {
-            Vec::new()
-        };
-        let (left, right) = d.columns(&footer);
+        if self.debug {
+            d.lines(Group::Help, self.debug_chart_lines());
+        }
         let atlas = &self.gui.atlas;
-        let mut draws = debug_overlay::draw(&atlas.font, [&left, &right], scale, width);
+        let entries = (
+            self.debug_entries.enabled_version(),
+            self.debug,
+            self.reduced_debug_info(),
+        );
+        let mut draws = vec![hud_layout::GuiDraw::Push(vec![hud_layout::PoseOp::Scale(
+            scale, scale,
+        )])];
+        draws.extend(self.debug_columns.borrow_mut().extract(
+            d,
+            entries,
+            &|t| atlas.font.width_text(t) as i32,
+            width,
+            height,
+        ));
+        draws.push(hud_layout::GuiDraw::Pop);
         if self.debug {
             let charts = self.debug_charts.draw(
                 &atlas.font,
@@ -366,15 +425,6 @@ impl Game<'_> {
                 scale, scale,
             )]));
             draws.extend(charts);
-            if self.debug_charts.lightmap
-                && let Some(r) = &self.renderer
-            {
-                draws.extend(horizon_client::debug_chart::lightmap(
-                    &r.lightmap_pixels,
-                    width,
-                    height,
-                ));
-            }
             draws.push(hud_layout::GuiDraw::Pop);
         }
         hud_layout::paint(batch, atlas, &draws);
@@ -407,8 +457,8 @@ impl Game<'_> {
         rate
     }
     /// `DebugEntryFps`.
-    pub(super) fn debug_fps_line(&self, d: &mut debug_overlay::Displayer) {
-        let limit = self.framerate_limit();
+    pub(super) fn debug_fps_line(&self, d: &mut Displayer) {
+        let limit = self.frame_limit_and_cap_answer();
         let present = self
             .renderer
             .as_ref()
@@ -434,91 +484,83 @@ impl Game<'_> {
                 )
             });
         d.priority(format!(
-            "{} fps{generated} T: {}{present} @{refresh}Hz",
+            "{} fps{generated} T: {limit}{present} @{refresh}Hz",
             self.fps.round() as i32,
-            if limit == 260 {
-                "inf".into()
-            } else {
-                limit.to_string()
-            },
         ));
     }
     /// `DebugEntrySimplePerformanceImpactors`.
-    pub(super) fn debug_performance_lines(&self, d: &mut debug_overlay::Displayer) {
+    pub(super) fn debug_performance_lines(&self, d: &mut Displayer) {
         let s = &self.settings;
-        d.line(format!(
-            "{}{}B: {}",
-            if s.improved_transparency {
-                "improved-transparency "
-            } else {
-                ""
-            },
-            match s.clouds.as_str() {
-                "false" => "",
-                "fast" => "fast-clouds ",
-                _ => "fancy-clouds ",
-            },
-            s.biome_blend
-        ));
-        d.line("Filtering: None");
-        d.line(format!(
-            "Terrain Rendering: {}",
-            if self.renderer.as_ref().is_some_and(|r| r.multi_draw) {
-                "multidrawindirect"
-            } else {
-                "naive"
-            }
-        ));
+        let on = |on: bool| Fact::default().value(if on { "On" } else { "Off" });
+        let mut fact = |name: &str, value: Fact| d.fact(Group::PerformanceImpactors, name, value);
+        fact("OIT", on(s.improved_transparency));
+        let clouds = match s.clouds.as_str() {
+            "false" => "Off",
+            "fast" => "Fast",
+            _ => "Fancy",
+        };
+        fact("Clouds", Fact::default().value(clouds));
+        fact("Biome Blend", Fact::default().value(s.biome_blend));
+        fact("Filtering", Fact::default().value("None"));
+        fact(
+            "Multi-draw",
+            on(self.renderer.as_ref().is_some_and(|r| r.multi_draw)),
+        );
     }
-    /// `DebugEntrySystemSpecs` (no Java line: Horizon has no JVM).
-    pub(super) fn debug_system_lines(
-        &self,
-        d: &mut debug_overlay::Displayer,
-        framebuffer: [i32; 2],
-    ) {
+    /// `DebugEntrySystemSpecs` (no Java fact: Horizon has no JVM).
+    pub(super) fn debug_system_lines(&self, d: &mut Displayer, framebuffer: [i32; 2]) {
         if let Some(r) = self.renderer.as_ref() {
-            d.group(
-                "system",
-                [format!(
-                    "CPU: {}",
-                    DEBUG_CPU.get_or_init(horizon_client::crash::cpu)
-                )],
-            );
+            let cpu = DEBUG_CPU.get_or_init(horizon_client::crash::cpu);
+            d.fact(Group::SystemSpecs, "CPU", Fact::default().value(cpu));
             let info = &r.info;
-            d.group(
-                "system",
-                [format!(
-                    "Display: {}x{} ({})",
-                    framebuffer[0],
-                    framebuffer[1],
-                    // Metal adapters report no PCI vendor.
-                    if info.vendor == 0 && info.backend == wgpu::Backend::Metal {
-                        "Apple".into()
-                    } else {
-                        debug_overlay::vendor_name(info.vendor)
-                    }
-                )],
-            );
+            // Metal adapters report no PCI vendor.
+            let vendor = if info.vendor == 0 && info.backend == wgpu::Backend::Metal {
+                "Apple".into()
+            } else {
+                debug_overlay::vendor_name(info.vendor)
+            };
+            let display = Fact::default()
+                .value(framebuffer[0])
+                .text("x")
+                .value(framebuffer[1])
+                .text(" (")
+                .value(vendor)
+                .text(")");
+            d.fact(Group::SystemSpecs, "Display", display);
             if let Some(w) = self.window.as_ref() {
                 let density = w.scale_factor();
                 let logical = winit::dpi::PhysicalSize::new(framebuffer[0], framebuffer[1])
                     .to_logical::<f64>(density);
-                d.group(
-                    "system",
-                    [format!(
-                        "Window: {}x{} ({density:.2}x pixel density)",
-                        logical.width.round() as i32,
-                        logical.height.round() as i32
-                    )],
+                let window = Fact::default()
+                    .value(logical.width.round() as i32)
+                    .text("x")
+                    .value(logical.height.round() as i32)
+                    .text(" (")
+                    .value(format_args!("{density:.2}"))
+                    .text("x pixel density)");
+                d.fact(Group::SystemSpecs, "Window", window);
+            }
+            if cfg!(windows) {
+                let dxgi = info.backend == wgpu::Backend::Dx12;
+                d.fact(
+                    Group::SystemSpecs,
+                    "DXGI",
+                    Fact::default().value(if dxgi { "On" } else { "Off" }),
                 );
             }
-            // Dynamic Resolution's scale, which moves on its own.
+            // Horizon's own: Dynamic Resolution's scale, which moves on its own.
             if self.settings.horizon.dynamic_resolution {
                 let scale = super::frame_autotune::world_scale(
                     &self.settings.horizon,
                     &self.dynamic_resolution,
                 );
-                d.group("system", [format!("Resolution Scale: {scale}% (dynamic)")]);
+                d.fact(
+                    Group::SystemSpecs,
+                    "Resolution Scale",
+                    Fact::default()
+                        .value(format_args!("{scale}%"))
+                        .text(" (dynamic)"),
+                );
             }
             let kind = match info.device_type {
                 wgpu::DeviceType::IntegratedGpu => " (iGPU)",
@@ -528,8 +570,8 @@ impl Game<'_> {
                 wgpu::DeviceType::Other => "",
             };
             let driver = format!("{} {}", info.driver, info.driver_info);
-            d.group(
-                "system",
+            d.lines(
+                Group::SystemSpecs,
                 [
                     format!("{}{kind}", info.name),
                     format!(
@@ -542,48 +584,59 @@ impl Game<'_> {
                 ],
             );
         }
-        // Horizon's own: HDR's output while the setting is on, under the GPU (a group of its
-        // own would move others to the other column).
+        // Horizon's own: HDR's output while the setting is on, under the GPU.
         if let Some(r) = self.renderer.as_ref()
             && r.output().requests_hdr(self.settings.horizon.hdr)
         {
-            d.group("system", [r.hdr_line()]);
+            d.lines(Group::SystemSpecs, [r.hdr_line()]);
         }
     }
     /// `DebugEntryTps` for local and remote connections.
-    pub(super) fn debug_tps_line(&self, d: &mut debug_overlay::Displayer) {
-        if self.player.is_some() {
-            let [tx, rx] = self.debug_charts.packet_rates.map(|n| n.round() as i64);
-            let target_ms = || {
-                horizon_core::java_number::format_fixed(f64::from(1000.0 / self.clock.rate()), 1)
-            };
-            let (target, status) = if self.clock.sprinting() {
-                ("-".to_owned(), " (sprinting)")
-            } else if self.clock.stepping() {
-                (target_ms(), " (frozen - stepping)")
-            } else if self.clock.frozen() {
-                (target_ms(), " (frozen)")
-            } else {
-                (target_ms(), "")
-            };
-            if self.remote.is_none() || self.integrated.is_some() {
-                let tick_ms = self
-                    .integrated
-                    .as_ref()
-                    .map_or(self.debug_charts.smoothed_tick_ms, |server| {
-                        server.smoothed_tick_ms()
-                    });
-                let tick_ms = horizon_core::java_number::format_fixed(f64::from(tick_ms), 1);
-                d.line(format!(
-                    "Integrated server @ {tick_ms}/{target} ms{status}, {tx} tx, {rx} rx",
-                ));
-            } else if let Some(remote) = &self.remote {
-                d.line(format!(
-                    "\"{}\" server{status}, {tx} tx, {rx} rx",
-                    remote.brand
-                ));
-            }
+    pub(super) fn debug_tps_line(&self, d: &mut Displayer) {
+        if self.player.is_none() {
+            return;
         }
+        let [tx, rx] = self.debug_charts.packet_rates.map(|n| n.round() as i64);
+        let target_ms =
+            || horizon_core::java_number::format_fixed(f64::from(1000.0 / self.clock.rate()), 1);
+        let (target, status) = if self.clock.sprinting() {
+            ("-".to_owned(), "sprinting")
+        } else if self.clock.stepping() {
+            (target_ms(), "frozen - stepping")
+        } else if self.clock.frozen() {
+            (target_ms(), "frozen")
+        } else {
+            (target_ms(), "")
+        };
+        let mut server = if self.remote.is_none() || self.integrated.is_some() {
+            let tick_ms = self
+                .integrated
+                .as_ref()
+                .map_or(self.debug_charts.smoothed_tick_ms, |server| {
+                    server.smoothed_tick_ms()
+                });
+            let tick_ms = horizon_core::java_number::format_fixed(f64::from(tick_ms), 1);
+            Fact::default()
+                .value("Integrated")
+                .text(" @ ")
+                .value(tick_ms)
+                .text("/")
+                .value(target)
+                .text(" ms")
+        } else {
+            let brand = self.remote.as_ref().map_or("", |r| r.brand.as_str());
+            Fact::default().text("\"").value(brand).text("\"")
+        };
+        if !status.is_empty() {
+            server = server.text(" (").value(status).text(")");
+        }
+        d.fact(Group::Misc, "Server", server);
+        let packets = Fact::default()
+            .value(tx)
+            .text(" tx, ")
+            .value(rx)
+            .text(" rx");
+        d.fact(Group::Misc, "Packets", packets);
     }
     /// `KeyMapping.getTranslatedKeyMessage`.
     pub(super) fn key_text(&self, mapping: &str) -> Text {
@@ -602,10 +655,12 @@ impl Game<'_> {
                 .append(message),
         );
     }
-    /// `Minecraft.showDebugChat`: a client system message the narrator says.
+    /// `Minecraft.showDebugChat`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `SYSTEM_CLIENT`, which the
+    /// Chat option never hides) the narrator says.
     fn show_debug_chat(&mut self, message: Text) {
         self.say_system_queued(&message);
-        self.system_message(message);
+        self.chat_line(message);
     }
     fn debug_feedback(&mut self, message: Text) {
         self.debug_decorated(YELLOW, message);
@@ -668,7 +723,7 @@ impl Game<'_> {
             }
             DebugAction::ClearChat => {
                 // ChatComponent.clearMessages(false): sent history stays.
-                self.ui.chat.clear();
+                self.clear_chat_unless_kept(false);
                 true
             }
             DebugAction::ShowChunkBorders if player => {
@@ -779,10 +834,24 @@ impl Game<'_> {
                 self.set_debug_overlay(visible);
                 true
             }
-            DebugAction::LightmapTexture => {
+            DebugAction::ProfilingChart => {
                 let mut visible = self.debug;
-                self.debug_charts.toggle_lightmap(&mut visible);
+                self.debug_charts.profiler.toggle(&mut visible);
                 self.set_debug_overlay(visible);
+                true
+            }
+            DebugAction::LightmapTexture => {
+                // `DebugScreenOverlay.toggleLightmapTexture`.
+                let enable = !self.lightmap_shown();
+                let status = if enable {
+                    Status::InOverlay
+                } else {
+                    Status::Never
+                };
+                self.debug_entries.set_status("lightmap_texture", status);
+                if enable {
+                    self.set_debug_overlay(true);
+                }
                 true
             }
             // Other title submenus still need their own interruption/close policy.
@@ -842,9 +911,9 @@ impl Game<'_> {
                 }
                 true
             }
-            // Screens and overlays Horizon does not draw yet (the profiler and
-            // its chart): the keys are used up as in vanilla.
-            DebugAction::Profiling | DebugAction::ProfilingChart => true,
+            // The profiler's recording (F3+L) Horizon does not have yet: the key is
+            // used up as in vanilla.
+            DebugAction::Profiling => true,
             DebugAction::ShowHitboxes
             | DebugAction::ShowChunkBorders
             | DebugAction::SwitchGameMode
@@ -1021,7 +1090,12 @@ impl Game<'_> {
         self.clipboard.set(text);
     }
     /// The debug renderers' gizmos for a frame (`DebugRenderer.emitGizmos`).
-    pub(super) fn debug_gizmos(&self, alpha: f32, camera: [f64; 3]) -> Gizmos {
+    pub(super) fn debug_gizmos(
+        &self,
+        alpha: f32,
+        camera: [f64; 3],
+        show_entity_hitboxes: bool,
+    ) -> Gizmos {
         let mut g = Gizmos::default();
         self.bounding_box_gizmos(camera, &mut g);
         self.debug_renderer_gizmos(&mut g);
@@ -1036,8 +1110,79 @@ impl Game<'_> {
             let min_y = self.world.bottom_y();
             g.chunk_borders(block, min_y, min_y + self.world.layout().height() - 1);
         }
-        if !self.debug_entry("entity_hitboxes") {
-            return g;
+        if show_entity_hitboxes {
+            let singleplayer_server = self.has_singleplayer_server();
+            let show_local_server = show_local_server_entity_hitboxes();
+            self.for_each_debug_hitbox(alpha, |_, _, part_of, shape| {
+                let [min, max] = shape.bounds;
+                if part_of.is_some() {
+                    draw_dragon_part(&mut g, shape.bounds);
+                } else if let Some(delta) = shape.mob_motion {
+                    for view in mob_hitbox_views(
+                        min,
+                        max,
+                        shape.position,
+                        shape.eye,
+                        shape.view,
+                        delta,
+                        shape.vehicle_slab,
+                        singleplayer_server,
+                        show_local_server,
+                    ) {
+                        g.show_hitboxes(&view);
+                    }
+                } else {
+                    g.entity_box(
+                        min,
+                        max,
+                        shape.position,
+                        shape.eye,
+                        shape.living,
+                        shape.view,
+                    );
+                }
+            });
+        }
+        g
+    }
+
+    /// The entity set and interpolation used by the built-in F3+B draw and replacement renderers.
+    pub(in crate::game) fn for_each_debug_hitbox(
+        &self,
+        alpha: f32,
+        mut emit: impl FnMut(u32, bool, Option<u32>, HitboxShape),
+    ) {
+        macro_rules! entity_box {
+            ($id:expr, $min:expr, $max:expr, $pos:expr, $eye:expr, $living:expr, $view:expr $(,)?) => {
+                emit(
+                    $id,
+                    false,
+                    None,
+                    HitboxShape {
+                        bounds: [$min, $max],
+                        position: $pos,
+                        eye: $eye,
+                        living: $living,
+                        view: $view,
+                        mob_motion: None,
+                        vehicle_slab: None,
+                        vehicle_attachment: None,
+                    },
+                )
+            };
+        }
+        macro_rules! hitbox {
+            ($id:expr, $pos:expr, $size:expr, $eye:expr, $living:expr, $view:expr $(,)?) => {
+                hitbox!(@emit false, $id, $pos, $size, $eye, $living, $view)
+            };
+            (@emit $projectile:expr, $id:expr, $pos:expr, $size:expr, $eye:expr, $living:expr, $view:expr) => {
+                emit($id, $projectile, None, HitboxShape::sized($pos, $size, $eye, $living, $view))
+            };
+        }
+        macro_rules! projectile_box {
+            ($id:expr, $pos:expr, $size:expr, $eye:expr, $living:expr, $view:expr $(,)?) => {
+                hitbox!(@emit true, $id, $pos, $size, $eye, $living, $view)
+            };
         }
         let lerp = |a: f64, b: f64| a + f64::from(alpha) * (b - a);
         let lerpf = |a: f32, b: f32| a + alpha * (b - a);
@@ -1059,15 +1204,42 @@ impl Game<'_> {
             // that its width and height describe.
             let b = m.bounds_at(Vec3::new(pos[0], pos[1], pos[2]));
             let (min, max) = (b.min_position(), b.max_position());
-            g.entity_box(
-                [min.x, min.y, min.z],
-                [max.x, max.y, max.z],
-                pos,
-                m.eye_height() as f32,
-                true,
-                view,
+            // The slab under a rider: `vehicle.getPassengerRidingPosition(this)`
+            // plus this entity's trip offset, from the seat `positionRider`
+            // last put it on; half the narrower width, 0.0625 high.
+            let vehicle_slab =
+                m.extra
+                    .seat
+                    .filter(|s| m.extra.mount == Some(s.0))
+                    .map(|(_, y_off, vbox)| {
+                        let (vmin, vmax) = (vbox.min_position(), vbox.max_position());
+                        let riding = [
+                            (vmin.x + vmax.x) / 2.0 + (pos[0] - m.position.x),
+                            pos[1] + y_off,
+                            (vmin.z + vmax.z) / 2.0 + (pos[2] - m.position.z),
+                        ];
+                        (riding, (vmax.x - vmin.x) as f32, (max.x - min.x) as f32)
+                    });
+            emit(
+                m.id,
+                false,
+                None,
+                HitboxShape {
+                    bounds: [[min.x, min.y, min.z], [max.x, max.y, max.z]],
+                    position: pos,
+                    eye: m.eye_height() as f32,
+                    living: true,
+                    view,
+                    mob_motion: Some([m.velocity.x, m.velocity.y, m.velocity.z]),
+                    vehicle_slab,
+                    vehicle_attachment: m.extra.seat.map(|(vehicle, offset, _)| (vehicle, offset)),
+                },
             );
         }
+        let copy_dims = |id: u32, vanilla: [f32; 3]| -> ((f32, f32), f32) {
+            let [w, h, e] = self.client_copy_answer(id, vanilla).unwrap_or(vanilla);
+            ((w, h), e)
+        };
         for item in &self.dropped {
             let pos = [
                 lerp(item.previous.x, item.position.x),
@@ -1075,7 +1247,8 @@ impl Game<'_> {
                 lerp(item.previous.z, item.position.z),
             ];
             // EntityType.ITEM: 0.25 by 0.25, eyes at 0.2125.
-            g.hitbox(pos, (0.25, 0.25), 0.2125, false, (0.0, 0.0));
+            let (size, eye) = copy_dims(item.id, [0.25, 0.25, 0.2125]);
+            hitbox!(item.id, pos, size, eye, false, (0.0, 0.0));
         }
         // The other entities (EntityTypes sizes; eyes at 0.85 of the height
         // unless the type sets one). `at` is the interpolated position.
@@ -1089,28 +1262,39 @@ impl Game<'_> {
         for p in &self.paintings {
             let (min, max) = p.bounds();
             let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
-            g.entity_box(min, max, centre, 0.425, false, step_view(p.step()));
+            let eye = self
+                .client_copy_eye_height_for_id(p.id)
+                .map_or(0.425, |e| e as f32);
+            entity_box!(p.id, min, max, centre, eye, false, step_view(p.step()));
         }
         for f in self.item_frames.iter().filter(|f| !f.invisible) {
             let (min, max) = f.bounds();
             let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
-            g.entity_box(min, max, centre, 0.0, false, step_view(f.step()));
+            let eye = self
+                .client_copy_eye_height_for_id(f.id)
+                .map_or(0.0, |e| e as f32);
+            entity_box!(f.id, min, max, centre, eye, false, step_view(f.step()));
         }
         for c in &self.cushions {
             let (min, max) = c.bounds();
             let p = c.position;
-            g.entity_box(min, max, [p.x, p.y, p.z], 0.2125, false, (0.0, c.yaw));
+            entity_box!(c.id, min, max, [p.x, p.y, p.z], 0.2125, false, (0.0, c.yaw));
         }
         // Interaction: EntityDimensions.scalable(width, height), so its eyes
         // are at 0.85 of the height. Its rotation is not kept here.
-        for i in self.interactions.values() {
-            let b = i.bounds();
+        for (&id, i) in &self.interactions {
+            let vanilla = super::entity_sizes::interaction_vanilla_dims(i.width, i.height);
+            let b = self.client_interaction_bounds(id as u32, i);
+            let eye = self
+                .client_copy_answer(id as u32, vanilla)
+                .unwrap_or(vanilla)[2];
             let p = i.position;
-            g.entity_box(
+            entity_box!(
+                id as u32,
                 [b.min(Axis::X), b.min(Axis::Y), b.min(Axis::Z)],
                 [b.max(Axis::X), b.max(Axis::Y), b.max(Axis::Z)],
                 [p.x, p.y, p.z],
-                i.height.max(0.0) * 0.85,
+                eye,
                 false,
                 (0.0, 0.0),
             );
@@ -1118,13 +1302,18 @@ impl Game<'_> {
         for a in self.armor_stands.iter().filter(|a| !a.invisible) {
             // ArmorStand.getDimensions: a marker has none, a small one is
             // half scale with its eyes at 0.9875; both times its `minecraft:scale`.
-            let size = a.box_size();
-            let eye = match (a.marker, a.small) {
-                (true, _) => 0.0,
-                (_, true) => 0.9875,
-                _ => 1.7775,
-            } * a.scale;
-            g.hitbox(
+            let pose = self
+                .remote
+                .as_ref()
+                .and_then(|r| r.entities.get(&(a.id as i32)))
+                .map_or(mod_api::Pose::Standing, |t| t.pose);
+            let vanilla = super::entity_sizes::armor_stand_vanilla_dims(a, pose);
+            let [w, h, eye] = self.client_copy_answer(a.id, vanilla).unwrap_or_else(|| {
+                super::entity_sizes::armor_stand_vanilla_dims(a, mod_api::Pose::Standing)
+            });
+            let size = (w, h);
+            hitbox!(
+                a.id,
                 at(a.previous, a.position),
                 size,
                 eye,
@@ -1134,10 +1323,12 @@ impl Game<'_> {
         }
         for b in &self.boats {
             let h = super::boats::HEIGHT as f32;
-            g.hitbox(
+            let (size, eye) = copy_dims(b.id, [super::boats::WIDTH as f32, h, h]);
+            hitbox!(
+                b.id,
                 at(b.previous, b.position),
-                (super::boats::WIDTH as f32, h),
-                h,
+                size,
+                eye,
                 false,
                 (0.0, b.yaw),
             );
@@ -1147,83 +1338,108 @@ impl Game<'_> {
                 super::minecarts::WIDTH as f32,
                 super::minecarts::HEIGHT as f32,
             );
-            g.hitbox(
+            let (size, eye) = copy_dims(c.id, [w, h, h * 0.85]);
+            hitbox!(
+                c.id,
                 at(c.previous, c.position),
-                (w, h),
-                h * 0.85,
+                size,
+                eye,
                 false,
                 (0.0, c.yaw),
             );
         }
         for o in &self.orbs {
-            g.hitbox(
+            let (size, eye) = copy_dims(o.id, [0.5, 0.5, 0.425]);
+            hitbox!(
+                o.id,
                 at(o.previous, o.position),
-                (0.5, 0.5),
-                0.425,
+                size,
+                eye,
                 false,
                 (0.0, 0.0),
             );
         }
         for f in &self.falling {
-            g.hitbox(
+            let (size, eye) = copy_dims(f.id, f.vanilla_dims());
+            hitbox!(
+                f.id,
                 at(f.previous, f.position),
-                (0.98, 0.98),
-                0.833,
+                size,
+                eye,
                 false,
                 (0.0, 0.0),
             );
         }
         for t in &self.tnts {
-            g.hitbox(
+            let (size, eye) = copy_dims(t.id, [0.98, 0.98, 0.15]);
+            hitbox!(
+                t.id,
                 at(t.previous, t.position),
-                (0.98, 0.98),
-                0.15,
+                size,
+                eye,
                 false,
                 (0.0, 0.0),
             );
         }
         for c in &self.crystals {
             let p = c.position;
-            g.hitbox([p.x, p.y, p.z], (2.0, 2.0), 1.7, false, (0.0, 0.0));
+            let (size, eye) = copy_dims(c.id, [2.0, 2.0, 1.7]);
+            hitbox!(c.id, [p.x, p.y, p.z], size, eye, false, (0.0, 0.0));
         }
         for p in &self.creatures.projectiles {
-            use horizon_client::projectiles::ProjectileKind as K;
-            let (size, eye) = match p.kind {
-                K::Arrow { .. } | K::Trident => (0.5, 0.13),
-                K::Snowball
-                | K::Egg
-                | K::EnderPearl
-                | K::LlamaSpit
-                | K::Potion { .. }
-                | K::ExperienceBottle
-                | K::Thrown(_) => (0.25, 0.2125),
-                K::SmallFireball | K::ShulkerBullet { .. } | K::WitherSkull { .. } => {
-                    (0.3125, 0.265_625)
-                }
-                K::WindCharge | K::BreezeWindCharge => (0.3125, 0.0),
-                K::LargeFireball { .. } | K::DragonFireball => (1.0, 0.85),
+            let vanilla = super::entity_sizes::projectile_vanilla_dims(&p.kind);
+            let eye = self.client_copy_answer(p.id, vanilla).unwrap_or(vanilla)[2];
+            let bounds = self.client_projectile_bounds(p);
+            let pos = at(p.previous, p.position);
+            let offset = |v: Vec3| {
+                [
+                    pos[0] + (v.x - p.position.x),
+                    pos[1] + (v.y - p.position.y),
+                    pos[2] + (v.z - p.position.z),
+                ]
             };
-            g.hitbox(
-                at(p.previous, p.position),
-                (size, size),
-                eye,
-                false,
-                (p.pitch, p.yaw),
+            emit(
+                p.id,
+                true,
+                None,
+                HitboxShape {
+                    bounds: [offset(bounds.min_position()), offset(bounds.max_position())],
+                    position: pos,
+                    eye,
+                    living: false,
+                    view: (p.pitch, p.yaw),
+                    mob_motion: None,
+                    vehicle_slab: None,
+                    vehicle_attachment: None,
+                },
             );
         }
         for t in &self.tridents {
-            g.hitbox(
+            let (size, eye) = copy_dims(t.id, [0.5, 0.5, 0.13]);
+            projectile_box!(
+                t.id,
                 at(t.previous, t.position),
-                (0.5, 0.5),
-                0.13,
+                size,
+                eye,
                 false,
                 (t.pitch, t.yaw),
             );
         }
-        // EntityType.EYE_OF_ENDER: 0.25 by 0.25, never turned.
-        for (previous, now) in self.end.eye_motions() {
+        for t in &self.potions.thrown {
+            projectile_box!(
+                t.id,
+                at(t.previous, t.position),
+                (0.25, 0.25),
+                0.2125,
+                false,
+                (0.0, 0.0),
+            );
+        }
+        // EntityType.EYE_OF_ENDER: 0.25 by 0.25, never turned; extends Entity, not Projectile.
+        for (id, previous, now) in self.end.eye_motions() {
             let v = |p: glam::DVec3| Vec3::new(p.x, p.y, p.z);
-            g.hitbox(
+            hitbox!(
+                id,
                 at(v(previous), v(now)),
                 (0.25, 0.25),
                 0.2125,
@@ -1236,10 +1452,12 @@ impl Game<'_> {
             let v = r.velocity;
             let yaw = v.x.atan2(v.z).to_degrees() as f32;
             let pitch = v.y.atan2(v.x.hypot(v.z)).to_degrees() as f32;
-            g.hitbox(
+            let (size, eye) = copy_dims(r.id, [0.25, 0.25, 0.2125]);
+            projectile_box!(
+                r.id,
                 at(r.previous, r.position),
-                (0.25, 0.25),
-                0.2125,
+                size,
+                eye,
                 false,
                 (pitch, yaw),
             );
@@ -1247,37 +1465,55 @@ impl Game<'_> {
         for h in self
             .hook
             .iter()
-            .map(|h| (h.previous, h.position))
-            .chain(self.remote_hooks.iter().map(|h| (h.previous, h.position)))
+            .map(|h| (h.id(), h.previous, h.position))
+            .chain(
+                self.remote_hooks
+                    .iter()
+                    .map(|h| (h.id(), h.previous, h.position)),
+            )
         {
-            g.hitbox(at(h.0, h.1), (0.25, 0.25), 0.2125, false, (0.0, 0.0));
+            let (size, eye) = copy_dims(h.0, [0.25, 0.25, 0.2125]);
+            projectile_box!(h.0, at(h.1, h.2), size, eye, false, (0.0, 0.0));
         }
         for b in &self.bolts {
-            g.hitbox(b.at, (0.0, 0.0), 0.0, false, (0.0, 0.0));
+            hitbox!(b.id, b.at, (0.0, 0.0), 0.0, false, (0.0, 0.0));
         }
         // AreaEffectCloud.getDimensions: diameter follows synced radius,
         // height is 0.5; EntityDimensions.scalable gives eyes at 85% height.
         for c in &self.potions.clouds {
-            g.hitbox(c.at, (c.radius * 2.0, 0.5), 0.425, false, (0.0, 0.0));
+            let (size, eye) = copy_dims(c.id, super::entity_sizes::cloud_vanilla_dims(c.radius));
+            hitbox!(c.id, c.at, size, eye, false, (0.0, 0.0));
         }
-        // The dragon: 16 by 8, a living entity; its parts follow.
-        if let Some(d) = self.dragon.as_ref() {
-            g.hitbox(
+        // The dragon: 16 by 8, a living entity; its parts follow
+        // (`EnderDragon.getSubEntities`, in `showHitboxes`' own order).
+        for d in self.dragon.iter() {
+            let (size, eye) = copy_dims(d.id, [16.0, 8.0, 6.8]);
+            hitbox!(
+                d.id,
                 at(d.previous, d.position),
-                (16.0, 8.0),
-                6.8,
+                size,
+                eye,
                 true,
                 (0.0, d.yaw),
             );
         }
-        // The dragon's parts.
-        for (id, b) in self.special_targets() {
-            if (super::dragon::SPECIAL..super::dragon::SPECIAL + 8).contains(&id) {
-                g.cuboid(
-                    [b.min(Axis::X), b.min(Axis::Y), b.min(Axis::Z)],
-                    [b.max(Axis::X), b.max(Axis::Y), b.max(Axis::Z)],
-                    horizon_client::gizmos::DRAGON_PART,
-                    horizon_client::gizmos::STROKE_WIDTH,
+        for d in self.dragon.iter().filter(|d| d.alive()) {
+            for (index, bounds) in d.part_boxes_at(alpha).into_iter().enumerate() {
+                let (min, max) = (bounds.min_position(), bounds.max_position());
+                emit(
+                    d.id + index as u32 + 1,
+                    false,
+                    Some(d.id),
+                    HitboxShape {
+                        bounds: [[min.x, min.y, min.z], [max.x, max.y, max.z]],
+                        position: [(min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5],
+                        eye: 0.0,
+                        living: false,
+                        view: (0.0, 0.0),
+                        mob_motion: None,
+                        vehicle_slab: None,
+                        vehicle_attachment: None,
+                    },
                 );
             }
         }
@@ -1285,13 +1521,15 @@ impl Game<'_> {
         if !self.camera_type.is_first_person()
             && let Some(p) = &self.player
         {
+            let player_id = self.remote.as_ref().map_or(0, |r| r.entity_id as u32);
             let d = p.dimensions;
             let pos = [
                 lerp(self.previous_position.x, p.position.x),
                 lerp(self.previous_position.y, p.position.y),
                 lerp(self.previous_position.z, p.position.z),
             ];
-            g.hitbox(
+            hitbox!(
+                player_id,
                 pos,
                 (d.width, d.height),
                 d.eye_height,
@@ -1299,8 +1537,101 @@ impl Game<'_> {
                 (self.pitch, self.yaw),
             );
         }
-        g
     }
+}
+
+fn draw_dragon_part(gizmos: &mut Gizmos, [min, max]: [[f64; 3]; 2]) {
+    gizmos.cuboid(
+        min,
+        max,
+        horizon_client::gizmos::DRAGON_PART,
+        horizon_client::gizmos::STROKE_WIDTH,
+    );
+}
+
+/// Geometry shared by the original debug draw and the native frame projection.
+pub(in crate::game) struct HitboxShape {
+    pub(in crate::game) bounds: [[f64; 3]; 2],
+    pub(in crate::game) position: [f64; 3],
+    pub(in crate::game) eye: f32,
+    pub(in crate::game) living: bool,
+    pub(in crate::game) view: (f32, f32),
+    mob_motion: Option<[f64; 3]>,
+    vehicle_slab: Option<([f64; 3], f32, f32)>,
+    pub(in crate::game) vehicle_attachment: Option<(u32, f64)>,
+}
+
+impl HitboxShape {
+    fn sized(
+        position: [f64; 3],
+        size: (f32, f32),
+        eye: f32,
+        living: bool,
+        view: (f32, f32),
+    ) -> Self {
+        let [x, y, z] = position;
+        let half = f64::from(size.0) / 2.0;
+        Self {
+            bounds: [
+                [x - half, y, z - half],
+                [x + half, y + f64::from(size.1), z + half],
+            ],
+            position,
+            eye,
+            living,
+            view,
+            mob_motion: None,
+            vehicle_slab: None,
+            vehicle_attachment: None,
+        }
+    }
+}
+
+/// Vanilla's `MC_DEBUG_SHOW_LOCAL_SERVER_ENTITY_HIT_BOXES` (default off):
+/// Horizon's debug-flag channel is the `HORIZON_…` environment flag the
+/// sibling debug toggles read, presence meaning on. The other half of
+/// vanilla's gate, `MC_DEBUG_ENABLED`, is the hitboxes debug entry this
+/// is built under — the same entry every other debug draw here checks.
+fn show_local_server_entity_hitboxes() -> bool {
+    std::env::var_os("HORIZON_DEBUG_SHOW_LOCAL_SERVER_ENTITY_HIT_BOXES").is_some()
+}
+
+/// The `EntityHitboxDebugRenderer.showHitboxes` views for one mob: its
+/// client entity always, and — where this window runs its own server
+/// and the show-local-server flag is on — the local-server entity too,
+/// green (`-16711936`) and with the yellow delta-movement arrow. Both
+/// carry the rider slab when the mob is seated. Debug-only: built only
+/// under the hitboxes entry above.
+fn mob_hitbox_views(
+    min: [f64; 3],
+    max: [f64; 3],
+    position: [f64; 3],
+    eye_height: f32,
+    view: (f32, f32),
+    delta_movement: [f64; 3],
+    vehicle_slab: Option<([f64; 3], f32, f32)>,
+    singleplayer_server: bool,
+    show_local_server: bool,
+) -> impl Iterator<Item = horizon_client::gizmos::HitboxView<'static>> {
+    use horizon_client::gizmos::HitboxView;
+    let client = HitboxView {
+        min,
+        max,
+        position,
+        eye_height,
+        living: true,
+        view,
+        server_entity: false,
+        delta_movement,
+        vehicle_slab,
+        dragon_parts: &[],
+    };
+    std::iter::once(client).chain((singleplayer_server && show_local_server).then_some(
+        HitboxView {
+            server_entity: true,
+            ..client
+        },
+    ))
 }
 
 /// The (x, y) rotations whose view vector is the step of a direction.
@@ -1360,20 +1691,23 @@ impl DebugQuery {
     }
 }
 
-/// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` and `Biome builder`
+/// The chunk generation facts, by name.
+type DebugFacts = Vec<(String, String)>;
+
+/// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's density and biome builder
 /// lines are sampled again only when the feet block or the dimension changes. Vanilla adds the group only inside its
 /// server-level branch, so with no generator (a remote server, a LAN world joined, the server
 /// thread not there yet) nothing is drawn and nothing of the last world is kept.
 #[derive(Default)]
-pub(super) struct DensityCache(Option<(&'static str, [i32; 3], Vec<String>)>);
+pub(super) struct DensityCache(Option<(&'static str, [i32; 3], DebugFacts)>);
 impl DensityCache {
     /// The generator's lines to draw; `None` (and `sample` is `None`) without a generator.
-    pub(super) fn lines(
+    pub(super) fn facts(
         &mut self,
         dim: &'static str,
         feet: [i32; 3],
-        sample: Option<impl FnOnce() -> Vec<String>>,
-    ) -> Option<&[String]> {
+        sample: Option<impl FnOnce() -> DebugFacts>,
+    ) -> Option<&[(String, String)]> {
         let Some(sample) = sample else {
             self.0 = None;
             return None;
@@ -1385,7 +1719,7 @@ impl DensityCache {
         {
             self.0 = Some((dim, feet, sample()));
         }
-        self.0.as_ref().map(|(_, _, lines)| lines.as_slice())
+        self.0.as_ref().map(|(_, _, facts)| facts.as_slice())
     }
     /// Another world: its generator, not the last one's line.
     pub(super) fn clear(&mut self) {
@@ -1402,6 +1736,117 @@ mod tests {
             pos: [x, 64, 0],
             state: "minecraft:chest[facing=north,type=single,waterlogged=false]".into(),
         }
+    }
+
+    /// `showHitboxes`: a mob is drawn twice — the white client box and
+    /// the green (`-16711936`) local-server box with its yellow
+    /// delta-movement arrow; both carry the rider slab — only where
+    /// this window runs its own server *and* the show-local-server flag
+    /// is on. With either off (a remote server, or the flag's default)
+    /// there is no local-server pass and no delta arrow.
+    #[test]
+    fn a_local_server_mob_gets_a_green_hitbox_with_its_delta_arrow() {
+        use horizon_client::gizmos::{Gizmos, WHITE, YELLOW};
+        let slab = Some(([0.5, 64.7, 0.5], 1.4, 0.6));
+        let views = |singleplayer_server: bool, show_local_server: bool| {
+            mob_hitbox_views(
+                [0.2, 64.0, 0.2],
+                [0.8, 65.8, 0.8],
+                [0.5, 64.0, 0.5],
+                1.62,
+                (0.0, 0.0),
+                [0.0, 0.0, 0.25],
+                slab,
+                singleplayer_server,
+                show_local_server,
+            )
+        };
+        let draw = |singleplayer_server: bool, show_local_server: bool| {
+            let mut g = Gizmos::default();
+            for v in views(singleplayer_server, show_local_server) {
+                g.show_hitboxes(&v);
+            }
+            g
+        };
+        // Client pass: box, slab, eye slab, view arrow (12+12+12+5).
+        // Server pass: the same plus the delta arrow (41+5).
+        let g = draw(true, true);
+        assert_eq!(g.lines.len(), 41 + 46);
+        assert_eq!(g.lines[0].color, WHITE);
+        assert_eq!(g.lines[41].color, 0xFF00_FF00, "-16711936 server box");
+        let delta = g.lines[41 + 41];
+        assert_eq!(delta.color, YELLOW, "-256 delta arrow");
+        assert_eq!(delta.start, [0.5, 64.0, 0.5]);
+        assert_eq!(delta.end, [0.5, 64.0, 0.75]);
+        // The rider slab is drawn in both passes.
+        assert_eq!(
+            g.lines.iter().filter(|l| l.color == YELLOW).count(),
+            12 + 12 + 5
+        );
+        // Flag off (its default), or no local server: client view only.
+        for both in [(true, false), (false, true), (false, false)] {
+            let g = draw(both.0, both.1);
+            assert_eq!(g.lines.len(), 41, "{both:?}");
+        }
+        let g = draw(true, false);
+        assert_eq!(
+            g.lines.iter().filter(|l| l.color == YELLOW).count(),
+            12,
+            "only the rider slab, no delta arrow"
+        );
+    }
+
+    /// `KeyboardHandler`: F3+1 shows the profiler's pie chart (and the overlay); while it
+    /// shows, a number key without F3 opens a section and still reaches the game, 0 goes back,
+    /// and with F3 held a number key is a debug key, not the chart's.
+    #[test]
+    fn f3_1_shows_the_pie_chart_and_number_keys_open_its_sections() {
+        use horizon_client::{debug_keys::KeyAction, spans::Span};
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.debug_key(KeyCode::F3, KeyAction::Press);
+        assert!(game.debug_key(KeyCode::Digit1, KeyAction::Press));
+        game.debug_key(KeyCode::Digit1, KeyAction::Release);
+        game.debug_key(KeyCode::F3, KeyAction::Release);
+        assert!(game.debug && game.debug_charts.profiler.shown);
+        assert!(game.debug_chart_lines()[0].contains("Profiler visible"));
+        let spans = [
+            Span {
+                name: "tick",
+                ms: 12.0,
+                cpu_ms: None,
+                depth: 0,
+            },
+            Span {
+                name: "renderer",
+                ms: 4.0,
+                cpu_ms: None,
+                depth: 0,
+            },
+        ];
+        // The first frame turns the render thread's spans on; the second is collected.
+        for _ in 0..2 {
+            let overlay = game.debug;
+            game.debug_charts
+                .profiler
+                .frame(overlay, Duration::from_millis(20), &spans);
+        }
+        // [1] tick, [2] unspecified, [3] renderer (a tie goes by name, backwards).
+        assert!(!game.debug_key(KeyCode::Digit1, KeyAction::Press));
+        game.debug_key(KeyCode::Digit1, KeyAction::Release);
+        assert_eq!(game.debug_charts.profiler.path(), ["tick"]);
+        game.debug_key(KeyCode::Numpad0, KeyAction::Press);
+        game.debug_key(KeyCode::Numpad0, KeyAction::Release);
+        assert!(game.debug_charts.profiler.path().is_empty());
+        game.debug_key(KeyCode::F3, KeyAction::Press);
+        game.debug_key(KeyCode::Digit2, KeyAction::Press);
+        game.debug_key(KeyCode::Digit2, KeyAction::Release);
+        game.debug_key(KeyCode::F3, KeyAction::Release);
+        assert!(game.debug_charts.profiler.path().is_empty());
+        horizon_client::spans::record_for_chart(false);
     }
 
     #[test]
@@ -1426,41 +1871,57 @@ mod tests {
         let at = |cache: &mut DensityCache, dim, feet, present: bool| {
             let sample = || {
                 samples.set(samples.get() + 1);
-                vec![format!("Density {}", samples.get())]
+                vec![("Final Density".to_owned(), samples.get().to_string())]
             };
             cache
-                .lines(dim, feet, if present { Some(sample) } else { None })
-                .and_then(|lines| lines.first().cloned())
+                .facts(dim, feet, present.then_some(sample))
+                .and_then(|facts| facts.first().map(|f| f.1.clone()))
         };
         // Standing still draws the first sample again and again.
-        assert_eq!(
-            at(&mut cache, "o", [0, 70, 0], true).as_deref(),
-            Some("Density 1")
-        );
-        assert_eq!(
-            at(&mut cache, "o", [0, 70, 0], true).as_deref(),
-            Some("Density 1")
-        );
+        assert_eq!(at(&mut cache, "o", [0, 70, 0], true).as_deref(), Some("1"));
+        assert_eq!(at(&mut cache, "o", [0, 70, 0], true).as_deref(), Some("1"));
         // A new block, then a new dimension at the same block, sample again.
-        assert_eq!(
-            at(&mut cache, "o", [1, 70, 0], true).as_deref(),
-            Some("Density 2")
-        );
-        assert_eq!(
-            at(&mut cache, "n", [1, 70, 0], true).as_deref(),
-            Some("Density 3")
-        );
+        assert_eq!(at(&mut cache, "o", [1, 70, 0], true).as_deref(), Some("2"));
+        assert_eq!(at(&mut cache, "n", [1, 70, 0], true).as_deref(), Some("3"));
         // No generator: nothing is drawn, nothing is kept, even on the same block.
         assert_eq!(at(&mut cache, "n", [1, 70, 0], false), None);
-        assert_eq!(
-            at(&mut cache, "n", [1, 70, 0], true).as_deref(),
-            Some("Density 4")
-        );
+        assert_eq!(at(&mut cache, "n", [1, 70, 0], true).as_deref(), Some("4"));
         // Another world clears it too.
         cache.clear();
-        assert_eq!(
-            at(&mut cache, "n", [1, 70, 0], true).as_deref(),
-            Some("Density 5")
-        );
+        assert_eq!(at(&mut cache, "n", [1, 70, 0], true).as_deref(), Some("5"));
+    }
+
+    /// `Minecraft.showDebugChat`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `GuiMessageSource.SYSTEM_CLIENT`)
+    /// the Chat option never hides, while a server system message is taken
+    /// at Commands Only (`ChatVisibility::System` keeps system messages)
+    /// and Hidden.
+    #[test]
+    #[ignore = "daily"]
+    fn debug_chat_shows_at_every_chat_visibility() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::chat::{ChatAbilities, ChatVisibility};
+        with_game(|game| {
+            for (visibility, server_shows) in [(0u8, 1u64), (1, 1), (2, 0)] {
+                game.ui.chat.set_abilities(
+                    &game.gui.atlas.font,
+                    ChatAbilities::new(ChatVisibility::from_option(visibility)),
+                );
+                let before = game.ui.chat.received;
+                game.show_debug_chat(Text::literal("debug probe"));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + 1,
+                    "a debug line shows at chat visibility {visibility}"
+                );
+                let before = game.ui.chat.received;
+                game.system_message(Text::literal("server probe"));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + server_shows,
+                    "a server line at chat visibility {visibility}"
+                );
+            }
+        });
     }
 }

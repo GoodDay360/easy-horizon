@@ -21,6 +21,7 @@ mod fluid_container;
 mod foreign;
 mod mod_properties;
 mod special;
+mod static_mask;
 pub use fluid_container::{FluidAppearance, FluidContainer, FluidContainerTextures};
 pub use mod_properties::{
     SpecialModelSlot, is_item_model_type, is_mod_id, is_range_property, is_select_property,
@@ -29,12 +30,13 @@ pub use mod_properties::{
     register_tint_sources, special_model_slot,
 };
 pub use special::{SpecialKind, SpecialModel};
+pub use static_mask::StaticComponentMask;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
 /// `BuiltInRegistries.DATA_COMPONENT_TYPE`, which `has_component` and the
 /// `component` select validate against (checked by the harness).
-pub const DATA_COMPONENT_TYPES: [&str; 122] = [
+pub const DATA_COMPONENT_TYPES: [&str; 123] = [
     "minecraft:additional_trade_cost",
     "minecraft:attack_animation",
     "minecraft:attack_range",
@@ -76,6 +78,7 @@ pub const DATA_COMPONENT_TYPES: [&str; 122] = [
     "minecraft:damage_type",
     "minecraft:death_protection",
     "minecraft:debug_stick_state",
+    "minecraft:dispense_behavior",
     "minecraft:dye",
     "minecraft:dyed_color",
     "minecraft:enchantable",
@@ -325,7 +328,7 @@ fn non_negative(v: &Value) -> Result<i32> {
     }
     Ok(i)
 }
-/// `ExtraCodecs.RGB_COLOR_CODEC`: an int, or three floats in 0..1.
+/// `ExtraCodecs.RGB_COLOR_CODEC`: an int (kept raw), or three floats in 0..1 (opaque).
 fn rgb(v: &Value) -> Result<i32> {
     if v.is_array() {
         let [r, g, b] = vector::<3>(v)?;
@@ -476,24 +479,6 @@ pub struct SwitchCase {
 }
 
 impl ItemModelNode {
-    /// Whether this node tree always resolves to the exact same layers, transforms, and tints
-    /// for a plain stack (no component patch) regardless of [`Context`] (owner, level, display
-    /// context, seed, count) or [`ItemEnv`] callbacks.
-    pub fn is_static_without_components(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Model(leaf) => leaf.tints.iter().all(TintSource::is_constant),
-            Self::Composite { models, .. } => models.iter().all(Self::is_static_without_components),
-            Self::Condition { .. }
-            | Self::Select { .. }
-            | Self::RangeDispatch { .. }
-            | Self::Special { .. }
-            | Self::RegisteredSpecial { .. }
-            | Self::FluidContainer(_)
-            | Self::BundleSelectedItem
-            | Self::Registered { .. } => false,
-        }
-    }
     pub fn decode(v: &Value) -> Result<Self> {
         let m = object(v)?;
         let kind = ident(required(m, "type")?)?;
@@ -702,14 +687,14 @@ impl SwitchCase {
         let m = object(v)?;
         let when = required(m, "when")?;
         // `compactListCodec`: a list, or one value; the list must not be empty.
-        let raw: Vec<&Value> = match when {
-            Value::Array(a) if !a.is_empty() => a.iter().collect(),
+        let raw: &[Value] = match when {
+            Value::Array(a) if !a.is_empty() => a,
             Value::Array(_) => return Err(err("list must have contents")),
-            single => vec![single],
+            single => std::slice::from_ref(single),
         };
         Ok(Self {
             values: raw
-                .into_iter()
+                .iter()
                 .map(|v| property.decode_value(v))
                 .collect::<Result<_>>()?,
             model: ItemModelNode::decode(required(m, "model")?)?,
@@ -1068,7 +1053,7 @@ impl NumericProperty {
 
 /// The item components a stack carries: a prototype plus an explicit patch
 /// (`None` removes a prototype component).
-pub type Components = BTreeMap<String, Value>;
+pub type Components = serde_json::Map<String, Value>;
 
 /// A stack's components read in place: its patch first, then its item's defaults. Reading one copies
 /// nothing, where [`ItemModels::components`] clones the defaults for a stack with a patch (an enchanted
@@ -1172,6 +1157,19 @@ pub struct LevelState {
     pub respawn: Option<GlobalPos>,
     /// `tickRateManager().runsNormally()`.
     pub runs_normally: bool,
+    /// The level's chunk alias (`horizon_core::chunk_alias`). Positions stored in items, such as
+    /// a lodestone compass's target, name the stored block; a needle points at its alias nearest
+    /// the owner.
+    pub alias: horizon_core::chunk_alias::LevelAlias,
+}
+/// The centre of block column (`x`, `z`) at its alias nearest `owner` (x, z).
+fn nearest_centre(
+    alias: &horizon_core::chunk_alias::LevelAlias,
+    [x, z]: [i32; 2],
+    owner: [f64; 2],
+) -> [f64; 2] {
+    let (x, z) = alias.nearest_block(x, z, &[owner]);
+    [f64::from(x) + 0.5, f64::from(z) + 0.5]
 }
 /// Everything about the surroundings that is not in the stack.
 #[derive(Clone, Debug)]
@@ -1308,6 +1306,9 @@ pub enum LayerContent {
     },
     /// `MissingItemModel`.
     Missing,
+    /// A special renderer refused this stack. Unlike a missing resource, this also refuses
+    /// any containing special renderer's answer.
+    Refused,
     /// What a mod's registered special model type drew for the stack, prepared for drawing
     /// (`ItemEnv::special_model_parts`): each part's geometry is its own model's quads, posed
     /// under the layer's transform; the display transforms, particle and GUI light are `base`'s,
@@ -1335,16 +1336,28 @@ impl PartialEq for PreparedParts {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-/// One resource model a mod's special model renderer draws.
+/// What a [`SpecialPart`] draws: a resource model of the packs or a nested item stack.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpecialPartKind {
+    /// The model's id (`mymod:item/skillet_pan`), drawn as the model resource itself.
+    Model(String),
+    /// A nested item stack, resolved through the item model resolver at draw time under
+    /// `display`.
+    Stack {
+        stack: StackView,
+        display: DisplayContext,
+    },
+}
+/// One resource model or nested item stack a mod's special model renderer draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpecialPart {
-    /// The model's id (`mymod:item/skillet_pan`), drawn as the model resource itself.
-    pub model: String,
+    /// What this part draws: a resource model of the packs or a nested item stack.
+    pub kind: SpecialPartKind,
     /// Where it is drawn, in the special model's space (blocks, as the base model's elements
-    /// over 16).
+    /// over 16). For a [`SpecialPartKind::Stack`] part, places the inner item's centre.
     pub pose: Mat4,
     /// ARGB per tint index, as an item model's `tints`; a quad whose index is past them draws
-    /// white.
+    /// white. Not used for a [`SpecialPartKind::Stack`] part.
     pub tints: Vec<i32>,
     /// Optional per-layer item display transform; when `None`, inherits the base model's display
     /// transform.
@@ -1367,15 +1380,22 @@ pub struct ResolvedItem {
 #[derive(Default)]
 pub struct ItemModels {
     pub definitions: BTreeMap<String, ClientItem>,
-    pub prototypes: Arc<BTreeMap<String, Components>>,
+    pub prototypes: Arc<BTreeMap<String, Value>>,
 }
 
 impl ItemModels {
+    fn prototype(&self, item: &str) -> &Components {
+        static NONE: std::sync::LazyLock<Components> = std::sync::LazyLock::new(Components::new);
+        self.prototypes
+            .get(item)
+            .and_then(Value::as_object)
+            .unwrap_or(&NONE)
+    }
+
     /// The stack's components: its item's defaults with the stack's patch on top. A stack
     /// with no patch (most stacks a screen draws) borrows the defaults instead of copying them.
     pub fn components(&self, stack: &StackView) -> std::borrow::Cow<'_, Components> {
-        static NONE: Components = BTreeMap::new();
-        let prototype = self.prototypes.get(&stack.item).unwrap_or(&NONE);
+        let prototype = self.prototype(&stack.item);
         if stack.patch.is_empty() {
             return std::borrow::Cow::Borrowed(prototype);
         }
@@ -1383,9 +1403,8 @@ impl ItemModels {
     }
     /// The stack's components, read in place (see [`ComponentsView`]).
     pub fn components_view<'a>(&'a self, stack: &'a StackView) -> ComponentsView<'a> {
-        static NONE: Components = BTreeMap::new();
         ComponentsView {
-            prototype: self.prototypes.get(&stack.item).unwrap_or(&NONE),
+            prototype: self.prototype(&stack.item),
             patch: &stack.patch,
         }
     }
@@ -1435,7 +1454,7 @@ impl ItemModels {
         if item == "minecraft:air" {
             return None;
         }
-        let prototype = self.prototypes.get(item)?;
+        let prototype = self.prototypes.get(item)?.as_object()?;
         if prototype_has_foil(item, prototype) {
             return None;
         }
@@ -1741,7 +1760,7 @@ impl Resolve<'_> {
                     .special_model_parts(*slot, base, config, self.stack)
                 {
                     Some(prepared) => LayerContent::Parts(prepared),
-                    None => LayerContent::Missing,
+                    None => LayerContent::Refused,
                 };
                 out.layers.push(Layer {
                     content,
@@ -2092,11 +2111,12 @@ impl Resolve<'_> {
         };
         let valid = target_pos.as_ref().filter(|t| {
             t.dimension == level.dimension && {
-                let c = [
-                    f64::from(t.pos[0]) + 0.5,
-                    f64::from(t.pos[1]) + 0.5,
-                    f64::from(t.pos[2]) + 0.5,
-                ];
+                let [cx, cz] = nearest_centre(
+                    &level.alias,
+                    [t.pos[0], t.pos[2]],
+                    [owner.position[0], owner.position[2]],
+                );
+                let c = [cx, f64::from(t.pos[1]) + 0.5, cz];
                 let d = [
                     c[0] - owner.position[0],
                     c[1] - owner.position[1],
@@ -2120,10 +2140,11 @@ impl Resolve<'_> {
             let rotation = no_target.value(wobble) + hash as f32 / 2.147_483_6E9;
             return positive_modulo(rotation, 1.0);
         };
-        let center = [
-            f64::from(target.pos[0]) + 0.5,
-            f64::from(target.pos[2]) + 0.5,
-        ];
+        let center = nearest_centre(
+            &level.alias,
+            [target.pos[0], target.pos[2]],
+            [owner.position[0], owner.position[2]],
+        );
         let angle_to_target = ((center[1] - owner.position[2]).atan2(center[0] - owner.position[0])
             / f64::from(std::f32::consts::PI * 2.0)) as f32;
         let owner_y = positive_modulo(owner.visual_rotation_y_degrees / 360.0, 1.0);
@@ -2302,3 +2323,32 @@ mod fluid_container_tests;
 mod foreign_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod alias_compass_tests {
+    use super::nearest_centre;
+    use horizon_core::chunk_alias::{LevelAlias, RepeatX};
+
+    /// A needle points at the alias of its target nearest its owner (X repeating every 1024
+    /// chunks), and at the target itself without an alias.
+    #[test]
+    fn a_needle_points_at_the_alias_nearest_its_owner() {
+        let ring = LevelAlias::new(Some(std::sync::Arc::new(RepeatX(1024))));
+        assert_eq!(
+            nearest_centre(&ring, [100, 5], [16494.5, 0.0]),
+            [16484.5, 5.5]
+        );
+        assert_eq!(
+            nearest_centre(&ring, [100, 5], [-16273.5, 0.0]),
+            [-16283.5, 5.5]
+        );
+        assert_eq!(
+            nearest_centre(&ring, [16000, 5], [10.0, 0.0]),
+            [-383.5, 5.5]
+        );
+        assert_eq!(
+            nearest_centre(&LevelAlias::NONE, [100, 5], [16494.5, 0.0]),
+            [100.5, 5.5]
+        );
+    }
+}

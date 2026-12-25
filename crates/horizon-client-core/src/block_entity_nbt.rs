@@ -189,6 +189,7 @@ impl<'a> Fields<'a> {
     fn container(&mut self, size: usize, also_when_empty: bool) {
         if !self.loot_table() {
             self.items(size, also_when_empty);
+            self.keep_compound(WAITING_LOOT);
         }
     }
     /// An optional `ItemStack` (`RecordItem`, `Book`, `item`).
@@ -202,6 +203,10 @@ impl<'a> Fields<'a> {
         }
     }
 }
+
+/// Holds the `LootTable` and `LootTableSeed` of a container that got items while its table was
+/// missing: beside `LootTable` no container, vanilla's included, reads its `Items`.
+pub const WAITING_LOOT: &str = "horizon:waiting_loot";
 
 /// `ComponentSerialization.CODEC` on loaded NBT: a literal without style is a plain
 /// string; anything else is kept as loaded.
@@ -334,6 +339,13 @@ pub fn stack(tag: &Tag) -> Option<Tag> {
     {
         out.push(("components", c.clone()));
     }
+    use horizon_core::provenance::{STACK_ID_NBT_KEY, in_disk_codec};
+    if in_disk_codec()
+        && let Some(id @ Tag::Long(raw)) = tag.get(STACK_ID_NBT_KEY)
+        && *raw != 0
+    {
+        out.push((STACK_ID_NBT_KEY, id.clone()));
+    }
     Some(Tag::compound(out))
 }
 /// `ItemStackTemplate.CODEC`: an item id or `{id, count?, components?}`.
@@ -416,6 +428,12 @@ pub fn sign_side(tag: Option<&Tag>) -> Tag {
     let Some(messages) = lines else {
         return empty_sign_side();
     };
+    // `Codec.BOOL` fails the whole side on a non-numeric glow, as above.
+    if let Some(glow) = tag.and_then(|t| t.get("has_glowing_text"))
+        && codec_flag(Some(glow)).is_none()
+    {
+        return empty_sign_side();
+    }
     let mut out = vec![
         ("messages", Tag::List(messages)),
         (
@@ -611,6 +629,9 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
                 && is_record(c)
             {
                 f.put("ticks_since_song_started", Tag::Long(ticks));
+            }
+            if let Some(position) = int(tag.get("playlist_position")) {
+                f.put("playlist_position", Tag::Int(position));
             }
         }
         "minecraft:sign" | "minecraft:hanging_sign" => {
@@ -1062,6 +1083,12 @@ mod tests {
         );
         let front = glowing.get("front_text").unwrap();
         assert_eq!(front.get("has_glowing_text"), Some(&Tag::Byte(1)));
+        // A non-numeric glow fails the whole side, like a bad messages list.
+        let dark = canon(
+            r#"{id:"minecraft:sign",x:1,y:2,z:3,front_text:{messages:["a","","",""],has_glowing_text:"yes"}}"#,
+        );
+        let front = dark.get("front_text").unwrap();
+        assert_eq!(front, &empty_sign_side());
         let piston = canon(r#"{id:"minecraft:piston",x:1,y:2,z:3,extending:256,source:513}"#);
         assert_eq!(piston.get("extending"), Some(&Tag::Byte(0)));
         assert_eq!(piston.get("source"), Some(&Tag::Byte(1)));

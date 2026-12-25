@@ -76,9 +76,9 @@ LAUNCHER_PATHS = [
     "launcher/",
     "crates/horizon-addresses/",
     "crates/horizon-anticheat/",
+    "crates/horizon-antidupe/",
     "crates/horizon-assets/",
     "crates/horizon-bench/",
-    "crates/horizon-chat-filter/",
     "crates/horizon-core/",
     "crates/horizon-cosmetics/",
     "crates/horizon-friends/",
@@ -94,6 +94,7 @@ LAUNCHER_PATHS = [
     "crates/horizon-mod-source/",
     "crates/horizon-mod-surface/",
     "crates/horizon-mod-vocab/",
+    "crates/horizon-modrinth/",
     "crates/horizon-perf-format/",
     "crates/horizon-platform/",
     "crates/horizon-port-pack/",
@@ -103,6 +104,7 @@ LAUNCHER_PATHS = [
     "crates/horizon-server-files/",
     "crates/horizon-server-launch/",
     "crates/horizon-shader-api/",
+    "crates/horizon-simd/",
     "crates/horizon-system/",
     "crates/horizon-telemetry/",
     "crates/horizon-theme/",
@@ -177,7 +179,7 @@ def exporters():
     """The exporter and oracle sources horizon-prepare compiles: those its sources name."""
     names = set()
     for source in (ROOT / "crates" / "horizon-prepare" / "src").glob("*.rs"):
-        names.update(re.findall(r'"([A-Z]\w+\.java)"', source.read_text()))
+        names.update(re.findall(r'"([A-Z]\w+\.java)"', source.read_text(encoding="utf-8")))
     return {EXPORTERS + name for name in names}
 
 
@@ -299,13 +301,17 @@ def changed_paths(commit):
     return [os.fsdecode(path) for path in raw.split(b"\0") if path]
 
 
-def merged_pull_request_metadata():
-    """Repository-owned merge identities and note fields, without one network call per PR."""
+def merged_pull_request_metadata(wanted):
+    """Repository-owned merge identities and note fields of at least the `wanted` (number, merge commit) pairs this
+    repository has, without one network call per PR. Newest pull requests first, and no further than the last wanted
+    one: a release's are recent, and reading all 14,852 took 113 s of every decision (2026-12-24). A pair another
+    repository's history brought is found nowhere, so it reads them all. By creation: a pull request updated between
+    two pages can't move past the reader."""
     owner, name = REPO.split("/")
     query = """
     query($owner: String!, $name: String!, $endCursor: String) {
       repository(owner: $owner, name: $name) {
-        pullRequests(first: 100, states: MERGED, after: $endCursor) {
+        pullRequests(first: 100, states: MERGED, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
           nodes {
             number title url mergedAt mergeCommit { oid } author { login }
             labels(first: 100) { nodes { name } }
@@ -316,11 +322,12 @@ def merged_pull_request_metadata():
       }
     }
     """
-    pages = gh_json("api", "graphql", "--paginate", "--slurp",
-                    "-F", f"owner={owner}", "-F", f"name={name}", "-f", f"query={query}")
-    owned = {}
-    for page in pages:
-        for data in page["data"]["repository"]["pullRequests"]["nodes"]:
+    owned, cursor = {}, None
+    while True:
+        after = ("-f", f"endCursor={cursor}") if cursor else ()
+        page = gh_json("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", *after, "-f", f"query={query}")
+        found = page["data"]["repository"]["pullRequests"]
+        for data in found["nodes"]:
             # A historical merge commit can have been removed by a force-push. It cannot
             # match a reachable candidate; GraphQL explicitly permits a null commit.
             if data["mergeCommit"] is None:
@@ -334,6 +341,9 @@ def merged_pull_request_metadata():
                 "author": (data["author"] or {}).get("login", ""),
                 "merged_at": dt.datetime.fromisoformat(data["mergedAt"].replace("Z", "+00:00")),
             }
+        if owned.keys() >= wanted or not found["pageInfo"]["hasNextPage"]:
+            break
+        cursor = found["pageInfo"]["endCursor"]
     return owned
 
 
@@ -376,12 +386,16 @@ def last_release(releases, kind):
     return max(ours, key=lambda release: tag_key(release["tag_name"]), default=None)
 
 
+def counts_for_release(pr):
+    return bool(pr["paths"]) and "skip-release" not in pr["labels"]
+
+
 def decision(kind, prs, now, paused=False, force=False, new_line=None, blockers=()):
     """Whether to release now, and why. prs: the merged pull requests since the last release, each with the
     files it changed under "paths" (player-facing ones only) and when it merged ("merged_at"). new_line: the
     release line ("0.2") when it has no release of this kind yet; its first goes out at once. blockers: the open
     release-blocker issues; they hold every release, forced ones too."""
-    counted = [pr for pr in prs if pr["paths"] and "skip-release" not in pr["labels"]]
+    counted = [pr for pr in prs if counts_for_release(pr)]
     urgent = [pr for pr in counted if "release-now" in pr["labels"]]
     merged = [pr["merged_at"] for pr in counted if pr.get("merged_at")]
     max_wait = LAUNCHER_MAX_WAIT if kind == "launcher" else MAX_WAIT
@@ -496,7 +510,7 @@ def line_intro(kind, version, previous):
 
 def notes(kind, version, prs, issues, previous=None):
     """(title, body) of a release. previous: the release before it, for a line's first release."""
-    shown = [pr for pr in prs if pr["paths"] and "skip-release" not in pr["labels"]]
+    shown = [pr for pr in prs if counts_for_release(pr)]
     new = [pr for pr in shown if "feature" in pr["labels"]]
     fixed = [pr for pr in shown if "feature" not in pr["labels"]]
     if kind == "game":
@@ -574,7 +588,7 @@ def nightly_builds_today(today):
 def nightly_decision(release, reason, prs, building, built_today, force=False, cap=NIGHTLY_CAP):
     """The train's decision held back by the Nightly build: one at a time, and at most `cap` a day unless a pull
     request is labelled release-now or the run is forced. Returns (release, reason, urgent)."""
-    urgent = force or any("release-now" in pr["labels"] for pr in prs if pr["paths"])
+    urgent = force or any("release-now" in pr["labels"] for pr in prs if counts_for_release(pr))
     if not release:
         return False, reason, urgent
     if building:
@@ -600,8 +614,8 @@ def merged_between(kind, base, head):
     if not candidates:
         return []
     # Merge subjects survive imports and PR numbers are repository-local. Fetch this
-    # repository's merge identities AND note fields in one fully paginated query.
-    owned = merged_pull_request_metadata()
+    # repository's merge identities AND note fields in one paginated query.
+    owned = merged_pull_request_metadata(set(candidates))
     prs = []
     for number, commit in candidates:
         if (number, commit) not in owned:
@@ -620,21 +634,23 @@ def passed_on(workflow, sha):
     return bool(done) and done[0]["conclusion"] == "success"
 
 
+def parity_gate():
+    """tools/parity_gate.py, which imports this module: found when it is needed."""
+    if __package__:
+        from . import parity_gate as gate
+    else:
+        import parity_gate as gate
+    return gate
+
+
 def green_main_head(parity=False):
     """The newest commit on main whose checks passed: what an automatic release builds. With parity (game
-    releases), the newest commit parity-main passed on whose checks passed too: parity-main runs on batches of
-    merges, so the commits a run skipped are covered by the next one, and a superseded run counts for nothing. A
-    later batch that failed holds only the merges after that commit, which the green one doesn't contain."""
+    releases), the newest commit the vanilla harnesses passed on (tools/parity_gate.py) whose checks passed too. They
+    don't run on every commit: one they skipped is covered by the next run. A later run that failed holds only the
+    merges after that commit, which the green one doesn't contain (2026-11-02: no Nightly for 30 h while main had a
+    green commit)."""
     if parity:
-        # Only the successful runs: while merges land, one run at a time finishes (the pending one is replaced at
-        # every push), and a later failed or timed-out batch must not starve the Nightly of the commit an earlier
-        # run passed (2026-11-02: no Nightly for 30 h while main had a green commit parity-main had passed).
-        runs = gh_json("run", "list", "--repo", REPO, "--workflow", "parity-main", "--branch", "main", "--event",
-                       "push", "--status", "success", "--limit", "20", "--json", "headSha,status,conclusion")
-        for entry in runs:
-            if entry["status"] == "completed" and entry["conclusion"] == "success" and passed_on("checks", entry["headSha"]):
-                return entry["headSha"]
-        return None
+        return parity_gate().newest_green(also=lambda sha: passed_on("checks", sha))
     # 50, not 10: a busy hour of merges cancels many runs, which pushes the last finished one out of a short window.
     runs = gh_json("run", "list", "--repo", REPO, "--workflow", "checks", "--branch", "main", "--event", "push",
                    "--limit", "50", "--json", "headSha,status,conclusion")
@@ -657,7 +673,7 @@ def main():
     parser.add_argument("--kind", choices=["game", "launcher"], required=True)
     parser.add_argument("--head", help="the commit to release (default: the newest commit on main whose checks passed)")
     parser.add_argument("--tag", help="notes: the release's tag")
-    parser.add_argument("--force", action="store_true", help="release even without player-facing changes, before merges settle, while paused or before parity-main passed")
+    parser.add_argument("--force", action="store_true", help="release even without player-facing changes, before merges settle, while paused or before the vanilla harnesses passed")
     parser.add_argument("--out", type=Path, help="notes: write title.txt and body.md here")
     parser.add_argument("--now", help="the time to decide at (ISO 8601; default now)")
     parser.add_argument("--smoke", type=Path, help="gate: the release smoke test's report (smoke-test.json)")
@@ -676,12 +692,12 @@ def main():
                 summary.write(f"### {line}\n")
         return 1 if problem else 0
 
-    # Game releases ship only a commit the vanilla harnesses passed on (parity-main, docs/release-flow.md).
+    # Game releases ship only a commit the vanilla harnesses passed on (tools/parity_gate.py, docs/release-flow.md#parity-on-main).
     parity = args.kind == "game" and args.command == "decide" and not args.force
     head = args.head or green_main_head(parity)
     if not head:
         result = {"release": False, "reason": "main's latest checks did not pass" + (
-            " or parity-main did not pass on them" if parity else "")}
+            " or the vanilla harnesses did not pass on them" if parity else "")}
         print(json.dumps(result, indent=1))
         write_outputs({"release": "false", "reason": result["reason"]})
         return 0
@@ -710,8 +726,8 @@ def main():
     blockers = open_blockers() if args.kind == "game" else []
     release, reason = decision(args.kind, prs, now, os.environ.get("RELEASES_PAUSED") == "1", args.force, new_line,
                                blockers)
-    if release and args.head and parity and not (passed_on("parity-main", head) and passed_on("checks", head)):
-        release, reason = False, f"waiting for checks and parity-main to pass on {head[:9]}"
+    if release and args.head and parity and not (parity_gate().passed(head) and passed_on("checks", head)):
+        release, reason = False, f"waiting for checks and the vanilla harnesses to pass on {head[:9]}"
     urgent = False
     if args.kind == "game":
         release, reason, urgent = nightly_decision(release, reason, prs, nightly_building(now),

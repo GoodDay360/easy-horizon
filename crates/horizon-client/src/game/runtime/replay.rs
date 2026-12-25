@@ -1,6 +1,6 @@
 //! Recording a session's packets as `.mcpr` and playing them back in a `Game`: the `/studio record`
 //! and `/studio replay` commands (chat and `horizon-ctl`), the replay's clock and its world. This is
-//! platform (docs/layers.md, "Replays"); Studio's editor (`studio.rs`) builds on it.
+//! platform (docs/layers.md, "Replays"); the replay editor is the Replay Studio mod, on the mod API.
 
 use super::{Game, PendingWorldEntry, Screen};
 use horizon_client::{
@@ -14,6 +14,20 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// The control socket's `studio` commands, for `help`.
+pub(super) const HELP: &[&str] = &[
+    "studio record start [NAME]     start recording clientbound packets into .mcpr archive",
+    "studio record stop             stop recording and finalize .mcpr archive",
+    "studio record status           query recording status (active, elapsed, packets, bytes)",
+    "studio replay open PATH        open .mcpr recording archive for playback",
+    "studio replay pause            pause replay playback",
+    "studio replay resume           resume replay playback",
+    "studio replay speed MULTIPLIER set replay playback speed (0.01..20.0)",
+    "studio replay seek MS          seek replay playback to timestamp in milliseconds",
+    "studio replay status           query replay playback status",
+    "studio replay close            close active replay session",
+];
 
 /// A recorded `PlayerPosition` that moves the local player relative to where it is (a rotation
 /// or velocity relative to it moves nothing).
@@ -38,6 +52,9 @@ pub(super) struct Replay {
     pub(super) standalone: bool,
     pub(super) last_tick: Option<std::time::Instant>,
     pub(super) virtual_tick_ms: f32,
+    /// The registries the replay was recorded with, when its file kept them: a standalone
+    /// replay applies them in place of the vanilla ones, on open and after each seek.
+    pub(super) registries: Option<std::sync::Arc<horizon_protocol::registry::Dynamic>>,
     recording_error_reported: bool,
     /// The playing recording's id: its file name without `.mcpr`.
     pub(super) recording: String,
@@ -155,6 +172,32 @@ impl Game<'_> {
             .unwrap_or_else(|| self.clock.camera_fraction())
     }
 
+    /// A key pressed while a replay plays in play: Escape closes it, P opens the pause menu, and
+    /// nothing reaches the recorded player.
+    pub(super) fn replay_key(&mut self, key: winit::keyboard::KeyCode) {
+        use winit::keyboard::KeyCode;
+        match key {
+            KeyCode::Escape => {
+                self.close_studio_replay();
+            }
+            KeyCode::KeyP => {
+                self.pause_focus = None;
+                self.set_screen(Screen::Paused);
+                if self.screen == Screen::Paused {
+                    self.pause_menu = true;
+                    self.capture(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A mouse button while a replay plays in play is the replay's: it never reaches the
+    /// recorded player.
+    pub(super) fn replay_takes_click(&self) -> bool {
+        self.screen == Screen::Playing && self.replay.playing()
+    }
+
     /// In-game chat command handler: `/studio <record|replay> ...`.
     /// Returns true if the command was recognized and handled.
     pub(super) fn studio_command(&mut self, command: &str) -> bool {
@@ -171,9 +214,6 @@ impl Game<'_> {
         }
 
         match words[0] {
-            "freecam" | "keyframe" | "path" if super::studio::EDITOR => {
-                return self.studio_editor_command(&words);
-            }
             "record" => match words.get(1).copied() {
                 Some("start") => match self.start_studio_recording(words.get(2).copied()) {
                     Ok(v) if v["ok"].as_bool() == Some(true) => {
@@ -413,6 +453,19 @@ impl Game<'_> {
         }
     }
 
+    /// The recording's own registries, applied as a live join applies the server's, so its
+    /// biome ids, dimension types and tags mean what they meant when it was made. Run after
+    /// each fresh synthetic remote (open and standalone seek); a recording from before its
+    /// registries were kept leaves the vanilla ones.
+    fn apply_replay_registries(&mut self) -> std::io::Result<()> {
+        if let Some(registries) = self.replay.registries.clone() {
+            self.set_registries(registries).map_err(|why| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Bring replay state to a target timestamp. A seek forward plays on: only the packets
     /// between the clock and the target are applied, paused or playing, since every packet up
     /// to the clock already was. A standalone replay seeking back (or forward across a relative
@@ -449,6 +502,8 @@ impl Game<'_> {
                     });
                     match rebuilt {
                         Ok(packets) => {
+                            self.apply_replay_registries()
+                                .map_err(|why| self.fail_studio_replay(why))?;
                             self.reset_replay_world_extras();
                             packets
                         }
@@ -497,6 +552,14 @@ impl Game<'_> {
         error
     }
 
+    /// A fresh ClientLevel starts at Difficulty.NORMAL; a recording changes it only when
+    /// ChangeDifficulty is replayed (`ClientPacketListener.java:507,1864`).
+    fn reset_replay_difficulty(&mut self) {
+        self.ui.difficulty = 2;
+        self.level.difficulty_locked = false;
+        self.remote_world_options_difficulty(self.ui.difficulty, self.level.difficulty_locked);
+    }
+
     /// What the recording's packets set on the game outside the replay's session (which
     /// `init_remote_for_replay` makes anew), back as a fresh open has it, so the world rebuilt
     /// from the start shows only what the packets replayed set.
@@ -524,6 +587,17 @@ impl Game<'_> {
         self.cooldowns = Default::default();
         self.sleeping = None;
         self.sleep_timer = 0;
+        self.reset_replay_difficulty();
+        self.remote_close_local();
+        self.close_dialogs();
+        self.link_prompt = None;
+        self.command_prompt = None;
+        self.server_packs.prompt = None;
+        self.book = None;
+        self.sign_edit = None;
+        self.ui.death_time = 0;
+        self.ui.death_confirm = None;
+        self.ui.death_cause = None;
     }
 
     fn dispatch_studio_replay_packets(
@@ -586,7 +660,6 @@ impl Game<'_> {
             // from the next one.
             let position = driver.position_ms();
             self.replay.last_tick = Some(now);
-            self.studio_replay_advanced();
             if self.replay.reported_ms.is_some() {
                 self.replay.reported_ms = Some(position);
                 self.native_replay_advanced(position);
@@ -637,7 +710,6 @@ impl Game<'_> {
         if self.player_model.is_none() {
             self.tick_player_model();
         }
-        self.studio_replay_advanced();
         self.announce_replay_advance();
         Ok(())
     }
@@ -715,7 +787,6 @@ impl Game<'_> {
 
     pub(super) fn report_export_replay(&mut self, partial: f32) {
         self.replay.virtual_tick_ms = partial * 50.0;
-        self.studio_replay_advanced();
         self.announce_replay_advance();
     }
 
@@ -809,7 +880,6 @@ impl Game<'_> {
                 }
                 _ => Ok(Some(json!({ "error": "unknown studio replay subcommand" }))),
             },
-            Some("screen") if super::studio::EDITOR => self.studio_screen_control(words),
             _ => Ok(Some(json!({ "error": "unknown studio command" }))),
         }
     }
@@ -852,7 +922,13 @@ impl Game<'_> {
             is_singleplayer,
             horizon_core::release::VERSION.into(),
         );
-        match horizon_client::studio::StudioRecorder::start(path.clone(), meta) {
+        // The registries the play packets' ids index: the replay applies them on open.
+        let configuration = horizon_client::studio::configuration::packets(&r.registries);
+        match horizon_client::studio::StudioRecorder::start_with_configuration(
+            path.clone(),
+            meta,
+            &configuration,
+        ) {
             Ok(recorder) => {
                 self.replay.recording_error_reported = false;
                 // Their own tab entry (the skin) stays in the recording; everyone else's stays out.
@@ -860,6 +936,18 @@ impl Game<'_> {
                 r.session.start_recording(recorder, |recorder| {
                     self.dump_world_snapshot_to_recorder(recorder);
                 });
+                // A writer that gave out during the baseline leaves a recording without its
+                // opening: it does not start.
+                if let Some(error) = r
+                    .session
+                    .recorder_status()
+                    .filter(|status| !status.active)
+                    .and_then(|status| status.error)
+                {
+                    let _ = r.session.stop_recording();
+                    let _ = std::fs::remove_file(&path);
+                    return Err(StudioRecordError::Disk(std::io::Error::other(error)));
+                }
                 Ok(path)
             }
             Err(error) => Err(StudioRecordError::Disk(error)),
@@ -897,9 +985,6 @@ impl Game<'_> {
 
     pub(super) fn open_studio_replay(&mut self, path: &str) -> Result<Value> {
         self.drop_stale_replay();
-        if let Err(error) = self.save_studio_camera_track() {
-            return Ok(json!({ "ok": false, "error": error.to_string() }));
-        }
         // A replay is never watched on top of a live session: the server's time, weather, blocks
         // and entities would mix with the recording's. Leave the session as Disconnect or Save
         // and Quit does, then open the replay standalone once the title is back.
@@ -971,11 +1056,31 @@ impl Game<'_> {
         };
         self.drop_stale_replay();
         let standalone = self.replay.driver.is_none() && self.remote.is_none();
-        if self.remote.is_none()
-            && let Err(error) = self.init_remote_for_replay()
-        {
-            log::error!("Failed to initialize studio replay session: {error}");
-            return Ok(json!({ "ok": false, "error": error.to_string() }));
+        // A replay opened over a standalone one keeps its synthetic session; it is made anew
+        // so the recording opened has its own registries and none of the old one's.
+        let kept_standalone = self.replay.driver.is_some() && self.replay.standalone;
+        if self.remote.is_none() || kept_standalone {
+            if let Err(error) = self.init_remote_for_replay() {
+                log::error!("Failed to initialize studio replay session: {error}");
+                return Ok(json!({ "ok": false, "error": error.to_string() }));
+            }
+            // The recording's own registries, when its file kept them.
+            self.replay.registries =
+                horizon_client::studio::configuration::registries(driver.configuration())
+                    .map(std::sync::Arc::new);
+            if let Err(why) = self.apply_replay_registries() {
+                self.replay.registries = None;
+                if kept_standalone {
+                    return Err(self.fail_studio_replay(why).into());
+                }
+                if let Some(mut remote) = self.remote.take() {
+                    remote.session.disconnect();
+                }
+                return Ok(json!({ "ok": false, "error": why.to_string() }));
+            }
+        } else {
+            // A replay in a live world plays on that session's registries.
+            self.replay.registries = None;
         }
         if self.replay.driver.is_none() {
             self.replay.connection = self.replay.connections;
@@ -990,14 +1095,13 @@ impl Game<'_> {
             // A replay opened over another: mods hear the old one close before the new one opens.
             // The kept synthetic session isn't made anew, so what the old recording set outside
             // it goes here.
-            self.ui.chat.clear();
+            self.clear_chat_for_new_session(false);
             self.reset_replay_world_extras();
             self.native_replay_closed(&previous);
         } else {
             self.replay.previous_camera_type = Some(self.camera_type);
             self.replay.standalone = standalone;
         }
-        self.studio_replay_opened(&mut driver);
         self.replay.recording = recording.clone();
         self.replay.generation += 1;
         self.replay.reported_ms = None;
@@ -1007,9 +1111,17 @@ impl Game<'_> {
         self.replay.driver = Some(Box::new(driver));
         self.camera_type = horizon_client::camera::CameraType::FirstPerson;
         self.title = None;
-        self.screen = Screen::Playing;
+        self.set_screen(Screen::Playing);
+        if self.screen == Screen::Playing {
+            self.audio.resume();
+        }
         self.capture(false);
         self.dragging = false;
+        // A standalone replay is a fresh ClientLevel; one opened over another already reset
+        // this, and an in-world replay keeps its world's difficulty.
+        if standalone {
+            self.reset_replay_difficulty();
+        }
         // After the resets: a screen the snapshot opens (a workstation's) stays open.
         self.dispatch_studio_replay_packets(opening);
         // Apply timestamp-zero login, player pose, and chunk packets before the first rendered
@@ -1046,11 +1158,15 @@ impl Game<'_> {
         let closed = true;
         self.capture(false);
         if standalone {
+            // The replay's synthetic connection goes: no detached menu
+            // from it may outlive it.
+            self.mod_screen_detached_menu = None;
             if let Some(mut remote) = self.remote.take() {
                 remote.session.disconnect();
             }
             self.using = None;
             self.end_mod_use();
+            self.close_udp_sockets();
             if let Err(error) = self.finish_close_world() {
                 log::error!("Failed to close standalone Studio replay cleanly: {error}");
             }
@@ -1059,23 +1175,22 @@ impl Game<'_> {
             // restore. Start the next world in first person with visible hands.
             self.camera_type = horizon_client::camera::CameraType::FirstPerson;
             if let Some(title) = self.title.as_mut() {
-                title.mode = horizon_client::title::Mode::Main;
+                title.apply_mode(horizon_client::title::Mode::Main);
             }
         } else if self.integrated.is_none() && self.lan.is_none() {
             let _ = self.close_world();
             if let Some(title) = self.title.as_mut() {
-                title.mode = horizon_client::title::Mode::Main;
+                title.apply_mode(horizon_client::title::Mode::Main);
             }
         }
         closed
     }
-    /// The replay itself ends: its edits saved, its driver dropped, mods told `replay_closed`.
+    /// The replay itself ends: its driver dropped, mods told `replay_closed`.
     /// The session it played on is left as it is. False when no replay was installed.
     pub(super) fn end_studio_replay(&mut self) -> bool {
         if let Some(export) = &mut self.export {
             export.interrupt_for_replay_close(self.renderer.as_mut());
         }
-        self.studio_replay_closing();
         if self.replay.driver.take().is_none() {
             return false;
         }
@@ -1087,7 +1202,6 @@ impl Game<'_> {
             self.camera_type = camera_type;
         }
         self.replay.last_tick = None;
-        self.studio_replay_closed();
         self.replay.reported_ms = None;
         self.replay.seek_report = false;
         // A part step of the wheel in the replay doesn't carry into the next session.
@@ -1168,7 +1282,7 @@ impl Game<'_> {
             let mut reader = horizon_protocol::buf::Reader::new(&encoded);
             if let Ok(id) = reader.varint() {
                 let payload = reader.rest();
-                recorder.record_packet_at(0, id, payload);
+                recorder.record_baseline_at(0, id, payload);
             }
         };
 
@@ -1177,20 +1291,22 @@ impl Game<'_> {
             horizon_protocol::packets::play::Login {
                 player_id: r.entity_id,
                 hardcore: self.level.hardcore,
-                levels: vec!["minecraft:overworld".into()],
+                levels: vec![r.level.clone()],
                 max_players: 20,
-                chunk_radius: self.settings.render_distance,
+                chunk_radius: r.view_distance,
                 simulation_distance: self.settings.simulation_distance,
                 reduced_debug_info: false,
                 show_death_screen: true,
                 limited_crafting: false,
                 spawn: horizon_protocol::packets::play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    seed: 0,
+                    // An id into the recording's dimension type registry (its configuration).
+                    dimension_type: r
+                        .registries
+                        .id("minecraft:dimension_type", &r.dimension.name)
+                        .unwrap_or(0),
+                    dimension: r.level.clone(),
                     game_type: 0,
                     previous_game_type: None,
-                    debug: false,
                     flat: false,
                     last_death: None,
                     portal_cooldown: 0,
@@ -1212,13 +1328,12 @@ impl Game<'_> {
         } else {
             (glam::DVec3::ZERO, self.yaw, self.pitch)
         };
-        let chunk_x = (pos.x.floor() as i32) >> 4;
-        let chunk_z = (pos.z.floor() as i32) >> 4;
-
+        // The cache's own centre, not the player's chunk: playback must take and keep the same
+        // slots, also while a proxy switch holds the two apart.
         let center_chunk = horizon_protocol::packets::play::Clientbound::SetChunkCacheCenter(
             horizon_protocol::packets::play::SetChunkCacheCenter {
-                x: chunk_x,
-                z: chunk_z,
+                x: r.chunk_center.0,
+                z: r.chunk_center.1,
             },
         );
         record_cb(center_chunk);
@@ -1271,16 +1386,32 @@ impl Game<'_> {
             &registry,
         );
 
+        // In view first: no two of those share a cache slot, so playback keeps a column outside
+        // the view that shares one with a column inside.
+        let mut chunks: Vec<_> = self.world.chunks.iter().collect();
+        chunks.sort_unstable_by_key(|&(&(x, z), _)| {
+            let inside = Self::chunk_inside_remote_range(r.chunk_center, r.view_distance, x, z);
+            (!inside, x, z)
+        });
         let mut count = 0;
-        for chunk in self.world.chunks.values() {
+        for (_, chunk) in chunks {
             let level_chunk = encoder.encode(chunk, &self.world.block_entities);
             record_cb(
                 horizon_protocol::packets::play::Clientbound::LevelChunkWithLight(level_chunk),
             );
             count += 1;
         }
+
+        // 4. The entities already in view: after the chunks they stand in. They go through the
+        // privacy filter, as the server's own would (`AddEntity` gets a fresh UUID; a later
+        // packet still matches it by entity id).
+        let entities = r.entity_mirror.packets();
+        for packet in &entities {
+            recorder.record_filtered_at(0, packet);
+        }
         log::info!(
-            "Studio Recorder: Dumped initial world snapshot ({count} chunks) at timestamp 0ms"
+            "Studio Recorder: Dumped initial world snapshot ({count} chunks, {} entities) at timestamp 0ms",
+            r.entity_mirror.len()
         );
     }
 }

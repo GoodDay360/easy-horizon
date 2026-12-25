@@ -293,8 +293,8 @@ fn client_player_ticks_on_the_death_screen_too() {
             ));
             game.cooldowns.add("minecraft:ender_pearl".into(), 3);
             game.sleep_timer = 4;
-            // LocalPlayer.tick waits for the client load and its chunk: only
-            // the other player's pair runs, and the level pass still ticks.
+            // LocalPlayer.tick waits for the client load: only the other
+            // player's pair runs, and the level pass still ticks.
             game.tick_remote().unwrap();
             // Player.tick owns both counters, so they wait with it.
             assert_eq!(game.cooldowns.remaining().next().unwrap().1, 3);
@@ -307,12 +307,18 @@ fn client_player_ticks_on_the_death_screen_too() {
             };
             assert_eq!(phases(), [("pre", "client", 789), ("post", "client", 789)]);
             game.remote.as_mut().unwrap().loaded_sent = true;
-            game.streaming
-                .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(0, 0));
+            // Once loaded, LocalPlayer.tick runs even where no chunk has come yet,
+            // and the player falls under gravity rather than standing still or
+            // falling at 0.1/tick.
+            assert!(!game.streaming.is_lit(0, 0));
+            game.player.as_mut().unwrap().ground.on_ground = true;
             // The other player's tick ends before the local player's starts.
             game.tick_remote().unwrap();
             assert_eq!(game.cooldowns.remaining().next().unwrap().1, 2);
             assert_eq!(game.sleep_timer, 5);
+            let local = game.player.as_ref().unwrap();
+            assert!(!local.ground.on_ground);
+            assert_eq!(local.velocity.y, -0.08 * f64::from(0.98_f32));
             game.screen = super::super::Screen::Dead;
             game.player
                 .as_mut()
@@ -407,4 +413,227 @@ fn a_mod_that_does_not_listen_is_never_asked_for_the_name_tag() {
     }
     let mods = vec![mod_api::ModEntry::new("other", Box::new(Other))].into();
     assert_eq!(tags_over_steve(mods), ["Steve"]);
+}
+
+/// Connects `game` as a client and takes the in-process handshake to the play state, so the
+/// client's play packets can be decoded on the server end, which is returned.
+fn connect_to_play(game: &mut super::super::Game<'_>) -> horizon_protocol::connection::Connection {
+    use horizon_protocol::{
+        connection::Connection,
+        packets::{Empty, configuration as cfg, login},
+    };
+    let (client, server) = horizon_protocol::connection::Pipe::pair();
+    let mut server = Connection::local(server);
+    server
+        .reader
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    game.connect_local(client, "play-client").unwrap();
+    server.recv().unwrap(); // Intention.
+    server.recv().unwrap(); // Hello.
+    server
+        .send(
+            &login::Clientbound::LoginFinished(login::LoginFinished {
+                profile: login::GameProfile {
+                    uuid: 456,
+                    name: "play-client".into(),
+                    properties: vec![],
+                },
+                session: 1,
+                options: 0,
+            })
+            .encode(),
+        )
+        .unwrap();
+    server.recv().unwrap(); // Login acknowledged.
+    server.recv().unwrap(); // Brand.
+    server.recv().unwrap(); // Client information.
+    server
+        .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+        .unwrap();
+    server.recv().unwrap(); // Finish configuration.
+    server
+}
+
+#[test]
+#[ignore = "daily"]
+fn start_local_player_gliding_from_the_tick_pre_hook_reports_the_start() {
+    use horizon_protocol::packets::{
+        Empty,
+        play::{self, Serverbound as S},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StartGlide(Arc<AtomicBool>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for StartGlide {
+        fn player_tick_pre(&self, host: HostSide<'_>, event: &mut mod_api::PlayerTickPreEvent) {
+            if let HostSide::Client(client) = host
+                && client.local_player() == Some(event.player)
+                && !self.0.swap(true, Ordering::SeqCst)
+            {
+                let living = client.living(event.player.entity()).unwrap();
+                assert_eq!(living.is_gliding(client), Some(false));
+                assert!(client.start_local_player_gliding());
+                assert_eq!(living.is_gliding(client), Some(true));
+            }
+        }
+    }
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let mods = vec![mod_api::ModEntry::new(
+        "start_glide",
+        Box::new(StartGlide(Arc::clone(&fired))),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.options.execution_role = super::super::execution_role::ExecutionRole::Client;
+            // Without a local player, the client setter refuses.
+            game.player = None;
+            assert!(!<dyn mod_api::ClientHost>::start_local_player_gliding(game));
+
+            let mut server = connect_to_play(game);
+
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.loaded_sent = true;
+            remote.profile = 456;
+            remote.entity_id = 42;
+            remote.level_load.finish();
+            game.player = horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(0.0, 64.0, 0.0),
+            )
+            .ok();
+            game.streaming
+                .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(0, 0));
+
+            // The server setter refuses on a client-connected game.
+            let local_living = game.living(game.local_player().unwrap().entity()).unwrap();
+            assert!(!game.living_start_gliding(local_living));
+
+            game.tick_remote().unwrap();
+            assert!(fired.load(Ordering::SeqCst));
+            assert!(game.player.as_ref().unwrap().fall_flying);
+
+            game.send(S::Punch(Empty));
+            let mut started = false;
+            loop {
+                let (id, payload) = server.recv().unwrap();
+                match S::decode(id, &payload).unwrap() {
+                    S::PlayerCommand(play::PlayerCommand {
+                        id: 42,
+                        action: 6,
+                        data: 0,
+                    }) => started = true,
+                    S::Punch(_) => break,
+                    _ => {}
+                }
+            }
+            assert!(started, "expected START_FALL_FLYING PlayerCommand packet");
+        })
+    });
+}
+
+/// Carries the local player a block east after their own move and stands them there, and notes
+/// the hooks it hears.
+struct Carry(Arc<Mutex<Vec<&'static str>>>);
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for Carry {
+    fn local_player_moved(
+        &self,
+        client: &mut dyn mod_api::ClientHost,
+        event: &mut mod_api::LocalPlayerMovedEvent,
+    ) {
+        assert_eq!(client.local_player(), Some(event.player));
+        self.0.lock().unwrap().push("moved");
+        assert!(!client.local_is_on_ground(), "nothing is under them");
+        assert_eq!(client.local_fall_distance(), Some(3.0));
+        assert!(client.reset_local_fall_distance());
+        assert_eq!(client.local_fall_distance(), Some(0.0));
+        let moved = client.move_local_player_by([1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(moved, Some([1.0, 0.0, 0.0]));
+        client.set_local_player_on_ground(true);
+    }
+    fn player_tick_post(&self, host: HostSide<'_>, event: &mut mod_api::PlayerTickPostEvent) {
+        if let HostSide::Client(client) = host
+            && client.local_player() == Some(event.player)
+        {
+            self.0.lock().unwrap().push("post");
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn what_a_mod_does_in_local_player_moved_is_in_the_ticks_position_report() {
+    use horizon_protocol::packets::{Empty, play::Serverbound as S};
+
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![mod_api::ModEntry::new(
+        "carry",
+        Box::new(Carry(Arc::clone(&heard))),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.options.execution_role = super::super::execution_role::ExecutionRole::Client;
+            let mut server = connect_to_play(game);
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.loaded_sent = true;
+            remote.profile = 456;
+            remote.entity_id = 42;
+            remote.level_load.finish();
+            let mut player = horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(8.5, 64.0, 8.5),
+            )
+            .unwrap();
+            player.fall_distance = 3.0;
+            game.player = Some(player);
+            game.streaming
+                .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(0, 0));
+            // A cow on the player's head.
+            let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            let at = horizon_core::geometry::Vec3::new(8.5, 65.8, 8.5);
+            let mut cow = horizon_client::mobs::Mob::new(66, cow, at, 0.0);
+            cow.extra.mount = Some(42);
+            game.mobs.push(cow);
+            let seat = super::PassengerSeat {
+                vehicle: 42,
+                index: 0,
+            };
+            let remote = game.remote.as_mut().unwrap();
+            remote.passenger_vehicles.insert(66, seat);
+
+            game.tick_remote().unwrap();
+            assert_eq!(*heard.lock().unwrap(), ["moved", "post"]);
+            assert_eq!(game.mobs[0].position.x, 9.5, "the rider follows at once");
+
+            game.send(S::Punch(Empty));
+            let mut reports = Vec::new();
+            loop {
+                let (id, payload) = server.recv().unwrap();
+                match S::decode(id, &payload).unwrap() {
+                    S::MovePlayerPos(p) => reports.push((p.x, p.flags & 1)),
+                    S::MovePlayerPosRot(p) => reports.push((p.x, p.flags & 1)),
+                    S::Punch(_) => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(reports, [(9.5, 1)], "one report, of where the mod left it");
+
+            // At the edge, a spectator, whom no block stops: still within Player.tick's bound.
+            let player = game.player.as_mut().unwrap();
+            player.spectator = true;
+            player.ground.on_ground = false;
+            player.fall_distance = 3.0;
+            player.position.x = 2.9999999E7;
+            game.observe_local_player_moved();
+            assert_eq!(game.player.as_ref().unwrap().position.x, 2.9999999E7);
+        })
+    });
 }

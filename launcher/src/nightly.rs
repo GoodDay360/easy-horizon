@@ -398,8 +398,10 @@ mod tests {
             date: String::new(),
             time: String::new(),
             asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
+            withdrawn: false,
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
+            minecraft: None,
         }
     }
 
@@ -585,8 +587,10 @@ mod tests {
             date: date.into(),
             time: String::new(),
             asset: Some(("https://example/horizon.zip".into(), 1)),
+            withdrawn: false,
             prerelease: true,
             nightly: None,
+            minecraft: None,
         }
     }
 

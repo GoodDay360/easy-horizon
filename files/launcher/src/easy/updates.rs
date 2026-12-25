@@ -84,8 +84,10 @@ fn parse(list: &serde_json::Value, asset: Option<&str>) -> Vec<Release> {
                         a["size"].as_u64().unwrap_or(0),
                     )
                 }),
+                withdrawn: false,
                 prerelease: false,
                 nightly: None,
+                minecraft: None,
             })
         })
         .collect();

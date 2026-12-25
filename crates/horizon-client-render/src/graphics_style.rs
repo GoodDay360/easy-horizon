@@ -163,6 +163,13 @@ pub const DOCK_H: f32 = 50.0;
 pub const BUTTON_H: f32 = 20.0;
 /// A row's name and control, from its group panel's edges.
 pub const INSET: f32 = 10.0;
+/// A slider's value beside its track, and the gap between them.
+pub const SLIDER_VALUE_W: f32 = 76.0;
+pub const SLIDER_VALUE_GAP: f32 = 6.0;
+/// The handle's middle stops this far from the track's ends.
+pub const SLIDER_END: f32 = 5.0;
+/// Round a segment's label.
+const SEGMENT_PAD: f32 = 5.0;
 
 pub fn fill(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], color: u32) {
     batch.fill(atlas, x, y, w, h, color);
@@ -382,7 +389,8 @@ fn scrolling_label(
         color,
     );
 }
-/// A slider: its value over a thin track filled in the accent up to the handle at `position`.
+/// A slider: a thin track filled in the accent up to the handle at `position`, its value at the
+/// right end of `rect`; or vanilla's, the value on the track.
 pub fn slider(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -395,34 +403,66 @@ pub fn slider(
         return vanilla::slider(batch, atlas, rect, value, position, (hover, live));
     }
     let [x, y, w, h] = rect;
-    let color = if live { WHITE } else { muted() };
-    scrolling_label(
-        batch,
-        atlas,
-        value,
-        [x + 2.0, y + 1.0, w - 4.0],
-        (y, h),
-        color,
-    );
-    let line = y + h - 3.0;
-    let at = x + (position.clamp(0.0, 1.0) * (w - 4.0)).round();
-    fill(batch, atlas, [x, line, w, 2.0], track_fill());
-    fill(
-        batch,
-        atlas,
-        [x, line, at - x, 2.0],
-        if live { accent() } else { muted() },
-    );
-    let handle = [at, line - 3.0, 4.0, 8.0];
-    fill(
-        batch,
-        atlas,
-        handle,
-        if live { handle_fill() } else { muted() },
-    );
-    if hover && live {
-        ring(batch, atlas, [at - 1.0, line - 4.0, 6.0, 10.0], accent());
+    let ty = y + ((h - 8.0) / 2.0).floor();
+    let color = match (live, hover) {
+        (false, _) => muted(),
+        (true, true) => WHITE,
+        (true, false) => soft(),
+    };
+    // The value ends where every row's control does; a long one slides in its own room.
+    let room = SLIDER_VALUE_W.min(w);
+    let shown = atlas.font.width_text(&value.resolved());
+    if shown <= room {
+        batch.text_styled(atlas, value, x + w - shown, ty, color, true);
+    } else {
+        scrolling_label(batch, atlas, value, [x + w - room, ty, room], (y, h), color);
     }
+    let track = w - room - SLIDER_VALUE_GAP;
+    let line = y + (h / 2.0).floor() - 1.0;
+    // The handle's middle follows the pointer (`Columns::slider_at`).
+    let at = (x + SLIDER_END + position.clamp(0.0, 1.0) * (track - 2.0 * SLIDER_END)).round();
+    let start = x + SLIDER_END - 2.0;
+    let end = x + track - SLIDER_END + 2.0;
+    fill(batch, atlas, [start, line, end - start, 2.0], track_fill());
+    let filled = if live { accent() } else { muted() };
+    fill(batch, atlas, [start, line, at - start, 2.0], filled);
+    let handle = if live { handle_fill() } else { muted() };
+    fill(batch, atlas, [at - 2.0, line - 3.0, 4.0, 8.0], handle);
+    if hover && live {
+        ring(batch, atlas, [at - 3.0, line - 4.0, 6.0, 10.0], accent());
+    }
+}
+/// How wide a choice of a row's segments is with `label` in it.
+pub fn segment_w(atlas: &HudAtlas, label: &str) -> f32 {
+    atlas.font.width(label) + 2.0 * SEGMENT_PAD
+}
+/// One choice of a row that shows them all side by side: the picked one on the face, or on
+/// vanilla's surfaces the selection's box.
+pub fn segment(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    label: &str,
+    (picked, hover, live): (bool, bool, bool),
+) {
+    let [x, y, _, h] = rect;
+    match (picked, vanilla_surfaces()) {
+        (true, true) => vanilla::selected(batch, atlas, rect),
+        (true, false) if live => fill(batch, atlas, rect, face()),
+        (_, true) => {}
+        _ => fill(batch, atlas, rect, well_fill()),
+    }
+    if hover && live && !picked {
+        fill(batch, atlas, rect, button_hover());
+    }
+    let color = match (live, picked || hover) {
+        (false, _) => muted(),
+        (true, true) => WHITE,
+        (true, false) => soft(),
+    };
+    let ty = y + ((h - 8.0) / 2.0).floor();
+    let label = Text::literal(label.to_owned());
+    batch.text_styled(atlas, &label, x + SEGMENT_PAD, ty, color, true);
 }
 /// A value that a press steps through: in a well, between the arrows that say so.
 pub fn cycler(
@@ -549,6 +589,10 @@ mod tests {
                     "{name}: {:?} outside the widget",
                     v.pos
                 );
+            }
+            // The flat slider's value sits at its right end.
+            if name == "slider on Flat" {
+                continue;
             }
             // The label's own glyphs (past the widget's fill) start centred.
             let mut batch = HudBatch::scratch([640, 480]);

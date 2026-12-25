@@ -27,6 +27,7 @@ impl Game<'_> {
             direction: 0,
             sequence: 0,
         }));
+        self.local_client_break_progress(pos, -1);
         self.reset_attack_strength();
         true
     }
@@ -123,15 +124,10 @@ impl Game<'_> {
             if self.veto_mining_prediction(hit.pos, hit.face, true, proposed) {
                 return false;
             }
-            // startDestroyBlock aborts only a break that is running; a target left by a stop that
-            // ended one is just replaced by the START below.
-            let aborted = self.remote.as_mut().and_then(|r| {
-                if !std::mem::take(&mut r.is_destroying) {
-                    return None;
-                }
-                r.destroying.take()
-            });
-            if let Some((old, _, _)) = aborted {
+            // startDestroyBlock sends ABORT but only replaces the old target
+            // when the new break takes time. After an instant break a release
+            // still calls stopDestroyBlock on the running target.
+            if running && let Some((old, _, _)) = self.remote.as_ref().and_then(|r| r.destroying) {
                 let old_state = self.world.block(old[0], old[1], old[2]);
                 self.tutorial_destroy(old_state, -1.0);
                 self.send(S::PlayerAction(play::PlayerAction {
@@ -150,11 +146,17 @@ impl Game<'_> {
             }));
             self.tutorial_destroy(state, 0.0);
             // startDestroyBlock: BlockState.attack on the client, so a redstone
-            // ore's dust (RedStoneOreBlock.attack) comes before the break.
+            // ore's dust (RedStoneOreBlock.attack) comes before the break,
+            // and interact lights the ore locally as predicted.
             self.redstone_ore_particles(hit.pos);
+            self.predict_redstone_ore_lit(hit.pos, state, seq);
             if progress >= 1.0 {
                 // startDestroyBlock: instant survival breaks have no destroy delay.
                 if !debug_stick {
+                    // The break removes the state attack just lit: its sound,
+                    // particles and block-change event start from lit, not from
+                    // the unlit state captured above.
+                    let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                     self.predict_break(hit.pos, state, seq);
                 }
                 return true;
@@ -173,6 +175,7 @@ impl Game<'_> {
                 per_tick: 0.0,
                 ticks: 0,
             });
+            self.local_client_break_progress(hit.pos, -1);
             return true;
         }
         let Some((pos, last_face, done)) = self.remote.as_ref().and_then(|r| r.destroying) else {
@@ -206,6 +209,7 @@ impl Game<'_> {
                 r.destroy_delay = 5;
             }
             self.mining = None;
+            self.local_client_break_progress(pos, -1);
         } else {
             if last_face != face {
                 self.send(S::PlayerAction(play::PlayerAction {
@@ -218,12 +222,15 @@ impl Game<'_> {
             if let Some(r) = self.remote.as_mut() {
                 r.destroying = Some((pos, face, done));
             }
-            self.mining = Some(Mining {
+            let mining = Mining {
                 pos,
                 progress: done,
                 per_tick: 0.0,
                 ticks,
-            });
+            };
+            let stage = mining.stage().map_or(-1, i32::from);
+            self.mining = Some(mining);
+            self.local_client_break_progress(pos, stage);
         }
         true
     }
@@ -320,7 +327,7 @@ impl Game<'_> {
             let clicked = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let old = registry.state(clicked);
             let waxes = old
-                .and_then(|old| self.res.transformers().waxed(registry, old))
+                .and_then(|old| self.transformers().waxed(registry, old))
                 .is_some();
             if waxes {
                 self.level_event_at(3003, hit.pos, 0);
@@ -330,9 +337,14 @@ impl Game<'_> {
                 );
                 // The other half of a double chest: its particles, and a second
                 // sound from the clicked block.
-                if let Some(other) =
-                    old.and_then(|old| super::super::storage::chest_connected_pos(old, hit.pos))
-                {
+                if let Some(other) = old.and_then(|old| {
+                    super::super::storage::chest_connected_pos(
+                        self.res.behaviours(),
+                        old,
+                        clicked,
+                        hit.pos,
+                    )
+                }) {
                     self.level_event_at(3003, other, 0);
                     self.play_client_local_sound(
                         LevelSound::new("minecraft:item.honeycomb.wax_on", at, 1.0, 1.0)
@@ -341,7 +353,7 @@ impl Game<'_> {
                 }
             }
             waxes
-        } else if let Some((_, sound, _, _, particle, _)) = self.block_transform(stack, hit) {
+        } else if let Some((_, sound, _, _, particle, ..)) = self.block_transform(stack, hit) {
             self.transform_particle(&particle, hit.pos);
             self.play_client_local_sound(
                 LevelSound::new(&sound, at, 1.0, 1.0).in_source(mod_api::SoundSource::Blocks),
@@ -405,25 +417,53 @@ impl Game<'_> {
     /// under the use's sequence until the server acknowledges it (a use the
     /// server refused goes back). Only the blocks a hand opens or flips: a
     /// wooden or copper door, trapdoor or fence gate, a lever or a button;
-    /// whatever else the use changes waits for the server.
+    /// whatever else the use changes waits for the server. A button or a
+    /// comparator that changes more, a wire beside it, is still kept itself:
+    /// its sound plays here, and a click held down must not play it again.
+    /// The one more vanilla client branch: `BeehiveBlock.useItemOn`'s
+    /// glass-bottle harvest (not server-gated, unlike the shears branch, which
+    /// predicts nothing) resets the honey level and plays its fill here, so a
+    /// beehive or bee nest change the dry level produced is this client's to
+    /// apply. This stays out of `use_sound_is_the_users`, which the host asks
+    /// too: a guest's shears harvest is the server's sound to everyone, actor
+    /// included.
     pub(super) fn predict_use_body(
         &mut self,
         (changes, sounds): (&DryChanges, &Vec<DrySound>),
         seq: i32,
     ) {
+        let behaviours = self.res.behaviours();
         let facts = self.res.facts();
-        let predicted = |state: BlockStateId| hand_operated(&facts.get(state).name);
-        if changes.is_empty()
-            || !changes
-                .iter()
-                .all(|(p, s)| predicted(*s) && predicted(self.world.block(p.x, p.y, p.z)))
+        // A use changes the clicked block first.
+        let Some(&(clicked, used)) = changes.first() else {
+            return;
+        };
+        let hive = |state: BlockStateId| {
+            matches!(
+                facts.get(state).name.trim_start_matches("minecraft:"),
+                "beehive" | "bee_nest"
+            )
+        };
+        let predicted = |state: BlockStateId| hand_operated(behaviours.data(state)) || hive(state);
+        let users_sound = horizon_world::level::flip::use_sound_is_the_users(behaviours.data(used));
+        let hive = hive(used);
+        if changes
+            .iter()
+            .all(|(p, s)| predicted(*s) && predicted(self.world.block(p.x, p.y, p.z)))
         {
+            self.predict_blocks(changes, seq);
+        } else if users_sound {
+            self.predict_blocks(&vec![(clicked, used)], seq);
+        } else {
             return;
         }
-        self.predict_blocks(changes, seq);
+        if !users_sound && !hive {
+            return;
+        }
         // `level.playSound(player, ...)`: the clicker hears it from its own use; the
-        // server sends it to the others only.
-        for (pos, sound, volume, pitch) in sounds {
+        // server sends it to the others only. What the use set off around the block is
+        // the server's sound to everyone.
+        for (pos, sound, volume, pitch) in sounds.iter().filter(|sound| sound.0 == clicked) {
             let at = [
                 f64::from(pos.x) + 0.5,
                 f64::from(pos.y) + 0.5,

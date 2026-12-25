@@ -3,8 +3,8 @@ use crate::position::BlockPos;
 
 #[derive(Debug)]
 pub(super) struct CacheCell {
-    volume: Option<DensityVolume>,
-    buffer: Vec<f32>,
+    pub(super) volume: Option<DensityVolume>,
+    pub(super) buffer: Vec<f32>,
     value_key: i64,
     value: f32,
     active: bool,
@@ -87,8 +87,23 @@ impl CachingDensitySampler {
     }
 }
 impl DensitySampler for CachingDensitySampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        self.input.cell_range_shared(context, cell, memo)
+    }
+
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
+    }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
+    fn caches_scalar_volume_mismatch(&self) -> bool {
+        !scalar_matches_volume(&self.input)
     }
     fn sample_value(
         &self,
@@ -135,15 +150,14 @@ impl DensitySampler for CachingDensitySampler {
             return Ok(());
         }
         let mut cached = std::mem::take(&mut cell.buffer);
-        if cached.capacity() == 0
-            && let Some(recycled) = context.cache_buffers.pop()
-        {
-            cached = recycled;
+        if cached.capacity() == 0 {
+            cached = super::take_fitting(&mut context.cache_buffers, volume.size());
         }
-        cached.resize(volume.size(), 0.0);
         // Unwritten values after a failed child are deterministic. Differential
         // error tests use a reference arena with the same zero-initialization.
-        cached.fill(0.0);
+        // Cleared first, so that growing does not zero the new values twice.
+        cached.clear();
+        cached.resize(volume.size(), 0.0);
         cell.volume = Some(volume);
         cell.active = true;
         let result = self.input.sample_volume(context, &mut cached, volume);

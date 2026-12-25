@@ -12,7 +12,10 @@ use super::{
     witch::RangedAttack,
 };
 use crate::projectiles::{Projectile, ProjectileKind};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Vec3, trig::Mth},
+    random::RandomSource,
+};
 
 pub const VARIANTS: [&str; 4] = ["creamy", "white", "brown", "gray"];
 /// `Llama.getMaxTemper`.
@@ -165,9 +168,9 @@ fn spit(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let body = m.body_yaw.to_radians();
     let reach = (f64::from(m.width()) + 1.0) * 0.5;
     let start = Vec3::new(
-        m.position.x - reach * f64::from(body.sin()),
+        m.position.x - reach * f64::from(body.msin()),
         m.eye_y() - f64::from(0.1_f32),
-        m.position.z + reach * f64::from(body.cos()),
+        m.position.z + reach * f64::from(body.mcos()),
     );
     let top = t.bounds.max_position();
     let low = t.bounds.min_position();
@@ -239,45 +242,21 @@ pub(super) fn carpet(m: &Mob) -> Option<&str> {
         .and_then(|i| i.strip_prefix("minecraft:"))
         .and_then(|i| i.strip_suffix("_carpet"))
 }
-/// `LlamaDecorLayer`: the carpet of an adult, else the trader's blanket.
-pub fn decor(m: &Mob) -> Option<(&'static str, std::borrow::Cow<'static, str>)> {
+/// `LlamaDecorLayer.submit`: a trader blanket for a baby or a missing body asset id.
+pub fn trader_decor(m: &Mob) -> Option<(&'static str, &'static str)> {
     let baby = m.is_baby();
     let model = if baby {
         "llama_baby#decor"
     } else {
         "llama#decor"
     };
-    if let Some(color) = carpet(m)
-        && !baby
-    {
-        let texture = match color {
-            "white" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/white"),
-            "orange" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/orange"),
-            "magenta" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/magenta"),
-            "light_blue" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/light_blue"),
-            "yellow" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/yellow"),
-            "lime" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/lime"),
-            "pink" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/pink"),
-            "gray" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/gray"),
-            "light_gray" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/light_gray"),
-            "cyan" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/cyan"),
-            "purple" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/purple"),
-            "blue" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/blue"),
-            "brown" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/brown"),
-            "green" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/green"),
-            "red" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/red"),
-            "black" => std::borrow::Cow::Borrowed("entity/equipment/llama_body/black"),
-            other => std::borrow::Cow::Owned(format!("entity/equipment/llama_body/{other}")),
-        };
-        return Some((model, texture));
-    }
     is_trader(m).then(|| {
         let texture = if baby {
             "entity/equipment/llama_body/trader_llama_baby"
         } else {
             "entity/equipment/llama_body/trader_llama"
         };
-        (model, std::borrow::Cow::Borrowed(texture))
+        (model, texture)
     })
 }
 #[cfg(test)]

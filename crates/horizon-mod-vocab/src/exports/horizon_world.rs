@@ -7,6 +7,7 @@ pub use horizon_core::level_key::LevelKey;
 pub use horizon_core::nbt::Compound;
 pub use horizon_core::nbt::Tag;
 pub use horizon_core::use_animation::UseAnimation;
+pub use horizon_mod_runtime::attachments::OwnerAttachmentType;
 pub use {
     horizon_core::{
         connection_kind::ConnectionKind, dimension::Dimension as LevelDimension,

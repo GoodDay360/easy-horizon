@@ -57,15 +57,15 @@ SkyRenderer.extractRenderState	port	crates/horizon-client-render/src/environment
 SkyRenderer.render	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	sky pass; the frame's sky and dark-disc flags come from Game::render
 SkyRenderer.renderSkyDisc	port	crates/horizon-client-render/src/gfx/pack_sky.rs::disc	top sky disc fan, sky colour from PackSky::prepare
 SkyRenderer.renderDarkDisc	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	dark disc pipeline (fs_dark_disc) drawn when frame.dark_disc is set
-SkyRenderer.renderSun	port	crates/horizon-client/src/game/frame_geometry.rs::Game::celestial_geometry	sun quad 100 blocks out, half-size 30, faded by rain
-SkyRenderer.renderMoon	port	crates/horizon-client/src/game/frame_geometry.rs::Game::celestial_geometry	moon quad 100 blocks out, half-size 20, faded by rain
-SkyRenderer.applyCelestialBodyTransform	inline	crates/horizon-client/src/game/frame_geometry.rs::Game::celestial_geometry	the body frame: rotate Y -90, then X by the body's angle
+SkyRenderer.renderSun	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	sun body at size 30 on the sun angle, faded by rain (alpha 1-rain)
+SkyRenderer.renderMoon	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	moon body at size 20 on the moon angle with the sprite of sky.moon_phase, faded by rain
+SkyRenderer.applyCelestialBodyTransform	inline	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the frame closure: rotate Y -90 then X by the body's angle, the quad at height 100 scaled by the body's size folded into its corners
 SkyRenderer.drawCelestialBody	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	draws the body quads with the celestial pipeline
 SkyRenderer.renderSunriseAndSunset	port	crates/horizon-client-render/src/gfx/pack_sky.rs::PackSky::prepare	sunset fan turned to the sun's horizon and its alpha uploaded as sunrise
 SkyRenderer.renderEndSky	port	crates/horizon-client-render/src/gfx/end_sky.rs::EndSky::draw	End sky cube
 SkyRenderer.buildSunriseFan	port	crates/horizon-client-render/src/gfx/pack_sky.rs::PackSky::new	gap: minor: a unit 16-segment fan; the 120 and -40 block shape is not built here
-SkyRenderer.buildCelestialQuad	port	crates/horizon-client/src/game/frame_geometry.rs::Game::celestial_geometry	sprite quad for the sun and moon (body closure)
-SkyRenderer.buildMoonPhases	port	crates/horizon-client/src/game/frame_geometry.rs::Game::celestial_geometry	gap: minor: picks the phase from day time (day_time / 24000), not from the environment's moon phase value
+SkyRenderer.buildCelestialQuad	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the sun's sprite quad (+/-size corners at height 100) with the sun's UV order, built in the body closure
+SkyRenderer.buildMoonPhases	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::celestial_geometry	the moon sprite quad with the moon phases' reversed UV order, phase picked from sky.moon_phase
 SkyRenderer.buildSkyDisc	port	crates/horizon-client-render/src/gfx/pack_sky.rs::disc	16-block disc fan (top and bottom)
 SkyRenderer.close	skip:other		releases sky buffers; Rust drops the wgpu buffers
 SpriteCoordinateExpander.addVertex	skip:other		no callers in this vanilla tree; UV wrapper for sprite quads
@@ -78,7 +78,7 @@ StagedVertexBuffer.finishLastVertexBuilder	skip:other		closes the last mesh buil
 StagedVertexBuffer.upload	port	crates/horizon-client-render/src/gfx/arena.rs::Arena::alloc	gap: minor: vertex ranges come from the arena; the copy is Uploads::buffer
 StagedVertexBuffer.uploadDrawsToBuffers	inline	crates/horizon-client-render/src/gfx/upload.rs::Uploads::buffer	copies the staged vertex data into the buffers
 StagedVertexBuffer.decodeSortingPoints	port	crates/horizon-client-render/src/gfx/translucency.rs::quad_center	gap: minor: the centre of one quad from two corners; reading the vertex buffer itself is not here
-StagedVertexBuffer.getExecuteInfo	skip:other		describes a draw for execution; Horizon issues draws in gfx.rs::Renderer::draw_sections
+StagedVertexBuffer.getExecuteInfo	skip:other		describes a draw for execution; Horizon issues draws in gfx/section_store.rs::Renderer::draw_sections_from
 StagedVertexBuffer.requestIndexCount	port	crates/horizon-client-render/src/gfx/arena.rs::Arena::indices	gap: minor: the index buffer is sized when created, not requested per draw
 StagedVertexBuffer.endFrame	port	crates/horizon-client-render/src/gfx/arena.rs::Arena::trim	gap: minor: releases unused pages; no fence-based recycling
 StagedVertexBuffer.close	skip:other		releases buffers; Rust drops them
@@ -100,14 +100,14 @@ SubmitNodeCollection.submitTextBackground	inline	crates/horizon-client/src/game/
 SubmitNodeCollection.submitTextPart	inline	crates/horizon-client/src/game/entities/text_displays.rs::Game::text_display_geometry	the see-through or opaque choice for a text part
 SubmitNodeCollection.submitFlame	port	crates/horizon-client/src/fire_render.rs::flames	entity fire flames
 SubmitNodeCollection.submitLeash	port	crates/horizon-client/src/game/entities/leads.rs::Game::leash_geometry	lead rope from a leashed mob to its holder
-SubmitNodeCollection.submitModel	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	mob models
-SubmitNodeCollection.submitCrumblingOverlay	port	crates/horizon-client/src/game.rs::Game::cracks	block break cracks (destroy_stage sprites) over a block
+SubmitNodeCollection.submitModel	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry_inner	mob models
+SubmitNodeCollection.submitCrumblingOverlay	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::cracks	the destroy-stage crack sprites over each breaking block (own and other players', within 32 blocks), drawn by the renderer; the ordered-collector half is recorded under OrderedSubmitNodeCollector.submitCrumblingOverlay
 SubmitNodeCollection.submitMovingBlock	port	crates/horizon-client/src/game/blocks/moving_pistons.rs::Game::moving_piston_geometry	moving piston blocks
 SubmitNodeCollection.submitBlockModel	port	crates/horizon-client-render/src/block_entity_render.rs::BlockEntityRenderer::render_block	gap: minor: block models driven by block entities only
 SubmitNodeCollection.getOutlineRenderType	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_outline	one outline pass; the render type choice is folded into it
-SubmitNodeCollection.submitBreakingBlockModel	port	crates/horizon-client/src/game/frame_geometry.rs::Game::cracks	gap: minor: drawn as cracks; the block model itself is not redrawn
+SubmitNodeCollection.submitBreakingBlockModel	port	crates/horizon-client/src/game/interface/frame_geometry.rs::Game::cracks	vanilla redraws the model parts with the crumbling RenderType (SheetedDecal UVs); Horizon draws the same baked quads with decal UVs and the crumbling blend (breaking::geometry), geometry-matched by tools/test_breaking_model_parity.py
 SubmitNodeCollection.submitShapeOutline	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_outline	block shape outline (selection box)
-SubmitNodeCollection.submitItem	port	crates/horizon-client/src/game/interface/item_draw.rs::Game::dropped_item_geometry	dropped item entities
+SubmitNodeCollection.submitItem	port	crates/horizon-client/src/game/interface/item_draw.rs::Game::item_entity_geometry	dropped item entities
 SubmitNodeCollection.submitCustomGeometry	port	crates/horizon-client/src/mobs/guardian.rs::beam_geometry	gap: minor: the guardian beam only; screen overlay quads are built in ScreenEffects::build
 SubmitNodeCollection.submitGizmoPrimitives	skip:debug		debug gizmo overlay
 SubmitNodeStorage.setUseImprovedTransparency	skip:other		storage toggle for the transparency path; Horizon fixes its path in Renderer::new
@@ -121,7 +121,7 @@ SubmitNodeStorage.submitBlockModel	skip:other		submit wrapper; see SubmitNodeCol
 SubmitNodeStorage.submitShapeOutline	skip:other		submit wrapper; see SubmitNodeCollection.submitShapeOutline
 SubmitNodeStorage.submitItem	skip:other		submit wrapper; see SubmitNodeCollection.submitItem
 SubmitNodeStorage.drainPhases	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	the pass order that draws each phase
-ViewArea.releaseAllBuffers	port	crates/horizon-client-render/src/gfx.rs::Renderer::clear_sections	drops every section's buffers
+ViewArea.releaseAllBuffers	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::clear_sections	drops every section's buffers
 ViewArea.repositionCamera	inline	crates/horizon-client-render/src/gfx/occlusion.rs::Occlusion::update	gap: minor: the occlusion graph restarts on a camera section change; sections are keyed by absolute position, nothing is re-centred
 WeatherEffectRenderer.renderWeather	inline	crates/horizon-client-render/src/gfx/weather.rs::Weather::draw	draws the rain and snow column ranges
 WeatherEffectRenderer.uploadVertexBuffer	port	crates/horizon-client-render/src/gfx/weather.rs::Weather::prepare	gap: minor: the buffer grows to the next power of two
@@ -129,16 +129,16 @@ WeatherEffectRenderer.prepare	port	crates/horizon-client-render/src/weather.rs::
 WeatherEffectRenderer.render	port	crates/horizon-client-render/src/gfx/weather.rs::Weather::draw	draws the rain and snow columns
 WeatherEffectRenderer.createSnowColumnInstance	port	crates/horizon-client-render/src/weather.rs::snow_column	snow drift and brightened light
 WeatherEffectRenderer.prepareInstances	port	crates/horizon-client-render/src/weather.rs::column_quad	gap: minor: one column per call; the loop over columns is in the caller
-WorldBorderRenderer.renderOit	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	border wall draw when frame.border is set
+WorldBorderRenderer.renderOit	inline	crates/horizon-client-render/src/gfx/world_oit.rs::Renderer::draw_oit_features	border wall draw when frame.border is set; without Improved Transparency draw_frame draws it
 WorldBorderRenderer.prepareRenderPass	inline	crates/horizon-client-render/src/border_render.rs::BorderRenderer::transforms	the uniforms (colour, offset, texture scroll) for the wall
 WorldBorderRenderer.shouldRebuildWorldBorderBuffer	port	crates/horizon-client-render/src/border_render.rs::BorderRenderer::prepare	rebuilds when the border moved or was invalidated
 FluidRenderer.getHeight	inline	crates/horizon-client-render/src/mesher/fluid.rs::tesselate	corner heights from own_height and the neighbour average
 ChunkSectionLayer.byTransparency	inline	crates/horizon-client-render/src/mesher.rs::Mesher::face	a face goes to the translucent list when it is translucent
-ChunkSectionsToRender.renderGroup	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	gap: minor: draws the given page runs; the terrain uniforms are bound by the caller
-ChunkSectionsToRender.renderOit	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	gap: minor: the OIT pass set-up is not in this fn
-ChunkSectionsToRender.renderLayers	inline	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	per-layer loop over the page runs
-ChunkSectionsToRender.DrawIndirect.render	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	multi-draw indirect branch
-ChunkSectionsToRender.DrawSeparate.render	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	per-draw branch without multi-draw
+ChunkSectionsToRender.renderGroup	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::draw_sections_from	gap: minor: draws the given page runs; the terrain uniforms are bound by the caller
+ChunkSectionsToRender.renderOit	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::draw_sections_from	gap: minor: the OIT pass set-up is not in this fn
+ChunkSectionsToRender.renderLayers	inline	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::draw_sections_from	per-layer loop over the page runs
+ChunkSectionsToRender.DrawIndirect.render	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::draw_sections_from	multi-draw indirect branch
+ChunkSectionsToRender.DrawSeparate.render	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::draw_sections_from	per-draw branch without multi-draw
 RenderRegionCache.createRegion	inline	crates/horizon-client-render/src/mesher.rs::borrow	gap: minor: borrows the 3x3 chunk columns around the section; nothing is copied
 RenderRegionCache.getSectionDataCopy	skip:java		per-thread copy cache; Horizon borrows the chunks
 RenderSectionRegion.getBlockState	inline	crates/horizon-client-render/src/mesher.rs::Mesher::mesh	block reads of the mesh loop

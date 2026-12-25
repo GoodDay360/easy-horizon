@@ -3,8 +3,8 @@
 //! `Capabilities.Item.ENTITY`). A player's inventory is the game's own answer for a player.
 use crate::{
     Capability, ComponentId, Direction, EnergyHandler, EntityRef, EquipmentSlot, FluidResource,
-    Host, ItemPlace, ItemResource, PREVENT_ARMOR_CHANGE, ProvidedBy, ResourceHandler, ServerHost,
-    Tag, Transaction, backend_of,
+    Host, ItemPlace, ItemResource, LongEnergyHandler, PREVENT_ARMOR_CHANGE, ProvidedBy,
+    ResourceHandler, ServerHost, Tag, Transaction, backend_of,
 };
 use std::marker::PhantomData;
 
@@ -17,20 +17,57 @@ use std::marker::PhantomData;
 pub struct EntityCapabilityKey<T: ?Sized + 'static, C: 'static = ()> {
     /// The name.
     pub name: &'static str,
-    default: Option<fn(&mut dyn ServerHost, EntityRef, C) -> Option<Box<T>>>,
-    handler: PhantomData<fn(C) -> Box<T>>,
+    pub(crate) default: Option<fn(&mut dyn ServerHost, EntityRef, C) -> Option<Box<T>>>,
+    /// Asked only when neither a provider nor the game answered: another key's answer, adapted
+    /// to this one (the 32-bit and 64-bit entity energy keys' views of each other).
+    pub(crate) fallback: Option<fn(&mut dyn ServerHost, EntityRef, C) -> Option<Capability<T>>>,
+    /// For a key made with [`Self::extension`]: how its providers cross between native and wasm
+    /// mods.
+    pub(crate) crossing: Option<crate::parts::EntityCrossing<T, C>>,
+    pub(crate) handler: PhantomData<fn(C) -> Box<T>>,
 }
 
-impl<T: ?Sized + 'static, C: 'static> EntityCapabilityKey<T, C> {
-    /// A mod's own entity capability, answered only by the providers registered for it.
-    pub const fn new(name: &'static str) -> Self {
+impl<T: ?Sized + crate::Extension, C: crate::wire::Wire + 'static> EntityCapabilityKey<T, C> {
+    /// A mod's own entity capability whose handler trait is marked `#[mod_api::extension]`,
+    /// answered across native and wasm mods as
+    /// [`CapabilityKey::extension`](crate::CapabilityKey::extension) is; the context crosses
+    /// encoded.
+    pub const fn extension(name: &'static str) -> Self {
         Self {
             name,
             default: None,
+            fallback: None,
+            crossing: Some(crate::parts::EntityCrossing::entity()),
             handler: PhantomData,
         }
     }
 }
+
+impl<T: ?Sized + 'static, C: 'static> EntityCapabilityKey<T, C> {
+    /// A mod's own entity capability, answered only by the providers registered for it, for mods
+    /// of their own target and wasm group ([`Self::extension`] for one answered across them).
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            default: None,
+            fallback: None,
+            crossing: None,
+            handler: PhantomData,
+        }
+    }
+}
+
+/// Reserved entity capability target id covering every living entity type
+/// (`LivingEntity`: vanilla mobs, players, armor stands, the ender dragon, and mod-added living
+/// entity types). Pass to [`Registrar::entity_capability`](crate::Registrar::entity_capability)
+/// or [`Registrar::entity_capability_before_game`](crate::Registrar::entity_capability_before_game).
+pub const LIVING_ENTITY_FAMILY: &str = "minecraft:living_entity";
+
+/// Reserved entity capability target id covering every entity type, living or not (vanilla and
+/// mod-added). Pass to [`Registrar::entity_capability`](crate::Registrar::entity_capability) or
+/// [`Registrar::entity_capability_before_game`](crate::Registrar::entity_capability_before_game),
+/// or use [`Registrar::entity_capability_all`](crate::Registrar::entity_capability_all).
+pub const ALL_ENTITY_FAMILY: &str = "minecraft:entity";
 
 /// An entity's items, as NeoForge 26.3's `Capabilities.Item.ENTITY`. The game answers it for a
 /// player with their inventory (`PlayerInventoryWrapper`): indices as vanilla's `Inventory`
@@ -53,6 +90,8 @@ pub const ENTITY_ITEMS: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
             let player = entity.uuid(host)?;
             Some(Box::new(PlayerItems { entity, player }))
         }),
+        fallback: None,
+        crossing: None,
         handler: PhantomData,
     };
 
@@ -70,14 +109,35 @@ pub const ENTITY_AUTOMATION: EntityCapabilityKey<
         let size = backend_of(host)?.entity_automation_size(entity.id())?;
         Some(Box::new(ContainerItems { entity, size }))
     }),
+    fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
 /// An entity's energy, as NeoForge 26.3's `Capabilities.Energy.ENTITY`, asked for the side of
 /// the entity a lookup reaches it from, or none for no particular side. Vanilla has no entity
-/// that holds energy, so only mods answer it.
+/// that holds energy, so only mods answer it. Where none answers, [`ENTITY_ENERGY_LONG`]'s
+/// answer, its amount and capacity saturating at `u32::MAX`
+/// ([`ClampingEnergyHandler`](crate::ClampingEnergyHandler)).
 pub const ENTITY_ENERGY: EntityCapabilityKey<dyn EnergyHandler, Option<Direction>> =
-    EntityCapabilityKey::new("horizon:entity_energy");
+    EntityCapabilityKey {
+        name: "horizon:entity_energy",
+        default: None,
+        fallback: Some(crate::item::long_energy_capability::clamped_entity),
+        crossing: None,
+        handler: PhantomData,
+    };
+/// An entity's energy in 64-bit amounts ([`LongEnergyHandler`]), asked as [`ENTITY_ENERGY`] is.
+/// Only mods answer it. Where none answers, [`ENTITY_ENERGY`]'s answer, moving at most
+/// `u32::MAX` a call ([`WideningEnergyHandler`](crate::WideningEnergyHandler)).
+pub const ENTITY_ENERGY_LONG: EntityCapabilityKey<dyn LongEnergyHandler, Option<Direction>> =
+    EntityCapabilityKey {
+        name: "horizon:entity_energy_long",
+        default: None,
+        fallback: Some(crate::item::long_energy_capability::widened_entity),
+        crossing: None,
+        handler: PhantomData,
+    };
 /// An entity's fluids, as NeoForge 26.3's `Capabilities.Fluid.ENTITY`, asked for the side of
 /// the entity a lookup reaches it from, or none for no particular side. Vanilla has no entity
 /// that holds a fluid, so only mods answer it.
@@ -94,10 +154,14 @@ pub(crate) fn builtin_player_inventory_type(kind: &str) -> bool {
 impl EntityRef {
     /// `key`'s handler for this entity (`Entity.getCapability`), its providers given `context`
     /// (`()` for [`ENTITY_ITEMS`], the side asked about for [`ENTITY_AUTOMATION`],
-    /// [`ENTITY_ENERGY`] and [`ENTITY_FLUIDS`]): the first provider to answer, of those mods registered for its type
-    /// `before_game`, the game's own, and the mods' others, each in registration order. None for
-    /// a stale handle and for an entity outside the level in place: no provider is asked for one.
-    /// Disabled mods' providers are skipped until their mod is re-enabled.
+    /// [`ENTITY_ENERGY`], [`ENTITY_ENERGY_LONG`] and [`ENTITY_FLUIDS`]): the first provider to
+    /// answer, of those mods registered `before_game`, the game's own, and the mods' others.
+    /// Within each mod phase, providers registered for this entity's exact type run first, then
+    /// [`LIVING_ENTITY_FAMILY`] (if this entity is living), then [`ALL_ENTITY_FAMILY`], in
+    /// registration order within each tier. Where none answers an energy key, its 32-bit or
+    /// 64-bit twin's answer, adapted. None for a stale handle and for an entity outside the level
+    /// in place: no provider is asked for one. Disabled mods' providers are skipped until their
+    /// mod is re-enabled.
     pub fn capability<T: ?Sized + 'static, C: Copy + 'static>(
         self,
         host: &mut dyn ServerHost,
@@ -107,25 +171,137 @@ impl EntityRef {
         if !self.level(host)?.in_place(host) {
             return None;
         }
-        let mut game = None;
         let table = host.capability_providers();
-        let kind = table
-            .provided(ProvidedBy::Entity, key.name)
-            .then(|| self.kind(host).map(|kind| kind.id(host)))
-            .flatten();
-        crate::answered(
-            crate::ask_providers(
-                host,
-                |index| table.entity_provider(key.name, kind.as_deref()?, index),
-                crate::EntityProviderOf::get::<T, C>,
-                |provider, host| provider.provide(host, self, context),
-                |host| {
-                    game = key.default.and_then(|default| default(host, self, context));
-                    game.is_some()
-                },
-            ),
-            game,
-        )
+        if !table.provided(ProvidedBy::Entity, key.name) {
+            return key
+                .default
+                .and_then(|default| default(host, self, context))
+                .map(|handler| Capability {
+                    handler,
+                    owner: None,
+                })
+                .or_else(|| {
+                    key.fallback
+                        .and_then(|fallback| fallback(host, self, context))
+                });
+        }
+        let kind = self.kind(host)?.id(host);
+        let is_living = host.living(self).is_some();
+
+        #[derive(Default)]
+        struct TierCursor {
+            index: u32,
+            done: bool,
+        }
+        impl TierCursor {
+            fn ask_before_game<T: ?Sized + 'static, C: Copy + 'static>(
+                &mut self,
+                host: &mut dyn ServerHost,
+                (entity, crossing): (EntityRef, Option<&crate::parts::EntityCrossing<T, C>>),
+                context: C,
+                mut next: impl FnMut(&mut u32) -> Option<(crate::EntityProviderOf, &'static str, bool)>,
+            ) -> Option<Capability<T>> {
+                while let Some((provider, owner, before_game)) = next(&mut self.index) {
+                    if !before_game {
+                        // A later tier can disable this mod before the ordinary phase.
+                        // Revisit this slot through next_provider's enablement check.
+                        self.index -= 1;
+                        return None;
+                    }
+                    if let Some(handler) = crate::EntityProviderOf::get::<T, C>(&provider, crossing)
+                        .and_then(|provider| provider.provide(host, entity, context))
+                    {
+                        return Some(Capability {
+                            handler,
+                            owner: Some(owner),
+                        });
+                    }
+                }
+                self.done = true;
+                None
+            }
+            fn ask_after_game<T: ?Sized + 'static, C: Copy + 'static>(
+                &mut self,
+                host: &mut dyn ServerHost,
+                (entity, crossing): (EntityRef, Option<&crate::parts::EntityCrossing<T, C>>),
+                context: C,
+                mut next: impl FnMut(&mut u32) -> Option<(crate::EntityProviderOf, &'static str, bool)>,
+            ) -> Option<Capability<T>> {
+                if self.done {
+                    return None;
+                }
+                while let Some((provider, owner, _)) = next(&mut self.index) {
+                    if let Some(handler) = crate::EntityProviderOf::get::<T, C>(&provider, crossing)
+                        .and_then(|provider| provider.provide(host, entity, context))
+                    {
+                        return Some(Capability {
+                            handler,
+                            owner: Some(owner),
+                        });
+                    }
+                }
+                self.done = true;
+                None
+            }
+        }
+
+        let crossing = key.crossing.as_ref();
+        let mut exact = TierCursor::default();
+        let mut living = TierCursor::default();
+        let mut all = TierCursor::default();
+
+        if let Some(found) = exact.ask_before_game(host, (self, crossing), context, |index| {
+            table.entity_provider(key.name, &kind, index)
+        }) {
+            return Some(found);
+        }
+        for family in crate::EntityCapabilityFamily::ALL {
+            let cursor = match family {
+                crate::EntityCapabilityFamily::Living => {
+                    if !is_living {
+                        continue;
+                    }
+                    &mut living
+                }
+                crate::EntityCapabilityFamily::All => &mut all,
+            };
+            if let Some(found) = cursor.ask_before_game(host, (self, crossing), context, |index| {
+                table.entity_family_provider(key.name, family, index)
+            }) {
+                return Some(found);
+            }
+        }
+
+        if let Some(handler) = key.default.and_then(|default| default(host, self, context)) {
+            return Some(Capability {
+                handler,
+                owner: None,
+            });
+        }
+
+        if let Some(found) = exact.ask_after_game(host, (self, crossing), context, |index| {
+            table.entity_provider(key.name, &kind, index)
+        }) {
+            return Some(found);
+        }
+        for family in crate::EntityCapabilityFamily::ALL {
+            let cursor = match family {
+                crate::EntityCapabilityFamily::Living => {
+                    if !is_living {
+                        continue;
+                    }
+                    &mut living
+                }
+                crate::EntityCapabilityFamily::All => &mut all,
+            };
+            if let Some(found) = cursor.ask_after_game(host, (self, crossing), context, |index| {
+                table.entity_family_provider(key.name, family, index)
+            }) {
+                return Some(found);
+            }
+        }
+        key.fallback
+            .and_then(|fallback| fallback(host, self, context))
     }
 }
 
@@ -431,7 +607,7 @@ impl ResourceHandler<ItemResource> for PlayerItems {
         let bound = resource.has_enchantment_effect(host, PREVENT_ARMOR_CHANGE);
         if (MAIN..OFF_HAND).contains(&index) && bound {
             let player = host.player(self.player);
-            if player.and_then(|player| player.has_infinite_materials(host)) != Some(true) {
+            if player.and_then(|player| player.is_creative(host)) != Some(true) {
                 return 0;
             }
         }

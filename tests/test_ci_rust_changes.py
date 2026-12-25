@@ -8,13 +8,27 @@ import tempfile
 import unittest
 
 from tests.symlinks import symlink_or_skip
+from tools import release_train
 from tools.ci.rust_changes import (
-    EMBEDDED, needs_rust_alone, UNKNOWN_CHANGE, changed_entries, changed_paths, declared_internals, mentions_replaceable, needs_launcher, needs_mod_api, needs_rust, needs_server_build, needs_tooling,
-    needs_windows_wasm_cache, selections,
+    EMBEDDED, UNKNOWN_CHANGE, changed_entries, changed_paths, declared_internals, mentions_replaceable, needs_android,
+    needs_extension_pair, needs_launcher, needs_mod_api, needs_rust, needs_rust_alone, needs_server_build, needs_tooling,
+    needs_wgpu_hal, needs_windows_wasm_cache, selections,
 )
 
 
 class RustChangesTests(unittest.TestCase):
+    def test_vendored_hal_tests_follow_only_the_crate_and_unknown_diffs(self):
+        for path in ("third_party/wgpu-hal/src/vulkan/adapter.rs", "third_party/wgpu-hal/README.md"):
+            self.assertTrue(needs_rust([path]))
+            self.assertTrue(needs_wgpu_hal([("D", path)]))
+        self.assertTrue(needs_wgpu_hal([("?", UNKNOWN_CHANGE)]))
+        self.assertFalse(needs_wgpu_hal([("M", "Cargo.lock"), ("A", "third_party/wgpu-hal-extra/lib.rs")]))
+
+    def test_removing_the_vendored_crate_skips_its_tests(self):
+        changes = [("D", "third_party/wgpu-hal/src/lib.rs"), ("M", "Cargo.toml")]
+        self.assertTrue(needs_wgpu_hal(changes))
+        self.assertFalse(needs_wgpu_hal([*changes, ("D", "third_party/wgpu-hal/Cargo.toml")]))
+
     def test_only_content_changes_skip_rust(self):
         self.assertFalse(needs_rust([]))
         self.assertFalse(needs_rust([
@@ -35,7 +49,7 @@ class RustChangesTests(unittest.TestCase):
                 self.assertTrue(needs_rust(["README.md", path]))
 
     def test_launcher_checks_follow_the_crates_it_builds(self):
-        for path in ["crates/horizon-client/src/game.rs", "launcher/links.json", "launcher/docs/a.md",
+        for path in ["crates/horizon-client/src/game.rs", "launcher/docs/a.md",
                      "launcher/README.md", "website/src/index.html", "tools/pr_ready.py"]:
             with self.subTest(path=path):
                 self.assertFalse(needs_launcher([path]))
@@ -45,6 +59,18 @@ class RustChangesTests(unittest.TestCase):
                      ".github/workflows/ci.yml"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_launcher(["README.md", path]))
+
+    def test_launcher_verification_includes_test_and_build_inputs(self):
+        for path in [
+            "launcher/links.json",
+            "launcher/tests/modpack_headline.rs",
+            "launcher/tests/fixtures/loaders/forge-promotions_slim.json",
+            ".cargo/config.toml",
+            "third_party/libmimalloc-sys/build.rs",
+        ]:
+            with self.subTest(path=path):
+                self.assertFalse(release_train.player_facing(path, "launcher"))
+                self.assertTrue(selections([("M", path)])["launcher_required"])
 
     def test_the_rust_parts_setup_script_runs_every_part_that_calls_it(self):
         # verify's launcher, lint, server build and Rust tests set up with it; a change to it alone runs them all.
@@ -69,7 +95,7 @@ class RustChangesTests(unittest.TestCase):
         for path in [
             "crates/horizon-mod-wasm/src/module_cache_windows.rs",
             "crates/horizon-mod-wasm/src/module_cache_windows_tests.rs",
-            "crates/horizon-mod-wasm/Cargo.toml", "Cargo.toml", "Cargo.lock",
+            "crates/horizon-mod-wasm/Cargo.toml", "crates/horizon-chunk-store/src/vfs.rs", "Cargo.toml", "Cargo.lock",
             ".cargo/config.toml", "rust-toolchain.toml", "tools/ci/rust-version",
             ".github/workflows/ci.yml", "tools/ci/rust_changes.py",
         ]:
@@ -81,6 +107,24 @@ class RustChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(needs_windows_wasm_cache([path]))
         self.assertFalse(needs_windows_wasm_cache([]))
+
+    def test_the_native_and_wasm_pair_follows_the_mod_api_the_runtimes_and_the_tool(self):
+        for path in [
+            "crates/horizon-mod-api/src/lib.rs", "crates/horizon-mod-api-macros/src/extension.rs",
+            "crates/horizon-mod-vocab/src/parts/extension.rs", "crates/horizon-mod-runtime/src/lib.rs",
+            "crates/horizon-mod-wasm/src/lib.rs", "crates/horizon-mod-wasm/tests/extension-pair/Cargo.toml",
+            "crates/horizon-mod-package/src/lib.rs", "crates/cargo-horizon-mod/src/wasm.rs", "Cargo.lock",
+            ".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/extension_pair.sh",
+            "tools/ci/rust-version", "crates/horizon-core/src/nbt.rs",
+            # extension_pair.rs makes its block entity types itself.
+            "crates/horizon-client-core/src/block_entity_types.rs",
+        ]:
+            with self.subTest(path=path):
+                self.assertTrue(needs_extension_pair(["docs/setup.md", path]))
+        for path in ["docs/setup.md", "crates/horizon-client/src/game.rs", "crates/horizon-world/src/lib.rs",
+                     "crates/horizon-mod-api/README.md", "launcher/src/main.rs", "tests/test_ci_runners.py"]:
+            with self.subTest(path=path):
+                self.assertFalse(needs_extension_pair([path]))
 
     def test_moving_cache_source_into_docs_still_requires_rust_and_windows_cache_tests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -112,6 +156,20 @@ class RustChangesTests(unittest.TestCase):
             selector = Path(__file__).resolve().parents[1] / "tools/ci/rust_changes.py"
             output = subprocess.check_output([sys.executable, str(selector), base, "HEAD"], cwd=directory, text=True)
             self.assertEqual(dict(line.split("=") for line in output.splitlines())["windows_wasm_cache"], "true")
+
+    def test_android_checks_follow_the_selected_crates_and_build_configuration(self):
+        for path in [
+            "crates/horizon-client-input/src/clipboard.rs", "crates/horizon-client-render/src/android_runtime.rs",
+            "crates/horizon-client/src/game.rs", "crates/horizon-client-lib/Cargo.toml",
+            "crates/horizon-system/src/lib.rs", "crates/horizon-threads/src/lib.rs", "Cargo.toml", "Cargo.lock",
+            ".cargo/config.toml", "rust-toolchain.toml", "tools/ci/rust-version",
+            ".github/workflows/ci.yml", ".github/workflows/android-arm64.yml",
+            "tools/ci/rust_changes.py", "third_party/libmimalloc-sys/build.rs",
+        ]:
+            with self.subTest(path=path):
+                self.assertTrue(needs_android(["docs/setup.md", path]))
+        self.assertFalse(needs_android(["docs/setup.md", "crates/horizon-client-input/README.md",
+                                        "launcher/src/main.rs", "crates/horizon-server/src/lib.rs"]))
 
     def test_tooling_keeps_watched_markdown_and_non_documentation(self):
         for path in [
@@ -195,7 +253,37 @@ class RustChangesTests(unittest.TestCase):
                 "tooling_required": "true",
             })
             output = subprocess.check_output([sys.executable, str(selector), base, "HEAD"], cwd=directory, text=True)
-            self.assertEqual(dict(line.split("=") for line in output.splitlines())["windows_wasm_cache"], "false")
+            answers = dict(line.split("=") for line in output.splitlines())
+            self.assertEqual(answers["windows_wasm_cache"], "false")
+            self.assertEqual(answers["android"], "false")
+
+    def test_a_non_utf8_git_path_means_everything_changed(self):
+        selector = Path(__file__).resolve().parents[1] / "tools/ci/rust_changes.py"
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args, input=None):
+                return subprocess.check_output(["git", *args], cwd=directory, env=env, input=input).strip()
+
+            git("init", "--bare", "--quiet")
+            commit = ("-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "commit-tree")
+            empty_tree = git("mktree", "-z", input=b"").decode("ascii")
+            base = git(*commit, empty_tree, "-m", "base").decode("ascii")
+
+            # Keep the raw filename in a Git tree so it never needs to exist on disk.
+            blob = git("hash-object", "-w", "--stdin", input=b"fixture\n")
+            tree = git("mktree", "-z", input=b"100644 blob " + blob + b"\tlegacy_\xff.md\0").decode("ascii")
+            head = git(*commit, tree, "-p", base, "-m", "head").decode("ascii")
+            result = subprocess.run(
+                [sys.executable, str(selector), "--all", base, head], cwd=directory, env=env,
+                capture_output=True, text=True, check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(dict(line.split("=") for line in result.stdout.splitlines()), {
+            "rust_required": "true", "launcher_required": "true", "tooling_required": "true",
+        })
+        self.assertIn("non-UTF-8 path in diff", result.stderr)
 
     def test_a_base_missing_from_the_checkout_means_everything_changed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -215,6 +303,7 @@ class RustChangesTests(unittest.TestCase):
             self.assertTrue(needs_rust(paths))
             self.assertTrue(needs_launcher(paths))
             self.assertTrue(needs_windows_wasm_cache(paths))
+            self.assertTrue(needs_android(paths))
 
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn piece(element: &Arc<PoolElement>, x: i32, junction: [i32; 3]) -> Piece {
-        Piece::Pool(PoolPiece {
+        Piece::from(PoolPiece {
             element: element.clone(),
             position: [x, 64, 0],
             ground_level_delta: 1,
@@ -327,18 +327,22 @@ mod tests {
             Some(adaptation(json!({"kernel_size": 0, "kernel_distance": 0,
                 "top": "none", "bottom": "none"}))),
         );
+        let pieces = vec![
+            piece(&rigid, 0, [5, 64, 5]),
+            piece(&matching, 10, [12, 65, 5]),
+            piece(&none, 20, [22, 64, 5]),
+            piece(&rigid, 60, [62, 64, 5]),
+        ];
+        let (pieces_bounding_box, has_settling_piece) = StructureStart::pieces_summary(&pieces);
         let start = StructureStart {
             structure: 0,
             name: "test".into(),
             chunk: ChunkPos::new(0, 0),
             references: 0,
-            pieces: vec![
-                piece(&rigid, 0, [5, 64, 5]),
-                piece(&matching, 10, [12, 65, 5]),
-                piece(&none, 20, [22, 64, 5]),
-                piece(&rigid, 60, [62, 64, 5]),
-            ],
+            pieces,
             bounding_box: BoundingBox::new([0, 64, 0], [69, 73, 9]),
+            pieces_bounding_box,
+            has_settling_piece,
             has_piece_beardifier: false,
         };
         let kernel = json!({"kernel_size": 24, "kernel_distance": 24, "top": "carve",

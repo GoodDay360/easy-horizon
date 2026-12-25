@@ -9,7 +9,7 @@ fn resources() -> &'static std::path::Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         let scratch = std::env::temp_dir().join(format!("fresh-farming-{}", std::process::id()));
         let dir = scratch.join("mod");
         let mut files = vec![(
@@ -116,6 +116,7 @@ fn mod_farmland_is_a_secondary_site_and_farming_target() {
                 level,
                 events: &mut events,
                 now: 1000,
+                delta: 1,
                 refresh: false,
             };
             assert!(harvest().try_start(&mut m, &mut cx));
@@ -180,6 +181,7 @@ fn mod_crops_are_harvested_only_at_their_vanilla_templates_max_age() {
                         level,
                         events: &mut events,
                         now: 1000,
+                        delta: 1,
                         refresh: false,
                     },
                     &mut 0,
@@ -216,6 +218,7 @@ fn farmer_plants_a_declared_items_block() {
                     level,
                     events: &mut events,
                     now: 1000,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,
@@ -267,6 +270,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
                     level,
                     events: &mut events,
                     now: 1000,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,
@@ -302,6 +306,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
                     level,
                     events: &mut events,
                     now: 1001,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,
@@ -386,6 +391,80 @@ fn vanilla_farming_classification_matches_the_oracle() {
     ));
 }
 
+/// `UseBonemeal.tick`: the repick is the grow tick's own draws
+/// (`pickNextTarget` right after `growCrop`), applied by `bonemeal_grown`
+/// in the same call -- the crop, its target and the next work cycle are set
+/// before any later draw, not on the next tick.
+#[test]
+#[ignore = "daily"]
+fn bonemeal_repick_is_applied_by_the_grow_call_with_that_ticks_draws() {
+    use horizon_core::random::RandomSource as _;
+    let valids = [[-1, 1, -1], [0, 1, 0], [1, 1, 1]];
+    let ran = super::super::world::with_built_test_world(
+        &[],
+        |world, reg| {
+            for p in valids {
+                if !world.chunks.contains_key(&(p[0] >> 4, p[2] >> 4)) {
+                    world.chunks.insert(
+                        (p[0] >> 4, p[2] >> 4),
+                        Arc::new(crate::chunk::Chunk::empty(p[0] >> 4, p[2] >> 4)),
+                    );
+                }
+                world
+                    .set(
+                        p[0],
+                        p[1],
+                        p[2],
+                        reg.default_state("minecraft:wheat").unwrap(),
+                    )
+                    .unwrap();
+            }
+        },
+        |w, types| {
+            let mut m = farmer(types);
+            init(&mut m, 1000, 1000, 5);
+            let center = block_of(m.position);
+            let mut random = super::super::world::level_random(7);
+            let crop = pick_bonemeal_crop_at(center, &mut random, |p| bonemeal_valid(w, p));
+            // The reservoir over the level random from the same seed, in
+            // `pickNextTarget`'s visiting order: the pick consumed exactly
+            // those draws, at the head of the stream.
+            let mut manual = super::super::world::level_random(7);
+            let mut expected = None;
+            for (i, p) in valids.iter().enumerate() {
+                if manual.next_int_bound(i as i32 + 1).unwrap() == 0 {
+                    expected = Some(*p);
+                }
+            }
+            assert_eq!(crop, expected);
+            assert_eq!(random.next_long(), manual.next_long());
+            let crop = crop.expect("three valid crops");
+            bonemeal_grown(&mut m, 2000, Some(crop));
+            fn find_bonemeal(b: &B) -> Option<(i64, Option<[i32; 3]>)> {
+                match b {
+                    B::UseBonemeal {
+                        next_work, crop, ..
+                    } => Some((*next_work, *crop)),
+                    B::Gate(g) => g.kids.iter().find_map(|k| find_bonemeal(&k.0)),
+                    _ => None,
+                }
+            }
+            let entry = brain_mut(&mut m)
+                .list
+                .iter()
+                .find_map(|e| find_bonemeal(&e.b))
+                .expect("the farmer's UseBonemeal");
+            assert_eq!(entry, (2040, Some(crop)), "repicked and retimed at once");
+            assert_eq!(
+                mem(&mut m).walk_target.value(),
+                Some(WalkTarget::block(crop, 0.5, 1)),
+                "the new crop is the target without a tick"
+            );
+        },
+    );
+    assert!(ran, "vanilla data is missing");
+}
+
 #[test]
 #[ignore = "daily"]
 fn planting_posts_block_place_with_villager_and_crop_state() {
@@ -412,6 +491,7 @@ fn planting_posts_block_place_with_villager_and_crop_state() {
                     level: &mut test_level.level(),
                     events: &mut events,
                     now: 1000,
+                    delta: 1,
                     refresh: false,
                 },
                 &mut 0,

@@ -96,3 +96,80 @@ fn missing_nonfinite_and_wrong_book_geometry_refuse_registration() {
     assert!(registrar.menu_recipe_books.is_empty());
     assert_eq!(registrar.refused.len(), 3);
 }
+
+struct BackSlot;
+impl crate::InventorySlot for BackSlot {
+    fn place(
+        &self,
+        _host: &mut dyn crate::ServerHost,
+        _player: crate::PlayerRef,
+    ) -> Option<crate::ModPlace> {
+        Some(crate::ModPlace::new("demo:places", 1))
+    }
+    fn may_place(
+        &self,
+        _host: &dyn crate::Host,
+        _player: crate::PlayerRef,
+        _stack: &crate::ItemStack,
+    ) -> bool {
+        true
+    }
+}
+
+#[test]
+fn inventory_slot_registration_requires_owned_unique_names_and_valid_geometry() {
+    let mut registrar = PartRegistrar::new("demo");
+    let slot = |empty_sprite: Option<&str>| {
+        let def = crate::InventorySlotDefinition::new(Arc::new(BackSlot)).with_position([77, -12]);
+        match empty_sprite {
+            Some(sprite) => def.with_empty_sprite(sprite),
+            None => def,
+        }
+    };
+    assert!(
+        registrar
+            .inventory_slot("demo:back", slot(Some("demo:slot/backpack")))
+            .is_ok()
+    );
+    assert_eq!(
+        registrar.inventory_slot("demo:back", slot(Some("demo:slot/backpack"))),
+        Err(crate::InventorySlotRefusal::Duplicate)
+    );
+    assert_eq!(
+        registrar.inventory_slot("other:back", slot(Some("demo:slot/backpack"))),
+        Err(crate::InventorySlotRefusal::NotOwned)
+    );
+    assert_eq!(
+        registrar.inventory_slot("back", slot(None)),
+        Err(crate::InventorySlotRefusal::BadId)
+    );
+    assert_eq!(
+        registrar.inventory_slot("demo:", slot(None)),
+        Err(crate::InventorySlotRefusal::BadId)
+    );
+    assert_eq!(
+        registrar.inventory_slot("demo:bad_sprite", slot(Some("bad_sprite"))),
+        Err(crate::InventorySlotRefusal::BadSprite)
+    );
+    assert_eq!(
+        registrar.inventory_slot("demo:empty_sprite_path", slot(Some("demo:"))),
+        Err(crate::InventorySlotRefusal::BadSprite)
+    );
+    assert!(
+        registrar
+            .inventory_slot("demo:no_sprite", slot(None))
+            .is_ok()
+    );
+    for i in 2..64 {
+        assert!(
+            registrar
+                .inventory_slot(&format!("demo:extra_{i}"), slot(None))
+                .is_ok()
+        );
+    }
+    assert_eq!(
+        registrar.inventory_slot("demo:extra_64", slot(None)),
+        Err(crate::InventorySlotRefusal::TooMany)
+    );
+    assert_eq!(registrar.parts.inventory_slots.len(), 64);
+}

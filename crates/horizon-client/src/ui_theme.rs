@@ -743,15 +743,146 @@ impl<'a> Ui<'a> {
 
 // ---- the boot screen ----
 
-/// The boot screen's palette on the pure black: a white wordmark and dimmed
-/// console lines (the theme's ink is for light pages).
-const BOOT_TEXT: u32 = color::hex(0xFFFFFF, 255);
-const BOOT_LOG: u32 = color::hex(0x9BA1A6, 255);
+/// The ice blue the boot wordmark's letters glow in while they decode, before
+/// they cool to white over a grey tagline (`0x9BA1A6`).
+const BOOT_GLOW: u32 = 0x5AB4FF;
 
-/// The boot screen while the menu is not ready yet: the wordmark centred on
-/// pure black and the console's last lines at the bottom right, as the
-/// terminal prints them.
-pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
+/// When the first boot frame was drawn: the animation's clock.
+static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The boot screen while the menu is not ready yet: on pure black, the
+/// wordmark decodes from glowing blocks into its letters, left to right, then
+/// cools to white with its tagline (1.5 seconds, then it holds).
+/// Its sound, the player's own Minecraft beacon activation from the prepared resources at
+/// `root`, starts with the first frame at `volume` (the master volume, 0..1) on the output
+/// named `device` (the player's pick; empty for the system default).
+pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, volume: f32, root: &Path, device: &str) {
+    let t = BOOT_START
+        .get_or_init(|| {
+            if volume > 0.0 {
+                crate::audio::play_once(
+                    root.to_owned(),
+                    BOOT_SOUND,
+                    volume,
+                    3.0,
+                    device.to_owned(),
+                );
+            }
+            std::time::Instant::now()
+        })
+        .elapsed()
+        .as_secs_f32();
+    draw_boot_at(atlas, batch, t);
+}
+
+/// Draws the boot screen on the CPU, for the window while the renderer is still being built.
+/// It shares [`draw_boot`]'s clock, so the renderer's frames carry the animation on.
+pub struct BootPainter {
+    atlas: HudAtlas,
+    frame: Vec<u32>,
+}
+
+impl Default for BootPainter {
+    fn default() -> Self {
+        Self {
+            atlas: HudAtlas::boot(),
+            frame: Vec::new(),
+        }
+    }
+}
+
+impl BootPainter {
+    /// The current frame at `size` physical pixels: `0x00RRGGBB`, top row first.
+    /// The rest is as [`draw_boot`].
+    pub fn frame(&mut self, size: [u32; 2], volume: f32, root: &Path, device: &str) -> &[u32] {
+        self.frame_with_logs(size, volume, root, device, &[])
+    }
+
+    /// The same animation with the latest console lines layered below the wordmark.
+    pub fn frame_with_logs(
+        &mut self,
+        size: [u32; 2],
+        volume: f32,
+        root: &Path,
+        device: &str,
+        logs: &[String],
+    ) -> &[u32] {
+        let mut batch = HudBatch::scratch(size);
+        draw_boot(&self.atlas, &mut batch, volume, root, device);
+        draw_boot_log(&self.atlas, &mut batch, logs);
+        self.rasterize(size, &batch)
+    }
+
+    /// Blends `batch`'s quads over black, as the HUD pipeline does for the axis-aligned,
+    /// pixel-snapped ones the boot screen is made of.
+    fn rasterize(&mut self, size: [u32; 2], batch: &HudBatch) -> &[u32] {
+        let [width, height] = size.map(|v| v as usize);
+        let (aw, ah) = (self.atlas.width as usize, self.atlas.height as usize);
+        for patch in &batch.patches {
+            let row = patch.width as usize * 4;
+            for (y, texels) in patch.rgba.chunks_exact(row.max(4)).enumerate() {
+                let at = ((patch.y as usize + y) * aw + patch.x as usize) * 4;
+                self.atlas.pixels[at..at + row].copy_from_slice(texels);
+            }
+        }
+        self.frame.clear();
+        self.frame.resize(width * height, 0);
+        for quad in batch.vertices.as_chunks::<6>().0 {
+            let color = quad[0].color;
+            // The backdrop: the frame starts black.
+            if color == 0xFF00_0000 {
+                continue;
+            }
+            let corner = |pick: fn(f32, f32) -> f32, start: f32| {
+                quad.iter().fold([start; 4], |c, v| {
+                    [
+                        pick(c[0], v.pos[0] * batch.scale),
+                        pick(c[1], v.pos[1] * batch.scale),
+                        pick(c[2], v.uv[0]),
+                        pick(c[3], v.uv[1]),
+                    ]
+                })
+            };
+            let [x0, y0, u0, v0] = corner(f32::min, f32::MAX);
+            let [x1, y1, u1, v1] = corner(f32::max, f32::MIN);
+            let clip = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
+            for y in clip(y0, height)..clip(y1, height) {
+                let v = v0 + (v1 - v0) * (y as f32 + 0.5 - y0) / (y1 - y0);
+                let ty = ((v * ah as f32) as usize).min(ah - 1);
+                for x in clip(x0, width)..clip(x1, width) {
+                    let u = u0 + (u1 - u0) * (x as f32 + 0.5 - x0) / (x1 - x0);
+                    let tx = ((u * aw as f32) as usize).min(aw - 1);
+                    // Every texel here is white: only its coverage matters.
+                    let coverage = u32::from(self.atlas.pixels[(ty * aw + tx) * 4 + 3]);
+                    let a = coverage * (color >> 24) / 255;
+                    let under = &mut self.frame[y * width + x];
+                    let blend = |over: u32, shift: u32| {
+                        (((over & 0xFF) * a + (*under >> shift & 0xFF) * (255 - a)) / 255) << shift
+                    };
+                    *under = blend(color, 16) | blend(color >> 8, 8) | blend(color >> 16, 0);
+                }
+            }
+        }
+        &self.frame
+    }
+}
+
+/// How much faster than written below the boot animation plays: its last sparks fade at 2 s
+/// there, so everything has settled within 1.5 s and a fast start cuts less of it off.
+const BOOT_SPEED: f32 = 1.35;
+
+/// The wordmark's letter size, tagline size and total height, shared by its animation
+/// and the console layout so the log never covers it.
+fn boot_wordmark_sizes(ui: &Ui<'_>) -> (f32, f32, f32) {
+    let size = (ui.w / 16.0).clamp(display(), 96.0);
+    let small = (size * 0.25).clamp(micro(), 18.0);
+    let block = size * 1.45 + small * 0.6 + small * 1.5;
+    (size, small, block)
+}
+
+/// The boot screen `t` seconds into its animation.
+fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
+    let t = t * BOOT_SPEED;
     // Pure black under everything: the frame's panorama (the title artwork
     // once the bundle is in) must not leak through.
     batch.fill(
@@ -762,48 +893,131 @@ pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
         batch.height,
         color::hex(0x000000, 255),
     );
-    wordmark(atlas, batch);
-    draw_boot_log(atlas, batch, logs);
-}
-
-/// The wordmark with its tagline, centred.
-fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
-    let size = (ui.w / 16.0).clamp(display(), 96.0);
-    let small = (size * 0.25).clamp(micro(), 18.0);
-    let block = size * 1.45 + small * 0.6 + small * 1.5;
+    let (size, small, block) = boot_wordmark_sizes(&ui);
     let top = (ui.h - block) / 2.0;
-    ui.text_centered(Face::SemiBold, size, ui.w / 2.0, top, BOOT_TEXT, "Horizon");
-    ui.text_centered(
-        Face::Mono,
-        small,
-        ui.w / 2.0,
-        top + size * 1.45 + small * 0.6,
-        BOOT_LOG,
-        "Rust based minecraft client",
-    );
+    let word = "Horizon";
+    let left = (ui.w - ui.measure(Face::SemiBold, size, word)) / 2.0;
+    let d = ui.density;
+    let fill = |ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, c: u32| {
+        ui.raw_fill(x * d, y * d, (x + w) * d, (y + h) * d, c)
+    };
+    // Sparks drifting up around the wordmark while it decodes.
+    let sparks = 1.0 - smooth(1.2, 2.0, t);
+    if sparks > 0.0 {
+        for k in 0..18u32 {
+            let x = ui.w / 2.0 + (noise(k, 1) - 0.5) * size * 5.0;
+            let y = top + size * 0.7 + (noise(k, 2) - 0.5) * size * 1.6 - t * size * 0.25;
+            let twinkle = 0.5 + 0.5 * (t * 9.0 + noise(k, 3) * 6.3).sin();
+            let a = sparks * smooth(0.1, 0.4, t) * twinkle;
+            let s = size * 0.035 * (1.0 + noise(k, 4));
+            fill(&mut ui, x, y, s, s, alpha(BOOT_GLOW, a * 0.9));
+        }
+    }
+    for (i, ch) in word.char_indices() {
+        let x = left + ui.measure(Face::SemiBold, size, &word[..i]);
+        let w = ui.measure(Face::SemiBold, size, &word[i..i + ch.len_utf8()]);
+        let n = i as u32;
+        let shows = 0.08 * n as f32;
+        let locks = 0.55 + 0.11 * n as f32;
+        if t < shows {
+            continue;
+        }
+        if t < locks {
+            // Scrambling: a few glowing blocks inside the letter's cell,
+            // reshuffled every 70 ms.
+            let step = (t / 0.07) as u32;
+            let (cy, ch_h) = (top + size * 0.38, size * 0.74);
+            for b in 0..3u32 {
+                let seed = n * 97 + step * 13 + b;
+                let bw = w * (0.3 + 0.5 * noise(seed, 5));
+                let bh = ch_h * (0.25 + 0.45 * noise(seed, 6));
+                let bx = x + (w - bw) * noise(seed, 7);
+                let by = cy + (ch_h - bh) * noise(seed, 8);
+                fill(
+                    &mut ui,
+                    bx - 1.5,
+                    by - 1.5,
+                    bw + 3.0,
+                    bh + 3.0,
+                    alpha(BOOT_GLOW, 0.25),
+                );
+                fill(
+                    &mut ui,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    alpha(mix(BOOT_GLOW, 0xFFFFFF, 0.3), 0.95),
+                );
+            }
+            continue;
+        }
+        // Locked: the letter glows blue, then cools to white.
+        let cool = smooth(locks, locks + 0.7, t);
+        let glow = 1.0 - cool;
+        if glow > 0.0 {
+            for (dx, dy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                let c = alpha(BOOT_GLOW, 0.35 * glow);
+                ui.text(
+                    Face::SemiBold,
+                    size,
+                    x + dx,
+                    top + dy,
+                    c,
+                    &word[i..i + ch.len_utf8()],
+                );
+            }
+        }
+        let c = color::hex(mix(BOOT_GLOW, 0xFFFFFF, 0.35 + 0.65 * cool), 255);
+        ui.text(Face::SemiBold, size, x, top, c, &word[i..i + ch.len_utf8()]);
+    }
+    let tag = smooth(1.3, 1.9, t);
+    if tag > 0.0 {
+        ui.text_centered(
+            Face::Mono,
+            small,
+            ui.w / 2.0,
+            top + size * 1.45 + small * 0.6,
+            alpha(mix(BOOT_GLOW, 0x9BA1A6, tag), tag),
+            "Rust based minecraft client",
+        );
+    }
     ui.finish();
 }
 
-/// The console's last lines at the bottom left, over any loading screen: long
-/// lines wrap word-wise, the block grows upwards.
+/// The console's newest lines at the bottom left, wrapping within half the screen.
+/// Grow upwards only into the space below the animation, not over its letters or tagline.
 pub fn draw_boot_log(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
     if logs.is_empty() {
         return;
     }
     let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
     let (size, line, pad) = (micro(), micro() * 1.5, 16.0);
-    let max_w = ui.w / 2.0;
-    let max_rows = (((ui.h - pad) / line) as usize).clamp(1, 24);
+    let (_, _, block) = boot_wordmark_sizes(&ui);
+    let top = (ui.h + block) / 2.0 + pad;
+    let max_w = ui.w / 2.0 - pad * 2.0;
+    let max_rows = (((ui.h - pad - top) / line) as usize).min(24);
+    if max_rows == 0 || max_w < size * 2.0 {
+        return;
+    }
     let mut y = ui.h - pad - line;
     let mut drawn = 0;
     'lines: for text in logs.iter().rev() {
-        let chunks = wrapping_lines(&ui, Face::Mono, size, text, max_w);
+        // The logger already keeps a bounded recent tail. A single unusual message shouldn't
+        // make each boot frame lay out unlimited text; keep a UTF-8 prefix and mark the cut.
+        let end = text.floor_char_boundary(1024);
+        let text = if end < text.len() {
+            std::borrow::Cow::Owned(format!("{}…", &text[..end]))
+        } else {
+            std::borrow::Cow::Borrowed(text.as_str())
+        };
+        let chunks = wrapping_lines(&ui, Face::Mono, size, &text, max_w);
         for chunk in chunks.iter().rev() {
             if drawn == max_rows {
                 break 'lines;
             }
-            ui.text(Face::Mono, size, pad, y, BOOT_LOG, chunk);
+            ui.text(Face::Mono, size, pad, y, color::hex(0x9BA1A6, 255), chunk);
             y -= line;
             drawn += 1;
         }
@@ -811,43 +1025,108 @@ pub fn draw_boot_log(atlas: &HudAtlas, batch: &mut HudBatch, logs: &[String]) {
     ui.finish();
 }
 
-/// The lines `text` wraps into at `max_w`, word-wise; a word wider than
-/// `max_w` on its own breaks at the edge.
+/// Wrap at words or, for a long token such as a file path, at character boundaries.
 fn wrapping_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split(' ') {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if ui.measure(face, size, &candidate) <= max_w {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            if ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
+                continue;
+            }
+        }
+        // For a token whose width grows monotonically, stop measuring at each next row boundary
+        // rather than laying out its entire remaining suffix again. Pack fallback can change scale
+        // with the surrounding text, so preserve the full-width check for it and formatted text.
+        let bounded_prefixes = with_cache(ui.atlas, |cache| {
+            let Some(fonts) = &cache.fonts else {
+                return false;
+            };
+            let px = (size * ui.density * 4.0).round() / 4.0;
+            let font = fonts.face(face);
+            let scaled = font.as_scaled(fonts.scale(face, px));
+            let mut prev = None;
+            word.chars().all(|ch| {
+                let id = font.glyph_id(ch);
+                if ch == '§' || id.0 == 0 {
+                    return false;
+                }
+                let advance = scaled.h_advance(id);
+                let step = advance + prev.map_or(0.0, |p| scaled.kern(p, id));
+                prev = Some(id);
+                advance >= 0.0 && step >= 0.0
+            })
+        });
         let mut word = word;
         loop {
-            let candidate = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if ui.measure(face, size, &candidate) <= max_w {
-                line = candidate;
+            if !bounded_prefixes && ui.measure(face, size, word) <= max_w {
+                line = word.to_owned();
                 break;
             }
-            if line.is_empty() {
-                // The word alone does not fit: hard-break it at the edge.
-                let mut end = 0;
-                for (i, ch) in word.char_indices() {
-                    if i > 0 && ui.measure(face, size, &word[..i]) > max_w {
-                        break;
-                    }
-                    end = i + ch.len_utf8();
+            let mut end = 0;
+            for (i, ch) in word.char_indices() {
+                let next = i + ch.len_utf8();
+                if i > 0 && ui.measure(face, size, &word[..next]) > max_w {
+                    break;
                 }
-                lines.push(word[..end].to_owned());
-                word = &word[end..];
-            } else {
-                lines.push(std::mem::take(&mut line));
+                end = next;
             }
+            if end == word.len() && ui.measure(face, size, word) <= max_w {
+                // The final partial row can still take the next word.
+                line = word.to_owned();
+                break;
+            }
+            lines.push(word[..end].to_owned());
+            word = &word[end..];
         }
     }
     if !line.is_empty() {
         lines.push(line);
     }
     lines
+}
+
+/// The vanilla sound under the boot animation: the beacon powering up.
+const BOOT_SOUND: &str = "assets/minecraft/sounds/block/beacon/activate.ogg";
+
+/// 0 before `a`, 1 after `b`, eased in between.
+fn smooth(a: f32, b: f32, t: f32) -> f32 {
+    let x = ((t - a) / (b - a)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A repeatable pseudo-random value in `0..1` for `seed` and `salt`.
+fn noise(seed: u32, salt: u32) -> f32 {
+    let mut h = seed.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFF_FFFF) as f32 / 16_777_216.0
+}
+
+/// `a` blended toward `b` by `k` (RGB).
+fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xFF) as f32, ((b >> s) & 0xFF) as f32);
+        ((x + (y - x) * k).round() as u32) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// `rgb` at opacity `a` (0..1).
+fn alpha(rgb: u32, a: f32) -> u32 {
+    color::hex(rgb & 0xFF_FFFF, (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 #[cfg(test)]
@@ -905,77 +1184,158 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_screen_centres_the_wordmark_and_left_aligns_the_console() {
+    fn the_boot_wordmark_decodes_in_blue_then_settles_white_and_centred() {
         reset_atlas();
         let atlas = HudAtlas::boot();
+        let blue = |batch: &HudBatch| {
+            batch
+                .vertices
+                .iter()
+                .any(|v| v.color >> 24 != 0 && (v.color >> 16) & 0xFF > (v.color & 0xFF) + 0x20)
+        };
+
         let mut batch = HudBatch::scratch([1280, 720]);
-        draw_boot(&atlas, &mut batch, &[]);
+        draw_boot_at(&atlas, &mut batch, 0.4);
         // The first quad is the pure black backdrop over the frame's panorama.
         let (w, h) = (batch.width, batch.height);
         let bg = &batch.vertices[..6];
         assert!(bg.iter().all(|v| v.color == 0xFF00_0000));
         assert!(bg.iter().all(|v| v.pos[0] == 0.0 || v.pos[0] == w));
         assert!(bg.iter().all(|v| v.pos[1] == 0.0 || v.pos[1] == h));
+        assert!(blue(&batch), "mid-decode, the letters glow blue");
+
+        let mut batch = HudBatch::scratch([1280, 720]);
+        // Every letter, the glow and the tagline have settled by 1.5 s.
+        draw_boot_at(&atlas, &mut batch, 1.5);
+        assert!(!blue(&batch), "once settled, only white and grey are left");
         assert!(
             !batch.patches.is_empty(),
             "the glyphs are queued for the atlas"
         );
-
-        let mut batch = HudBatch::scratch([1280, 720]);
-        wordmark(&atlas, &mut batch);
-        let (min, max) = batch
-            .vertices
+        let (min, max) = batch.vertices[6..]
             .iter()
             .map(|v| v.pos[0])
             .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
         assert!(
-            min < batch.width / 2.0 && max > batch.width / 2.0,
-            "the wordmark straddles the centre"
+            ((min + max) / 2.0 - w / 2.0).abs() < 1.0,
+            "the wordmark is centred"
         );
-        assert!(((min + max) / 2.0 - batch.width / 2.0).abs() < 1.0);
+        reset_atlas();
+    }
 
-        let long = "[12:34:56] [Render thread/INFO]: Horizon: resources loaded in 1.0s; 1240 block states, 1500 items, 62 biomes; 8 worker threads".to_owned();
-        let mut batch = HudBatch::scratch([1280, 720]);
-        draw_boot_log(&atlas, &mut batch, &[long]);
-        let (min, max) = batch
-            .vertices
-            .iter()
-            .map(|v| v.pos[0])
-            .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
-        assert!(min >= 4.0, "the line stays inside the left inset");
+    #[test]
+    fn the_boot_screen_shows_before_the_renderer_exists() {
+        reset_atlas();
+        let mut painter = BootPainter::default();
+        let size = [1280, 720];
+        let mut frame = |t: f32| {
+            let mut batch = HudBatch::scratch(size);
+            draw_boot_at(&painter.atlas, &mut batch, t);
+            painter.rasterize(size, &batch).to_vec()
+        };
+        let rgb = |p: u32| [p >> 16 & 0xFF, p >> 8 & 0xFF, p & 0xFF];
+        let decoding = frame(0.4);
         assert!(
-            max - min <= batch.width / 2.0 + 1.0,
-            "a too wide line is cut to half the screen"
+            decoding
+                .iter()
+                .map(|&p| rgb(p))
+                .any(|[r, _, b]| b > r + 0x40),
+            "the letters decode in blue"
         );
+        let settled = frame(1.5);
+        assert_eq!(settled[0], 0, "on pure black");
+        // The wordmark is centred above the middle row's neighbourhood, in full white.
+        let lit: Vec<usize> = (0..settled.len())
+            .filter(|&i| settled[i] == 0x00FF_FFFF)
+            .map(|i| i % 1280)
+            .collect();
+        let (left, right) = (lit.iter().min().unwrap(), lit.iter().max().unwrap());
+        assert!(right - left > 200, "the whole word, {left}..{right}");
+        assert!(
+            (left + right).abs_diff(1280) < 16,
+            "centred, {left}..{right}"
+        );
+        assert!(
+            settled
+                .iter()
+                .map(|&p| rgb(p))
+                .all(|[r, _, b]| b <= r + 0x20)
+        );
+        reset_atlas();
+    }
 
+    #[test]
+    fn boot_console_shows_newest_lines_without_covering_the_animation() {
+        reset_atlas();
+        let mut painter = BootPainter::default();
+        let size = [1280, 720];
+        let mut frame = |logs: &[String]| {
+            let mut batch = HudBatch::scratch(size);
+            draw_boot_at(&painter.atlas, &mut batch, 1.5);
+            draw_boot_log(&painter.atlas, &mut batch, logs);
+            painter.rasterize(size, &batch).to_vec()
+        };
+        let blank = frame(&[]);
+        let width = size[0] as usize;
+        let bottom = blank.iter().rposition(|&pixel| pixel != 0).unwrap() / width;
+        let newest = "ready: resources loaded".to_owned();
+        let one = frame(std::slice::from_ref(&newest));
+        assert_ne!(blank, one, "the latest line is visible");
+        let long = format!("earlier: {}", "long-unbroken-path/".repeat(20));
+        let mut logs = vec![long; 50];
+        logs.push(newest);
+        let many = frame(&logs);
+        let changed: Vec<_> = blank
+            .iter()
+            .zip(&many)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect();
+        assert!(!changed.is_empty(), "the log adds visible pixels");
+        assert!(
+            changed
+                .iter()
+                .all(|&i| i / width > bottom && i % width < width / 2),
+            "the log stays below the wordmark and in the left half"
+        );
+        assert!(
+            blank
+                .iter()
+                .zip(&one)
+                .zip(&many)
+                .all(|((old, new), all)| old == new || new == all),
+            "the newest line remains at the bottom even after a full console tail"
+        );
+        assert_ne!(
+            one,
+            frame(&["ready: device created".to_owned()]),
+            "the rendered console changes with the live line"
+        );
+        reset_atlas();
+    }
+
+    #[test]
+    fn boot_console_wraps_long_utf8_tokens_and_keeps_the_final_partial_row() {
+        reset_atlas();
+        let atlas = HudAtlas::boot();
         let mut batch = HudBatch::scratch([1280, 720]);
         let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
-        let lines = wrapping_lines(
-            &ui,
-            Face::Mono,
-            micro(),
-            "the quick brown fox jumps over the lazy dog",
-            90.0,
+        let size = micro();
+        let room = ui.measure(Face::Mono, size, "abcd") + 0.25;
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "abcdefghij z", room),
+            ["abcd", "efgh", "ij z"]
         );
-        assert!(lines.len() > 1, "a long line wraps");
-        assert!(
-            lines
-                .iter()
-                .all(|l| ui.measure(Face::Mono, micro(), l) <= 90.0),
-            "every wrapped line fits"
+        let room = ui.measure(Face::Mono, size, "éééé") + 0.25;
+        assert_eq!(
+            wrapping_lines(&ui, Face::Mono, size, "éééééééééé z", room),
+            ["éééé", "éééé", "éé z"]
         );
         assert_eq!(
-            lines
-                .iter()
-                .map(|l| l.split_whitespace().count())
-                .sum::<usize>(),
-            9,
-            "the wrap keeps every word"
+            wrapping_lines(&ui, Face::Mono, size, "éé z", 0.1),
+            ["é", "é", "z"],
+            "even a glyph wider than the row is emitted and makes progress"
         );
-
-        let mut batch = HudBatch::scratch([1280, 720]);
-        draw_boot_log(&atlas, &mut batch, &[]);
-        assert!(batch.vertices.is_empty() && batch.patches.is_empty());
         reset_atlas();
     }
 

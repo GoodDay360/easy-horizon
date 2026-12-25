@@ -1,10 +1,10 @@
 diff --git a/launcher/src/switch_page.rs b/launcher/src/switch_page.rs
-index 4062a2e719..12a005a6c8 100644
+index 5a56f931ba..9ac3af82b6 100644
 --- a/launcher/src/switch_page.rs
 +++ b/launcher/src/switch_page.rs
-@@ -2,9 +2,16 @@
- //! Microsoft accounts.
- use super::*;
+@@ -44,9 +44,16 @@ fn account_menu_subtitle_color(needs_sign_in: bool, t: &Theme) -> Hsla {
+     }
+ }
  
 +/// easy-horizon: how [`Launcher::players`] keys an offline name.
 +const OFFLINE_KEY: &str = "offline:";
@@ -19,7 +19,7 @@ index 4062a2e719..12a005a6c8 100644
          match self.accounts.selected() {
              Some(a) => (a.name.clone(), tr("Microsoft account")),
              None => (String::new(), tr("Sign in with Microsoft")),
-@@ -13,7 +20,12 @@ impl Launcher {
+@@ -55,7 +62,12 @@ impl Launcher {
  
      pub(super) fn play_as(&mut self, uuid: &str) {
          let mut accounts = Accounts::load();
@@ -33,31 +33,32 @@ index 4062a2e719..12a005a6c8 100644
          match done {
              Ok(()) => self.accounts = accounts,
              Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
-@@ -27,16 +39,31 @@ impl Launcher {
-             .accounts
-             .iter()
-             .map(|a| (a.uuid.clone(), a.name.clone(), tr("Microsoft")))
-+            // easy-horizon: the offline names, keyed `offline:<name>`.
-+            .chain(
-+                self.accounts
-+                    .offline
-+                    .iter()
-+                    .map(|n| (format!("{OFFLINE_KEY}{n}"), n.clone(), tr("Offline"))),
-+            )
-             .collect()
-     }
+@@ -65,7 +77,23 @@ impl Launcher {
  
+     /// Everyone the player can play as (each account's UUID, name, subtitle, and sign-in flag).
+     pub(super) fn players(&self) -> Vec<AccountMenuRow> {
+-        account_menu_rows(&self.accounts.accounts, &self.auth_status)
++        let mut rows = account_menu_rows(&self.accounts.accounts, &self.auth_status);
++        // easy-horizon: the offline names, keyed `offline:<name>`.
++        rows.extend(self.accounts.offline.iter().map(|n| AccountMenuRow {
++            uuid: format!("{OFFLINE_KEY}{n}"),
++            name: n.clone(),
++            subtitle: tr("Offline"),
++            needs_sign_in: false,
++        }));
++        rows
++    }
++
 +    /// easy-horizon: who plays now as [`Self::players`] keys it.
 +    pub(super) fn playing_key(&self) -> Option<String> {
 +        match self.accounts.offline_selected() {
 +            Some(name) => Some(format!("{OFFLINE_KEY}{name}")),
 +            None => self.accounts.selected().map(|a| a.uuid.clone()),
 +        }
-+    }
-+
+     }
+ 
      /// The menu under the account chip, while open.
-     pub(super) fn account_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-         if !self.account_menu {
+@@ -74,7 +102,7 @@ impl Launcher {
              return None;
          }
          let t = self.theme;

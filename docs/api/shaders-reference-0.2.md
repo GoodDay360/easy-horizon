@@ -4,8 +4,8 @@ Generated from `crates/horizon-shader-api` (`HORIZON_WRITE_DOCS=1 cargo test -p 
 rewrites it; the test fails when it drifts). The API's design and pack format: [shaders.md](shaders.md).
 
 **Preview** ([stability.md](stability.md)), final: `horizon-shader check` takes 0.2 packs, the registry lists them and
-the game draws them. The game alone refuses two keys for now, which a later Horizon draws: `[frame] primaries =
-"bt2020"` and `[motion]`. What this page says stays; a change that breaks a 0.2 pack only comes with a new line
+the game draws them. The game alone refuses one key for now, which a later Horizon draws: `[frame] primaries =
+"bt2020"`. What this page says stays; a change that breaks a 0.2 pack only comes with a new line
 (0.3), after a deprecation.
 The design: [hdr-linear-light.md](../design/hdr-linear-light.md).
 
@@ -77,8 +77,8 @@ space the pack's colours are in, and `frame.luminance` holds that space's lumina
 `fog = "engine"` (the default): Horizon mixes vanilla's fog over what the material and entity stages return. With
 `fog = "pack"` the pack fogs what its stages draw: Horizon skips its fog there, and scales the enchantment glint it
 adds after `entity` by `1 - vanilla_fog(position)`, as vanilla's fog over it would. What Horizon draws itself keeps
-vanilla's fog: items, particles, clouds, the sun and moon, the hand, block outlines, beams, the water mirror's terrain,
-and the fade of newly loaded terrain toward `frame.fog_color`. The sky, weather and post stages get no fog from Horizon
+vanilla's fog: clouds, the sun and moon, block outlines, beams, the water mirror's terrain, the fade of newly loaded
+terrain toward `frame.fog_color`, and, without an `[entity]` stage, items, particles and the hand. The sky, weather and post stages get no fog from Horizon
 either way. Every pack has `frame.fog_environment` and `frame.fog_render` (below) in every stage; a pack with the key
 also has, in every stage:
 
@@ -109,6 +109,26 @@ a pixel. Rebuild points from `scene_depth` with `vec4<f32>(ndc.xy - frame.jitter
 stay unjittered. Under a pack the renderer resolves (no `[[post]]`, gamma light) the key changes nothing: the player's
 TAA jitters the world already.
 
+## `[frame] antialiasing`
+
+`antialiasing = "engine"`, only beside `[[post]]` (the check refuses it otherwise): the player's TAA resolves the
+picture the last `[[post]]` pass draws, as it resolves the world of a pack without a chain. With `taa` on, the world
+and the whole chain draw at the `upscaling` ratio's share of the scaled window, jittered by TAA's offset
+(`frame.jitter`), which `view_position` leaves in; the last pass draws at that size too, and TAA, or an upscaler a
+native mod hooked, rebuilds its picture at the scaled window's size before the `[tonemap]` reads it as `previous`. Its
+input is the chain's linear light, blended by a tone-mapped weight. Upscaled, the picture is not sharpened. With
+`taa` off the last pass draws the picture at the window's size, as without the key. So neither that pass nor a
+`[tonemap]` that reads `previous` may assume its size: work in `input.uv` or `input.color`.
+
+A pack with the key must not move the picture in a `[[post]]` pass (lens distortion, a wobble, a screen shake, a zoom):
+TAA and a mod's upscaler find each pixel's last place from the world's depth and motion, which stay where the world
+drew them. Such an effect goes in the `[tonemap]`, which runs after the resolve. Negative and NaN colours reach TAA as
+black.
+
+Without the key the engine anti-aliases nothing under a chain, for a pack that does it itself. That is the default in
+0.2; the next API version's is `"engine"`. The design's `"spatial"` and `"temporal"`
+(docs/design/shader-api-frame.md) are not read yet.
+
 A stage is a function your WGSL defines, with the signature below; Horizon puts the prelude (these structs, the
 resources and helpers) before your files and calls the function from its own pass. Your files declare no
 bindings and no entry points, and no names starting with `horizon_`.
@@ -123,6 +143,11 @@ they are. `material`, and every function it calls, may not `discard`: the check 
 holes sets `coverage = "pack"`: the returned alpha then drives the alpha test (below 0.5 on solid and cutout
 terrain, below 0.01 on translucent) and the stage may `discard`. Normal and parallax shading that keeps the
 silhouette needs no `"pack"`, and neither do `[vertex]` and `[displacement]`, which move geometry, not coverage.
+A pack that only needs translucent terrain (such as alpha-0 glass) to reach `material` and decide its own opacity
+sets `translucent_coverage = "pack"` beside `coverage = "engine"`: translucent terrain skips the engine's
+alpha pre-cut and cuts on the returned alpha (below 0.01), while solid terrain keeps the engine's coverage and its
+depth pre-pass (so `discard` stays disallowed while `coverage = "engine"`). Horizon times that pre-pass on the
+player's GPU and leaves it out where the frame is clearly faster without it; the picture is the same either way.
 The stage writes no depth of its own either way.
 
 ## `[entity] coverage`
@@ -146,6 +171,54 @@ models mods prepare store none. In a frame where a mod draws prepared models, Ho
 the moving block entities with its own pipeline too (the entity stage doesn't run for them), so of all that only the
 block entities at rest that the block entity cache keeps store a surface. Without the key (the default) nothing
 changes: `set_surface` isn't in the entity prelude and entities read as not `present`.
+
+## `[entity] hand`
+
+Where the first-person hand and what it holds are drawn: `"overlay"` (the default) draws them over the finished
+frame after the post stages, with their own depth, so post effects, `[tonemap]` and `scene_depth` don't see them.
+Under `hand = "scene"` Horizon draws them into the world picture before the post stages, with their own projection
+and a dedicated depth buffer so `scene_depth` stays the world's depth; post effects and `[tonemap]` run over them,
+including under HDR output and `[frame] blend = "linear"`. When Horizon's TAA or frame generation runs, the hand
+falls back to the overlay to keep it out of the world's history. A pack with `[[post]]` replaces Horizon's TAA,
+so it still gets the scene hand. Raster and compute `[[post]]` passes also get `hand_mask` (a `texture_2d<f32>`
+at binding 64, `R8Unorm`): `1.0` where the hand drew and `0.0` elsewhere, so temporal passes can leave it out of
+history while it has no motion vectors. Under `[entity] hand = "scene"` and `[entity] surface = true`, the hand
+still writes no surface target. Without the key nothing changes: `hand_mask` isn't in any prelude.
+
+## `[material] surface_material`
+
+`surface_material = true` packs the surface target's 128 bits: x the normal as two `snorm16` values, y `smoothness`,
+`reflectance`, `porosity` and `emission` as four `unorm8` values, z `data` as a bfloat16 style value and a 16 bit
+material id, and w the fragment depth. The material stage gets `set_surface_material`; `set_surface` preserves the
+other packed fields. `surface_at` exposes the packed fields through `SurfaceData`; without the key the existing full
+float layout remains and those fields are zero. Entity surfaces use the same packed layout when both surface features
+apply.
+
+## `[material] surface_albedo`
+
+`surface_albedo = true` adds an `Rg32Uint` target. Its x word stores albedo RGB and ambient occlusion, and its y word
+stores block light, sky light and a presence marker. The material stage gets `set_surface_albedo`; post and compute
+stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
+82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
+
+## `[material] translucent_surface`
+
+`translucent_surface = true` gives the frontmost translucent terrain (water, stained glass, ice) a surface layer of its
+own, in a second target the size of the world with the layout of `scene_surface` (and `surface_material`'s packed one
+under that key). Each translucent fragment the material stage draws stores what `set_surface` set there, or the
+normal its face points along and 0, 0 where it set none, and its own depth, as solid terrain does. Where translucent
+terrain overlaps, the frontmost fragment is the one stored, whatever order it is drawn in; a fragment that `discard`s
+stores nothing and hides nothing. Post and compute stages get `scene_translucent_surface` at binding 84 and
+`fn translucent_surface_at(texel: vec2<i32>) -> SurfaceData`, which decodes it exactly as `surface_at` does.
+
+Its `present` is true where translucent terrain is the frontmost thing in `scene_depth`: anything drawn nearer after
+it, an entity or a particle, hides it, and `surface_at` is not `present` there either. The layer has no depth of its
+own: where it is `present`, `scene_depth` holds its depth, and with `post_opaque = true` `opaque_depth` holds what
+lies behind it. Improved Transparency does not run while a pack runs, so translucent terrain is always drawn the
+classic way and the layer holds its nearest fragment. A device without independent blending (wgpu's
+`INDEPENDENT_BLEND`: the colour target blends and the surface target does not) refuses a pack that sets the key.
+Without the key (the default) nothing changes: no new name, no world-sized texture, and the translucent terrain
+draws into the world's colour alone.
 
 ## Stages
 
@@ -273,7 +346,7 @@ Resources (bind group 3):
 | Binding | Declaration | Meaning |
 | --- | --- | --- |
 | 0 | `var<uniform> frame: Frame` | The frame (`Frame`). |
-| 1 | `var reflection: texture_2d<f32>` | The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution, mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank. |
+| 1 | `var reflection: texture_2d<f32>` | The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution by default (or full resolution under `[reflection] scale = 1`), mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Alpha is 1 where terrain shows and 0 where only sky shows, so a pack may put its own sky there; the colour is the same either way. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank. |
 | 2 | `var reflection_sampler: sampler` | Bilinear filtering, clamped to the edges. |
 | 3 | `var shadow_map: texture_depth_2d` | This frame's shadow map: the depth of the solid terrain and entities the light sees, 0 at the light, 1 away from it (and where nothing is), stored at `shadow_position`'s mapping. Valid while `frame.has_shadow` is 1 (the pack asks for it with `[shadow]`), else a 1×1 map that lights everything. |
 | 4 | `var shadow_sampler: sampler_comparison` | Depth comparison, bilinear (2×2 percentage-closer filtering): `textureSampleCompareLevel(shadow_map, shadow_sampler, p.xy, p.z)` is 1 where the point is lit, 0 in shadow. |
@@ -338,7 +411,7 @@ One pixel of the picture, for `fn post(input: PostInput) -> vec4<f32>`.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `uv` | `vec2<f32>` | Where the pixel is, 0..1 from the top left. |
-| `pixel` | `vec2<f32>` | The pixel's centre, in pixels from the top left of what the pass draws (the world's size; the window's for the last pass). |
+| `pixel` | `vec2<f32>` | The pixel's centre, in pixels from the top left of what the pass draws (the world's size; the window's for the last pass, but the world's under `[frame] antialiasing = "engine"` on a frame TAA resolves). |
 | `color` | `vec4<f32>` | The previous pass's colour here (the world's picture for the first pass). |
 | `depth` | `f32` | The world's depth here, reversed: 0 is the sky. |
 
@@ -522,7 +595,8 @@ In the material stage only `material` traces: `displacement` and the vertex stag
 its module, run in vertex shaders, and the check refuses a pack where either reaches a trace function.
 A ray in `material` is paid for every terrain fragment drawn, overdraw included; a ray in a post pass once a
 pixel. But a post pass knows only the solid terrain's surface (`surface_at` isn't `present` behind water or
-glass, nor on entities without `[entity] surface = true`) and has no albedo, so direct light that must be
+glass, nor on entities without `[entity] surface = true`; `[material] translucent_surface` adds the frontmost
+water or glass as `translucent_surface_at`) and has no albedo, so direct light that must be
 right there is traced in `material`. With
 `[material] reads`, a pack can also trace in a compute or `[[before_world]]` pass and apply the result in
 `material`.
@@ -560,18 +634,21 @@ The nearest surface along a ray, from `trace` or `trace_layers`. Its `albedo`, `
 Bindings 48 to 59 of group 3 hold the scene while the game traces (60 to
 63 the entity layer, for a pack that names it, 80 the light sources, for a pass that
 names them under `lights = true`), and in a post, compute or `[[before_world]]` pass bindings
-12 and 13 the LabPBR maps (the material and entity stages have them there already).
+82 and 83 the LabPBR maps (the material and entity stages have them at bindings 12 and 13).
 Binding 81 holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point,
 or calls `candidate_tint` from it.
 These bindings are Horizon's, as their `horizon_` names say, and change with the renderer.
 
 ## Kept resources and compute passes
 
-- `[[resource]]`: `name`; `buffer` (bytes) with `element` (`u32`, `atomic<u32>`, `f32`, `vec4<u32>`, `vec4<f32>`), or `format`
+- `[[resource]]`: `name`; `buffer` (bytes) with `element` (`u32`, `atomic<u32>`, `f32`, `atomic<f32>`, `vec4<u32>`, `vec4<f32>`), or `format`
   (`rgba16float`, `r32float`, `rgba32float`, `rgba32uint`, `r32uint`) with `size = [w, h]` texels or `scale` (1, 0.5 or 0.25 of the render size); `keep`, `"view"`
   (screen history) or `"world"` (a cache, fixed `size` only, which needs `[kept] reach`: a teleport further, in
   blocks, clears it). A texture has this frame's version, `<name>`, and last frame's, `<name>_previous`; a buffer
-  has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves.
+  has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves. A buffer's `file`, a
+  `.bin` path in the pack holding exactly `buffer` bytes (raw, little-endian as WGSL reads them), is what it
+  holds when it is made and again whenever `keep` clears it, in place of zeros: a noise volume, a star catalogue
+  or a lookup table shipped with the pack.
 - `[[before_world]]`: a compute pass once a frame, before the world draws: `file`, `dispatch` (`[x, y, z]`
   cells, or `"pixels"`, one per texel of the render size), `workgroup = [x, y, z]`, `reads` and `writes`.
 - `[[post]]` with `compute = true` and the same keys: a dispatch in the chain where it stands. It has no `output`
@@ -579,6 +656,11 @@ These bindings are Horizon's, as their `horizon_` names say, and change with the
   `output` may name a kept texture, which it draws at that texture's size.
 - An option's `resets = "view"` clears the view's kept resources when the player changes it, `"world"` all
   of them.
+- `option = "<option>"` on `[[post]]`, `[[before_world]]` and `[[resource]]`: the entry runs only while that
+  option is not 0. A raster `[[post]]` pass left out is omitted from the chain and its `output` stays zeroed; a
+  compute or `[[before_world]]` pass left out is skipped before pipeline creation. A disabled resource
+  has no GPU allocation. Passes that read, write or use a gated resource as their output must use the
+  same option. The last `[[post]]` entry cannot have `option`. The option needs no WGSL `override`.
 
 A pass lists every resource it uses: in `reads` this frame's `x` or last frame's `x_previous`, in `writes` (a
 compute pass's) `x`, once. An `output` is its pass's write. Its prelude declares only what it lists, so a name
@@ -602,7 +684,8 @@ frame's, and a buffer as it is. A texture only `[[post]]` passes write is writte
 the check refuses its `x` there: read `x_previous`. Its declarations are in the material's module at the same
 bindings, for `material`'s fragments only: the check refuses `displacement` reaching one, and the `[vertex]`
 file naming one, as both also draw the shadow map, which gets no kept resources. On a frame that clears a
-resource the terrain reads zeros, or what a `[[before_world]]` pass wrote since.
+resource the terrain reads zeros (a buffer's `file`, for one with a `file`), or what a `[[before_world]]` pass
+wrote since.
 
 `[entity] reads` and `[sky] reads` follow the same rules: the entities and the sky draw after `[[before_world]]`
 and before `[[post]]`, as the terrain does, and read the same versions. Their declarations are in the stage's
@@ -619,12 +702,20 @@ One invocation of a dispatch, for `fn compute(input: ComputeInput)`.
 | `size` | `vec3<u32>` | The dispatch's cells: its `dispatch`, or the render size and 1 for `"pixels"`. |
 | `in_bounds` | `bool` | Whether `cell` is within `size`. Every invocation of every workgroup runs: one beyond `size` touches no resource, but still reaches every `workgroupBarrier()`. |
 
-A pass's prelude declares the resources it lists, the pack's resource i at binding 64 + 2i of group
-3 and its `_previous` at 65 + 2i: a buffer `var<storage, read_write> x: array<element>` where written,
-`var<storage, read>` where only read (an `atomic<u32>` buffer then reads as `array<u32>`); a texture
+A pass's prelude declares the resources it lists, the pack's resource i at binding 96 + 2i of group
+3 and its `_previous` at 97 + 2i: a buffer `var<storage, read_write> x: array<element>` where written,
+`var<storage, read>` where only read (an `atomic<u32>` buffer then reads as `array<u32>`, an
+`atomic<f32>` one as `array<f32>`); a texture
 `texture_storage_2d<format, write>` where written, else `texture_2d<f32>` (`texture_2d<u32>` for
 `rgba32uint` and `r32uint`, which only a compute pass writes). An `r32float`, `rgba32float`, `rgba32uint` or
 `r32uint` texture is read with `textureLoad` only: the check refuses sampling or gathering one, also through a function's argument. Data is data: Horizon doesn't decode, clamp or force the alpha of a kept resource.
+
+A pass that writes an `atomic<f32>` buffer `x` has three functions instead of the array, since not every GPU
+has atomics on floats: `x_add(i: u32, value: f32)` adds to element i, however many invocations add to it at
+once, `x_load(i: u32) -> f32` reads it and `x_store(i: u32, value: f32)` sets it. An `i` past the end changes
+nothing and reads 0. `frame.has_float_atomics` is 1 where an add is one instruction of the GPU's; where it is
+0 (always on DirectX 12 and OpenGL) it is a compare-and-swap loop, which retries while other invocations
+change the element. The sum is the same but for the order of the adds, which floats round by.
 
 `[[before_world]]` resources (bind group 3):
 
@@ -638,7 +729,9 @@ A pass's prelude declares the resources it lists, the pack's resource i at bindi
 | 9 | `var shadow_map_translucent: texture_depth_2d` | `shadow_map` with the translucent terrain (water, stained glass, ice) the light passes through drawn in too, read with `shadow_sampler` the same way: a point lit in `shadow_map` but not here lies under such a surface, which `shadow_color` gives the colour of. |
 | 10 | `var shadow_color: texture_2d<f32>` | The texture colour times the vertex colour (rgb: the tint, the face's directional shade and ambient occlusion) of the nearest translucent surface the light passes through at each texel of `shadow_map_translucent`, white where there is none; alpha is 1 on a fluid (water) and the texture's alpha, at most 0.99, on anything else. Read it with `textureLoad` at `shadow_position`'s xy times `textureDimensions(shadow_color)`. |
 
-A kept resource starts as zeros and is zeros again when cleared: a `keep = "view"` one when
+A kept resource starts as zeros and is zeros again when cleared (a buffer with a `file` starts as the
+file and is the file again; it takes its size twice in video memory, the second for the copy it is
+cleared from): a `keep = "view"` one when
 `frame.view_epoch` changes, every one when `frame.world_epoch` does (never 0, so a cleared value never
 matches). Both change before the frame that sees them draws, and `frame.reset_reasons` has a bit for each
 reason, a `const` of the prelude (`frame.reset_reasons & REASON_TELEPORT`); only a pack with `[[resource]]`
@@ -651,35 +744,61 @@ says the world changed, not the camera's distance or `frame_index`.
 | `REASON_RESET` | 2 | both | Horizon restarted the pack's history (a screenshot sequence's first shot). |
 | `REASON_WORLD` | 4 | both | Another world or dimension, or its meshes were rebuilt (a render setting). |
 | `REASON_TELEPORT` | 8 | both | The camera moved further than `[kept] reach` since last frame. |
-| `REASON_PAUSE` | 16 | view | Over half a second since last frame, as `delta_time` 0. |
+| `REASON_PAUSE` | 16 | view | A gap since last frame of at least half a second and at least four recent frame times, as `delta_time` 0: a renderer slower than 8 fps keeps its own frames' real `delta_time`. |
 | `REASON_SIZE` | 32 | view | The render size or the window's changed. |
 | `REASON_DISPLAY` | 64 | view | The output turned HDR or SDR. |
 | `REASON_OPTION` | 128 | its `resets` | The player changed an option marked `resets`. |
 
-Limits: 8 resources, 4 `[[before_world]]` entries, 8 compute
-`[[post]]` entries; 32 MiB of buffers and 32 MiB of fixed-size textures, both versions counted; each R-relative
+Limits: 32 resources, 8 `[[before_world]]` entries, 8 compute
+`[[post]]` entries; 256 MiB of buffers and 32 MiB of fixed-size textures, both versions counted; each R-relative
 kept texture takes its two versions' size of the post targets' budget (Limits); a workgroup of up to [256, 256, 64] and
 256 invocations; 33554432 invocations a dispatch and 67108864 a frame over every
 compute pass, `[[before_world]]` and `[[post]]` together, counted as whole workgroups, a `"pixels"` dispatch as 3840×2160 (R isn't known at load).
+
+### Blocks around the camera
+
+With `blocks = true` at the manifest root (it needs a `[[post]]` or `[[before_world]]` pass), the post, compute
+and `[[before_world]]` stages whose files name one of the names below get them all; the others, and a pack
+without the key, have none of them, and pay nothing for the grid. They read a grid of 128³ blocks around the
+player's camera, one cell a block, moved in steps of 16 blocks so the camera stays near its middle. The game
+builds it off the render thread when the camera moves on to another step and, at most every 100 ms, when blocks
+change or chunks load, and uploads the 16-block slices that changed; the grid can lag a frame or two behind an
+edit.
+
+- `var block_ids: texture_3d<u32>` (binding 85): one `r32uint` texel a block; read it through
+  `block_at`.
+- `var<uniform> block_grid: vec4<f32>` (binding 86): xyz the grid's corner, camera-relative, in
+  blocks; w the side of a cell, 1, or 0 while the grid holds no blocks of the current world yet (after a world
+  change, until its first rebuild lands), when `block_at` reads air everywhere.
+- `struct GridBlock { material: u32, fluid: u32, fluid_level: u32, filled: bool }`: the pack's `[[materials]]`
+  id of the block's model, as `RayHit.material` and `RayLight.material` report it (from one fixed model of the
+  state, its first face whose sprite has an id), 0 for none; the fluid in it, a waterlogged block's included
+  (`BLOCK_FLUID_NONE`, `BLOCK_FLUID_WATER`, `BLOCK_FLUID_LAVA`, `BLOCK_FLUID_OTHER` for a mod's); the fluid's
+  amount, 1 to 8 (8 a source or a falling column), 0 without one; and whether the block is anything but air.
+- `fn block_cell(position: vec3<f32>) -> vec3<i32>`: the cell holding a camera-relative point (it may lie
+  outside the grid).
+- `fn block_corner(cell: vec3<i32>) -> vec3<f32>`: a cell's camera-relative corner, its lowest x, y and z.
+- `fn block_at(cell: vec3<i32>) -> GridBlock`: the block in a cell; air (every field 0) outside the grid and in
+  chunks not loaded.
 
 ### Motion guide
 
 How each pixel's surface moved since last frame, for temporal passes (TAA, denoisers, light caches) that reproject a
 kept resource of their own (`<name>_previous`). With `[motion]` in the manifest (it has no keys, and needs a
 `[[post]]` pass) every post pass's prelude also has the names below; a pack without the key has none of them, and no
-other stage does. `horizon-shader check` takes it; **the game doesn't draw it yet** and refuses a pack with
-`[motion]`.
+other stage does. The game draws it for a native pack's post passes; until it matches entities posed on the GPU,
+a pack with `[motion]` has its entities posed on the CPU.
 
 - `var scene_motion: texture_2d<f32>` (binding 14): the engine's objects (z 1 matched, xy the delta; w 1
-  nothing to match), and at depth 0 the sky's motion (xy; w 1 behind last frame's view). Read it through `motion_at`.
+  nothing to match), and at depth 0 the sky's motion (xy; w 1 behind last frame's view or without a last frame). Read it through `motion_at`.
 - `fn motion_at(texel: vec2<i32>) -> MotionData`: the motion at a pixel of the world's picture, as `scene_depth` holds it.
 - `struct MotionData { delta: vec2<f32>, kind: u32 }`. `delta` is where the surface was last frame less where it is
   now, in top-left UV of the world's picture (`frame.resolution`): `uv + delta` is its place in last frame's picture.
   `kind` says how far to trust it:
   - `MOTION_CAMERA` (0): everything that isn't one of the engine's objects (terrain, still block entities, the sky),
     moved by the camera alone, through `scene_depth`, `frame.previous_view_projection` and `frame.camera_motion`. The
-    sky (depth 0) is drawn without the view bob, so Horizon writes its motion into `scene_motion` itself, from the
-    unbobbed views. It assumes still geometry: terrain a `[vertex]` stage animates, drifting clouds and
+    sky (depth 0) has no depth to rebuild a point from, so Horizon writes its motion into `scene_motion` itself, from
+    the views it is drawn with. It assumes still geometry: terrain a `[vertex]` stage animates, drifting clouds and
     moving water are wrong here. Mark such surfaces with `set_surface`'s `data` and treat them as reactive.
   - `MOTION_OBJECT` (1): one of the engine's objects matched to last frame's, vertex by vertex, limbs and spin
     included: mobs, dropped items, boats, carts, item frames and their items, armour stands, piston blocks, animated
@@ -689,7 +808,7 @@ other stage does. `horizon-shader check` takes it; **the game doesn't draw it ye
   - `MOTION_NO_HISTORY` (3): every pixel on the first frame and after a gap (`frame.delta_time` 0), and a point last
     frame's camera had behind it. `delta` is 0.
 - The vectors come from the unjittered projections, so they line up with `scene_depth`.
-- Not covered: the first-person hand (drawn after the pack's tone map), translucent surfaces that write no depth
+- Not covered: the first-person hand (no vectors of its own), translucent surfaces that write no depth
   (translucent items, most particles, weather), and terrain moved by a `[vertex]` stage, whose last place Horizon
   doesn't know.
 
@@ -744,12 +863,13 @@ One point of the surface of an entity, a block entity, an item or a particle, fo
 | `position` | `vec3<f32>` | The point, camera-relative, in blocks. |
 | `full_light` | `bool` | The surface's light is full, block and sky light both 15 as the vertices carry them (before dynamic light): so are the layers vanilla draws at full brightness (spider and enderman eyes, the warden's glow), and any surface standing in full block and sky light (a blaze in daylight). There `lightmap` is full light; `shade` stays vanilla's, which shades the warden's glow and not the eyes. Ender chests and other block entities have no terrain `emission`. |
 | `normal` | `vec3<f32>` | The surface's geometric normal, a unit vector in world axes, facing the camera, from the position's screen derivatives (as `MaterialInput.normal`, without its snap to the axes). |
-| `kind` | `u32` | What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 reserved for the first-person hand, 4 a particle. |
+| `kind` | `u32` | What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 the first-person hand and what it holds, 4 a particle. |
 | `colored_light` | `vec3<f32>` | As `MaterialInput.colored_light`: the frame's coloured lights at this point, 0..1; 0 where none reaches. |
 | `translucent` | `bool` | Drawn with blending. |
 | `light` | `vec2<f32>` | Block and sky light, 0..1. |
 | `uv` | `vec2<f32>` | The texture coordinate. |
 | `screen` | `vec2<f32>` | Where the point is on the screen, 0..1 from the top left (as `MaterialInput.screen`). |
+| `entity_material` | `u32` | Only in a pack whose files name `entity_material`: the `id` of the pack's first `[[entity_materials]]` entry naming what is drawn (an entity by its type, a block entity by its block, or an item by its id), 1..65535; 0 where none does. |
 | `light_source_tier` | `u32` | Only in a pack whose files name `light_source_tier`, `light_source_whole` or `light_source_threshold`: how Horizon's own HDR look ranks the surface as a light source, 0..4 as `MaterialInput.light_source_tier` (a blaze, spider and enderman eyes 3; a magma cube, a glow squid, glowing sign text 1). Horizon's look has no threshold or whole sprite for these: every texel shines by its own brightness, `albedo * tint`. |
 
 `entity` lights what is no block terrain: `input.kind` says which. It returns the same `Surface` as `material` (rgb
@@ -759,16 +879,30 @@ texture and the layer's opacity, or under `"pack"` on the returned alpha), then 
 then fog (the pack's own under `[frame] fog = "pack"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities and block entities** (`kind` 0 and 1). Until a later
-release brings them in, Horizon lights the rest itself, exactly as without the stage: dropped and framed items and
-what a block or a display entity shows of one (`kind` 2), what flies as its item (a snowball, a potion, a fireball,
-an eye of ender), firework rockets, particles (`kind` 4), the fire on a burning entity, a guardian's beam, a lead's
-rope, name tags and text, and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
-End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows.
+**What the game draws through the stage so far: entities, block entities, items, the hand and particles**
+(`kind` 0 to 4): dropped items and those in item frames and item displays, the first-person hand and what it holds
+(`kind` 3), particles, and translucent ones (stained glass, ice, a slime block; spell and cloud particles) blended as
+Horizon blends them (Improved Transparency doesn't run under a Horizon pack). Under `[entity] surface = true` the
+translucent ones and the hand write the colour alone, not the surface. Until a later release brings them in, Horizon
+lights the rest itself, exactly as without the stage: what a block shows of an item (a campfire's food, a shelf's
+items), what flies as its item (a snowball, a potion, a fireball, an eye of ender), firework rockets, the fire on a
+burning entity, a guardian's beam, a lead's rope, name tags and text. Some draws stay Horizon's for good: beacon
+beams, the beams of End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other
+additive glows (a resource pack's glowing particles, the dragon's death rays).
+
+By default (`[entity] hand = "overlay"`), the first-person hand is drawn where Horizon draws it, over the finished
+frame after the post stages, with its own projection and a depth of its own: `scene_depth` and the post stages don't
+see it, and temporal passes and upscaling leave it alone. With `[entity] hand = "scene"`, it is drawn into the
+world picture before the post stages (with its own projection and dedicated depth, leaving `scene_depth` intact),
+and `hand_mask` marks its pixels for raster and compute `[[post]]` passes. When Horizon runs TAA or frame generation,
+it draws the hand over the finished frame instead.
+What it holds has its item's `entity_material`, the arm 0. Under `hand = "overlay"`, where the frame isn't in the
+world's format and gamma (`[frame] blend = "linear"`), and with HDR output or frame generation, Horizon lights the
+hand itself, as without the stage.
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
-translucent items, and stays Horizon's until items draw through the stage. A block drawn as an entity (a falling
+translucent items, still with the entity's `kind` and `entity_material`. A block drawn as an entity (a falling
 block, primed TNT, a block display) or as a block entity (a block a piston moves) reaches the stage too. These have
 vanilla's shade already in `tint`, and `shade` 1: their vertices carry the two as one colour so far. A sign's board
 and a bed are block terrain, the material stage's.
@@ -807,6 +941,7 @@ Helpers:
 
 - `fn block_light_color(position: vec3<f32>) -> vec4<f32>`: the colour of the block light at the camera-relative `position` (rgb) and how strongly it reaches it (a), as the material stage's.
 - `fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32)`, under `[entity] surface = true` only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.
+- `fn entity_normal_map(uv: vec2<f32>) -> vec4<f32>`, `fn entity_specular_map(uv: vec2<f32>) -> vec4<f32>`, under `[entity] entity_maps = true` only: the resource packs' LabPBR maps (`_n`, `_s`) beside the texture at `input.uv`, one texel, nearest, laid out as `block_normal_map` and `block_specular_map` read terrain's; (0.5, 0.5, 1, 1) and (0, 0, 0, 0) where the texture has none. A pack with the key binds the maps at bindings 82 and 83, two more sampled textures in every stage.
 - `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is
   stored in the shadow map, for `textureSampleCompareLevel`.
 - `fn shadow_distort(xy: vec2<f32>) -> vec2<f32>`: the map's distortion of a point at shadow clip `xy`.
@@ -827,7 +962,7 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `time` | `f32` | 268 | Seconds since the pack was loaded, wrapping to 0 every hour. |
 | `sun_direction` | `vec3<f32>` | 272 | Unit vector toward the sun (below the horizon at night). |
 | `day_time` | `f32` | 284 | The time of day, 0..1: 0 sunrise, 0.25 noon, 0.5 sunset, 0.75 midnight. |
-| `moon_direction` | `vec3<f32>` | 288 | Unit vector toward the moon. |
+| `moon_direction` | `vec3<f32>` | 288 | Unit vector toward the moon: Minecraft's, opposite the sun, or the pack's own on `[sky] moon_period`. |
 | `game_time` | `f32` | 300 | Vanilla's GameTime: (game time % 24000 + partial tick) / 24000, 0..1. |
 | `sky_color` | `vec3<f32>` | 304 | Vanilla's sky colour this frame, 0..1. |
 | `rain` | `f32` | 316 | Rain strength, 0..1. |
@@ -849,7 +984,7 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `temperature` | `f32` | 404 | The biome at the camera's temperature (vanilla's, -0.7..2.0; it snows below 0.15). |
 | `downfall` | `f32` | 408 | The biome at the camera's downfall, 0..1. |
 | `wetness` | `f32` | 412 | `rain`, smoothed: rises over about 30 seconds and dries over about 10, 0..1. |
-| `previous_view_projection` | `mat4x4<f32>` | 416 | Last frame's camera-relative world to clip space (its `projection * view`); a point at camera-relative `p` now was at `p + camera_motion` relative to last frame's camera. This frame's on the first frame and after a gap of over half a second (a pause, a world load), when last frame's camera says nothing about this one. |
+| `previous_view_projection` | `mat4x4<f32>` | 416 | Last frame's camera-relative world to clip space (its `projection * view`); a point at camera-relative `p` now was at `p + camera_motion` relative to last frame's camera. This frame's on the first frame and after a pause or a world load (a gap of at least half a second and at least four recent frame times), when last frame's camera says nothing about this one. |
 | `camera_motion` | `vec3<f32>` | 480 | How far the camera moved since last frame, in blocks (0 after such a gap). |
 | `delta_time` | `f32` | 492 | Seconds since last frame (0 on the first and after such a gap). |
 | `eye_light_smooth` | `vec2<f32>` | 496 | `eye_light` eased with a half-life of 2 seconds: it follows the light levels' steps without stepping itself (for exposure and indoor fog). |
@@ -857,11 +992,11 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `in_lava` | `f32` | 508 | The same for lava (`eye_in` 2). |
 | `water_plane` | `f32` | 512 | The y of the horizontal water plane `reflection` mirrors the world about, in world blocks, while `has_reflection` is 1. |
 | `has_reflection` | `u32` | 516 | 1 while the material stage's `reflection` holds this frame's water mirror, else 0. |
-| `reflection_resolution` | `vec2<f32>` | 520 | The size of `reflection`, in pixels: half the world's picture. |
+| `reflection_resolution` | `vec2<f32>` | 520 | The size of `reflection`, in pixels: half the world's picture with its longer side at most 1920 by default, or the full world's picture up to the device's texture limit under `[reflection] scale = 1`. |
 | `mods` | `array<vec4<f32>, 8>` | 528 | Eight values a native mod hands its own pack each frame (`native_shader_params`, docs/modding/src/how-to/native-mods.md): what they mean is that mod's, such as where and when something happened in the world. All 0 when no mod sets them. |
-| `light_direction` | `vec3<f32>` | 656 | Unit vector toward the body casting this frame's shadows: the sun by day, the moon by night, as `sun_direction` and `moon_direction` have them, also without a `[shadow]` stage. |
+| `light_direction` | `vec3<f32>` | 656 | Unit vector toward the body casting this frame's shadows: the sun by day, the moon by night, as `sun_direction` and `moon_direction` have them, also without a `[shadow]` stage. With the Shadow Cache option on, a pack with `[shadow]` and neither `[vertex]` nor `[displacement]` sees it move in steps of 0.25° of the sky's angle. |
 | `has_shadow` | `u32` | 668 | 1 while `shadow_map` holds this frame's shadow map, else 0. |
-| `shadow_view_proj` | `mat4x4<f32>` | 672 | Camera-relative world to the shadow camera's clip space, before the distortion (orthographic, looking along `-light_direction`; z 0 at the light, 1 away from it). |
+| `shadow_view_proj` | `mat4x4<f32>` | 672 | Camera-relative world to the shadow camera's clip space, before the distortion (orthographic, looking along `-light_direction`; z 0 at the light, 1 away from it). It steps with `light_direction` under the Shadow Cache. |
 | `shadow_distance` | `f32` | 736 | Half the side of the square the shadow map covers, in blocks (the manifest's `[shadow] distance`); 0 without a shadow map. |
 | `shadow_distortion` | `f32` | 740 | How strongly the shadow map is distorted toward its centre, 0..1: a point at shadow clip `xy` is stored at `xy / (length(xy) * k + 1 - k)`, so texels near the camera cover less ground (`shadow_position` applies it). |
 | `shadow_resolution` | `f32` | 744 | The shadow map's side, in texels; 0 without a shadow map. |
@@ -880,10 +1015,48 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `reset_reasons` | `u32` | 804 | Why an epoch changed this frame: the prelude's `REASON_*` bits ("Kept resources"); 0 when neither did. Only a pack with `[[resource]]` has this field. |
 | `fog_environment` | `vec2<f32>` | 808 | Where the fog of where the camera is starts and where it is full (x, y), in blocks along the straight line from the camera: the dimension's and the biome's, thickened by rain, or that of water, lava, powder snow, blindness, darkness or a boss. |
 | `fog_render` | `vec2<f32>` | 816 | Where the render distance's fog starts and where it is full (x, y), in blocks along the larger of the horizontal distance and the height difference from the camera. Vanilla's fog is the larger of the two (`vanilla_fog`, under `[frame] fog = "pack"`). |
-| `moon_phase` | `u32` | 824 | The moon's phase, as Horizon draws the moon: 0 full, 1 waning gibbous, 2 third quarter, 3 waning crescent, 4 new, 5 waxing crescent, 6 first quarter, 7 waxing gibbous. It moves on by one each day. Only a pack whose files name `moon_phase` has this field. |
-| `full_lightmap` | `vec3<f32>` | 832 | Vanilla's light colour at full block and sky light (15 and 15) this frame, linear: what `MaterialInput.lightmap` and `EntityInput.lightmap` are where light is full. Its brightest channel is 1 unless something dims all light (the Darkness effect, a wither's bar). Only a pack whose files name `full_lightmap` has this field. |
+| `moon_phase` | `u32` | 824 | The moon's phase, as Horizon draws the moon: 0 full, 1 waning gibbous, 2 third quarter, 3 waning crescent, 4 new, 5 waxing crescent, 6 first quarter, 7 waxing gibbous. It moves on by one each day. Only a pack whose files name `moon_phase` or `day_count` has this field. |
+| `day_count` | `u32` | 828 | Whole days since the world began: its day time over 24000, as vanilla's day count (0 before day time 0). It saturates at `u32::MAX` (4294967295) instead of wrapping. Only a pack whose files name `moon_phase` or `day_count` has this field. |
+| `full_lightmap` | `vec3<f32>` | 832 | Vanilla's light colour at full block and sky light (15 and 15) this frame, linear: what `MaterialInput.lightmap` and `EntityInput.lightmap` are where light is full. Its brightest channel is 1 unless a boss's bar darkens the world (a wither's). The Darkness effect leaves it at 1: vanilla takes its pulse off the light and clamps, so full light stays full; `darkness` has the pulse. Only a pack whose files name `full_lightmap` or `darkness_factor` has this field. |
+| `darkness_factor` | `f32` | 844 | The Darkness effect's own strength, 0..1, without its pulse: it fades in and out with the effect and holds while the effect lasts, as vanilla's fog does, times the Darkness Effect accessibility option (`darkness` is the pulsing light factor, which is 0 for half of each beat). Only a pack whose files name `full_lightmap` or `darkness_factor` has this field. |
 | `jitter` | `vec2<f32>` | 848 | This frame's sub-pixel offset of the world, added to clip `xy / w` (y up): the offset `projection` leaves out. Rebuilding a point from the depth subtracts it before `projection_inverse` (`vec4<f32>(ndc.xy - frame.jitter, depth, 1.0)`); projecting a point to sample what the world drew this frame adds it to `xy / w` after `projection`. `(0, 0)` while the world isn't jittered. Only a pack whose files name `jitter` or `previous_jitter` has this field. |
 | `previous_jitter` | `vec2<f32>` | 856 | Last frame's `jitter`: reprojecting a `keep = "view"` resource adds it to `xy / w` after `previous_view_projection`. `(0, 0)` where `previous_view_projection` is this frame's (the first frame, after a pause or a reset) and while the world isn't jittered. Only a pack whose files name `jitter` or `previous_jitter` has this field. |
+| `camera_block` | `vec3<i32>` | 864 | The block the camera is in: `floor(camera_position)` as integers, exact at any distance from the origin. World-anchored noise takes `camera_block` and `camera_fraction` apart (wrapping the block by the noise's period first) instead of `camera_position`, whose float loses steps far out. Only a pack whose files name one of `camera_block`, `camera_fraction`, `has_skylight`, `has_ceiling`, `min_y`, `world_height` or `logical_height` has them. |
+| `has_skylight` | `u32` | 876 | 1 when the dimension has sky light (the Overworld's), else 0 (the Nether's or the End's). |
+| `camera_fraction` | `vec3<f32>` | 880 | The camera's place in its block, 0..1 each (`camera_position - floor(camera_position)`). |
+| `has_ceiling` | `u32` | 892 | 1 when the dimension has a bedrock ceiling (the Nether's), else 0. |
+| `min_y` | `i32` | 896 | The dimension's lowest block y. |
+| `world_height` | `i32` | 900 | How many blocks tall the dimension is, from `min_y`. |
+| `logical_height` | `i32` | 904 | How tall the dimension is for portals and chorus fruit (vanilla's `logical_height`). |
+| `end_flash_direction` | `vec3<f32>` | 912 | Unit world-space direction toward the End flash, or zero while there is no flash. |
+| `end_flash` | `f32` | 924 | The End flash's strength, from 0 to 1. Zero while there is no flash. |
+| `lightning` | `vec4<f32>` | 928 | The nearest active lightning bolt's foot relative to the camera, in world axes. `w` is 1 while a bolt is present. All four components are zero without a bolt. |
+| `dynamic_lights` | `array<vec4<f32>, 16>` | 944 | The light-giving items held or dropped and the burning entities nearest the camera while Horizon's dynamic lights are on: xyz the light's camera-relative position in blocks, w its level 1..15 (the light falls off one level per block), nearest first. Entries from `dynamic_light_count` on are zero; all are zero while dynamic lights are off. Only a pack whose files name `dynamic_lights` or `dynamic_light_count` has this field. |
+| `dynamic_light_count` | `u32` | 1200 | How many entries of `dynamic_lights` are set, 0..16. Only a pack whose files name `dynamic_lights` or `dynamic_light_count` has this field. |
+| `boss_battle` | `u32` | 1216 | Which boss bar shows: 0 none, 1 the ender dragon, 2 the Wither, 3 a raid, 4 another. Mapped from Horizon's boss bar classification (`BossOverlay::boss_battle`: dragon over wither over raid over other). Only a pack whose files name `boss_battle` has this field. |
+| `health` | `f32` | 1232 | The player's health over `max_health`, 0..1; -1 in creative and spectator. Only a pack whose files name one of the player state fields (`PLAYER_FIELDS`) has them. |
+| `max_health` | `f32` | 1236 | The player's maximum health (vanilla's `minecraft:max_health` attribute); -1 in creative and spectator. |
+| `food` | `f32` | 1240 | The player's food level over 20, 0..1; -1 in creative and spectator. |
+| `air` | `f32` | 1244 | The player's air supply over 300 ticks, 0..1; -1 in creative and spectator. |
+| `armor` | `f32` | 1248 | The player's armor over 50 points, 0..1; -1 in creative and spectator. |
+| `mood` | `f32` | 1252 | The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness). |
+| `is_hurt` | `u32` | 1256 | 1 while the player's hurt animation is playing, else 0. |
+| `is_burning` | `u32` | 1260 | 1 while the player is on fire (and not a spectator), else 0. |
+| `is_sneaking` | `u32` | 1264 | 1 while the player is crouching, else 0. |
+| `is_sprinting` | `u32` | 1268 | 1 while the player is sprinting, else 0. |
+| `is_swimming` | `u32` | 1272 | 1 while the player is in the swimming animation, else 0. |
+| `is_gliding` | `u32` | 1276 | 1 while the player is gliding with elytra, else 0. |
+| `is_spectator` | `u32` | 1280 | 1 while the player is in spectator mode, else 0. |
+| `is_invisible` | `u32` | 1284 | 1 while the player is invisible (spectators count as invisible), else 0. |
+| `is_riding` | `u32` | 1288 | 1 while the player is riding an entity, else 0. |
+| `is_on_ground` | `u32` | 1292 | 1 while the player is on the ground, else 0. |
+| `right_handed` | `u32` | 1296 | 1 when the Main Hand option is right, else 0. |
+| `first_person` | `u32` | 1300 | 1 in the first-person camera view, else 0. |
+| `held_item` | `vec2<u32>` | 1312 | The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y), 1..65535, from the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its item. Only a pack whose files name `held_item` has this field. |
+| `selected_block` | `vec4<f32>` | 1328 | The selected block's corner relative to the camera, in world axes. `w` is 1 when a block is selected, and the entire vector is zero otherwise. |
+| `selected_block_material` | `u32` | 1344 | The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected. |
+| `biome_key` | `u32` | 1360 | The pack's key for the biome at the camera (`[[biomes]]`): the `key` of the first entry naming that biome, 0 when none matches or the camera's chunk isn't loaded. Only a pack with `[[biomes]]` has this field. |
+| `has_float_atomics` | `u32` | 1364 | 1 where the GPU adds to an `atomic<f32>` buffer in one instruction (Vulkan and Metal, where the GPU has it), 0 where `<name>_add` is a compare-and-swap loop, slow where many invocations add to one element. Only a pack with an `atomic<f32>` buffer has this field. |
 
 ## Anti-aliasing
 
@@ -891,6 +1064,7 @@ While a pack's `[[post]]` chain draws the frame, the player's anti-aliasing sett
 and `upscaling` in `horizon-graphics.txt` have no effect, and the frame's projection is not jittered unless the
 pack asks (`[frame] jitter`), because the last post pass draws the picture itself and Horizon's own resolve, which
 does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.
+A pack that asks for it with `[frame] antialiasing = "engine"` gets the player's TAA and upscaling back, after its chain.
 
 A pack that wants smooth edges draws them itself, in a post pass: a spatial filter (FXAA, SMAA and the like) works on
 `previous` as it is. A temporal pass cannot do what TAA does here, even though a kept resource and
@@ -926,7 +1100,7 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 
 ## Limits
 
-- 40 post passes, 128 options, `budget.gpu_ms` up to 16.
+- 40 post passes, 1024 options, `budget.gpu_ms` up to 16.
 - Post targets: 16 `output`s, and 6 render-size `rgba16float` textures of memory with the
   R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two
   versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at
@@ -934,7 +1108,7 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a
   stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give
   16); the game then refuses the pack with the device's error.
-- 256 KiB per WGSL file, 8 MiB per pack.
+- 256 KiB per WGSL file, 8 MiB per pack, besides 64 MiB of `[[resource]]` files.
 - Per stage: 24000 naga expressions over all its functions, 64 texture reads (samples,
   gathers and loads, the prelude's included).
 
@@ -943,8 +1117,15 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it
 installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and
 the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their
-defaults, minimums and maximums. Every option must be an `override` of its type in some stage; an `override`
-that is no option needs a default.
+defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by
+`[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[reflection]`'s `scale_option`,
+`[sky]`'s `moon_period_option` or `sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]`
+or `[[resource]]` entry.
+An `override` without a matching option needs a default.
+
+A compute pass that writes an `atomic<f32>` buffer is parsed and validated once more as built on the GPU's float
+atomics. The check doesn't translate that build: only `x_add`, `x_load` and `x_store`, which are Horizon's, differ
+from the one it translates.
 
 ## Tables and constants
 

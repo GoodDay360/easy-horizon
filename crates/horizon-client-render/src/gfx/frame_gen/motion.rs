@@ -7,6 +7,8 @@
 
 use crate::mesher::Vertex;
 use glam::{DVec3, Mat4, Vec3};
+
+use super::super::world_warp::WarpedMotion;
 use std::collections::HashMap;
 
 /// `motion.wgsl`'s `Params`.
@@ -16,6 +18,9 @@ struct Params {
     jittered: [[f32; 4]; 4],
     current: [[f32; 4]; 4],
     previous: [[f32; 4]; 4],
+    world_warp: super::super::world_warp::WarpUniform,
+    /// Where things were drawn last frame through a world warp (`WarpedMotion`).
+    motion: WarpedMotion,
 }
 
 /// A vertex this frame and where it was last frame, both relative to this frame's camera.
@@ -57,6 +62,11 @@ pub(in crate::gfx) struct ObjectMotion {
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// motion.wgsl with the world warp's functions: motion is measured where things are drawn.
+fn shader() -> String {
+    super::super::world_warp::with_warp(include_str!("motion.wgsl"))
+}
+
 impl ObjectMotion {
     /// `atlas`: the entities' texture atlas; `None` leaves translucent items out.
     /// `new_runs`: also draw what has no last frame (new or reshaped tagged entities, and
@@ -68,7 +78,7 @@ impl ObjectMotion {
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Frame generation motion"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("motion.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader().into()),
         });
         let attributes =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32];
@@ -109,6 +119,7 @@ impl ObjectMotion {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         });
@@ -157,13 +168,19 @@ impl ObjectMotion {
             else {
                 continue;
             };
-            // Id 0 is never tracked: it has no last frame.
+            // Id 0 is never tracked: it has no last frame. One that jumped farther than a camera
+            // cut (an enderman, an entity respawned with its id) has none either, unless it goes
+            // with a camera that moved that far (a fast boat).
+            let cut = crate::gfx::world_post::CAMERA_CUT as f32;
+            let near = |then: Vec3, now: Vec3| then.distance(now) <= cut;
             let then = self.tracked.remove(&id).filter(|then| {
                 then.len() == now.len()
                     && then
                         .iter()
                         .zip(now)
                         .all(|(a, b)| a.uv == b.uv && a.layer == b.layer)
+                    && (near(Vec3::from(then[0].pos) + shift, now[0].pos.into())
+                        || shift.length() > cut && near(then[0].pos.into(), now[0].pos.into()))
             });
             if then.is_some() || self.new_runs {
                 let new = if then.is_some() { 0 } else { NEW };
@@ -211,6 +228,8 @@ impl ObjectMotion {
         jittered: Mat4,
         current: Mat4,
         previous: Mat4,
+        world_warp: super::super::world_warp::WarpUniform,
+        warped: WarpedMotion,
     ) {
         if self.target.as_ref().is_none_or(|t| t.0 != size) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -228,6 +247,7 @@ impl ObjectMotion {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.target = Some((size, texture.create_view(&Default::default())));
         }
@@ -242,6 +262,8 @@ impl ObjectMotion {
             jittered: jittered.to_cols_array_2d(),
             current: current.to_cols_array_2d(),
             previous: previous.to_cols_array_2d(),
+            world_warp,
+            motion: warped,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
     }
@@ -308,16 +330,19 @@ fn translucent(layer: u32) -> bool {
         layer,
         super::super::entity_batch::TRANSLUCENT_ITEM_OVERLAY
             | super::super::entity_batch::TRANSLUCENT_GLINT_ITEM_OVERLAY
+            | super::super::entity_batch::FADED_GLINT_ITEM_OVERLAY
     )
 }
 
 /// Drawn without depth writes, so `depth` can't say where it shows: breaking cracks (11,
 /// 12), shadows and energy swirls.
 fn writes_depth(layer: u32) -> bool {
-    use super::super::entity_batch::{ENERGY_SWIRL_OVERLAY, SHADOW_OVERLAY};
+    use super::super::entity_batch::{
+        ARMOR_GLINT_ONLY_OVERLAY, ENERGY_SWIRL_OVERLAY, SHADOW_OVERLAY,
+    };
     !matches!(
         layer & 0xffff,
-        11 | 12 | SHADOW_OVERLAY | ENERGY_SWIRL_OVERLAY
+        11 | 12 | SHADOW_OVERLAY | ENERGY_SWIRL_OVERLAY | ARMOR_GLINT_ONLY_OVERLAY
     )
 }
 
@@ -336,7 +361,7 @@ mod tests {
 
     #[test]
     fn shader_validates() {
-        let module = naga::front::wgsl::parse_str(include_str!("motion.wgsl")).unwrap();
+        let module = naga::front::wgsl::parse_str(&shader()).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
@@ -385,6 +410,15 @@ mod tests {
         assert_eq!(v.position, [-1.0, 0.0, -5.0]);
         assert_eq!(v.previous, [-2.0, 0.0, -5.0]);
         assert_eq!(motion.tracked.len(), 3);
+        // Entity 7 jumps 30 blocks (an enderman): no last frame, so not staged here.
+        motion.track(&quad(29.0, 0.0), &[(0, 7)], DVec3::new(2.0, 0.0, 0.0));
+        assert!(motion.staged.is_empty());
+        // It carries the camera 12 blocks in one frame (a fast boat): it keeps its last frame.
+        motion.track(&quad(29.0, 0.0), &[(0, 7)], DVec3::new(14.0, 0.0, 0.0));
+        assert_eq!(motion.staged[0].previous, [17.0, 0.0, -5.0]);
+        // It jumps 9 blocks the way the camera walks 1: 8 from the camera, still a jump.
+        motion.track(&quad(37.0, 0.0), &[(0, 7)], DVec3::new(15.0, 0.0, 0.0));
+        assert!(motion.staged.is_empty());
     }
 
     use super::super::super::entity_batch::{SHADOW_OVERLAY, TRANSLUCENT_ITEM_OVERLAY};
@@ -475,6 +509,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -515,7 +550,16 @@ mod tests {
             entities.extend(square(4.0, 0));
             entities.extend(square(6.0, SHADOW_OVERLAY));
             motion.track(&entities, &[(0, 7), (4, 9), (8, 0), (12, 0)], DVec3::ZERO);
-            motion.prepare(&device, &queue, size, projection, projection, projection);
+            motion.prepare(
+                &device,
+                &queue,
+                size,
+                projection,
+                projection,
+                projection,
+                [[0.0; 4]; 2],
+                bytemuck::Zeroable::zeroed(),
+            );
             let mut encoder = device.create_command_encoder(&Default::default());
             let view = motion.draw(&device, &mut encoder, &depth);
             queue.submit([encoder.finish()]);
@@ -536,6 +580,209 @@ mod tests {
             assert_eq!(at(3), new, "a new entity");
             assert_eq!(at(5), new, "untagged geometry");
             assert_eq!(at(7), [0.0; 4], "an untagged shadow");
+        }
+    }
+
+    /// The `[motion]` guide's sky (`gfx::motion_guide`): where the depth is 0, a turn of the
+    /// view writes where each pixel's ray was last frame, as the CPU projects it, whatever the
+    /// bob's translation; the first frame and a ray behind last frame's view write `w = 1`.
+    #[test]
+    fn the_motion_guide_writes_the_sky_s_turn() {
+        use super::super::super::motion_guide::{GuideFrame, MotionGuide};
+        let Some((device, queue)) = super::super::optical_flow::tests::device() else {
+            return;
+        };
+        let size = [8, 4];
+        let sky = depth(&device, &queue, size, 0.0);
+        let atlas = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        let mut guide = MotionGuide::new(&device, &atlas);
+        let projection = Mat4::perspective_infinite_reverse_rh(1.2, 2.0, 0.05);
+        let mut draw = |turn: f32| -> Vec<[f32; 4]> {
+            // The view bob moves the camera too: the sky must not see it.
+            let bob = Mat4::from_translation(Vec3::new(0.03, -0.05, 0.0));
+            let sky_view_proj = projection * bob * Mat4::from_rotation_y(turn);
+            guide.track(&[], &[], DVec3::ZERO, false);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let frame = GuideFrame {
+                depth: &sky,
+                size,
+                jittered: projection,
+                view_proj: projection,
+                camera: DVec3::ZERO,
+                sky_view_proj,
+            };
+            let view = guide.draw(&device, &queue, &mut encoder, &frame);
+            queue.submit([encoder.finish()]);
+            super::super::optical_flow::tests::read(&device, &queue, view.texture(), 8)
+                .chunks(8)
+                .map(|t| {
+                    std::array::from_fn(|c| {
+                        half::f16::from_le_bytes([t[2 * c], t[2 * c + 1]]).to_f32()
+                    })
+                })
+                .collect()
+        };
+        let first = draw(0.0);
+        assert!(first.iter().all(|t| t[3] == 1.0), "no last frame");
+        let still = draw(0.0);
+        assert!(
+            still.iter().flatten().all(|v| v.abs() < 1e-3),
+            "the same pose, bobbed: {still:?}"
+        );
+        let turned = draw(0.1);
+        let (now, then) = (projection * Mat4::from_rotation_y(0.1), projection);
+        for (i, [x, y, z, w]) in turned.iter().copied().enumerate() {
+            let uv =
+                (glam::Vec2::new((i % 8) as f32, (i / 8) as f32) + 0.5) / glam::Vec2::new(8.0, 4.0);
+            let ndc = Vec3::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0);
+            let clip = then * now.inverse().project_point3(ndc).extend(0.0);
+            let was = glam::Vec2::new(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+            let delta = was - uv;
+            assert!(
+                (x - delta.x).abs() < 2e-3 && (y - delta.y).abs() < 2e-3,
+                "{i}: {x} {y} {delta}"
+            );
+            assert!(delta.x.abs() > 0.01, "the turn moves the sky");
+            assert_eq!([z, w], [0.0, 0.0], "{i}");
+        }
+        let behind = draw(std::f32::consts::PI);
+        assert!(
+            behind.iter().all(|t| t[3] == 1.0),
+            "behind last frame's view"
+        );
+        // A camera cut: an entity that stayed in place has no last frame on the cut frame, and
+        // that frame is the last one of the next.
+        let mut new = |(x, cut): (f64, bool)| -> bool {
+            let camera = DVec3::new(x, 0.0, 0.0);
+            let entity = quad(-x as f32, 0.0);
+            guide.track(&entity, &[(0, 7)], camera, cut);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let frame = GuideFrame {
+                depth: &sky,
+                size,
+                jittered: projection,
+                view_proj: projection,
+                camera,
+                sky_view_proj: projection,
+            };
+            guide.draw(&device, &queue, &mut encoder, &frame);
+            queue.submit([encoder.finish()]);
+            assert_eq!(guide.objects.staged.len(), 6);
+            guide.objects.staged.iter().all(|v| v.flags & NEW != 0)
+        };
+        let seen = [(0.0, false), (0.5, false), (9.5, true), (9.5, false)].map(&mut new);
+        assert_eq!(seen, [true, false, true, false]);
+    }
+    /// The upscaler's motion field (`gfx::motion_field`): the guide's vector on an entity and
+    /// where nothing matches last frame, the camera's from the depth, less the jitter,
+    /// elsewhere, and the guide's sky where the depth is 0.
+    #[test]
+    fn the_motion_field_fills_the_guide_with_the_camera_s_motion() {
+        use super::super::super::motion_field::MotionField;
+        let Some((device, queue)) = super::super::optical_flow::tests::device() else {
+            return;
+        };
+        let size = [4, 1];
+        let texels: [[f32; 4]; 4] = [
+            [0.1, 0.2, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.3, 0.4, 0.0, 0.0],
+            [0.0; 4],
+        ];
+        let bytes: Vec<u8> = texels
+            .iter()
+            .flatten()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
+        let guide = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            guide.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: None,
+            },
+            guide.size(),
+        );
+        let guide = guide.create_view(&Default::default());
+        let mut field = MotionField::new(&device);
+        // Last frame's clip space: x 1.5 times wider, y 0.1 lower.
+        let reproject = Mat4::from_translation(Vec3::new(0.0, -0.1, 0.0))
+            * Mat4::from_scale(Vec3::new(1.5, 1.0, 1.0));
+        let jitter = [0.1, 0.0];
+        let mut draw = |depth_value: f32| -> Vec<[f32; 4]> {
+            let depth = depth(&device, &queue, size, depth_value);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let view = field.draw(
+                &device,
+                &queue,
+                &mut encoder,
+                crate::gfx::motion_field::Inputs {
+                    guide: &guide,
+                    depth: &depth,
+                    size,
+                    reproject: reproject.to_cols_array_2d(),
+                    jitter,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            super::super::optical_flow::tests::read(&device, &queue, view.texture(), 8)
+                .chunks(8)
+                .map(|t| {
+                    std::array::from_fn(|c| {
+                        half::f16::from_le_bytes([t[2 * c], t[2 * c + 1]]).to_f32()
+                    })
+                })
+                .collect()
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-3);
+        let world = draw(0.5);
+        assert!(
+            near(world[0], texels[0]),
+            "the entity's own: {:?}",
+            world[0]
+        );
+        assert!(
+            near(world[1], texels[1]),
+            "nothing last frame: {:?}",
+            world[1]
+        );
+        for i in [2, 3] {
+            // The pixel's centre in clip space, less the jitter, then where last frame had it.
+            let x = (i as f32 + 0.5) / 4.0 * 2.0 - 1.0 - jitter[0];
+            let want = [(1.5 * x - x) * 0.5, -0.1 * -0.5, 0.0, 0.0];
+            assert!(near(world[i], want), "{i}: {:?} {want:?}", world[i]);
+        }
+        let sky = draw(0.0);
+        for i in 0..4 {
+            assert!(near(sky[i], texels[i]), "the guide's sky {i}: {:?}", sky[i]);
         }
     }
 }

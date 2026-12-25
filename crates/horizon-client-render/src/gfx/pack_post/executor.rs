@@ -24,4 +24,10 @@ impl ExternalPipeline for PackPost {
             depth_planes: false,
         })
     }
+
+    /// The key is set as the shadow passes are recorded: a frame given up never ran them.
+    fn forget_kept_shadow(&mut self) {
+        self.shadow_cache.key = None;
+        self.shadow_cleared = false;
+    }
 }

@@ -12,19 +12,22 @@ setting stops.
 """
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .environment import workflow_bash
+else:
+    from environment import workflow_bash
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml  # noqa: E402
 WORKFLOWS = ROOT / ".github/workflows"
-# On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
-BASH = shutil.which("bash")
+BASH = workflow_bash()
 # Checkout refs that are the run's own commit.
 OWN_COMMIT = {None, "${{ github.sha }}"}
 # `git -C dir fetch`, `git -c k=v checkout`: options that take a separate value are skipped with it.
@@ -120,7 +123,10 @@ class CacheSaveTests(unittest.TestCase):
 
     def test_the_launcher_builds_the_runs_own_commit_or_mains(self):
         decide = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["decide"]
-        own = "${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true') && github.sha || '' }}"
+        # A push, a dry run, or a main dispatch building the Macs on Intel (macos_on_intel) builds its own commit.
+        own = ("${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true'"
+               " || github.event_name == 'workflow_dispatch' && inputs.hosted_macos && inputs.macos_on_intel)"
+               " && github.sha || '' }}")
         self.assertEqual(step(decide, "decide")["env"]["HEAD_SHA"], own)
 
 class PackBenchCacheTests(unittest.TestCase):

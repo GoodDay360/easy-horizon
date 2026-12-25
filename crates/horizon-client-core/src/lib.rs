@@ -18,8 +18,11 @@ pub mod lang;
 pub mod nbt_path;
 pub mod nbt_value;
 pub mod particle_type;
+/// `BuiltInRegistries.DATA_COMPONENT_TYPE` names (26.3), re-exported for the
+/// component-patch codec checks below the gameplay layer.
+pub use horizon_assets::item_model::DATA_COMPONENT_TYPES;
 pub use horizon_world::pattern;
-pub mod potions;
+pub use horizon_world::potions;
 pub mod registries;
 pub mod scoreboard;
 pub mod snbt;

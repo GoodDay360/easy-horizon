@@ -1,27 +1,23 @@
 diff --git a/launcher/src/developer_play.rs b/launcher/src/developer_play.rs
-index d0b6e051d7..54429a6e38 100644
+index 5b2e2d0d2f..8cb5e75d16 100644
 --- a/launcher/src/developer_play.rs
 +++ b/launcher/src/developer_play.rs
-@@ -25,11 +25,21 @@ impl Launcher {
-                     return;
-                 }
-             };
--            if let Some(account::GameSession { file, offline, env }) = pass {
-+            if let Some(account::GameSession {
-+                file,
-+                offline,
-+                env,
-+                name,
-+            }) = pass
-+            {
-                 self.owner = Some(true);
-                 if let Some(file) = file {
-                     cmd.arg("--session-file").arg(file);
-                 }
-+                // easy-horizon: an offline name plays with no session.
-+                if let Some(name) = name {
-+                    cmd.arg("--name").arg(name);
-+                }
-                 cmd.envs(env);
-                 // Still play, offline, and say why.
-                 if let Some(e) = offline {
+@@ -55,6 +55,7 @@ pub(crate) fn command(
+         offline,
+         env,
+         recheck,
++        name,
+     }) = pass
+     {
+         found.owner = Some(true);
+@@ -62,6 +63,10 @@ pub(crate) fn command(
+         if let Some(file) = file {
+             cmd.arg("--session-file").arg(file);
+         }
++        // easy-horizon: an offline name plays with no session.
++        if let Some(name) = name {
++            cmd.arg("--name").arg(name);
++        }
+         cmd.envs(env);
+         // Still play, offline, and say why.
+         found.notice = offline.map(|e| format!("Playing offline: {e}"));

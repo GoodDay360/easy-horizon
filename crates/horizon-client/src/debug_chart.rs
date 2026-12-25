@@ -1,4 +1,5 @@
-//! The debug charts (26.3 `debugchart`): F3+2 shows the frame times and, in
+//! The debug charts (26.3 `debugchart`): F3+1 shows the profiler pie chart
+//! ([`crate::profiler_chart`]); F3+2 the frame times and, in
 //! single player, the integrated server's tick times; F3+3 the ping and, on a
 //! remote server, the bandwidth. Each chart keeps the last 240 samples
 //! (`LocalSampleLogger`) and draws one bar per sample over a 60 pixel high
@@ -52,6 +53,10 @@ impl SampleLogger {
     pub fn latest(&self) -> Option<i64> {
         self.samples.back().map(|sample| sample[0])
     }
+    /// The newest full sample, if any.
+    pub fn latest_sample(&self) -> Option<[i64; 4]> {
+        self.samples.back().copied()
+    }
     fn get(&self, index: usize, dimension: usize) -> i64 {
         self.samples[index][dimension]
     }
@@ -60,12 +65,12 @@ impl SampleLogger {
 /// `DebugScreenOverlay`'s chart switches and the samples behind them.
 #[derive(Clone, Debug, Default)]
 pub struct DebugCharts {
+    /// `renderProfilerChart` (F3+1) and its pie chart.
+    pub profiler: crate::profiler_chart::ProfilerChart,
     /// `renderFpsCharts` (F3+2).
     pub fps: bool,
     /// `renderNetworkCharts` (F3+3).
     pub network: bool,
-    /// `renderLightmapTexture` (F3+4).
-    pub lightmap: bool,
     /// `frameTimeLogger`: nanoseconds between frames.
     pub frame_times: SampleLogger,
     /// `tickTimeLogger`: the integrated server's ticks.
@@ -90,7 +95,6 @@ impl DebugCharts {
         if self.fps {
             *overlay = true;
             self.network = false;
-            self.lightmap = false;
         }
     }
     /// `toggleNetworkCharts`.
@@ -99,16 +103,6 @@ impl DebugCharts {
         if self.network {
             *overlay = true;
             self.fps = false;
-            self.lightmap = false;
-        }
-    }
-    /// `toggleLightmapTexture`.
-    pub fn toggle_lightmap(&mut self, overlay: &mut bool) {
-        self.lightmap = !*overlay || !self.lightmap;
-        if self.lightmap {
-            *overlay = true;
-            self.fps = false;
-            self.network = false;
         }
     }
     /// `reset`: leaving a world.
@@ -127,6 +121,13 @@ impl DebugCharts {
     /// tick method for `method` (`MinecraftServer.logFullTickTime` and
     /// `logTickMethodTime`): the full tick runs from one start to the next,
     /// and what the tick method leaves of it is idle.
+    /// `MinecraftServer.logFullTickTime` advances its last-tick clock every
+    /// tick, even when tick-time logging is disabled (`isTickTimeLoggingEnabled`
+    /// false): the next logged tick's full dimension spans only since this
+    /// tick, not since the last logged one.
+    pub fn note_tick(&mut self, started: Instant) {
+        self.previous_tick = Some(started);
+    }
     pub fn log_tick(&mut self, started: Instant, method: Duration) {
         let method = method.as_nanos() as i64;
         let full = self
@@ -136,6 +137,18 @@ impl DebugCharts {
         self.previous_tick = Some(started);
         self.tick_times.log_full([full, method, 0, full - method]);
         self.smoothed_tick_ms = self.smoothed_tick_ms * 0.8 + method as f32 / 1e6 * 0.199_999_99;
+    }
+    /// `DebugScreenOverlay.logRemoteSample`: a remote server's sample for
+    /// a `RemoteDebugSampleType`, logged in full into that type's logger.
+    /// The only type is tick time, whose logger is the tick-time one the
+    /// right-hand chart draws; dimensions past the sample read as 0, as
+    /// `LocalSampleLogger.logFullSample`'s copy into its four slots does.
+    pub fn log_remote_sample(&mut self, sample: &[i64], kind: i32) {
+        if kind == horizon_protocol::packets::play::remote_debug_sample_type::TICK_TIME {
+            let mut full = [0i64; 4];
+            full[..sample.len().min(4)].copy_from_slice(&sample[..sample.len().min(4)]);
+            self.tick_times.log_full(full);
+        }
     }
     /// `BandwidthDebugMonitor.tick`: the bytes received since the last
     /// tick, from the connection's running total.
@@ -156,18 +169,18 @@ impl DebugCharts {
         }
         self.packet_tick = (self.packet_tick + 1) % 20;
     }
-    /// Whether `draw` (or the lightmap view) puts something in the bottom
+    /// Whether `draw` puts something in the bottom
     /// left and the bottom right corner, for a `remote` server or not.
     pub fn corners(&self, remote: bool) -> [bool; 2] {
         [
             self.fps || (self.network && remote),
-            (self.fps && !self.tick_times.is_empty()) || self.network || self.lightmap,
+            (self.fps && !self.tick_times.is_empty()) || self.network || self.profiler.shown,
         ]
     }
     /// The charts along the bottom of the screen (`extractRenderState`):
     /// frame times left and tick times right, or bandwidth left (remote
     /// servers only) and ping right. `mspt` is the level's milliseconds
-    /// per tick.
+    /// per tick. The profiler's pie chart sits above the right-hand chart.
     pub fn draw(
         &self,
         font: &Font,
@@ -206,24 +219,15 @@ impl DebugCharts {
                 height,
             ));
         }
+        // `ProfilerPieChart.setBottomOffset`: over the TPS or ping chart's full height.
+        let offset = if self.fps || self.network {
+            crate::profiler_chart::OVER_CHART_OFFSET
+        } else {
+            crate::profiler_chart::BOTTOM_OFFSET
+        };
+        out.extend(self.profiler.draw(font, width, height, offset));
         out
     }
-}
-
-/// The lightmap view (`showLightmapTexture`): the 16 by 16 texture at 64
-/// by 64 in the bottom right corner on a black border, sky light up and
-/// block light right (the blit flips the texture's rows). `pixels` are RGBA
-/// rows of sky level by block level.
-pub fn lightmap(pixels: &[u8; 16 * 16 * 4], width: i32, height: i32) -> Vec<GuiDraw> {
-    let (x, y) = (width - 64 - 2, height - 64 - 2);
-    let mut out = vec![fill(x - 1, y - 1, x + 64 + 1, y + 64 + 1, 0xFF00_0000)];
-    for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
-        let (sky, block) = ((i / 16) as i32, (i % 16) as i32);
-        let color = argb(255, u32::from(p[0]), u32::from(p[1]), u32::from(p[2]));
-        let (cx, cy) = (x + block * 4, y + (15 - sky) * 4);
-        out.push(fill(cx, cy, cx + 4, cy + 4, color));
-    }
-    out
 }
 
 /// The four charts and what each needs to scale its bars.
@@ -533,9 +537,8 @@ mod tests {
         assert!(c.network && !c.fps);
         c.toggle_network(&mut overlay);
         assert!(!c.network && overlay);
-        c.toggle_lightmap(&mut overlay);
         c.toggle_fps(&mut overlay);
-        assert!(c.fps && !c.lightmap);
+        assert!(c.fps);
         // With the overlay hidden, the key shows it again with the chart on.
         c.toggle_fps(&mut overlay);
         overlay = false;
@@ -557,21 +560,10 @@ mod tests {
         c.network = true;
         assert_eq!(c.corners(false), [false, true]);
         assert_eq!(c.corners(true), [true, true]);
-        // The lightmap view, bottom right.
+        // The profiler's pie chart takes the bottom right.
         c.network = false;
-        c.lightmap = true;
+        c.profiler.shown = true;
         assert_eq!(c.corners(true), [false, true]);
-    }
-
-    #[test]
-    fn the_lightmap_puts_full_sky_light_at_the_top_left() {
-        let mut pixels = [0u8; 16 * 16 * 4];
-        // Sky 15, block 0: the last row's first texel.
-        pixels[15 * 64..15 * 64 + 4].copy_from_slice(&[10, 20, 30, 255]);
-        let draws = lightmap(&pixels, 427, 240);
-        assert_eq!(draws[0], fill(360, 173, 426, 239, 0xFF00_0000));
-        assert_eq!(draws.len(), 257);
-        assert!(draws.contains(&fill(361, 174, 365, 178, 0xFF0A_141E)));
     }
 
     #[test]
@@ -625,6 +617,27 @@ mod tests {
         // 1 MiB/s at the top; 52 bytes per tick is 1 KiB/s.
         assert_eq!(bandwidth_height(MEGABYTE), 60);
         assert_eq!(Chart::Bandwidth.height(51.2), 30);
+    }
+
+    #[test]
+    fn remote_tick_samples_log_in_full_into_the_tick_chart() {
+        use horizon_protocol::packets::play::remote_debug_sample_type;
+        let mut c = DebugCharts::default();
+        // A short sample pads with zeroes; a long one truncates to four.
+        c.log_remote_sample(
+            &[50_000_000, 7_000_000],
+            remote_debug_sample_type::TICK_TIME,
+        );
+        assert_eq!(
+            c.tick_times.latest_sample(),
+            Some([50_000_000, 7_000_000, 0, 0])
+        );
+        c.log_remote_sample(&[1, 2, 3, 4, 5], remote_debug_sample_type::TICK_TIME);
+        assert_eq!(c.tick_times.latest_sample(), Some([1, 2, 3, 4]));
+        // An unknown sample type has no supporting logger: nothing logs.
+        c.log_remote_sample(&[9], 1);
+        assert_eq!(c.tick_times.latest_sample(), Some([1, 2, 3, 4]));
+        assert_eq!(c.tick_times.len(), 2);
     }
 
     #[test]

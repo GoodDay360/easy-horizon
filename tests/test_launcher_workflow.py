@@ -5,30 +5,35 @@ computed for a few events and refs, the way GitHub would, and what a run off mai
 """
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .environment import bash_at_least, workflow_bash
+else:
+    from environment import bash_at_least, workflow_bash
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml  # noqa: E402
 
 WORKFLOW = ROOT / ".github/workflows/launcher.yml"
-HOSTED = re.compile(r"^(ubuntu-(latest|\d+\.\d+)|windows-(latest|\d+|11-vs\d+-arm)|macos-(latest|\d+))$")
+HOSTED = re.compile(r"^(ubuntu-(latest|\d+\.\d+)|windows-(latest|\d+|11-vs\d+-arm)|macos-(latest|\d+(-intel)?))$")
 # Repository variables as a configured repository has them: with them empty, signing would never be reached anyway.
 VARS = {"MAC_RUNNER": "own-mac-runner", "MACOS_SIGN_IDENTITY": "Developer ID Application: Test (TEAM)",
-        "RELEASES_PAUSED": "", "HORIZON_MSA_CLIENT_ID": "client"}
+        "RELEASES_PAUSED": "", "HORIZON_MSA_CLIENT_ID": "client",
+        "SIGNPATH_ORGANIZATION_ID": "test-org", "SIGNPATH_PROJECT_SLUG": "horizon-launcher",
+        "SIGNPATH_SIGNING_POLICY_SLUG": "release-signing"}
 # The only secret a branch build reads: the mod browser's API key, built into every launcher.
 BRANCH_SECRETS = {"HORIZON_CURSEFORGE_API_KEY"}
-SIGNING_SECRETS = {"RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT"}
+SIGNING_SECRETS = {"RELEASE_SIGNING_KEY", "RELEASE_SIGNING_KEY_NEXT", "SIGNPATH_API_TOKEN"}
 TOKEN = re.compile(r"\s*('(?:[^']|'')*'|-?\d+(?:\.\d+)?|==|!=|&&|\|\||!|\(|\)|,|[A-Za-z_][A-Za-z0-9_-]*"
                    r"(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)")
 TEMPLATE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
-# On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
-BASH = shutil.which("bash")
+BASH = workflow_bash()
 PUBLISH = re.compile(r"\bgh release (create|upload|edit)\b")
 
 
@@ -285,14 +290,15 @@ class BranchBuilds(unittest.TestCase):
         ("push", "refs/heads/launcher", None),
         # Another branch, which an expression's case-insensitive == would take for main.
         ("push", "refs/heads/Main", None),
-        ("workflow_dispatch", "refs/heads/MAIN", {"dry_run": True, "force": False}),
+        ("workflow_dispatch", "refs/heads/MAIN", {"dry_run": True, "force": False, "hosted_macos": True}),
         ("push", "refs/heads/launcher-anything", None),
         ("workflow_dispatch", "refs/heads/some-branch", {"dry_run": False, "force": True}),
         ("workflow_dispatch", "refs/heads/some-branch", {"dry_run": True, "force": False}),
         ("workflow_dispatch", "refs/tags/launcher@0.2.99", {"dry_run": False, "force": True}),
         ("workflow_dispatch", "refs/tags/launcher-v9.9.9", {"dry_run": False, "force": False}),
     ]
-    MAIN_RELEASES = [("push", None), ("schedule", None), ("workflow_dispatch", {"dry_run": False, "force": True})]
+    MAIN_RELEASES = [("push", None), ("schedule", None),
+                     ("workflow_dispatch", {"dry_run": False, "force": True, "hosted_macos": False})]
 
     def assert_safe(self, jobs):
         """Hosted, unsigned (throwaway key only), no protected environment, no cache saved, nothing published, and
@@ -309,6 +315,7 @@ class BranchBuilds(unittest.TestCase):
                 self.assertNotIn("keychain.sh", step["run"], what)
                 self.assertEqual(step["env"].get("MACOS_SIGN_IDENTITY", ""), "", what)
                 self.assertEqual(step["env"].get("MACOS_NOTARY_PROFILE", ""), "", what)
+                self.assertFalse(step["uses"].startswith("SignPath/"), what)
                 self.assertFalse(saves_cache(step), what)
                 self.assertIsNone(PUBLISH.search(step["run"]), what)
                 if "EPHEMERAL" in step["env"]:
@@ -361,8 +368,13 @@ class BranchBuilds(unittest.TestCase):
                 by_name = {job["job"]: job for job in jobs}
                 for leg in ("build macos", "build macos-x64"):
                     mac = by_name[leg]
-                    self.assertEqual(mac["runs_on"], VARS["MAC_RUNNER"])
                     names = [step["name"] for step in mac["steps"]]
+                    if event != "workflow_dispatch":
+                        # Nobody chose the signing Mac: a release never waits for one that may not be there.
+                        self.assertEqual(mac["runs_on"], "macos-15")
+                        self.assertNotIn("The signing keychain, unlocked", names)
+                        continue
+                    self.assertEqual(mac["runs_on"], VARS["MAC_RUNNER"])
                     self.assertIn("The signing keychain, unlocked", names)
                     self.assertIn("The signing keychain, locked again", names)
                     package = next(step for step in mac["steps"] if step["name"] == "Package")
@@ -370,17 +382,94 @@ class BranchBuilds(unittest.TestCase):
                 self.assertTrue(any(saves_cache(step) for step in by_name["build linux"]["steps"]))
                 self.assertEqual(by_name["sign"]["environment"], "release")
                 self.assertTrue(SIGNING_SECRETS <= by_name["sign"]["secrets"])
-                # Notes and the signature check read only; the publish job writes, and only it.
+                self.assertIn("Sign Windows binaries (SignPath)", [s["name"] for s in by_name["sign"]["steps"]])
+                self.assertIn("Overlay signed Windows binaries", [s["name"] for s in by_name["release"]["steps"]])
+                self.assertIn("Overlay signed Windows binaries", [s["name"] for s in by_name["publish"]["steps"]])
+                # Notes and the signature check read only; only the tag and publish jobs write.
                 self.assertEqual(by_name["release"]["writes"], set())
                 publish = by_name["publish"]
                 self.assertEqual(publish["writes"], {"contents"})
                 self.assertEqual(publish["environment"], "release")
                 self.assertTrue(any(PUBLISH.search(step["run"]) for step in publish["steps"]))
-                self.assertEqual([job["job"] for job in jobs if job["writes"]], ["publish"])
+                self.assertEqual([job["job"] for job in jobs if job["writes"]], ["tag", "publish"])
                 self.assert_writers_run_no_checkout(jobs)
 
+    @unittest.skipUnless(bash_at_least(BASH, 4, 1), "the step ends on a failed [[ under set -e: needs bash 4.1")
+    def test_the_release_takes_the_tag_made_before_the_build(self):
+        # GitHub refuses the run's token a new tag, or a --target, on a commit whose workflow files differ from
+        # main's: each job's script runs here against a `gh` that has that one rule.
+        jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        fake = """
+            gh() {
+              echo "$*" >> calls
+              case "$*" in
+                *"-X DELETE"*"/git/refs/tags/"*) rm tag ;;
+                *"-X DELETE"*"/releases/7") rm draft ;;
+                *"/git/refs -f"*) [[ ! -f tag && ! -f main-moved ]] && echo "${!#}" | cut -d= -f2 > tag ;;
+                *"/git/ref/tags/"*) cat tag ;;
+                *"/releases/tags/"*)
+                  [[ -f api-down ]] && { echo "gh: Server Error (HTTP 502)" >&2; return 1; }
+                  grep -qx "$TAG" releases || { echo "gh: Not Found (HTTP 404)" >&2; return 1; } ;;
+                *"--paginate"*) if [[ -f draft ]]; then echo 7; fi ;;
+                "release create"*) [[ -f tag && " $* " == *" --verify-tag "* && " $* " != *" --target "* ]] &&
+                  echo "$3" >> releases ;;
+              esac
+            }
+        """
+
+        def script(job, folder):
+            return subprocess.run([BASH, "-e", "-c", fake + jobs[job]["steps"][-1]["run"]], cwd=folder,
+                                  env={**os.environ, "GH_REPO": "o/r", "TAG": "launcher@0.2.99", "HEAD": "c0ffee"},
+                                  capture_output=True).returncode
+
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "notes").mkdir()
+            (folder / "notes/title.txt").write_text("Horizon launcher 0.2.99")
+            (folder / "releases").write_text("launcher@0.2.98\n")
+            # A failed run gives the tag back.
+            self.assertEqual(script("tag", folder), 0)
+            self.assertEqual(script("untag", folder), 0)
+            self.assertFalse((folder / "tag").exists())
+            # A draft is not a release: the cancelled upload's goes, and the tag with it.
+            self.assertEqual(script("tag", folder), 0)
+            (folder / "draft").touch()
+            self.assertEqual(script("untag", folder), 0)
+            self.assertFalse((folder / "draft").exists())
+            self.assertFalse((folder / "tag").exists())
+            # No answer about the release: the job fails and the tag stays.
+            self.assertEqual(script("tag", folder), 0)
+            (folder / "api-down").touch()
+            self.assertNotEqual(script("untag", folder), 0)
+            self.assertTrue((folder / "tag").exists())
+            (folder / "api-down").unlink()
+            # main's workflows change while the build runs: the release goes out on the tag already there.
+            (folder / "main-moved").touch()
+            self.assertEqual(script("publish", folder), 0)
+            self.assertIn("launcher@0.2.99", (folder / "releases").read_text().split())
+            # A published release keeps its tag.
+            self.assertEqual(script("untag", folder), 0)
+            self.assertTrue((folder / "tag").exists())
+            # A tag on another commit is never released, nor deleted.
+            (folder / "tag").write_text("facade\n")
+            (folder / "releases").write_text("launcher@0.2.98\n")
+            self.assertNotEqual(script("publish", folder), 0)
+            self.assertEqual(script("untag", folder), 0)
+            self.assertEqual((folder / "tag").read_text(), "facade\n")
+
+    def test_main_skips_signpath_when_organization_id_is_unset(self):
+        variables = {**VARS, "SIGNPATH_ORGANIZATION_ID": ""}
+        outputs, jobs = run("push", "refs/heads/main", None, variables)
+        self.assertEqual((outputs["main"], outputs["dry_run"]), ("true", "false"))
+        by_name = {job["job"]: job for job in jobs}
+        self.assertNotIn("SIGNPATH_API_TOKEN", by_name["sign"]["secrets"])
+        self.assertNotIn("Sign Windows binaries (SignPath)", [s["name"] for s in by_name["sign"]["steps"]])
+        self.assertNotIn("Overlay signed Windows binaries", [s["name"] for s in by_name["release"]["steps"]])
+        self.assertNotIn("Overlay signed Windows binaries", [s["name"] for s in by_name["publish"]["steps"]])
+
     def test_a_dry_run_on_main_builds_main_on_its_runner_and_publishes_nothing(self):
-        outputs, jobs = run("workflow_dispatch", "refs/heads/main", {"dry_run": True, "force": False})
+        inputs = {"dry_run": True, "force": False, "hosted_macos": False}
+        outputs, jobs = run("workflow_dispatch", "refs/heads/main", inputs)
         self.assertEqual((outputs["main"], outputs["dry_run"]), ("true", "true"))
         by_name = {job["job"]: job for job in jobs}
         self.assertEqual(by_name["build macos"]["runs_on"], VARS["MAC_RUNNER"])
@@ -390,13 +479,122 @@ class BranchBuilds(unittest.TestCase):
         self.assertEqual([job["job"] for job in jobs if job["writes"]], [])
         self.assertFalse(any(PUBLISH.search(step["run"]) for job in jobs for step in job["steps"]))
 
+    def test_hosted_macos_keeps_the_release_gates(self):
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                inputs = {"dry_run": dry_run, "force": False, "hosted_macos": False}
+                regular_outputs, regular = run("workflow_dispatch", "refs/heads/main", inputs)
+                outputs, hosted = run("workflow_dispatch", "refs/heads/main", {**inputs, "hosted_macos": True})
+                self.assertEqual(regular_outputs["hosted_macos"], "false")
+                self.assertEqual(outputs, {**regular_outputs, "hosted_macos": "true"})
+                regular = {job["job"]: job for job in regular}
+                hosted = {job["job"]: job for job in hosted}
+                for job_name in ("build macos", "build macos-x64"):
+                    normal_job = regular.pop(job_name)
+                    mac = hosted.pop(job_name)
+                    self.assertEqual(mac["runs_on"], "macos-15")
+                    self.assertEqual(mac["environment"], "")
+                    self.assertEqual(mac["writes"], set())
+                    self.assertEqual(mac["secrets"], BRANCH_SECRETS)
+                    steps = {step["name"]: step for step in mac["steps"]}
+                    normal_steps = {step["name"]: step for step in normal_job["steps"]}
+                    self.assertNotIn("The launcher and its tests, compiled in their turn", steps)
+                    self.assertFalse(any("keychain.sh" in step["run"] for step in mac["steps"]))
+                    self.assertFalse(any(saves_cache(step) for step in mac["steps"]))
+                    self.assertEqual(steps["Smoke test"], normal_steps["Smoke test"])
+                    self.assertEqual(steps["Package"], {
+                        **normal_steps["Package"], "env": {"MACOS_SIGN_IDENTITY": ""},
+                    })
+                self.assertEqual(hosted, regular)
+
+    def test_macos_on_intel_moves_both_mac_legs(self):
+        inputs = {"dry_run": False, "force": False, "hosted_macos": True}
+        _, hosted = run("workflow_dispatch", "refs/heads/main", inputs)
+        outputs, moved = run("workflow_dispatch", "refs/heads/main", {**inputs, "macos_on_intel": True})
+        self.assertEqual(outputs["macos_on_intel"], "true")
+        hosted = {job["job"]: job for job in hosted}
+        moved = {job["job"]: job for job in moved}
+        arm = moved.pop("build macos")
+        self.assertEqual(arm["runs_on"], "macos-15-intel")
+        toolchain = next(step for step in arm["steps"] if step["uses"].startswith("dtolnay/rust-toolchain@"))
+        self.assertEqual(toolchain["with"]["targets"].strip(), "aarch64-apple-darwin")
+        # The Intel launcher builds natively there, and still runs its checks.
+        intel = moved.pop("build macos-x64")
+        self.assertEqual(intel["runs_on"], "macos-15-intel")
+        self.assertEqual(intel["env"]["ARM64_ON_INTEL"], "")
+        regular_intel = hosted.pop("build macos-x64")
+        self.assertEqual(regular_intel["runs_on"], "macos-15")
+        self.assertEqual(intel["steps"], regular_intel["steps"])
+        # decide builds the dispatched commit (test_macos_on_intel_releases_the_dispatched_commit); nothing else moves.
+        for jobs in (moved, hosted):
+            for step in jobs["decide"]["steps"]:
+                step["env"].pop("HEAD_SHA", None)
+        self.assertEqual(arm["env"]["BIN"], "target/aarch64-apple-darwin/release")
+        self.assertEqual(arm["env"]["ARM64_ON_INTEL"], "yes")
+        self.assertEqual(arm["secrets"], BRANCH_SECRETS)
+        self.assertEqual((arm["environment"], arm["writes"]), ("", set()))
+        names = {step["name"] for step in arm["steps"]}
+        # An Intel Mac can't run the arm64 launcher: no version check, no smoke test.
+        self.assertNotIn("Smoke test", names)
+        self.assertNotIn("The version is the release's", names)
+        self.assertEqual(hosted.pop("build macos")["env"]["ARM64_ON_INTEL"], "")
+        self.assertEqual(moved, hosted)
+        # Without hosted_macos, or off main, the input changes nothing.
+        for event, ref, extra in (("workflow_dispatch", "refs/heads/main", {"hosted_macos": False}),
+                                  ("workflow_dispatch", "refs/heads/some-branch", {"dry_run": True})):
+            with self.subTest(ref=ref, extra=extra):
+                outputs, jobs = run(event, ref, {**inputs, **extra, "macos_on_intel": True})
+                self.assertEqual(outputs["macos_on_intel"], "false")
+                mac = next(job for job in jobs if job["job"] == "build macos")
+                self.assertNotEqual(mac["runs_on"], "macos-15-intel")
+                self.assertIn("Smoke test", {step["name"] for step in mac["steps"]})
+
+    def test_macos_on_intel_releases_the_dispatched_commit(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        decide = next(step for step in workflow["jobs"]["decide"]["steps"] if step.get("id") == "decide")
+        github = {"event_name": "workflow_dispatch", "ref": "refs/heads/main", "sha": "c0ffee"}
+
+        def released(inputs, event="workflow_dispatch"):
+            ex = Expressions({"github": {**github, "event_name": event}, "inputs": inputs, "vars": VARS, "secrets": {},
+                              "steps": {"mode": {"outputs": {"main": "true", "dry_run": "false"}}}})
+            return ex.text(ex.template(decide["env"]["HEAD_SHA"])).strip()
+
+        real = {"dry_run": False, "force": True, "hosted_macos": True}
+        # Otherwise release_train.py picks main's newest commit with green checks (an empty HEAD_SHA).
+        self.assertEqual(released(real), "")
+        self.assertEqual(released({**real, "hosted_macos": False, "macos_on_intel": True}), "")
+        self.assertEqual(released({**real, "macos_on_intel": True}), "c0ffee")
+        self.assertEqual(released({}, event="schedule"), "")
+
+    def test_the_homebrew_tap_follows_main_releases_only(self):
+        _, main = run("push", "refs/heads/main")
+        homebrew = next(job for job in main if job["job"] == "homebrew")
+        self.assertEqual(homebrew["writes"], set())
+        self.assertEqual(homebrew["environment"], "release")
+        self.assertEqual(homebrew["secrets"], {"HOMEBREW_TAP_TOKEN"})
+        steps = {step["name"]: step for step in homebrew["steps"]}
+        update = steps["Update the Homebrew tap"]
+        self.assertEqual(update["env"]["TAP_REPOSITORY"], "horizon-rust/homebrew-tap")
+        self.assertIn("packaging/macos/homebrew-cask.sh update", update["run"])
+        for event, ref, inputs in [
+            ("workflow_dispatch", "refs/heads/main", {"dry_run": True, "force": False}),
+            ("push", "refs/heads/some-branch", None),
+        ]:
+            with self.subTest(event=event, ref=ref):
+                _, jobs = run(event, ref, inputs)
+                self.assertFalse(any(job["job"] == "homebrew" for job in jobs))
+
     def test_the_workflow_has_no_other_way_in(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         triggers = workflow.get("on", workflow.get(True))
         # A new trigger (tags, workflow_call, pull requests) needs its own cases above.
         self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
         self.assertEqual(set(triggers["push"]), {"branches", "paths"})
-        self.assertEqual(set(triggers["workflow_dispatch"]["inputs"]), {"dry_run", "force"})
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"dry_run", "force", "hosted_macos", "macos_on_intel"})
+        for name, default in (("hosted_macos", True), ("macos_on_intel", False)):
+            self.assertEqual(inputs[name]["type"], "boolean")
+            self.assertIs(inputs[name]["default"], default)
         for job in workflow["jobs"].values():
             self.assertNotIn("uses", job, "a called workflow is not evaluated here")
 

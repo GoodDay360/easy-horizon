@@ -82,6 +82,13 @@ impl Game<'_> {
     ) -> bool {
         let facts = self.res.facts().get(state);
         let name = facts.name.as_ref();
+        // ShulkerBoxBlock: suffocating while closed; a box seen open here is rare
+        // enough to count as closed. Asked of the class before the name-suffix
+        // arms below, so a content block of a shulker box's template counts even
+        // if its id ends in `_leaves`, `glass`, or `copper_grate`.
+        if self.res.behaviours().is_shulker_box(state) {
+            return true;
+        }
         // Blocks' explicit predicates, then the default causes_suffocation/full-shape rule.
         match name {
             "minecraft:dirt_path"
@@ -101,9 +108,6 @@ impl Game<'_> {
             {
                 false
             }
-            // ShulkerBoxBlock: suffocating while closed; a box seen open
-            // here is rare enough to count as closed.
-            _ if name.ends_with("shulker_box") => true,
             _ => {
                 facts.full_collision
                     && self
@@ -150,9 +154,13 @@ impl Game<'_> {
     /// The cushion under the crosshair, its distance and the hit point.
     pub(super) fn cushion_hit(&self) -> Option<(usize, f64, [f64; 3])> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64, [f64; 3])> = None;
+        let in_chain = self.camera_chain();
         for (i, c) in self.cushions.iter().enumerate() {
+            if in_chain(c.id) {
+                continue;
+            }
             let Some(d) = ray_box(eye, dir, reach, aabb(c.bounds())) else {
                 continue;
             };
@@ -271,7 +279,7 @@ impl Game<'_> {
             position.y.floor() as i32,
             position.z.floor() as i32,
         ];
-        self.cushions.push(Cushion {
+        let mut cushion = Cushion {
             attachment_lifetime: Default::default(),
             join: Default::default(),
             id,
@@ -283,7 +291,44 @@ impl Game<'_> {
             // `EntityType.createDefaultStackConfig`: `Entity.applyImplicitComponents`
             // copies the stack's `CUSTOM_NAME` onto the placed cushion.
             custom_name: stack.data().and_then(|d| d.custom_name.clone()),
-        });
+            size_answer: None,
+        };
+        // `createDefaultStackConfig`'s other half: the stack's `custom_data`
+        // and its `entity_data` merged over the cushion (`TypedEntityData.loadInto`),
+        // so a command/datapack cushion's `minecraft:entity_data` (a `CustomName`,
+        // a `color`, `Tags`...) is kept on the placed cushion, as for frames.
+        let own = horizon_client::entity_nbt::cushion_to_nbt(&cushion, [0; 4], None);
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity_by(
+            stack,
+            world_items!(self).get(&stack.item),
+            "minecraft:cushion",
+            &own,
+            false,
+        );
+        if let Some(loaded) = horizon_client::entity_nbt::cushion_from_nbt(&raw, id) {
+            cushion = loaded;
+        }
+        // `CushionItem.useOn` snaps the configured cushion to the clicked
+        // placement (`snapTo(pos, Direction.fromYRot(rotation).toYRot(), 0)`)
+        // after `createDefaultStackConfig`: a `Pos`/`Rotation`/`block_pos` in
+        // the entity_data does not move it, its other fields still apply.
+        cushion.position = position;
+        cushion.pos = attached;
+        cushion.yaw = snap_yaw(self.yaw);
+        if let horizon_core::nbt::Tag::Compound(map) = &mut raw {
+            map.remove(&"UUID".into());
+            map.insert(
+                "Rotation".into(),
+                horizon_core::nbt::Tag::List(vec![
+                    horizon_core::nbt::Tag::Float(cushion.yaw.to_bits()),
+                    horizon_core::nbt::Tag::Float(0.0f32.to_bits()),
+                ]),
+            );
+        }
+        // The item's `entity_data` is a compound `Entity.load` reads, `Tags` included.
+        Self::normalize_loaded_tags(&mut raw);
+        self.persist.raw.insert(id, raw);
+        self.cushions.push(cushion);
         self.world
             .modified
             .insert((attached[0] >> 4, attached[2] >> 4));
@@ -305,7 +350,7 @@ impl Game<'_> {
             ctx,
         );
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // `CushionItem.useOn` returns SUCCESS: the hand swings.
         self.swing_arm();
@@ -377,6 +422,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_cushion(i)
+    }
+
+    pub(super) fn strike_cushion(&mut self, i: usize) -> bool {
         // BlockAttachedEntity.skipAttackInteraction: where `mayInteract`
         // refuses (spawn protection, the world border) the attack goes no
         // further, not even to onAttack.
@@ -427,7 +476,7 @@ impl Game<'_> {
     ) {
         let c = self.cushions.remove(index);
         let p = c.position;
-        self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+        self.world.mark_dirty((c.pos[0] >> 4, c.pos[2] >> 4));
         if self.riding == Some(c.id) {
             self.dismount_removed_vehicle(p.y);
         }
@@ -442,8 +491,7 @@ impl Game<'_> {
             1.0,
         );
         self.cushion_break_particles(&c);
-        // `Cushion.dropItem`: the item unless drops are off or the cause is a
-        // player with infinite materials (the TNT's owner for a blast).
+        // `Cushion.dropItem` suppresses drops for a player with infinite materials.
         if !self
             .ui
             .rules
@@ -455,6 +503,7 @@ impl Game<'_> {
         let stack = c.item_stack_with_data();
         self.spawn_item(stack, [p.x, p.y, p.z], [0.0; 3], 10);
     }
+
     /// `Player.hasInfiniteMaterials` of a hurt's cause: the mode of the body in
     /// place, or of the guest the blast names.
     fn infinite_materials(&self, source: Option<&super::commands::Target>) -> bool {
@@ -475,7 +524,7 @@ impl Game<'_> {
             return;
         };
         let c = self.cushions.remove(i);
-        self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+        self.world.mark_dirty((c.pos[0] >> 4, c.pos[2] >> 4));
         if self.riding == Some(c.id) {
             self.dismount_removed_vehicle(c.position.y);
         }
@@ -510,12 +559,23 @@ impl Game<'_> {
 
     /// `BlockAttachedEntity.tick`: survive and burn checks after the post-increment reaches 100.
     pub(super) fn tick_cushions(&mut self) {
+        self.native_cushion_sizes();
         let ticking = self.entity_ticking_area();
         let mut i = 0;
         while i < self.cushions.len() {
             let p = self.cushions[i].position;
             if !ticking(p.x.floor() as i32, p.z.floor() as i32) {
                 i += 1;
+                continue;
+            }
+            // `Entity.checkBelowWorld`: discarded silently every tick, before
+            // the 100-tick check below (no drop, no sound, no game event).
+            if p.y < self.world.below_world_y() {
+                let c = self.cushions.remove(i);
+                self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+                if self.riding == Some(c.id) {
+                    self.dismount_removed_vehicle(c.position.y);
+                }
                 continue;
             }
             let previous = self.cushions[i].check_interval;
@@ -551,6 +611,9 @@ impl Game<'_> {
             if aabb(c.bounds())
                 .deflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7))
                 .intersects(fluid)
+                // `BlockAttachedEntity.hurtServer`: `isInvulnerableToBase`
+                // refuses the lava hurt of an invulnerable cushion.
+                && !self.saved_refuses_damage(c.id, "minecraft:lava", false)
             {
                 // LAVA_IGNITE's lavaHurt deals 4 damage, which breaks the cushion.
                 self.break_cushion(i, false);
@@ -559,8 +622,10 @@ impl Game<'_> {
             }
         }
         // `destroyIfInFire` hurts the cushion (`kill`), so it is removed before
-        // the survive check below.
-        if self.cushion_in_fire(&c) {
+        // the survive check below. `BlockAttachedEntity.hurtServer`:
+        // `isInvulnerableToBase` refuses an invulnerable cushion's fire hurt.
+        if self.cushion_in_fire(&c) && !self.saved_refuses_damage(c.id, "minecraft:in_fire", false)
+        {
             self.break_cushion(i, false);
             return true;
         }
@@ -718,42 +783,41 @@ impl Game<'_> {
 
     /// `CushionRenderer`: the coloured model, rotated to the nearest
     /// direction, with its bottom on the cushion's position.
-    pub(super) fn cushion_geometry(
-        &self,
+    pub(super) fn cushion_geometry<'a>(
+        &'a self,
         camera: glam::DVec3,
-        out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
-    ) {
-        let Some(model) = self.cushion_model.as_ref() else {
-            return;
-        };
+        key: &'a mut String,
+    ) -> impl FnMut(&Cushion, &mut Vec<horizon_client_render::render_geometry::Vertex>) + 'a {
+        let scale = self.view_scale();
         let sprites = &self.gui.atlas.sprites;
-        for c in &self.cushions {
+        let model = self.cushion_model.as_ref();
+        let mut poses = Poses::pooled();
+        if let Some(model) = model {
+            poses.reset(model);
+        }
+        move |c, out| {
+            let Some(model) = model else { return };
             let a = aabb(c.bounds());
             let (lo, hi) = (a.min_position(), a.max_position());
             let (lo, hi) = (
                 glam::DVec3::new(lo.x, lo.y, lo.z),
                 glam::DVec3::new(hi.x, hi.y, hi.z),
             );
-            let range = default_range(hi - lo, self.view_scale());
+            let range = default_range(hi - lo, scale);
             let Some(sight) = self.entity_sight(camera, (lo + hi) / 2.0, range, lo, hi) else {
-                continue;
+                return;
             };
-            let Some(uv) = sprites
-                .get(&format!("entity/cushion/{}_cushion", c.color_name()))
-                .map(|r| [r.u0, r.v0, r.u1, r.v1])
-            else {
-                continue;
+            key.clear();
+            key.push_str("entity/cushion/");
+            key.push_str(c.color_name());
+            key.push_str("_cushion");
+            let Some(uv) = sprites.get(key.as_str()).map(|r| [r.u0, r.v0, r.u1, r.v1]) else {
+                return;
             };
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(c, 1.0));
             if culling.hides_entity() {
-                continue;
+                return;
             }
-            let entity_start = out.len();
-            let p = glam::DVec3::new(c.position.x, c.position.y, c.position.z) - camera;
-            let base = glam::Mat4::from_translation(p.as_vec3())
-                * glam::Mat4::from_rotation_y((180.0 - snap_yaw(c.yaw)).to_radians())
-                * glam::Mat4::from_rotation_x(std::f32::consts::PI)
-                * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.25, 0.0));
             // `EntityRenderer.getPackedLightCoords` probes at the eye height.
             let l = self.world.light(
                 c.position.x.floor() as i32,
@@ -761,10 +825,32 @@ impl Game<'_> {
                 c.position.z.floor() as i32,
             );
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
+            if !self.mod_entity_pre(camera, out, || {
+                let at = super::entity_culling::at(c.position);
+                super::native_thing_draw::Thing::new(
+                    c.id,
+                    "minecraft:cushion",
+                    self.frame_partial_ticks().0,
+                    at,
+                    at,
+                )
+                .turned(None, [c.yaw, 0.0])
+                .lit(packed)
+                .culled(culling)
+                .in_run()
+            }) {
+                return;
+            }
+            let entity_start = out.len();
+            let p = glam::DVec3::new(c.position.x, c.position.y, c.position.z) - camera;
+            let base = glam::Mat4::from_translation(p.as_vec3())
+                * glam::Mat4::from_rotation_y((180.0 - snap_yaw(c.yaw)).to_radians())
+                * glam::Mat4::from_rotation_x(std::f32::consts::PI)
+                * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.25, 0.0));
             horizon_client::mobs::render::draw(
                 model,
                 base,
-                &Poses::new(model),
+                &poses,
                 uv,
                 0xFFFF_FFFF,
                 packed,
@@ -816,6 +902,7 @@ mod tests {
             color: 1,
             check_interval: 0,
             custom_name: Some(Tag::String("Seat".into())),
+            size_answer: None,
         };
         let stack = c.item_stack_with_data();
         assert_eq!(&*stack.item, "minecraft:orange_cushion");

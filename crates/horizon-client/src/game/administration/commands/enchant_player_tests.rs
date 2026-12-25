@@ -9,6 +9,8 @@ use horizon_client::items::ItemStack;
 #[ignore = "daily"]
 fn enchant_reaches_another_players_main_hand() {
     with_guests(|game| {
+        game.build_registries();
+        game.set_allow_commands(true);
         let host_sword = Some(ItemStack::new("minecraft:diamond_sword", 1));
         let selected = game.selected;
         game.inventory[selected] = host_sword.clone();
@@ -16,7 +18,7 @@ fn enchant_reaches_another_players_main_hand() {
         let hub = &mut game.lan.as_mut().unwrap().hub;
         for conn in [12, 13] {
             hub.update_guest(conn, |g| {
-                g.dimension = dim.clone();
+                g.dimension = dim.as_str().into();
                 g.inventory[g.selected] = Some(ItemStack::new("minecraft:diamond_sword", 1));
             })
             .unwrap();

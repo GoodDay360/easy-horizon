@@ -199,7 +199,7 @@ impl Game<'_> {
             return false;
         }
         let mut primed = self.carts[index].clone();
-        self.prime_cart(&mut primed);
+        self.prime_cart(&mut primed, None);
         self.native_minecart_edit(cart, Some(CartKind::Tnt), |c| c.fuse = primed.fuse)
     }
 
@@ -417,7 +417,7 @@ mod tests {
             assert_eq!(tnt.fuse(game), Some(80));
             // MinecartTNT.primeFuse broadcasts entity event 70 for clients.
             assert!(
-                game.lan_entity_events
+                game.queued_entity_packets()
                     .iter()
                     .any(|e| (e.0, e.1) == (tnt.entity().id() as i32, 70))
             );

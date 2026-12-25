@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -214,6 +215,33 @@ class PortReportTests(unittest.TestCase):
             "classes": {"added": [], "removed": [], "moved": {}, "changed": {}, "horizon": {}},
         }
 
+    def test_command_changes_in_cli_report(self):
+        baseline = {"help": {"type": "literal", "executable": True}}
+        cases = {
+            "unchanged": (baseline, True),
+            "added": ({**baseline, "time": {"type": "literal"}}, False),
+            "removed": ({}, False),
+            "changed": ({"help": {"type": "literal", "executable": False}}, False),
+        }
+        with tempfile.TemporaryDirectory() as store:
+            facts = Path(store) / port.pinned() / "facts.json"
+            facts.parent.mkdir()
+            facts.write_text("{}", encoding="utf-8")
+            directory = Path(store) / "diff-26.3-26.4"
+            directory.mkdir()
+            (directory / "vanilla_map.json").write_text('{"classes": {}, "harnesses": {}}', encoding="utf-8")
+            command = [sys.executable, str(ROOT / "tools/version_port.py"), "report", "26.3", "26.4"]
+            for name, (children, unchanged) in cases.items():
+                with self.subTest(case=name):
+                    delta = self._empty_diff()
+                    delta["commands"] = port.diff_commands({"children": baseline}, {"children": children})
+                    (directory / "diff.json").write_text(json.dumps(delta), encoding="utf-8")
+                    result = subprocess.run(command, env={**os.environ, "HORIZON_VERSIONS": store},
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    built = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+                    self.assertEqual("commands" in built["clean"], unchanged, result.stdout)
+
     def test_block_state_id_shift_produces_item_and_not_clean(self):
         d = self._empty_diff()
         d["blocks"]["state_ids_shifted"] = 2
@@ -225,6 +253,22 @@ class PortReportTests(unittest.TestCase):
         [item] = [i for i in built["items"] if i["kind"] == "block-ids"]
         self.assertIn("stone", item["title"])
         self.assertIn("stone", report.markdown(built))
+
+    def test_within_block_state_id_swap_is_a_blocking_change(self):
+        def block(y, z):
+            return {"axis": {"properties": {"axis": ["x", "y", "z"]}, "states": [
+                {"id": 10, "properties": {"axis": "x"}},
+                {"id": y, "properties": {"axis": "y"}, "default": True},
+                {"id": z, "properties": {"axis": "z"}},
+            ]}}
+        delta = self._empty_diff()
+        delta["blocks"] = port.diff_blocks(block(11, 12), block(12, 11))
+        with mock.patch.object(report, "files_containing", return_value=["crates/w/src/blocks.rs"]):
+            built = report.build(delta, {"classes": {}, "harnesses": {}}, "26.3", "26.4", {})
+        self.assertNotIn("blocks", built["clean"])
+        [item] = [i for i in built["items"] if i["kind"] == "block-ids"]
+        self.assertEqual(item["rank"], 1)
+        self.assertEqual(item["details"], {"shifted": 1, "first": "axis", "state_count": [3, 3]})
 
     def test_block_state_count_change_alone_produces_item_and_not_clean(self):
         d = self._empty_diff()

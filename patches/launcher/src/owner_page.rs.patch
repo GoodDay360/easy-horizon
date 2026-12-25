@@ -1,8 +1,8 @@
 diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
-index a4adeae61f..12a262d5b5 100644
+index 6ab3af1744..cfcd97c3f6 100644
 --- a/launcher/src/owner_page.rs
 +++ b/launcher/src/owner_page.rs
-@@ -8,9 +8,15 @@ impl Launcher {
+@@ -8,15 +8,27 @@ impl Launcher {
      /// Whether the screen covers the window: no owner, and either Play was refused or the player
      /// hasn't read it yet. The data question comes first.
      pub(crate) fn asking_owner(&self) -> bool {
@@ -17,9 +17,8 @@ index a4adeae61f..12a262d5b5 100644
 +            // Play was refused.
 +            && (self.owner_screen_open || sign_in_preview())
              && !self.asking_consent()
-             && self.opening.is_none()
      }
-@@ -18,6 +24,12 @@ impl Launcher {
+ 
      /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
      /// screen, or Microsoft still answering) is shown as it is, not started over.
      pub(crate) fn sign_in_to_play(&mut self) {

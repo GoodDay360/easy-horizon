@@ -7,10 +7,10 @@ use super::Game;
 use horizon_client::mobs::render::VILLAGER_TYPES;
 use horizon_client::mobs::{
     Mob, Species, Who, armadillo, bat, bee, camel, creaking, equine, finalize, illusioner, panda,
-    phantom, raider, sniffer, species::can_be_a_baby, sync, tame, zombie_villager,
+    phantom, raider, sniffer, species::can_be_a_baby, sync, tame, witch, zombie_villager,
 };
 use horizon_client::particles::{ParticleOptions, ParticleType};
-use horizon_protocol::entity_data::{Particle, ParticleData, Value};
+use horizon_protocol::entity_data::{Particle, ParticleData, Value, decode_optional_unsigned_int};
 use horizon_protocol::registry::{Builtin, Dynamic};
 use horizon_world::registry::BlockStateId;
 
@@ -68,6 +68,9 @@ pub(super) fn apply(
                     m.invisible = invisible;
                 }
             }
+            // Entity.DATA_NO_GRAVITY_ID: Entity.isNoGravity, which stops the
+            // body from falling (Mob.getGravity).
+            (5, Value::Bool(no_gravity)) => m.no_gravity = *no_gravity,
             // Entity.DATA_SILENT: Entity.isSilent, which keeps the sounds
             // a client plays itself quiet (LivingEntity.breakItem's).
             (4, Value::Bool(silent)) => m.silent = *silent,
@@ -141,7 +144,7 @@ pub(super) fn apply(
             // PolarBear.DATA_STANDING_ID: the client animates the rearing.
             (Species::PolarBear, 18, Value::Bool(standing)) => m.extra.flag = *standing,
             // Bat.DATA_ID_FLAGS: resting in bit 0.
-            (Species::Bat, 16, Value::Byte(flags)) => bat::set_resting(m, flags & 1 != 0),
+            (Species::Bat, 16, Value::Byte(flags)) => m.extra.bat_flags = *flags,
             // Fox.DATA_TYPE_ID and DATA_FLAGS_ID.
             (Species::Fox, 18, Value::Int(variant)) => {
                 m.extra.variant = (*variant).clamp(0, 1) as u8
@@ -174,13 +177,31 @@ pub(super) fn apply(
             // Piglin.DATA_IS_DANCING: the dance pose.
             (Species::Piglin, 19, Value::Bool(dancing)) => m.extra.scratch[0] = i32::from(*dancing),
             // TamableAnimal.DATA_FLAGS_ID: in the sitting pose 1, tame 4.
-            (Species::Wolf | Species::Cat | Species::Parrot, 18, Value::Byte(flags)) => {
+            // AbstractNautilus extends TamableAnimal, so the nautili take the
+            // same entries at 18 and 19.
+            (
+                Species::Wolf
+                | Species::Cat
+                | Species::Parrot
+                | Species::Nautilus
+                | Species::ZombieNautilus,
+                18,
+                Value::Byte(flags),
+            ) => {
                 m.extra.sitting_pose = flags & 1 != 0;
                 m.extra.tame = flags & 4 != 0;
             }
             // TamableAnimal.DATA_OWNERUUID_ID: the owner follows its flags.
             // An empty value clears the cached owner on the client.
-            (Species::Wolf | Species::Cat | Species::Parrot, 19, Value::OptUuid(owner)) => {
+            (
+                Species::Wolf
+                | Species::Cat
+                | Species::Parrot
+                | Species::Nautilus
+                | Species::ZombieNautilus,
+                19,
+                Value::OptUuid(owner),
+            ) => {
                 m.extra.owner = owner.map(horizon_client::lan::playerdata::uuid_ints);
             }
             // Cat.IS_LYING and RELAX_STATE_ONE.
@@ -199,9 +220,10 @@ pub(super) fn apply(
                 m.extra.size = (*size).clamp(1, 127);
             }
             // SulfurCube.MAX_FUSE: onSyncedDataUpdated copies it into the fuse
-            // the client ticks for swell / white flash (#4548); -1 is not primed.
+            // the client ticks for swell / white flash (#4548), verbatim:
+            // -1 is not primed, and a loaded fuse below -1 stays as saved.
             (Species::SulfurCube, 19, Value::Int(fuse)) => {
-                m.extra.counter2 = (*fuse).max(-1) + 1;
+                m.extra.counter2 = *fuse + 1;
             }
             (Species::SulfurCube, 20, Value::Bool(from_bucket)) => {
                 m.extra.scratch[3] = i32::from(*from_bucket);
@@ -250,8 +272,10 @@ pub(super) fn apply(
             (Species::Camel | Species::CamelHusk, 20, Value::Long(tick)) => {
                 camel::set_synced_pose_tick(m, *tick);
             }
-            // Vex.DATA_FLAGS_ID: charging in bit 0.
-            (Species::Vex, 16, Value::Byte(flags)) => m.extra.flag = flags & 1 != 0,
+            // DATA_FLAGS_ID bit 0 means charging for a Vex and charged (burning) for a Blaze.
+            (Species::Vex | Species::Blaze, 16, Value::Byte(flags)) => {
+                m.extra.flag = flags & 1 != 0
+            }
             // GlowSquid.DATA_DARK_TICKS_REMAINING (after AgeableMob's two).
             (Species::GlowSquid, 18, Value::Int(ticks)) => {
                 horizon_client::mobs::aquatic::set_dark_ticks(m, *ticks);
@@ -267,6 +291,13 @@ pub(super) fn apply(
             // Axolotl.DATA_PLAYING_DEAD (after DATA_VARIANT): the factors
             // ease in `sync::client_tick`.
             (Species::Axolotl, 19, Value::Bool(dead)) => m.extra.axolotl.playing_dead = *dead,
+            // Frog.DATA_TONGUE_TARGET_ID (after DATA_VARIANT_ID): the
+            // target's entity id plus one, wrapping — a negative wire value
+            // is a high-bit id, not none.
+            (Species::Frog, 19, Value::Id(wire)) => {
+                m.extra.frog.tongue_target =
+                    decode_optional_unsigned_int(*wire).map(|id| id as u32);
+            }
             // CopperGolem.COPPER_GOLEM_STATE (after DATA_WEATHER_STATE).
             (Species::CopperGolem, 17, Value::Id(state)) => {
                 m.extra.variant3 = (*state).clamp(0, 4) as u8;
@@ -321,18 +352,15 @@ pub(super) fn apply(
             (Species::Enderman, 16, Value::Id(state)) => {
                 m.extra.carried = (*state > 0).then_some(BlockStateId(*state as u32));
             }
-            // Zombie.DATA_DROWNED_CONVERSION_ID (after DATA_BABY_ID and
-            // DATA_SPECIAL_TYPE_ID): the conversion's shaking.
-            (Species::Zombie | Species::Husk, 18, Value::Bool(converting)) => {
-                m.extra.counter2 = i32::from(*converting);
-            }
-            // Skeleton.DATA_STRAY_CONVERSION_ID (the first entry after Mob's):
-            // the freezing conversion's shaking.
-            (Species::Skeleton, 16, Value::Bool(converting)) => {
+            // Shaking during conversion. Zombie.DATA_DROWNED_CONVERSION_ID follows
+            // DATA_BABY_ID and DATA_SPECIAL_TYPE_ID. Skeleton.DATA_STRAY_CONVERSION_ID
+            // is the first entry after Mob's.
+            (Species::Zombie | Species::Husk, 18, Value::Bool(converting))
+            | (Species::Skeleton, 16, Value::Bool(converting)) => {
                 m.extra.counter2 = i32::from(*converting);
             }
             // ZombieVillager.DATA_CONVERTING_ID (before its villager data).
-            (Species::ZombieVillager, 19, Value::Bool(converting)) => {
+            (Species::ZombieVillager, 20, Value::Bool(converting)) => {
                 zombie_villager::set_converting(m, *converting);
             }
             // AbstractVillager.DATA_UNHAPPY_COUNTER (after AgeableMob's two):
@@ -346,8 +374,6 @@ pub(super) fn apply(
             | (Species::Piglin | Species::PiglinBrute, 16, Value::Bool(immune)) => {
                 m.extra.flag2 = *immune;
             }
-            // Blaze.DATA_FLAGS_ID: charged 1, which makes it burn.
-            (Species::Blaze, 16, Value::Byte(flags)) => m.extra.flag = flags & 1 != 0,
             // Turtle.HAS_EGG and LAYING_EGG (after AgeableMob's two).
             (Species::Turtle, 18, Value::Bool(has_egg)) => m.extra.flag = *has_egg,
             (Species::Turtle, 19, Value::Bool(laying)) => m.extra.flag2 = *laying,
@@ -358,6 +384,12 @@ pub(super) fn apply(
             // Raider.IS_CELEBRATING: shared by all six raider types.
             (species, 16, Value::Bool(celebrating)) if raider::is_raider(species) => {
                 raider::state_mut(m).celebrating = *celebrating;
+            }
+            // Witch.DATA_USING_ITEM (after Raider's IS_CELEBRATING): her
+            // drink, on her drinking flag alone. It never starts or stops a
+            // generic item use, which only the living flags at 8 do.
+            (Species::Witch, 17, Value::Bool(drinking)) => {
+                witch::set_drinking(m, *drinking);
             }
             // Pillager.IS_CHARGING_CROSSBOW: the charge pose (Raider's
             // IS_CELEBRATING takes 16).
@@ -375,13 +407,13 @@ pub(super) fn apply(
                 m.extra.variant2 = (*spell).max(0) as u8;
             }
             // Villager.DATA_VILLAGER_DATA and ZombieVillager's (after
-            // Zombie's three): what VillagerProfessionLayer draws.
+            // Zombie's four): what VillagerProfessionLayer draws.
             (Species::Villager, 19, Value::Ids(data))
-            | (Species::ZombieVillager, 20, Value::Ids(data)) => villager_data(m, data, builtin),
+            | (Species::ZombieVillager, 21, Value::Ids(data)) => villager_data(m, data, builtin),
             // Mannequin.DATA_PROFILE (after Avatar's two): whose skin it
             // wears; update_remote_skins resolves it like a tab player's.
             (Species::Mannequin, 17, Value::Profile(profile)) => {
-                m.profile = Some(profile.clone());
+                m.profile = Some((**profile).clone());
             }
             // Mannequin.DATA_IMMOVABLE and DATA_DESCRIPTION (an empty one is hidden).
             (Species::Mannequin, 18, Value::Bool(immovable)) => m.extra.immovable = *immovable,
@@ -434,6 +466,9 @@ fn apply_registry_data(
             // Wolf.DATA_ANGER_END_TIME: the angry texture while it lies ahead.
             (Species::Wolf, 22, Value::Long(end)) => {
                 m.extra.anger = (end - game_time).clamp(0, i64::from(i32::MAX)) as i32;
+                // The server's end time replaces any legacy `AngerTime` a
+                // loaded copy still carries unsettled, as a bee's does.
+                m.extra.anger_time = None;
                 continue;
             }
             _ => continue,
@@ -441,7 +476,7 @@ fn apply_registry_data(
         if let Value::Id(id) = value
             && let Some(name) = registries.name(registry, *id)
         {
-            m.extra.variant = finalize::variant_index(species, name);
+            m.extra.variant = finalize::add_variant(species, name);
         }
     }
 }
@@ -458,12 +493,15 @@ fn avatar_poses(m: &mut Mob, values: &[(u8, i32, Value)]) {
             (6, Value::Id(pose)) => m.extra.synced_pose = (*pose).clamp(0, 17) as u8,
             (8, Value::Byte(flags)) => m.extra.auto_spin_attack = flags & 4 != 0,
             // Player.DATA_SHOULDER_PARROT_LEFT and _RIGHT (a mannequin's 19
-            // is its description).
+            // is its description): the variant plus one, wrapping; the
+            // variant itself clamps as `Parrot.Variant.byId` does.
             (19, Value::Id(v)) if player => {
-                m.extra.shoulder_parrots[0] = (*v > 0).then(|| (*v - 1).clamp(0, 4))
+                m.extra.shoulder_parrots[0] =
+                    decode_optional_unsigned_int(*v).map(|variant| variant.clamp(0, 4))
             }
             (20, Value::Id(v)) if player => {
-                m.extra.shoulder_parrots[1] = (*v > 0).then(|| (*v - 1).clamp(0, 4))
+                m.extra.shoulder_parrots[1] =
+                    decode_optional_unsigned_int(*v).map(|variant| variant.clamp(0, 4))
             }
             _ => {}
         }
@@ -564,10 +602,14 @@ mod tests {
             "minecraft:witch" => Species::Witch,
             "minecraft:ravager" => Species::Ravager,
             "minecraft:zombie" => Species::Zombie,
+            "minecraft:villager" => Species::Villager,
+            "minecraft:zombie_villager" => Species::ZombieVillager,
             "minecraft:enderman" => Species::Enderman,
             "minecraft:wolf" => Species::Wolf,
             "minecraft:cat" => Species::Cat,
             "minecraft:parrot" => Species::Parrot,
+            "minecraft:nautilus" => Species::Nautilus,
+            "minecraft:zombie_nautilus" => Species::ZombieNautilus,
             "minecraft:mannequin" => Species::Mannequin,
             _ => panic!("unknown fixture species"),
         };
@@ -592,6 +634,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Arc::default(),
             attribute_bounds: Default::default(),
@@ -602,6 +645,8 @@ mod tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 75.0,
@@ -624,6 +669,216 @@ mod tests {
             passenger_attachments: Vec::new(),
         });
         Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0)
+    }
+
+    /// `LivingEntity.die` ends in `setPose(DYING)`: a mob at no health syncs
+    /// pose 7, not its species' standing pose.
+    #[test]
+    fn a_dead_mob_syncs_the_dying_pose() {
+        let mut mob = fixture_mob("minecraft:cow");
+        assert_eq!(horizon_client::mobs::sync::pose_id(&mob), 0);
+        mob.health = 0.0;
+        assert_eq!(horizon_client::mobs::sync::pose_id(&mob), 7);
+    }
+
+    /// 26.4 put Zombie.DATA_FROSTBITE_CONVERSION_ID at 19, so ZombieVillager
+    /// reads converting at 20 and villager data at 21 (26.3 was 19/20).
+    #[test]
+    fn zombie_villager_data_uses_26_4_indexes() {
+        use crate::game::villager_client::server_meta_sync;
+        use horizon_client::{
+            lan::data::SyncData,
+            mobs::{villager::ResolvedProfessions, zombie_villager},
+        };
+        use horizon_protocol::registry::Ids;
+
+        let mut sync = SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:villager_type".into(),
+            Ids::from_names(vec!["minecraft:plains".into()]),
+        );
+        sync.builtin.registries.insert(
+            "minecraft:villager_profession".into(),
+            Ids::from_names(vec!["minecraft:none".into()]),
+        );
+        let professions = ResolvedProfessions::vanilla();
+        let mut mob = fixture_mob("minecraft:zombie_villager");
+        // The fixture wire registry only assigns an id to none.
+        mob.extra.profession = Default::default();
+
+        let meta_of = |mob: &Mob| {
+            let (mut meta, mut defaults) = (Vec::new(), Vec::new());
+            server_meta_sync(
+                mob,
+                &sync,
+                Vec::new(),
+                (None, 0),
+                &mut meta,
+                &mut defaults,
+                &professions,
+            );
+            (meta, defaults)
+        };
+
+        let (meta, defaults) = meta_of(&mob);
+        assert!(
+            meta.iter().any(|(index, kind, value)| {
+                *index == 21 && *kind == s::VILLAGER_DATA && matches!(value, Value::Ids(_))
+            }),
+            "villager data at 21: {meta:?}"
+        );
+        assert!(
+            !meta
+                .iter()
+                .any(|(index, kind, _)| *index == 20 && *kind == s::VILLAGER_DATA),
+            "no villager data at 20: {meta:?}"
+        );
+        assert!(
+            defaults.iter().any(|(index, kind, value)| {
+                *index == 20 && *kind == s::BOOLEAN && matches!(value, Value::Bool(false))
+            }),
+            "converting default at 20: {defaults:?}"
+        );
+
+        zombie_villager::set_converting(&mut mob, true);
+        let (meta, _) = meta_of(&mob);
+        assert!(
+            meta.iter().any(|(index, kind, value)| {
+                *index == 20 && *kind == s::BOOLEAN && matches!(value, Value::Bool(true))
+            }),
+            "converting at 20: {meta:?}"
+        );
+    }
+
+    #[test]
+    fn named_villager_outfits_are_tracked_only_for_horizon_clients() {
+        use crate::game::villager_client::{receive, server_meta_sync};
+        use horizon_client::{
+            lan::{
+                data::SyncData,
+                entity::{Entities, EntityState, Riding, Tracker, Viewer},
+            },
+            mobs::{
+                villager::ResolvedProfessions,
+                villager_types::{set_type, type_id},
+            },
+        };
+        use horizon_protocol::{
+            buf::Reader, entity_data::HORIZON_VILLAGER_TYPE, packets::play::Clientbound,
+            registry::Ids,
+        };
+
+        let mut sync = SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:villager_type".into(),
+            Ids::from_names(vec!["minecraft:desert".into(), "minecraft:plains".into()]),
+        );
+        sync.builtin.registries.insert(
+            "minecraft:villager_profession".into(),
+            Ids::from_names(vec!["minecraft:none".into()]),
+        );
+        let professions = ResolvedProfessions::vanilla();
+        let chunks = [(0, 0)].into_iter().collect();
+        for (kind, index) in [
+            ("minecraft:villager", 19),
+            ("minecraft:zombie_villager", 21),
+        ] {
+            let (mut server, mut client) = (fixture_mob(kind), fixture_mob(kind));
+            // Zombie villagers roll a random profession at construction; the
+            // fixture's wire registry only assigns an id to none.
+            server.extra.profession = Default::default();
+            let mut entities = Entities::default();
+            let mut trackers = [Tracker::default(), Tracker::default()];
+            let mut state = EntityState::default();
+            // Pairing, a level change that keeps the outfit, a rename with the
+            // same vanilla projection, removal of the override, and vanilla.
+            for (name, level, wire_type, extension) in [
+                ("test:marsh", 1, Some(1), Some("test:marsh")),
+                ("test:marsh", 2, Some(1), None),
+                ("test:ridge", 2, None, Some("test:ridge")),
+                ("minecraft:plains", 2, None, Some("")),
+                ("minecraft:desert", 2, Some(0), None),
+            ] {
+                set_type(&mut server, name);
+                server.extra.villager_level = level;
+                state.reset(1, 1, kind);
+                server_meta_sync(
+                    &server,
+                    &sync,
+                    Vec::new(),
+                    (None, 0),
+                    &mut state.meta,
+                    &mut state.defaults,
+                    &professions,
+                );
+                let mut out = [Vec::new(), Vec::new()];
+                let mut viewers: Vec<_> = trackers
+                    .iter_mut()
+                    .zip(&mut out)
+                    .enumerate()
+                    .map(|(i, (tracker, out))| Viewer {
+                        entity_id: 10 + i as i32,
+                        spectator: false,
+                        permission: 0,
+                        horizon: i == 0,
+                        head_sync: false,
+                        general_entity: false,
+                        moved: false,
+                        position: [0.0; 3],
+                        view_distance: 10,
+                        chunks: &chunks,
+                        sources: None,
+                        tracker,
+                        out,
+                        gone: None,
+                    })
+                    .collect();
+                entities.tick(&[&state], &Riding::default(), &mut viewers, |_| Some(100));
+                drop(viewers);
+                for (peer, bodies) in out.into_iter().enumerate() {
+                    let mut metadata = Vec::new();
+                    for body in bodies.iter().flat_map(horizon_client::lan::Body::packets) {
+                        let mut reader = Reader::new(body);
+                        let id = reader.varint().unwrap();
+                        let packet = Clientbound::decode(id, reader.rest()).unwrap();
+                        if let Clientbound::SetEntityData(packet) = packet {
+                            if peer == 0 {
+                                receive(
+                                    &mut client,
+                                    &packet.values,
+                                    &sync.builtin,
+                                    10,
+                                    &professions,
+                                );
+                            }
+                            metadata.extend(packet.values);
+                        }
+                    }
+                    assert_eq!(
+                        metadata
+                            .iter()
+                            .find(|(_, kind, _)| *kind == s::VILLAGER_DATA),
+                        wire_type
+                            .map(|id| (index, s::VILLAGER_DATA, Value::Ids(vec![id, 0, level])))
+                            .as_ref()
+                    );
+                    assert_eq!(
+                        metadata
+                            .iter()
+                            .find(|(field, _, _)| *field == HORIZON_VILLAGER_TYPE),
+                        extension
+                            .filter(|_| peer == 0)
+                            .map(|name| {
+                                let name = (!name.is_empty()).then(|| name.into());
+                                (HORIZON_VILLAGER_TYPE, s::STRING, Value::VillagerType(name))
+                            })
+                            .as_ref()
+                    );
+                }
+                assert_eq!(type_id(&client), name);
+                assert_eq!(client.extra.villager_level, level);
+            }
+        }
     }
 
     #[test]
@@ -706,6 +961,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_gravity_metadata_reach_the_client() {
+        let mut mob = fixture_mob("minecraft:cow");
+        super::client_defaults(&mut mob);
+        assert!(!mob.no_gravity, "a spawn starts under gravity");
+        for no_gravity in [true, false] {
+            let _ = super::apply(
+                &mut mob,
+                &[(5, s::BOOLEAN, Value::Bool(no_gravity))],
+                &Builtin::default(),
+                99,
+            );
+            assert_eq!(mob.no_gravity, no_gravity);
+        }
+    }
+
     fn air_trace(kind: &str, sequence: &[(i32, i32)]) -> Vec<String> {
         use horizon_client::lan::entity::{Entities, EntityState, Riding, Tracker, Viewer};
         use horizon_protocol::{buf::Reader, packets::play::Clientbound};
@@ -739,6 +1010,8 @@ mod tests {
                     spectator: false,
                     permission: 0,
                     horizon: true,
+                    head_sync: false,
+                    general_entity: false,
                     moved: true,
                     position: [0.0; 3],
                     view_distance: 10,
@@ -751,7 +1024,7 @@ mod tests {
                 |_| Some(100),
             );
             let mut sent = Vec::new();
-            for body in packets {
+            for body in horizon_client::lan::Body::flatten(&packets) {
                 let mut reader = Reader::new(&body);
                 let id = reader.varint().unwrap();
                 if let Ok(Clientbound::SetEntityData(data)) = Clientbound::decode(id, reader.rest())
@@ -903,6 +1176,8 @@ mod tests {
                     spectator: false,
                     permission: 0,
                     horizon: true,
+                    head_sync: false,
+                    general_entity: false,
                     moved: true,
                     position: [0.0; 3],
                     view_distance: 10,
@@ -915,7 +1190,7 @@ mod tests {
                 |_| Some(100),
             );
             let mut sent = Vec::new();
-            for body in packets {
+            for body in horizon_client::lan::Body::flatten(&packets) {
                 let mut reader = Reader::new(&body);
                 let id = reader.varint().unwrap();
                 if let Ok(Clientbound::SetEntityData(data)) = Clientbound::decode(id, reader.rest())
@@ -967,6 +1242,78 @@ mod tests {
                 "joining mid-celebration: {kind}"
             );
         }
+    }
+
+    /// `Witch.DATA_USING_ITEM` (17, after `Raider.IS_CELEBRATING` at 16):
+    /// a drinking witch (her `using_item` countdown running, as
+    /// `witch::drink` leaves it) sends no `LivingEntity` item use at 8, her
+    /// own entry carries the drink, and the client applies it to her
+    /// drinking flag alone -- `using_item` stays 0 there. Ending the drink
+    /// lists the entry's false default, which clears her again.
+    #[test]
+    fn a_drinking_witch_sends_her_own_slot_and_no_living_item_use() {
+        use horizon_client::{lan::data::SyncData, mobs::witch};
+        let sync = SyncData::empty();
+        let meta_of = |server: &Mob| {
+            let (mut meta, mut defaults) = (Vec::new(), Vec::new());
+            super::super::lan::mob_meta_sync(
+                server,
+                &sync,
+                Vec::new(),
+                None,
+                0,
+                &mut meta,
+                &mut defaults,
+            );
+            (meta, defaults)
+        };
+        let mut server = fixture_mob("minecraft:witch");
+        let mut client = fixture_mob("minecraft:witch");
+
+        server.extra.flag = true;
+        server.extra.using_item = 32;
+        let (meta, defaults) = meta_of(&server);
+        assert!(
+            meta.iter()
+                .all(|(index, _, value)| *index != 8 || *value == Value::Byte(0)),
+            "no living item use for a drinking witch: {meta:?}"
+        );
+        assert!(
+            meta.contains(&(17, s::BOOLEAN, Value::Bool(true))),
+            "{meta:?}"
+        );
+        assert!(defaults.contains(&(8, s::BYTE, Value::Byte(0))));
+        assert!(defaults.contains(&(17, s::BOOLEAN, Value::Bool(false))));
+        let _ = super::apply(&mut client, &meta, &Builtin::default(), 99);
+        assert!(witch::is_drinking(&client), "the drink reached the client");
+        assert_eq!(
+            client.extra.using_item, 0,
+            "her drink never starts a generic item use"
+        );
+
+        server.extra.flag = false;
+        server.extra.using_item = 0;
+        let (meta, defaults) = meta_of(&server);
+        assert!(
+            meta.iter().all(|(index, _, value)| {
+                (*index != 8 || *value == Value::Byte(0))
+                    && (*index != 17 || *value == Value::Bool(false))
+            }),
+            "nothing drinking is sent once she stops: {meta:?}"
+        );
+        // Tracking sends the listed default when the entry reverts.
+        let clear: Vec<_> = defaults
+            .iter()
+            .filter(|(index, _, _)| *index == 17)
+            .cloned()
+            .collect();
+        assert_eq!(clear, vec![(17, s::BOOLEAN, Value::Bool(false))]);
+        let _ = super::apply(&mut client, &clear, &Builtin::default(), 99);
+        assert!(
+            !witch::is_drinking(&client),
+            "the drink ended on the client"
+        );
+        assert_eq!(client.extra.using_item, 0);
     }
 
     #[test]
@@ -1240,6 +1587,17 @@ mod tests {
         bat::setup_animation_states(&mut m);
         m.age = 4;
         apply(&mut m, &[(16, s::BYTE, Value::Byte(2))]);
+        let mut meta = Vec::new();
+        super::super::lan::mob_meta_sync(
+            &m,
+            &horizon_client::lan::data::SyncData::empty(),
+            Vec::new(),
+            None,
+            0,
+            &mut meta,
+            &mut Vec::new(),
+        );
+        assert!(meta.contains(&(16, s::BYTE, Value::Byte(2))));
         bat::setup_animation_states(&mut m);
         assert_eq!(m.anim.states[0].started, Some(1.0));
 
@@ -1289,8 +1647,21 @@ mod tests {
     fn tame_owner_metadata_sets_and_clears_the_client_owner() {
         let uuid = 0x0000_0001_0000_0002_0000_0003_0000_0004;
         let expected = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
-        for kind in ["minecraft:wolf", "minecraft:cat", "minecraft:parrot"] {
+        for kind in [
+            "minecraft:wolf",
+            "minecraft:cat",
+            "minecraft:parrot",
+            "minecraft:nautilus",
+            "minecraft:zombie_nautilus",
+        ] {
             let mut mob = fixture_mob(kind);
+            // TamableAnimal.DATA_FLAGS_ID at 18 comes with the owner:
+            // in the sitting pose 1, tame 4.
+            apply(&mut mob, &[(18, s::BYTE, Value::Byte(4 | 1))]);
+            assert!(
+                mob.extra.tame && mob.extra.sitting_pose,
+                "{kind} receives its tame flags"
+            );
             apply(
                 &mut mob,
                 &[(
@@ -1417,11 +1788,11 @@ mod tests {
             )],
         );
         assert_eq!(name(&m), ("desert", "librarian", 123456));
-        // A zombie villager's data comes after Zombie's three entries.
+        // A zombie villager's data comes after Zombie's four entries.
         let mut z = mob("minecraft:zombie_villager").unwrap();
         apply(
             &mut z,
-            &[(20, s::VILLAGER_DATA, Value::Ids(vec![desert, farmer, 3]))],
+            &[(21, s::VILLAGER_DATA, Value::Ids(vec![desert, farmer, 3]))],
         );
         assert_eq!(name(&z), ("desert", "farmer", 3));
     }
@@ -1499,7 +1870,7 @@ mod tests {
         };
         apply(
             &mut m,
-            &[(17, s::RESOLVABLE_PROFILE, Value::Profile(profile.clone()))],
+            &[(17, s::RESOLVABLE_PROFILE, Value::Profile(Box::new(profile.clone())))],
         );
         assert_eq!(m.profile, Some(profile));
     }
@@ -1592,6 +1963,10 @@ mod tests {
         assert_eq!(fuse(&m), 0);
         apply(&mut m, &[(19, s::INT, Value::Int(-1))]);
         assert!(!primed(&m));
+        // `onSyncedDataUpdated` copies MAX_FUSE verbatim, below -1 included.
+        apply(&mut m, &[(19, s::INT, Value::Int(-50))]);
+        assert_eq!(fuse(&m), -50);
+        assert!(!primed(&m));
         apply(&mut m, &[(20, s::BOOLEAN, Value::Bool(true))]);
         assert!(!primed(&m));
     }
@@ -1663,7 +2038,7 @@ mod tests {
                 steer: true,
                 ..Default::default()
             });
-            equine::ridden_step(&mut m, &context);
+            equine::ridden_step(&mut m, &context, None);
             // tickBoost post-increments, then boostFactor reads boostTime 1.
             let boost = 1.0 + FACTOR * (1.0_f32 / TOTAL as f32 * std::f32::consts::PI).msin();
             let expected = (0.25_f64 * steer) as f32 * boost;
@@ -1676,6 +2051,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "remote_mob_data/no_gravity_tests.rs"]
+mod no_gravity_tests;
 
 #[cfg(test)]
 #[path = "remote_mob_data/pet_pose_meta_tests.rs"]

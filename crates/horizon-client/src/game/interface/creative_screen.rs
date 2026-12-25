@@ -1,6 +1,31 @@
 //! The creative inventory screen (`CreativeModeInventoryScreen`): its tabs, pages, tooltips,
 //! trash slot, search box and clicks.
 use super::*;
+use crate::game::api_values::{TryIntoApi, TryIntoEngine, stack_value};
+use horizon_client::creative::CatalogEdit;
+use mod_api::{
+    CreativeModeTabInfo, CreativeModeTabs, CreativeTabEdit, CreativeTabReadError, Identifier,
+    LogicalSide,
+};
+use std::{convert::Infallible, result::Result};
+
+fn api_stacks(items: &[ItemStack]) -> Vec<mod_api::ItemStack> {
+    let mut stacks = Vec::with_capacity(items.len());
+    stacks.extend(items.iter().filter_map(|stack| stack.try_into_api().ok()));
+    stacks
+}
+
+/// Convert the borrowed Search list at the host boundary, without copying the engine stacks.
+pub(in crate::game) struct CreativeSearchItems<'a>(&'a [ItemStack]);
+
+impl TryIntoApi for CreativeSearchItems<'_> {
+    type Api = Vec<mod_api::ItemStack>;
+    type Error = Infallible;
+
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(api_stacks(self.0))
+    }
+}
 
 impl Game<'_> {
     /// `CreativeModeInventoryScreen.hasPermissions` (`canUseGameMasterBlocks`
@@ -8,23 +33,234 @@ impl Game<'_> {
     /// as the screen's constructor and `containerTick` do. When the tabs need
     /// building, each item tab asks the mods for their stacks
     /// (`BuildCreativeModeTabContentsEvent`) before the build takes them.
-    pub(super) fn refresh_creative_tabs(&mut self) {
-        let permissions = self.can_use_game_master_blocks() && self.settings.operator_items_tab;
+    pub(in crate::game) fn refresh_creative_tabs(&mut self) {
+        let permissions = self.creative_catalog_permissions();
+        self.update_creative_catalog(permissions, true);
+    }
+
+    fn creative_catalog_permissions(&self) -> bool {
+        !self.is_logical_server()
+            && self.can_use_game_master_blocks()
+            && self.settings.operator_items_tab
+    }
+
+    /// Publish the catalog on its owning game thread, never inside a host read
+    /// (a Wasm guest cannot dispatch to itself recursively).
+    pub(in crate::game) fn refresh_creative_catalog(&mut self) {
+        self.update_creative_catalog(self.creative_catalog_permissions(), false);
+    }
+
+    fn sync_creative_live_holders(&mut self) {
         let enchantments = Arc::clone(self.item_enchantments());
         self.creative_screen.set_enchantments(enchantments);
-        let Some(tabs) = self.creative_screen.tabs_to_build(permissions) else {
+
+        let paintings = self.painting_variants();
+        let is_placeable = |id: &str| paintings.placeable.iter().any(|p| p.as_ref() == id);
+        if !self
+            .creative_screen
+            .matches_painting_holders(paintings.all.iter().map(|v| {
+                (
+                    v.id.as_ref(),
+                    v.width,
+                    v.height,
+                    is_placeable(v.id.as_ref()),
+                    v.title.as_ref(),
+                    v.author.as_ref(),
+                )
+            }))
+        {
+            let holders = paintings
+                .all
+                .iter()
+                .map(|v| horizon_client::creative::PaintingHolder {
+                    id: Arc::clone(&v.id),
+                    width: v.width,
+                    height: v.height,
+                    placeable: is_placeable(v.id.as_ref()),
+                    title: v.title.clone(),
+                    author: v.author.clone(),
+                })
+                .collect();
+            self.creative_screen.set_painting_holders(Some(holders));
+        }
+
+        // A missing `#goat_horns` tag holds no horns.
+        let items = self.items();
+        let horns = items
+            .instrument_tag_order
+            .get("minecraft:goat_horns")
+            .map_or(&[][..], Vec::as_slice);
+        if !self
+            .creative_screen
+            .matches_instrument_holders(horns.iter().map(|id| {
+                (
+                    id.as_str(),
+                    items
+                        .instruments
+                        .get(id)
+                        .and_then(|i| i.description.as_ref()),
+                )
+            }))
+        {
+            let holders = horns
+                .iter()
+                .map(|id| horizon_client::creative::InstrumentHolder {
+                    id: id.clone(),
+                    description: items
+                        .instruments
+                        .get(id)
+                        .and_then(|i| i.description.clone()),
+                })
+                .collect();
+            self.creative_screen.set_instrument_holders(Some(holders));
+        }
+    }
+
+    fn update_creative_catalog(&mut self, permissions: bool, legacy: bool) {
+        if self.res.rest.get().is_none() || !self.creative_screen.available() {
             return;
+        }
+        self.sync_creative_live_holders();
+        let features = self
+            .remote
+            .as_ref()
+            .map_or(&self.level.enabled_features, |remote| &remote.features);
+        if !Arc::ptr_eq(&self.creative_features, features) {
+            if self.creative_features.as_ref() != features.as_ref() {
+                self.creative_screen.invalidate_catalog();
+            }
+            self.creative_features = Arc::clone(features);
+        }
+        self.creative_screen
+            .update_catalog_permissions(permissions, &self.pack.names);
+        let needs_edits = self.creative_screen.needs_catalog_build(permissions);
+        let legacy_tabs = if legacy {
+            self.creative_screen.tabs_to_build(permissions)
+        } else {
+            None
         };
-        let added = tabs
-            .into_iter()
-            .map(|tab| {
-                let mut items = Vec::new();
-                self.native_build_creative_mode_tab_contents(&tab, permissions, &mut items);
-                (tab, items)
+        if !needs_edits && legacy_tabs.is_none() {
+            return;
+        }
+        let added = legacy_tabs.map(|tabs| {
+            tabs.into_iter()
+                .filter_map(|tab| {
+                    let mut items = Vec::new();
+                    self.native_build_creative_mode_tab_contents(&tab, permissions, &mut items);
+                    (!items.is_empty()).then_some((tab, items))
+                })
+                .collect()
+        });
+        let edits = needs_edits.then(|| self.collect_creative_edits(permissions));
+        self.creative_screen
+            .build_catalog(permissions, added, edits, &self.pack.names);
+    }
+
+    fn collect_creative_edits(&self, permissions: bool) -> Vec<(String, Vec<CatalogEdit>)> {
+        if !mod_api::__private::listened(mod_api::HookId::EditCreativeModeTabContents) {
+            return Vec::new();
+        }
+        let side = if self.is_logical_server() {
+            LogicalSide::Server
+        } else {
+            LogicalSide::Client
+        };
+        let items = self.items();
+        self.creative_screen
+            .catalog_tab_ids()
+            .filter_map(|id| {
+                if id == "minecraft:op_blocks" && !permissions {
+                    return None;
+                }
+                let tab = Identifier::parse(id).ok()?;
+                let mut supplied = Vec::new();
+                self.native_edit_creative_mode_tab_contents(&tab, side, permissions, &mut supplied);
+                let insert = |stack: &mod_api::ItemStack| {
+                    let stack = stack.try_into_engine(items).ok()?;
+                    (stack.item.as_ref() != "minecraft:air"
+                        && (permissions || !self.creative_screen.operator_only(&stack)))
+                    .then_some(stack)
+                };
+                let edits: Vec<_> = supplied
+                    .iter()
+                    .filter_map(|edit| {
+                        let anchor = |value| stack_value(value).ok();
+                        Some(match edit {
+                            CreativeTabEdit::Append { stack } => {
+                                CatalogEdit::Append(insert(stack)?)
+                            }
+                            CreativeTabEdit::InsertBefore { anchor: at, stack } => {
+                                CatalogEdit::Before(anchor(at)?, insert(stack)?)
+                            }
+                            CreativeTabEdit::InsertAfter { anchor: at, stack } => {
+                                CatalogEdit::After(anchor(at)?, insert(stack)?)
+                            }
+                            CreativeTabEdit::Remove { stack } => {
+                                CatalogEdit::Remove(anchor(stack)?)
+                            }
+                            _ => return None,
+                        })
+                    })
+                    .collect();
+                (!edits.is_empty()).then(|| (id.to_owned(), edits))
+            })
+            .collect()
+    }
+
+    pub(in crate::game) fn creative_search_items(&self) -> CreativeSearchItems<'_> {
+        CreativeSearchItems(self.creative_screen.search_items())
+    }
+
+    pub(in crate::game) fn creative_tabs(&self) -> Result<CreativeModeTabs, CreativeTabReadError> {
+        match self.creative_screen.base_contents() {
+            Some(base) => self.creative_snapshot(&base.tabs, &base.search_items),
+            None => self.creative_snapshot(
+                &self.creative_screen.tabs,
+                self.creative_screen.search_items(),
+            ),
+        }
+    }
+
+    pub(in crate::game) fn built_creative_tabs(
+        &self,
+    ) -> Result<CreativeModeTabs, CreativeTabReadError> {
+        if !self.creative_screen.catalog_built() {
+            return Err(CreativeTabReadError::Unavailable);
+        }
+        self.creative_snapshot(
+            &self.creative_screen.tabs,
+            self.creative_screen.search_items(),
+        )
+    }
+
+    fn creative_snapshot(
+        &self,
+        tabs: &[horizon_client::creative::Tab],
+        search: &[ItemStack],
+    ) -> Result<CreativeModeTabs, CreativeTabReadError> {
+        if !self.creative_screen.available() || self.res.rest.get().is_none() {
+            return Err(CreativeTabReadError::Unavailable);
+        }
+        let server = self.is_logical_server();
+        let tabs = tabs
+            .iter()
+            .filter_map(|tab| {
+                let id = Identifier::parse(&tab.id).ok()?;
+                let icon = tab.icon.try_into_api().ok().or_else(|| {
+                    mod_api::__private::item_key("minecraft:stone").map(mod_api::ItemStack::of)
+                })?;
+                let name = if server {
+                    tab.name
+                        .as_ref()
+                        .map_or_else(|| tab.title.clone(), |(name, _, _)| name.clone())
+                } else {
+                    self.creative_tab_title(tab)
+                };
+                let items = if tab.search { search } else { &tab.items };
+                Some(CreativeModeTabInfo::new(id, name, icon, api_stacks(items)))
             })
             .collect();
-        self.creative_screen
-            .build(permissions, added, &self.pack.names);
+        Ok(CreativeModeTabs::new(tabs))
     }
     pub(super) fn creative_inventory_open(&self) -> bool {
         self.screen == Screen::Creative && self.creative_screen.tab().inventory
@@ -106,8 +342,24 @@ impl Game<'_> {
     /// `CreativeModeInventoryScreen.extractRenderState`: item slots share the
     /// container screen's hover target for their highlight and tooltip.
     pub(super) fn draw_creative(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         // CreativeModeInventoryScreen: `CommonComponents.EMPTY` for a title.
         screen_info::begin_container("creative");
+        // The search indexes the normal creative tooltip - mod edits
+        // included - when a mod reshapes tooltips. Built once until the
+        // catalog, language or enchantment registry changes (Creative
+        // clears the cache at those points), not on every frame.
+        if self.creative_screen.tab().search
+            && self.creative_screen.search_tooltip_lines_stale()
+            && self.tooltip_text_hooks_listened()
+        {
+            let stacks: Vec<_> = self.creative_screen.search_items().to_vec();
+            let lines: Vec<Vec<String>> = stacks
+                .iter()
+                .map(|s| self.creative_search_tooltip_lines(s))
+                .collect();
+            self.creative_screen.set_search_tooltip_lines(lines);
+        }
         let (ox, oy) = Self::creative_origin(batch);
         let selected = self.creative_screen.selected;
         // Only what is drawn of the tabs: their stacks stay where they are.
@@ -123,13 +375,38 @@ impl Game<'_> {
                 t.column + 1
             )
         };
+        if horizon_client::widgets::narrating() {
+            // The creative tabs, narrated by name and place, as the recipe
+            // book's are (26.4).
+            let total = tabs.len().to_string();
+            for (i, t) in tabs.iter().enumerate() {
+                if !self.creative_screen.on_page(t) {
+                    continue;
+                }
+                let (tx, ty) = Creative::tab_position(t);
+                let title = self.creative_tab_title(t);
+                let index = (i + 1).to_string();
+                let pos = horizon_client::screen_narrator::translate(
+                    "narrator.position.tab",
+                    &[&index, &total],
+                );
+                horizon_client::widgets::narratable(|| {
+                    horizon_client::widgets::Narratable::button(
+                        title.clone(),
+                        [ox + tx, oy + ty, 26.0, 32.0],
+                        true,
+                    )
+                    .hint(pos.clone())
+                });
+            }
+        }
         self.render_transparent_background("creative", batch);
         // Unselected tabs behind the panel, then the panel, then the selected tab.
         for (i, t) in tabs.iter().enumerate() {
             if i != selected && self.creative_screen.on_page(t) {
                 let (tx, ty) = Creative::tab_position(t);
                 batch.sprite(&self.gui.atlas, &tab_sprite(t, false), ox + tx, oy + ty);
-                let mouse = (self.cursor.0 - ox, self.cursor.1 - oy);
+                let mouse = (cursor.0 - ox, cursor.1 - oy);
                 if Creative::tab_wants_hand(t, false, mouse) {
                     horizon_client::widgets::request_cursor(
                         horizon_client::widgets::Cursor::PointingHand,
@@ -138,7 +415,7 @@ impl Game<'_> {
             }
         }
         // The scrollbar comes after the tabs, so its request wins where they meet.
-        let scroll_mouse = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let scroll_mouse = (cursor.0 - ox, cursor.1 - oy);
         if let Some(cursor) = self
             .creative_screen
             .scrollbar_cursor(scroll_mouse, &self.pack.names)
@@ -165,15 +442,9 @@ impl Game<'_> {
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         for t in tabs.iter().filter(|t| self.creative_screen.on_page(t)) {
             let (tx, ty) = Creative::tab_position(t);
-            let stack = ItemStack {
-                item: Arc::from(t.icon.as_str()),
-                count: 1,
-                damage: 0,
-                extra: None,
-            };
             self.draw_item(
                 batch,
-                &stack,
+                &t.icon,
                 ox + tx + 5.0,
                 oy + ty + if t.top { 9.0 } else { 7.0 },
             );
@@ -208,13 +479,14 @@ impl Game<'_> {
             if horizon_client::widgets::narrating() {
                 search.message = screen_info::tr("itemGroup.search", &[]);
             }
-            search.draw(batch, atlas, None);
+            let hovered = search.hovered_at(cursor);
+            search.draw_hovered(batch, atlas, None, hovered);
         }
         // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
         let mut hovered: Option<(ItemStack, bool)> = None;
         // Use the same padded slot bounds as clicks and the other menus, so
         // highlights and tooltips remain visible between adjacent items.
-        let hovered_slot = self.slot_at(batch, self.cursor.0, self.cursor.1);
+        let hovered_slot = self.slot_at(batch, cursor.0, cursor.1);
         if tab.inventory {
             self.draw_player_preview(
                 batch,
@@ -225,47 +497,77 @@ impl Game<'_> {
                 20.0,
                 0.0625,
             );
-            let trash = Self::creative_trash_hovered(batch, self.cursor);
+            let trash = Self::creative_trash_hovered(batch, cursor);
             let (tx, ty) = Creative::TRASH_POSITION;
+            // Destroy Item is no slot of the menu, and is clicked like one.
+            horizon_client::widgets::target_as(
+                [ox + tx, oy + ty, 16.0, 16.0],
+                horizon_client::widgets::Kind::Slot,
+            );
             if trash {
-                self.draw_slot_highlight(batch, false, ox + tx, oy + ty);
+                self.draw_slot_highlight(batch, false, ox + tx, oy + ty, None);
             }
             self.draw_hovered_slot_highlight(batch, false, ox, oy);
             self.draw_inventory_slots(batch, ox, oy);
             if trash {
-                self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
+                self.draw_slot_highlight(batch, true, ox + tx, oy + ty, None);
             }
             self.draw_hovered_slot_highlight(batch, true, ox, oy);
         } else {
-            let items = self.creative_screen.items(&self.pack.names);
-            let first = self.creative_screen.first_row(&self.pack.names);
-            for r in 0..5 {
-                for c in 0..9 {
-                    let Some(stack) = items.get((first + r) * 9 + c).filter(|s| s.count > 0) else {
-                        continue;
-                    };
-                    let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 18.0 + r as f32 * 18.0);
-                    let over = hovered_slot == Some(Creative::DISPLAY + r * 9 + c);
+            let window = self.creative_screen.display_window(&self.pack.names);
+            for (slot, (dx, dy)) in Creative::display_slots() {
+                horizon_client::widgets::target_as(
+                    [ox + dx, oy + dy, 16.0, 16.0],
+                    horizon_client::widgets::Kind::Slot,
+                );
+                let (x, y) = (ox + dx, oy + dy);
+                let over = hovered_slot == Some(slot);
+                let index = (slot - Creative::DISPLAY) as i32;
+                if over {
+                    self.draw_slot_highlight(batch, false, x, y, Some(("creative", index)));
+                }
+                // An empty cell is a slot too: it lights up like a full one.
+                let Some(stack) = window.stack(slot) else {
                     if over {
-                        self.draw_slot_highlight(batch, false, x, y);
+                        self.draw_slot_highlight(batch, true, x, y, Some(("creative", index)));
                     }
-                    self.draw_item(batch, stack, x, y);
-                    if over {
-                        self.draw_slot_highlight(batch, true, x, y);
-                        hovered = Some((stack.clone(), true));
-                    }
+                    continue;
+                };
+                self.draw_item(batch, stack, x, y);
+                if horizon_client::widgets::narrating() {
+                    // The item, with its column and row in the grid (26.4).
+                    let name = self.stack_hover_name(stack);
+                    let cell = slot - Creative::DISPLAY;
+                    let column = (cell % 9 + 1).to_string();
+                    let row = (cell / 9 + 1).to_string();
+                    let pos = horizon_client::screen_narrator::translate(
+                        "narration.recipe.grid_position",
+                        &[&column, &row],
+                    );
+                    horizon_client::widgets::narratable(|| {
+                        horizon_client::widgets::Narratable::text(name.clone(), [x, y, 16.0, 16.0])
+                            .hint(pos.clone())
+                    });
+                }
+                if over {
+                    self.draw_slot_highlight(batch, true, x, y, Some(("creative", index)));
+                    hovered = Some((stack.clone(), true));
                 }
             }
             let drag = self.drag_view();
             for c in 0..9 {
                 let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 112.0);
+                horizon_client::widgets::target_as(
+                    [x, y, 16.0, 16.0],
+                    horizon_client::widgets::Kind::Slot,
+                );
                 let over = hovered_slot == Some(c);
                 if over {
-                    self.draw_slot_highlight(batch, false, x, y);
+                    self.draw_slot_highlight(batch, false, x, y, Some(("creative", 45 + c as i32)));
                 }
                 self.draw_slot_item(batch, drag.as_ref(), c, &self.inventory[c], x, y);
                 if over {
-                    self.draw_slot_highlight(batch, true, x, y);
+                    self.draw_slot_highlight(batch, true, x, y, Some(("creative", 45 + c as i32)));
                     hovered = self.inventory[c].clone().map(|s| (s, false));
                 }
             }
@@ -288,42 +590,34 @@ impl Game<'_> {
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         self.draw_carried(batch);
         if tab.inventory {
-            if Self::creative_trash_hovered(batch, self.cursor) {
+            if Self::creative_trash_hovered(batch, cursor) {
                 // `CreativeModeInventoryScreen`: the destroy slot's tooltip is
                 // `inventory.binSlot`, not an English literal.
                 let destroy = self.translate_with_fallback("inventory.binSlot", "Destroy Item");
-                self.tooltip(batch, &destroy, self.cursor.0, self.cursor.1);
-            } else if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1)
+                self.tooltip(batch, &destroy, cursor.0, cursor.1);
+            } else if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1)
                 && let Some(stack) = self.slot_view(slot)
                 && self.tooltip_with_carried(&stack)
             {
                 let tabs = self.creative_tooltip_tabs(&stack, false);
-                self.draw_stack_tooltip_with(
-                    batch,
-                    &stack,
-                    false,
-                    self.cursor.0,
-                    self.cursor.1,
-                    tabs,
-                );
+                self.draw_stack_tooltip_with(batch, &stack, false, cursor.0, cursor.1, tabs);
             }
         } else if let Some((item, grid)) = hovered
             && self.tooltip_with_carried(&item)
         {
             let tabs = self.creative_tooltip_tabs(&item, grid);
             // A `CustomCreativeSlot`: TooltipFlag.asCreative.
-            self.draw_stack_tooltip_with(batch, &item, grid, self.cursor.0, self.cursor.1, tabs);
+            self.draw_stack_tooltip_with(batch, &item, grid, cursor.0, cursor.1, tabs);
         }
         if let Some(lines) = effect_tip {
-            self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+            self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         }
         // CreativeModeInventoryScreen.checkTabHovering: a tab says its name.
-        if let Some(i) =
-            Creative::hovered_tab(&tabs, self.creative_screen.page, (ox, oy), self.cursor)
+        if let Some(i) = Creative::hovered_tab(&tabs, self.creative_screen.page, (ox, oy), cursor)
             && let Some(t) = tabs.get(i)
         {
             let title = self.creative_tab_title(t);
-            self.tooltip(batch, &title, self.cursor.0, self.cursor.1);
+            self.tooltip(batch, &title, cursor.0, cursor.1);
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);
@@ -369,7 +663,8 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let y = oy - 50.0;
         for (x, label, step) in [(ox, "<", -1), (ox + Creative::WIDTH - 20.0, ">", 1)] {
-            let hover = Self::creative_page_button(ox, oy, self.cursor, pages) == Some(step);
+            let hover =
+                Self::creative_page_button(ox, oy, self.cursor.pixel(), pages) == Some(step);
             let page = self.creative_screen.page as i64 + step;
             let active = (0..pages as i64).contains(&page);
             let sprite = match (active, hover) {
@@ -398,6 +693,7 @@ impl Game<'_> {
         );
     }
     pub(super) fn click_creative(&mut self, right: bool) {
+        let cursor = self.cursor.input();
         if self.mod_browser_press(right) {
             return;
         }
@@ -410,7 +706,7 @@ impl Game<'_> {
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (ox, oy) = Self::creative_origin(&batch);
-        let (cx, cy) = self.cursor;
+        let (cx, cy) = cursor;
         // NeoForge's page buttons, when mods add tabs.
         if let Some(step) =
             Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
@@ -446,7 +742,7 @@ impl Game<'_> {
             return;
         }
         if self.creative_inventory_open() {
-            if Self::creative_trash_hovered(&batch, self.cursor) {
+            if Self::creative_trash_hovered(&batch, cursor) {
                 if self.has_shift_down() {
                     let before = self.player_equipment();
                     self.inventory.fill(None);
@@ -487,7 +783,7 @@ impl Game<'_> {
             return false;
         }
         let (x, y, w, h) = (ox + 82.0, oy + 6.0, 80.0, 9.0);
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         if mx < x || my < y || mx >= x + w || my >= y + h {
             return false;
         }

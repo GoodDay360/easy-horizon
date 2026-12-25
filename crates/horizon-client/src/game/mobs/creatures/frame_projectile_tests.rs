@@ -1,45 +1,20 @@
 //! A projectile that strikes an item frame hurts it (#11383): `ItemFrame.hurtServer`
 //! gives the item up, an empty frame breaks, and a fixed one refuses the hit.
-use crate::game::{Audio, Game, Options, Progress, Settings, execution_role, load_resources};
+use crate::game::Game;
 use horizon_client::chunk::Chunk;
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.build_registries();
     game.set_allow_commands(true);
     game.world
@@ -78,7 +53,8 @@ fn dropped(game: &Game<'_>, item: &str) -> usize {
 #[test]
 #[ignore = "daily"]
 fn an_arrow_knocks_the_item_out_then_breaks_the_frame() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     // On the wall's west face (Facing 4: west).
     assert!(game.run_command(
         "summon minecraft:item_frame 3.5 64.5 6.5 {Facing:4b,Item:{id:\"minecraft:diamond\",count:1}}"
@@ -97,7 +73,8 @@ fn an_arrow_knocks_the_item_out_then_breaks_the_frame() {
 #[test]
 #[ignore = "daily"]
 fn a_fixed_frame_refuses_the_arrow() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     assert!(game.run_command(
         "summon minecraft:item_frame 3.5 64.5 9.5 {Facing:4b,Fixed:1b,Item:{id:\"minecraft:diamond\",count:1}}"
     ));
@@ -117,4 +94,76 @@ fn a_fixed_frame_refuses_the_arrow() {
             .all(|p| p.position.x < 3.9),
         "the arrow went through the frame"
     );
+}
+
+/// `BlockAttachedEntity.hurtServer`: `isInvulnerableToBase` refuses an
+/// arrow's hit of a saved-`Invulnerable` frame: its item stays in it. A
+/// plain frame beside it gives its item up to the same shot.
+#[test]
+#[ignore = "daily"]
+fn an_invulnerable_frame_refuses_an_arrow() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        "summon minecraft:item_frame 3.5 64.5 6.5 {Facing:4b,Invulnerable:1b,Item:{id:\"minecraft:diamond\",count:1}}"
+    ));
+    assert!(game.run_command(
+        "summon minecraft:item_frame 3.5 64.5 12.5 {Facing:4b,Item:{id:\"minecraft:diamond\",count:1}}"
+    ));
+    assert_eq!(game.item_frames.len(), 2);
+    shoot(&mut game, 6.5);
+    let kept = game
+        .item_frames
+        .iter()
+        .find(|f| f.pos == [3, 64, 6])
+        .expect("the invulnerable frame stays");
+    assert!(kept.item.is_some(), "its item stays in it");
+    assert_eq!(dropped(&game, "minecraft:diamond"), 0, "and nothing drops");
+    shoot(&mut game, 12.5);
+    let plain = game
+        .item_frames
+        .iter()
+        .find(|f| f.pos == [3, 64, 12])
+        .expect("the plain frame stays");
+    assert!(plain.item.is_none(), "the plain frame gives its item up");
+    assert_eq!(dropped(&game, "minecraft:diamond"), 1);
+}
+
+/// `BlockAttachedEntity.hurtServer` without `mobGriefing`: a mob's shot
+/// takes a filled frame's item out but does not break the frame itself;
+/// with the rule on it breaks whole.
+#[test]
+#[ignore = "daily"]
+fn a_mob_shot_without_mob_griefing_takes_the_item_but_not_the_frame() {
+    use crate::game::commands::Target;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        "summon minecraft:item_frame 3.5 64.5 6.5 {Facing:4b,Item:{id:\"minecraft:diamond\",count:1}}"
+    ));
+    assert!(game.run_command("summon minecraft:item_frame 3.5 64.5 9.5 {Facing:4b}"));
+    assert_eq!(game.item_frames.len(), 2);
+    let filled = game.item_frames[0].id;
+    let empty = game.item_frames[1].id;
+    let mob = Some(Target::Mob(999));
+
+    assert!(game.run_command("gamerule mob_griefing false"));
+    assert!(
+        !game.projectile_hurts_frame_from(empty, mob, false, "minecraft:arrow"),
+        "the mob's hit does not break the empty frame"
+    );
+    assert_eq!(game.item_frames.len(), 2, "both frames stay");
+    assert!(
+        game.projectile_hurts_frame_from(filled, mob, false, "minecraft:arrow"),
+        "but its item comes out"
+    );
+    assert_eq!(game.item_frames.len(), 2, "the filled frame stays");
+    assert!(game.item_frames[0].item.is_none(), "emptied");
+    assert_eq!(dropped(&game, "minecraft:diamond"), 1);
+
+    // With `mobGriefing` on, the same hit breaks the now-empty frame whole.
+    assert!(game.run_command("gamerule mob_griefing true"));
+    assert!(game.projectile_hurts_frame_from(empty, mob, false, "minecraft:arrow"));
+    assert_eq!(game.item_frames.len(), 1, "the empty frame broke");
+    assert_eq!(dropped(&game, "minecraft:item_frame"), 1);
 }

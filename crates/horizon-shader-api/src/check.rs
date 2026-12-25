@@ -7,14 +7,15 @@
 //! entry points, no `horizon_` names; in 0.2 none of the structs Horizon hands it
 //! constructed), then translated to SPIR-V, Metal and HLSL with its options at their
 //! defaults, minimums and maximums. With `[ray_tracing]`, post passes and the other stages that
-//! trace are checked twice: with the stub where rays miss and against the scene.
+//! trace are checked twice: with the stub where rays miss and against the scene. A compute pass that
+//! writes an `atomic<f32>` buffer is also parsed and validated on the GPU's float atomics.
 use crate::inputs::{
     COMPUTE_INPUT, DISPLACEMENT_INPUT, ENTITY_LIGHT_SOURCE, Frame, LIT_TINT, RAY_HIT, SHADED_TINT,
 };
-use crate::manifest::{OptionKind, PackOption};
+use crate::manifest::{OptionKind, PackOption, TextureSource};
 use crate::package::Pack;
 use crate::stages::{
-    Composed, GROUP, KEPT_BINDING, RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING,
+    Build, Composed, GROUP, KEPT_BINDING, RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING,
     RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING, RAY_SCENE_BINDING, STEP_NAMES, StageKind, TRACE_NAMES,
     compose_traced, identifiers,
 };
@@ -61,6 +62,13 @@ fn problem(file: &str, message: impl Into<String>) -> Problem {
     }
 }
 
+/// `CheckedStage::module` and `CheckedStage::scene`, on the GPU's float atomics.
+#[derive(Debug)]
+pub struct FloatAtomics {
+    pub module: naga::Module,
+    pub scene: Option<naga::Module>,
+}
+
 /// One stage that passed, ready for the renderer.
 #[derive(Debug)]
 pub struct CheckedStage {
@@ -75,6 +83,10 @@ pub struct CheckedStage {
     /// while it binds the scene, on a device with ray queries. `module` is the same stage with a
     /// `trace` that misses, which every device takes.
     pub scene: Option<naga::Module>,
+    /// A compute pass that writes an `atomic<f32>` buffer, built on the GPU's float atomics: what
+    /// the renderer runs on a device that has them. `module` and `scene` add to it by compare and
+    /// swap, which every device takes.
+    pub float_atomics: Option<FloatAtomics>,
     /// The stage's WGSL without the entry points (the prelude, the shared
     /// files, the file), for a renderer that calls the stage function from
     /// its own shader (the sky).
@@ -90,8 +102,8 @@ pub struct CheckedStage {
 }
 
 impl CheckedStage {
-    /// Whether the stage against the scene reads the entity layer too: its pack's files name
-    /// `RAY_ENTITY` (`names_ray_entity`), so the renderer binds the layer for it.
+    /// Whether the stage against the scene binds the entity layer. Terrain-only
+    /// passes can share the pack's `RayHit` type without those bindings.
     pub fn traces_entities(&self) -> bool {
         self.scene.as_ref().is_some_and(|module| {
             module.global_variables.iter().any(|(_, g)| {
@@ -107,6 +119,15 @@ impl CheckedStage {
     /// this pass's layout (binding 80) and keeps it for the pack.
     pub fn traces_lights(&self) -> bool {
         (self.scene.as_ref()).is_some_and(|module| binds(module, RAY_LIGHTS_BINDING))
+    }
+
+    /// Whether the stage reads the blocks around the camera: its pack has `blocks = true` and its
+    /// own files name them (`stages::BLOCK_NAMES`), so the renderer binds the grid in this pass's
+    /// layout (bindings 85 and 86) and keeps it for the pack.
+    pub fn reads_blocks(&self) -> bool {
+        binds(&self.module, crate::stages::BLOCK_IDS_BINDING)
+            || (self.scene.as_ref())
+                .is_some_and(|module| binds(module, crate::stages::BLOCK_IDS_BINDING))
     }
 
     /// Whether the stage against the scene reads a terrain hit's look (`RAY_LOOK_FIELDS`), so the
@@ -142,6 +163,29 @@ impl CheckedStage {
             naga::TypeInner::Struct { members, .. } => {
                 t.name.as_deref() == Some("MaterialInput")
                     && (members.iter()).any(|m| m.name.as_deref() == Some(LIT_TINT.name))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the entity stage reads the shared atlas's LabPBR maps (`entity_normal_map`,
+    /// `entity_specular_map`): its pack sets `[entity] entity_maps` (`stages::ENTITY_MAPS`), so
+    /// the frame's group binds them.
+    pub fn entity_maps(&self) -> bool {
+        self.module
+            .global_variables
+            .iter()
+            .any(|(_, g)| g.name.as_deref() == Some("horizon_entity_normals"))
+    }
+
+    /// Whether `EntityInput` has `entity_material` (`inputs::ENTITY_MATERIAL`): its pack's files
+    /// name it (`stages::names_entity_material`), so the renderer's constructor passes it.
+    pub fn entity_material(&self) -> bool {
+        self.module.types.iter().any(|(_, t)| match &t.inner {
+            naga::TypeInner::Struct { members, .. } => {
+                t.name.as_deref() == Some("EntityInput")
+                    && (members.iter())
+                        .any(|m| m.name.as_deref() == Some(crate::inputs::ENTITY_MATERIAL.name))
             }
             _ => false,
         })
@@ -367,8 +411,9 @@ pub struct Report {
     pub shadow: Option<crate::manifest::Shadow>,
     /// Whether Horizon fogs the material's colour: not under `[frame] fog = "pack"`.
     pub material_fog: bool,
-    /// The manifest's `[[textures]]`, and each image decoded, in that order.
-    pub textures: Vec<(crate::manifest::PackTexture, Image)>,
+    /// The manifest's `[[textures]]`, and each PNG decoded, in that order: none for an entry
+    /// with `sprites`, whose texels the game's block sprites hold.
+    pub textures: Vec<(crate::manifest::PackTexture, Option<Image>)>,
     /// The manifest the stages were checked against.
     pub manifest: crate::manifest::Manifest,
 }
@@ -408,14 +453,45 @@ pub struct Image {
 
 /// Decodes the PNG `bytes` into RGBA8.
 pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
+    let max = crate::manifest::MAX_TEXTURE_SIZE;
+    decode_png_within(bytes, [max, max], u64::MAX, 1)
+}
+
+/// The PNG `bytes` of a `[[textures]]` entry with `depth` slices, stacked top to bottom: its
+/// height is `depth` slices of equal height, and its width, slice height and bytes are within
+/// `MAX_TEXTURE_3D_SIZE` and `MAX_TEXTURE_3D_BYTES`.
+pub fn texture_3d(bytes: &[u8], depth: u32) -> Result<Image, String> {
+    use crate::manifest::{MAX_TEXTURE_3D_BYTES, MAX_TEXTURE_3D_SIZE};
+    let max = MAX_TEXTURE_3D_SIZE;
+    decode_png_within(bytes, [max, max * depth], MAX_TEXTURE_3D_BYTES, depth)
+}
+
+/// `decode_png` of an image at most `max_width`×`max_height` and `max_bytes` of RGBA8, its height
+/// `slices` of equal height, checked before its pixels are decoded.
+fn decode_png_within(
+    bytes: &[u8],
+    [max_width, max_height]: [u32; 2],
+    max_bytes: u64,
+    slices: u32,
+) -> Result<Image, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let (width, height) = (reader.info().width, reader.info().height);
-    let max = crate::manifest::MAX_TEXTURE_SIZE;
-    if width == 0 || height == 0 || width > max || height > max {
+    if width == 0 || height == 0 || width > max_width || height > max_height {
         return Err(format!(
-            "{width}×{height}; a texture is at most {max}×{max}"
+            "{width}×{height}; a texture is at most {max_width}×{max_height}"
+        ));
+    }
+    let size = u64::from(width) * u64::from(height) * 4;
+    if size > max_bytes {
+        return Err(format!(
+            "{width}×{height} is {size} bytes of RGBA; at most {max_bytes}"
+        ));
+    }
+    if height % slices != 0 {
+        return Err(format!(
+            "{width}×{height} is not {slices} slices of equal height stacked top to bottom"
         ));
     }
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("too large")?];
@@ -446,8 +522,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
 }
 
 /// Checks every stage of `pack`, and that each option is an `override` of
-/// its type in some stage, or one `[shadow]` sizes its map by. Returns every problem
-/// found, not just the first.
+/// its type in some stage, or is read by a manifest key that does not require a WGSL override.
+/// Returns every problem found.
 pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
     let m = &pack.manifest;
     let stages = m
@@ -480,14 +556,33 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(p) => problems.extend(p),
         }
     }
-    // The options the shadow map's size follows need no `override`: the frame has the size.
-    let sizes: Vec<&String> = m
+    // These options are consumed by the renderer, so they need no WGSL override.
+    let renderer_options: Vec<&String> = m
         .shadow
         .iter()
-        .flat_map(|s| s.resolution_option.iter().chain(&s.distance_option))
+        .flat_map(|s| {
+            (s.resolution_option.iter())
+                .chain(&s.distance_option)
+                .chain(&s.entities_option)
+        })
+        .chain(m.reflection.iter().flat_map(|r| &r.scale_option))
+        .chain(m.sky.iter().flat_map(|s| &s.moon_period_option))
+        .chain(m.sky.iter().flat_map(|s| &s.sun_path_rotation_option))
+        .chain(m.post.iter().filter_map(|s| s.option.as_ref()))
+        .chain(m.kept.before_world.iter().filter_map(|s| s.option.as_ref()))
+        .chain(m.kept.resources.iter().filter_map(|r| r.option.as_ref()))
         .collect();
+    let cloud_option = m
+        .sky
+        .as_ref()
+        .and_then(|s| s.clouds.as_ref())
+        .and_then(crate::SkyClouds::option_id);
     if problems.is_empty() {
-        for option in m.options.iter().filter(|o| !sizes.contains(&&o.id)) {
+        for option in m
+            .options
+            .iter()
+            .filter(|o| !renderer_options.contains(&&o.id) && cloud_option != Some(o.id.as_str()))
+        {
             let used = checked.iter().any(|c| {
                 c.module
                     .overrides
@@ -509,9 +604,47 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
     }
     let mut textures = Vec::new();
     for t in &m.textures {
-        match decode_png(pack.source_bytes(&t.file).unwrap_or_default()) {
-            Ok(image) => textures.push((t.clone(), image)),
-            Err(e) => problems.push(problem(&t.file, e)),
+        let TextureSource::File { file, depth } = &t.source else {
+            textures.push((t.clone(), None));
+            continue;
+        };
+        let bytes = pack.source_bytes(file).unwrap_or_default();
+        let decoded = if *depth > 1 {
+            texture_3d(bytes, *depth)
+        } else {
+            decode_png(bytes)
+        };
+        match decoded {
+            Ok(image) => textures.push((t.clone(), Some(image))),
+            Err(e) => problems.push(problem(file, e)),
+        }
+    }
+    let mut manifest = m.clone();
+    // One copy of each file, however many resources name it: the files stay within
+    // `package::MAX_DATA` together.
+    let mut read: std::collections::BTreeMap<String, crate::kept::Data> = Default::default();
+    for r in &mut manifest.kept.resources {
+        let Some(file) = &r.file else { continue };
+        // `file` is a buffer's (`kept::resource`).
+        let crate::kept::Shape::Buffer {
+            bytes: declared, ..
+        } = r.shape
+        else {
+            continue;
+        };
+        let bytes = pack.source_bytes(file).unwrap_or_default();
+        if bytes.len() as u64 == declared {
+            let data = read
+                .entry(file.clone())
+                .or_insert_with(|| crate::kept::Data::new(bytes));
+            r.data = Some(data.clone());
+        } else {
+            let why = format!(
+                "{} bytes, but resource {:?} has buffer = {declared}",
+                bytes.len(),
+                r.name
+            );
+            problems.push(problem(file, why));
         }
     }
     if problems.is_empty() {
@@ -522,7 +655,7 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             reflection: m.reflection.clone(),
             shadow: m.shadow.clone(),
             material_fog: m.fog == crate::Fog::Engine,
-            manifest: m.clone(),
+            manifest,
         })
     } else {
         Err(problems)
@@ -544,7 +677,7 @@ fn check_entry(
 ) -> Result<CheckedStage, Vec<Problem>> {
     // First without the entry points, so a missing or mistyped stage function
     // is reported as such rather than as a call that doesn't resolve.
-    let mut own = compose_traced(pack, kind, file, at, false);
+    let mut own = compose_traced(pack, kind, file, at, Build::default());
     let entries = own.parts.pop().expect("entries are the last part");
     own.text.truncate(entries.1.start);
     if pack.manifest.ray_tracing.is_some() {
@@ -557,19 +690,43 @@ fn check_entry(
     if kind == StageKind::Material {
         own.text += crate::stages::PBR_STUB;
     }
-    let module = parse(&own).map_err(|mut problems| {
-        // A motion guide name the pack didn't ask for: say how to ask.
-        let names = ["`scene_motion`", "`motion_at`", "`MotionData`", "`MOTION_"];
-        for p in problems
-            .iter_mut()
-            .filter(|_| pack.manifest.motion.is_none())
-        {
-            if kind == StageKind::Post && names.iter().any(|n| p.message.contains(n)) {
-                p.message += "; the motion guide's names need `[motion]` in the manifest";
+    let module = match parse(&own) {
+        Ok(m) => m,
+        Err(mut problems) => {
+            // In naga 31+, `parse_str` type-checks the prelude's `trace_step` call to `ray_step`
+            // before `step_rules` runs. If `trace_step` failed due to a mistyped `ray_step`,
+            // re-parse with that stub call blanked out so `step_rules` reports the signature.
+            const STUB_CALL: &str = "_ = ray_step(RayCandidate(-1.0, 0u), state);";
+            if stepped(&own)
+                && problems.len() == 1
+                && problems[0].line == 0
+                && problems[0].column == 0
+                && !problems[0].message.contains("defines `struct RayState`")
+                && !problems[0].message.contains("WGSL has no recursion")
+                && let Some(pos) = own.text.find(STUB_CALL)
+            {
+                let mut stripped = own.text.clone();
+                stripped.replace_range(pos..pos + STUB_CALL.len(), &" ".repeat(STUB_CALL.len()));
+                if let Ok(m) = naga::front::wgsl::parse_str(&stripped) {
+                    let step_problems = step_rules(&m, &own);
+                    if !step_problems.is_empty() {
+                        return Err(step_problems);
+                    }
+                }
             }
+            // A motion guide name the pack didn't ask for: say how to ask.
+            let names = ["`scene_motion`", "`motion_at`", "`MotionData`", "`MOTION_"];
+            for p in problems
+                .iter_mut()
+                .filter(|_| pack.manifest.motion.is_none())
+            {
+                if kind == StageKind::Post && names.iter().any(|n| p.message.contains(n)) {
+                    p.message += "; the motion guide's names need `[motion]` in the manifest";
+                }
+            }
+            return Err(undeclared(problems, &pack.manifest, kind));
         }
-        undeclared(problems, &pack.manifest, kind)
-    })?;
+    };
     own.text.truncate(entries.1.start);
     let mut problems = signature(&module, kind, file);
     if kind == StageKind::Material && pack.manifest.displacement.is_some() {
@@ -589,7 +746,7 @@ fn check_entry(
     if !problems.is_empty() {
         return Err(problems);
     }
-    let composed = compose_traced(pack, kind, file, at, false);
+    let composed = compose_traced(pack, kind, file, at, Build::default());
     let module = parse(&composed)?;
     let info = validate(&module, &composed, Capabilities::default())?;
     let mut problems = sampled_data(&module, &info, &composed, &pack.manifest);
@@ -609,8 +766,14 @@ fn check_entry(
         return Err(problems);
     }
     // A stage whose composition is unchanged is built once.
-    let traced =
-        Some(compose_traced(pack, kind, file, at, true)).filter(|s| s.text != composed.text);
+    let built = |build| {
+        let stage = compose_traced(pack, kind, file, at, build);
+        (stage.text != composed.text).then_some(stage)
+    };
+    let traced = built(Build {
+        scene: true,
+        float_atomics: false,
+    });
     let steps = traced.as_ref().is_some_and(stepped);
     let scene = match traced {
         Some(mut composed) => {
@@ -660,6 +823,34 @@ fn check_entry(
         }
         None => None,
     };
+    // Only Horizon's functions differ from what is translated below, so it isn't translated again.
+    let float_atomics = |scene: bool| -> Result<Option<naga::Module>, Vec<Problem>> {
+        let build = Build {
+            scene,
+            float_atomics: true,
+        };
+        let Some(composed) = built(build) else {
+            return Ok(None);
+        };
+        let module = parse(&composed)?;
+        let rays = match scene {
+            true => Capabilities::RAY_QUERY,
+            false => Capabilities::empty(),
+        };
+        let capabilities = Capabilities::default() | Capabilities::SHADER_FLOAT32_ATOMIC | rays;
+        validate(&module, &composed, capabilities)?;
+        Ok(Some(module))
+    };
+    let float_atomics = match float_atomics(false)? {
+        Some(module) => Some(FloatAtomics {
+            module,
+            scene: match scene {
+                Some(_) => float_atomics(true)?,
+                None => None,
+            },
+        }),
+        None => None,
+    };
     let (expressions, texture_reads) = cost(scene.as_ref().map_or(&module, |s| &s.0));
     let mut problems = Vec::new();
     let engine = match kind {
@@ -706,7 +897,7 @@ fn check_entry(
     problems.extend(translate(&module, &info, joined, options, file, (2, 2)));
     if let (Some((module, info, _)), true) = (&scene, problems.is_empty()) {
         // Metal has ray queries from 2.4.
-        problems.extend(translate(module, info, joined, options, file, (2, 4)));
+        problems.extend(translate(module, info, joined, options, file, MSL_VERSION));
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -720,6 +911,7 @@ fn check_entry(
         source: own.text,
         scene_source: scene.as_ref().map(|s| s.2.clone()),
         scene: scene.map(|s| s.0),
+        float_atomics,
         expressions,
         texture_reads,
         steps,
@@ -789,17 +981,25 @@ fn ray_queries(own: &Composed) -> Vec<Problem> {
 /// A pass's prelude declares only the kept resources it lists, so naga finds no other: where the
 /// name it doesn't resolve is one, `problems` say so.
 fn undeclared(mut problems: Vec<Problem>, m: &crate::Manifest, kind: StageKind) -> Vec<Problem> {
-    let kept = |n: &str| {
-        (m.kept.resources.iter()).any(|r| r.name == n || format!("{}_previous", r.name) == n)
-    };
+    let kept = |n: &str| (m.kept.resources.iter()).find(|r| r.names().iter().any(|name| name == n));
     for p in &mut problems {
         let name = (p
             .message
             .strip_prefix("no definition in scope for identifier: `"))
         .and_then(|n| n.split('`').next())
-        .filter(|n| kept(n));
-        if let Some(name) = name {
+        .and_then(|n| Some((n, kept(n)?)));
+        if let Some((name, resource)) = name {
+            let computes = matches!(kind, StageKind::Compute | StageKind::BeforeWorld);
             p.message = match kind {
+                _ if resource.is_float_atomic() && (computes || name != resource.name) => {
+                    let [add, load, store] = crate::kept::float_atomic_names(&resource.name);
+                    format!(
+                        "`{name}`: a compute pass that lists the atomic<f32> buffer `{0}` in \
+                         `writes` has `{add}`, `{load}` and `{store}`, not `{0}`; a stage that \
+                         lists it in `reads` has `{0}`",
+                        resource.name
+                    )
+                }
                 StageKind::Post | StageKind::Compute | StageKind::BeforeWorld => {
                     format!(
                         "`{name}` is a kept resource this pass doesn't list in `reads`/`writes`"
@@ -1175,7 +1375,8 @@ fn api_rules(module: &naga::Module, kind: StageKind, own: &Composed) -> Vec<Prob
 }
 
 /// The pack's files construct none of the structs Horizon hands a stage (`Frame`, the
-/// stage inputs, the post helpers' `SurfaceData`, `RayHit`, `RayLight` and `RayCandidate`). They may gain fields, which would break a
+/// stage inputs, the post helpers' `SurfaceData`, `AlbedoData`, `RayHit`, `RayLight` and
+/// `RayCandidate`). They may gain fields, which would break a
 /// positional `PostInput(...)`; reading them and passing them along stay as they are. `Surface`,
 /// which `material` returns, is built.
 fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
@@ -1187,6 +1388,7 @@ fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
             DISPLACEMENT_INPUT.name,
             COMPUTE_INPUT.name,
             "SurfaceData",
+            "AlbedoData",
             RAY_HIT.name,
             "RayLight",
             CANDIDATE,
@@ -1621,6 +1823,13 @@ fn overridden(module: &naga::Module) -> (naga::Module, ModuleInfo) {
     (module, info)
 }
 
+/// SPIR-V target version pinned to the engine's shipped Vulkan shader backend.
+pub const SPIRV_VERSION: (u8, u8) = (1, 3);
+/// Metal Shading Language target version pinned to the engine's shipped Metal shader backend.
+pub const MSL_VERSION: (u8, u8) = (2, 4);
+/// HLSL shader model pinned to the engine's shipped DirectX 12 shader backend.
+pub const HLSL_SHADER_MODEL: naga::back::hlsl::ShaderModel = naga::back::hlsl::ShaderModel::V6_0;
+
 fn translate_entry_backends(
     m: &naga::Module,
     i: &ModuleInfo,
@@ -1631,7 +1840,10 @@ fn translate_entry_backends(
     let spv = naga::back::spv::write_vec(
         m,
         i,
-        &naga::back::spv::Options::default(),
+        &naga::back::spv::Options {
+            lang_version: SPIRV_VERSION,
+            ..Default::default()
+        },
         Some(&naga::back::spv::PipelineOptions {
             shader_stage: stage,
             entry_point: entry_point.to_owned(),
@@ -1656,9 +1868,13 @@ fn translate_entry_backends(
     let mut hlsl_out = String::new();
     let hlsl = naga::back::hlsl::Writer::new(
         &mut hlsl_out,
-        &naga::back::hlsl::Options::default(),
+        &naga::back::hlsl::Options {
+            shader_model: HLSL_SHADER_MODEL,
+            ..Default::default()
+        },
         &naga::back::hlsl::PipelineOptions {
             entry_point: Some((stage, entry_point.to_owned())),
+            multisampled: false,
         },
     )
     .write(m, i, None)
@@ -1671,33 +1887,19 @@ fn translate_entry_backends(
     ]
 }
 
-/// Translates every entry point of a validated `module` for Vulkan (SPIR-V), Metal (MSL 2.2 and
-/// 2.4, matching the shader-pack check), and DirectX 12 (HLSL).
+/// Translates every entry point of a validated `module` for Vulkan (SPIR-V 1.3), Metal (MSL 2.4),
+/// and DirectX 12 (HLSL SM 6.0), matching the engine's shipped backend targets.
 ///
 /// Callers in the game should wrap this in `crash::contain` so any naga backend panic is contained
 /// without triggering the crash hook.
 pub fn translate_backends(module: &naga::Module, info: &ModuleInfo) -> Result<(), String> {
     for e in &module.entry_points {
         let mut errors = Vec::new();
-        for (backend, err) in translate_entry_backends(module, info, e.stage, &e.name, (2, 2)) {
+        for (backend, err) in translate_entry_backends(module, info, e.stage, &e.name, MSL_VERSION)
+        {
             if let Some(err) = err {
                 errors.push(format!("{backend} refuses it: {err}"));
             }
-        }
-        // Also check MSL 2.4 (the higher Metal version the shader-pack path checks).
-        if let Err(err) = naga::back::msl::write_string(
-            module,
-            info,
-            &naga::back::msl::Options {
-                lang_version: (2, 4),
-                ..Default::default()
-            },
-            &naga::back::msl::PipelineOptions {
-                entry_point: Some((e.stage, e.name.clone())),
-                ..Default::default()
-            },
-        ) {
-            errors.push(format!("Metal 2.4 refuses it: {err}"));
         }
         if !errors.is_empty() {
             return Err(errors.join("; "));

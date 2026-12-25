@@ -1,0 +1,14 @@
+ids = [
+    "hook:client_chat_send",
+    "hook:client_chat_receive_game",
+    "hook:client_chat_receive_overlay",
+    "method:Hooks::client_chat_send",
+    "method:Hooks::client_chat_receive_game",
+    "method:Hooks::client_chat_receive_overlay",
+    "type:ClientChatSendEvent",
+    "type:ClientChatReceiveGameEvent",
+    "type:ClientChatReceiveOverlayEvent",
+]
+why = "No published SDK has these three hooks, and client_chat and client_chat_received already do all they did: both edit and cancel, client_chat has original_message, and client_chat_received says in system and overlay what kind of line it is. A line went through two hooks for one moment."
+migrate = "Code for a build of main since the last SDK: client_chat_send is client_chat, client_chat_receive_game is client_chat_received when overlay is false, and client_chat_receive_overlay is client_chat_received when overlay is true."
+refuses_wasm = "No published SDK or Nightly had the hooks, so only mods built from main since the last SDK are refused."

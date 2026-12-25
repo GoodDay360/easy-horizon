@@ -2,7 +2,25 @@
 //! submitted, keeping frames no swapchain paces at most two ahead of the GPU, and a
 //! screenshot's copy.
 
-use super::{Renderer, ScreenshotRequest, copy_frame, submit};
+use super::{Renderer, ScreenshotRequest, copy_frame, gpu_wait, submit};
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // Wait for any active or retired shader pack builds before draining the
+        // submit thread and dropping `surface` / `device`.
+        self.join_pack_builds();
+        // `surface` is declared before `queue` in `Renderer`: drain any in-flight
+        // submission/present on the submit thread before `surface` destroys the swapchain.
+        self.queue.wait();
+        let spare = self
+            .spare_surface
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.surface.is_some() || spare.is_some() {
+            gpu_wait::before_surface_change(&self.device);
+        }
+    }
+}
 
 impl Renderer {
     /// The frame's readbacks to start right after its submission (on the submit thread when
@@ -73,8 +91,9 @@ impl Renderer {
     pub fn wait_submissions(&mut self) {
         self.queue.wait();
     }
-    /// Frames presented without VSync: the swapchain keeps more images than frames may run
-    /// ahead (`output_apply::frame_latency`), so acquiring one no longer holds the CPU back.
+    /// Frames presented without VSync: no swapchain pacing holds them back (the swapchain
+    /// keeps more images only for direct scanout, `output_apply::frame_latency`), so
+    /// `wait_frames` keeps at most two on the GPU here.
     pub(super) fn unpaced(&self) -> bool {
         self.config.present_mode != wgpu::PresentMode::Fifo
     }

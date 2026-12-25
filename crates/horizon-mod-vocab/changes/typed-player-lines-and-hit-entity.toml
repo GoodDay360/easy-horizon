@@ -1,0 +1,13 @@
+ids = [
+    "call:Backend::player_hidden_messages",
+    "call:BackendMut::player_hide_messages",
+    "call:BackendMut::player_set_display_score",
+    "handle:PlayerRef::hidden_messages",
+    "handle:PlayerRef::hide_messages",
+    "handle:PlayerRef::set_display_score",
+    "method:LevelHost::hit_entity",
+    "method:WorldDrawContext::set_pack_uniform",
+]
+why = "None of these calls is in a published SDK, so they get the shape they should keep. hide_messages and hidden_messages name the lines with PlayerMessageKind and set_display_score its slot with PlayerScoreSlot, so a wrong name no longer compiles. hit_entity is on LevelRandomHost, the host living_incoming_damage gets, and no longer on every level view, which all answered None. set_pack_uniform says whether a pipeline declares the name with that type."
+migrate = "Code for a build of main since the last SDK: write PlayerMessageKind::Join for \"join\" (Leave, Death, Advancement, Whisper likewise), PlayerScoreSlot::TabList for slot 0 and BelowName for slot 2, and take `&dyn LevelRandomHost` in a helper that calls hit_entity."
+refuses_wasm = "No published SDK or Nightly had these calls, so only mods built from main since the last SDK that make them are refused."

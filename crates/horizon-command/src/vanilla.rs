@@ -34,7 +34,8 @@ pub fn build() -> Dispatcher {
     build_with(true)
 }
 /// The tree Commands registers; `dev` adds the commands vanilla only
-/// registers in development builds (raid, warden_spawn_tracker).
+/// registers in development builds (raid, warden_spawn_tracker,
+/// spawn_armor_trims, serverpack).
 pub fn build_with(dev: bool) -> Dispatcher {
     build_for(dev, false)
 }
@@ -163,7 +164,14 @@ fn registered_with_features(
     for kind in ["clear", "rain", "thunder"] {
         let k = d.literal(weather, kind);
         d.executes(k, "weather");
-        let dur = d.argument(k, "duration", ArgType::Time { min: 1 });
+        let dur = d.argument(
+            k,
+            "duration",
+            ArgType::Time {
+                min: 1,
+                max: i32::MAX,
+            },
+        );
         d.executes(dur, "weather");
     }
 
@@ -199,17 +207,19 @@ fn registered_with_features(
     d.executes(t, "kill");
 
     // effect clear [<targets> [<effect>]] | give <targets> <effect> [<seconds>|infinite [<amplifier> [<hideParticles>]]]
+    // 26.4: the effect is a ResourceOrTagArgument (a mob_effect tag gives
+    // every effect in it).
     let effect = d.literal(root, "effect");
     d.requires(effect, GAMEMASTERS);
     let clear = d.literal(effect, "clear");
     d.executes(clear, "effect.clear");
     let t = d.argument(clear, "targets", ENTITIES);
     d.executes(t, "effect.clear");
-    let e = d.argument(t, "effect", ArgType::Resource(Resource::Effect));
+    let e = d.argument(t, "effect", ArgType::ResOrTag("minecraft:mob_effect"));
     d.executes(e, "effect.clear");
     let give = d.literal(effect, "give");
     let t = d.argument(give, "targets", ENTITIES);
-    let e = d.argument(t, "effect", ArgType::Resource(Resource::Effect));
+    let e = d.argument(t, "effect", ArgType::ResOrTag("minecraft:mob_effect"));
     d.executes(e, "effect.give");
     let seconds = d.argument(
         e,
@@ -378,7 +388,7 @@ fn registered_with_features(
     let a = d.argument(
         s,
         "structure",
-        ArgType::ResOrTagKey("minecraft:worldgen/structure"),
+        ArgType::ResOrTag("minecraft:worldgen/structure"),
     );
     d.executes(a, "locate.structure");
     let b = d.literal(locate, "biome");
@@ -401,6 +411,28 @@ fn registered_with_features(
         let set = d.literal(tracker, "set");
         let level = d.argument(set, "warning_level", ArgType::Integer { min: 0, max: 4 });
         d.executes(level, "warden_spawn_tracker.set");
+
+        // spawn_armor_trims *_lag_my_game | <pattern>
+        let trims = d.literal(root, "spawn_armor_trims");
+        d.requires(trims, GAMEMASTERS);
+        let lag = d.literal(trims, "*_lag_my_game");
+        d.executes(lag, "spawn_armor_trims.all");
+        let pattern = d.argument(trims, "pattern", ArgType::ResKey("minecraft:trim_pattern"));
+        d.executes(pattern, "spawn_armor_trims.pattern");
+
+        // serverpack push <url> [<uuid> [<hash>]] | pop <uuid>
+        let pack = d.literal(root, "serverpack");
+        d.requires(pack, GAMEMASTERS);
+        let push = d.literal(pack, "push");
+        let url = d.argument(push, "url", ArgType::Str);
+        d.executes(url, "serverpack.push");
+        let uuid = d.argument(url, "uuid", ArgType::Uuid);
+        d.executes(uuid, "serverpack.push");
+        let hash = d.argument(uuid, "hash", ArgType::Word);
+        d.executes(hash, "serverpack.push");
+        let pop = d.literal(pack, "pop");
+        let id = d.argument(pop, "uuid", ArgType::Uuid);
+        d.executes(id, "serverpack.pop");
     }
 
     // say / me / msg / list
@@ -445,9 +477,30 @@ fn registered_with_features(
         d.executes(c, "title");
     }
     let times = d.literal(t, "times");
-    let fade_in = d.argument(times, "fadeIn", ArgType::Time { min: 0 });
-    let stay = d.argument(fade_in, "stay", ArgType::Time { min: 0 });
-    let fade_out = d.argument(stay, "fadeOut", ArgType::Time { min: 0 });
+    let fade_in = d.argument(
+        times,
+        "fadeIn",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    let stay = d.argument(
+        fade_in,
+        "stay",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    let fade_out = d.argument(
+        stay,
+        "fadeOut",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
     d.executes(fade_out, "title");
 
     super::tree_scoreboard::register(&mut d, root);
@@ -469,7 +522,7 @@ fn advancement(d: &mut Dispatcher, root: usize) {
         let t = d.argument(a, "targets", PLAYERS);
         for mode in ["only", "from", "until", "through"] {
             let m = d.literal(t, mode);
-            let id = d.argument(m, "advancement", ArgType::ResKey("minecraft:advancement"));
+            let id = d.argument(m, "advancement", ArgType::Res("minecraft:advancement"));
             d.executes(id, "advancement");
             if mode == "only" {
                 let c = d.argument(id, "criterion", ArgType::Greedy);
@@ -485,13 +538,27 @@ fn advancement(d: &mut Dispatcher, root: usize) {
 /// TimeCommand.addClockNodes.
 fn clock_nodes(d: &mut Dispatcher, node: usize) {
     let set = d.literal(node, "set");
-    let t = d.argument(set, "time", ArgType::Time { min: 0 });
+    let t = d.argument(
+        set,
+        "time",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
     d.executes(t, "time.set");
     let marker = d.argument(set, "timemarker", ArgType::Id("time_markers"));
     d.suggests(marker, super::Suggests::TimeMarkers);
     d.executes(marker, "time.set.marker");
     let add = d.literal(node, "add");
-    let t = d.argument(add, "time", ArgType::Time { min: i32::MIN });
+    let t = d.argument(
+        add,
+        "time",
+        ArgType::Time {
+            min: i32::MIN,
+            max: i32::MAX,
+        },
+    );
     d.executes(t, "time.add");
     let pause = d.literal(node, "pause");
     d.executes(pause, "time.pause");
@@ -624,6 +691,9 @@ pub(crate) fn session_tree(
         features.iter().any(|f| f == MINECART_IMPROVEMENTS),
         registry,
     );
+    if dedicated {
+        super::tree_extra::register_horizon_dedicated(&mut tree, 0);
+    }
     if horizon {
         horizon_commands(&mut tree, 0);
     }
@@ -639,6 +709,12 @@ pub(crate) fn session_tree(
     }
     tree
 }
+/// Whether `name` is one of Horizon's own session tool commands (`/modprofile`, `/pregen`),
+/// which mod usages never merge into.
+pub fn is_session_tool(name: &str) -> bool {
+    matches!(name, "modprofile" | "pregen")
+}
+
 /// Whether this process is a dedicated server, whose tree has the dedicated
 /// commands (`/op`, `/ban`, `/whitelist`...). Single player's server thread
 /// and a LAN world are integrated servers: vanilla registers none of them.
@@ -695,6 +771,10 @@ pub(crate) fn game_tree_with(
         (false, false, false) => release_dispatcher(),
         _ => TREES[tree_slot(dev, horizon, dedicated, supervised)].get_or_init(|| {
             let mut d = build_for(dev, dedicated);
+            // The health commands are on for every dedicated server; `/pregen` waits for its flag.
+            if dedicated {
+                super::tree_extra::register_horizon_dedicated(&mut d, 0);
+            }
             if horizon {
                 horizon_commands(&mut d, 0);
             }
@@ -712,6 +792,8 @@ fn supervised_commands(d: &mut Dispatcher, root: usize) {
     let restart = d.literal(root, "restart");
     d.requires(restart, OWNERS);
     d.executes(restart, "restart");
+    let reason = d.argument(restart, "reason", ArgType::Greedy);
+    d.executes(reason, "restart");
 }
 /// Commands vanilla doesn't have, after its own: `/pregen`
 /// (docs/pregeneration.md).

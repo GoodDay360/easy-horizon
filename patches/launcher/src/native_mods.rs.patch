@@ -1,8 +1,8 @@
 diff --git a/launcher/src/native_mods.rs b/launcher/src/native_mods.rs
-index b270173e69..7ca7ebdbf7 100644
+index d5e0eb908e..0845931dca 100644
 --- a/launcher/src/native_mods.rs
 +++ b/launcher/src/native_mods.rs
-@@ -1461,7 +1461,7 @@ fn kill_tree(pid: u32) {
+@@ -1757,7 +1757,7 @@ fn kill_tree(pid: u32) {
          libc::kill(-(pid as i32), libc::SIGTERM);
      }
      #[cfg(windows)]

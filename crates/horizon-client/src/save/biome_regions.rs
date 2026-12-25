@@ -274,6 +274,7 @@ fn declarations() -> &'static [BiomeRegionDeclaration] {
 /// A new world's record, written before its first chunk generates: the installed mods'
 /// regions at their declared weights. Nothing is written when no mod declares one.
 pub fn create(world: &Path) -> Result<()> {
+    super::require_no_conversion_journal(world)?;
     if declarations().is_empty() {
         return Ok(());
     }
@@ -294,6 +295,7 @@ fn open_with(
     installed: &BTreeSet<&str>,
     declarations: &[BiomeRegionDeclaration],
 ) -> Decoded<Option<BiomeRegions>> {
+    super::require_no_conversion_journal(world).map_err(|why| why.to_string())?;
     let Some(mut record) = BiomeRegions::read(world)? else {
         return Ok(None);
     };
@@ -374,6 +376,17 @@ fn adoptable_with(world: &Path, declarations: &[BiomeRegionDeclaration]) -> bool
 /// regions of mods still missing through vanilla's. The record is written only when a
 /// choice changed it; one that does not read is refused and left as it is.
 pub fn choose(world: &Path, vanilla_for_missing: bool, adopt_installed: bool) -> Result<()> {
+    let lock = super::SessionLock::acquire(world)?;
+    choose_locked(world, &lock, vanilla_for_missing, adopt_installed)
+}
+
+/// [`choose`] in a world this process has locked already.
+pub fn choose_locked(
+    world: &Path,
+    _lock: &super::SessionLock,
+    vanilla_for_missing: bool,
+    adopt_installed: bool,
+) -> Result<()> {
     choose_with(
         world,
         &installed(),
@@ -390,7 +403,7 @@ fn choose_with(
     vanilla_for_missing: bool,
     adopt_installed: bool,
 ) -> Result<()> {
-    let _lock = super::SessionLock::acquire(world)?;
+    super::require_no_conversion_journal(world)?;
     let saved = BiomeRegions::read(world)?.unwrap_or_default();
     let mut chosen = if adopt_installed {
         saved.adopted(declarations)

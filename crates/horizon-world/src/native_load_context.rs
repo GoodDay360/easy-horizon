@@ -184,9 +184,12 @@ impl LoadContext {
     /// settings. Starting a distinct generation uses `loop_context` instead.
     pub fn captured_loop_context(&self, side: LoopSide) -> LoopContext {
         LoopContext {
+            prediction_epoch: None,
             side,
             snapshot: self.snapshot.clone(),
             recipe_properties: Default::default(),
+            item_tags: None,
+            attributes: None,
         }
     }
 
@@ -199,9 +202,12 @@ impl LoadContext {
         mod_ids: impl IntoIterator<Item = &'a str>,
     ) -> LoopContext {
         LoopContext {
+            prediction_epoch: None,
             side,
             snapshot: Snapshot::capture(self.snapshot.inputs.clone(), mod_ids),
             recipe_properties: Default::default(),
+            item_tags: None,
+            attributes: None,
         }
     }
 
@@ -245,11 +251,17 @@ pub enum LoopSide {
 /// or mutable registry access, and is built once per resource generation.
 #[derive(Clone)]
 pub struct LoopContext {
+    /// World epoch for predicted entity hooks when both sides agree on gameplay mods.
+    pub prediction_epoch: Option<u64>,
     side: LoopSide,
     snapshot: Snapshot,
     recipe_properties: Arc<HashMap<String, std::collections::HashSet<String>>>,
+    item_tags: Option<Arc<item_tags::ItemTagSnapshot>>,
+    attributes: Option<Arc<crate::attributes::entity::Catalog>>,
 }
 
+#[path = "native_load_context/item_tags.rs"]
+mod item_tags;
 #[path = "native_load_context/recipe_properties.rs"]
 mod recipe_properties;
 
@@ -274,6 +286,18 @@ impl LoopContext {
     /// A loaded mod's setting captured when this context was built, with no file I/O.
     pub fn setting(&self, mod_id: &str, key: &str) -> Option<String> {
         self.snapshot.setting(mod_id, key)
+    }
+
+    /// Attach the owning side's entity attribute catalog so live entity views can compute
+    /// mob attributes inside loop-context hooks.
+    pub fn with_attributes(mut self, attributes: Arc<crate::attributes::entity::Catalog>) -> Self {
+        self.attributes = Some(attributes);
+        self
+    }
+
+    /// The owning side's entity attribute catalog, when attached.
+    pub fn attributes(&self) -> Option<&Arc<crate::attributes::entity::Catalog>> {
+        self.attributes.as_ref()
     }
 }
 

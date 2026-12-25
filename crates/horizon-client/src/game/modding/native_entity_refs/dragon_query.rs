@@ -3,22 +3,23 @@ use super::*;
 
 impl Game<'_> {
     pub(super) fn append_dragon_query_ids(&self, bounds: Aabb, parts: bool, ids: &mut Vec<u32>) {
-        let Some(dragon) = self.dragon.as_ref().filter(|d| d.id != 0) else {
-            return;
-        };
-        if parts {
-            ids.extend(self.dragon.parts_table().iter().filter(|&id| {
-                bounds.intersects(dragon.part_geometry((id - dragon.id - 1) as usize).1)
-            }));
-        } else {
-            // EntityType.ENDER_DRAGON dimensions: 16 wide, 8 high.
-            let p = dragon.position;
-            let body = Aabb::new(
-                Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
-                Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
-            );
-            if bounds.intersects(body) {
-                ids.push(dragon.id);
+        for dragon in self.dragon.iter().filter(|d| d.id != 0) {
+            if parts {
+                ids.extend(self.dragon.parts_table().iter().filter(|&id| {
+                    dragon
+                        .part_index(id)
+                        .is_some_and(|i| bounds.intersects(dragon.part_geometry(i).1))
+                }));
+            } else {
+                // EntityType.ENDER_DRAGON dimensions: 16 wide, 8 high.
+                let p = dragon.position;
+                let body = Aabb::new(
+                    Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
+                    Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
+                );
+                if bounds.intersects(body) {
+                    ids.push(dragon.id);
+                }
             }
         }
     }
@@ -205,9 +206,9 @@ mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             // The server tracks the dragon alone; the client places its parts around it.
-            game.spawn_entity(20, "minecraft:ender_dragon", [0.0, 80.0, 0.0], [0.0; 3]);
+            game.spawn_entity(20, 20, "minecraft:ender_dragon", [0.0, 80.0, 0.0], [0.0; 3]);
             // The dragon's own box moves to y 200 (a move whose part placement has not run
             // yet), so a box near y 80 holds only parts.
             game.dragon.as_mut().unwrap().position = Vec3::new(0.0, 200.0, 0.0);

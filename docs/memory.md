@@ -11,7 +11,7 @@ horizon-ctl memory            # one JSON object, from the running game
 horizon-ctl memory > a.json   # keep it to compare with a later one
 ```
 
-The reply is built in `crates/horizon-client/src/game/memory.rs`. Sizes are MiB with one decimal and end in `_mb`.
+The reply is built in `crates/horizon-client/src/game/runtime/memory.rs`. Sizes are MiB with one decimal and end in `_mb`.
 
 | Key | What it counts |
 | --- | --- |
@@ -42,7 +42,7 @@ Which number answers which question:
 - The columns, `server_generation` and `renderer.*` are censuses: each walks its structures and adds up the bytes it finds. What no census reaches shows as the resident set less the parts. A census is a count of what is reachable, so it does not see leaked or forgotten blocks; the heap census does.
 - `renderer.gpu` is video memory, not RAM.
 
-F3 shows three vanilla memory lines on Linux and Windows, read every half second: `Mem:` and `Allocation rate:` come from the anonymous resident memory (on Windows the private working set), `Allocated:` from all resident memory. The allocation rate is the growth of that figure per second, so it is zero while memory shrinks and it does not count blocks that are allocated and freed within the interval.
+F3 shows two process-memory lines on Linux and Windows, read every half second: `Used:` shows anonymous resident memory (on Windows the private working set, approximated on older Windows), and `Resident memory (RSS):` shows the entire resident set (the working set on Windows). The percentages are relative to the machine's physical RAM. Resident memory is not an allocation counter: allocations and frees can cancel out, and pages may become resident without new allocations. For the real allocation rate, use an `alloc-count` build and `horizon-ctl stats` below.
 
 ## How much a frame allocates: `alloc-count`
 
@@ -81,13 +81,13 @@ On the game, three alternating runs of `--benchmark standard` with and without t
 
 ## Who allocated it: the heap census
 
-`alloc-census` replaces the global allocator with `horizon_threads::CensusAllocator`, which also counts like `alloc-count`: mimalloc with a 16-byte header in front of each block (more for alignments above 16). The last four bytes of the header hold the block's tag, and `LIVE[tag]` is a relaxed atomic that every allocation adds to and every free subtracts from. `horizon-ctl memory` then lists `heap_by_tag_mb`, the 60 largest tags, as `["tag", mb]` rows.
+`alloc-census` replaces the global allocator with `horizon_threads::CensusAllocator`, which also counts like `alloc-count`: mimalloc with a 16-byte header in front of each block (more for alignments above 16). The last four bytes of the header hold the block's tag, and `LIVE[tag]` is a relaxed atomic that every allocation adds to and every free subtracts from. `horizon-ctl memory` lists every tag returned by the census in `heap_by_tag_mb` as `["tag", mb]` rows, largest first.
 
 Build it and read it:
 
 ```sh
 cargo build --profile fast -p horizon-game --features alloc-census
-target/fast/horizon-client --resources .local/horizon-client/26.3 --world T &
+target/fast/horizon-client --resources .local/horizon-client/26.4.1 --world T &
 target/fast/horizon-ctl memory | jq '.heap_by_tag_mb'
 ```
 
@@ -144,5 +144,5 @@ See [Graphics](graphics.md) for how the spans are used to chase a slow frame.
 
 ```sh
 cargo build --profile fast -p horizon-game --features system-allocator
-heaptrack target/fast/horizon-client --resources .local/horizon-client/26.3 --world T
+heaptrack target/fast/horizon-client --resources .local/horizon-client/26.4.1 --world T
 ```

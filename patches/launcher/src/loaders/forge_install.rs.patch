@@ -1,5 +1,5 @@
 diff --git a/launcher/src/loaders/forge_install.rs b/launcher/src/loaders/forge_install.rs
-index 98127197be..5597bac241 100644
+index 484e0c95f7..3f3da9dc2b 100644
 --- a/launcher/src/loaders/forge_install.rs
 +++ b/launcher/src/loaders/forge_install.rs
 @@ -20,6 +20,8 @@ use std::collections::HashMap;
@@ -11,7 +11,7 @@ index 98127197be..5597bac241 100644
  use std::process::Command;
  
  /// The repository's name of `version` (as players name it: `47.3.0`) for `minecraft`:
-@@ -300,7 +302,7 @@ fn run_processors(
+@@ -303,7 +305,7 @@ fn run_processors(
              .chain(&step.classpath)
              .map(|p| p.to_string_lossy().into_owned())
              .collect();

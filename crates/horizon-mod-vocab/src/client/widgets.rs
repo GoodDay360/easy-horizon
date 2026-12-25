@@ -7,7 +7,7 @@
 //! [`Outcome::handled`](crate::client::widgets::Outcome::handled) the input.
 //!
 //! They behave as vanilla's `Button` and `EditBox` do: the game draws them with its own sprites,
-//! label and caret (`DrawContext::widget_button`, `DrawContext::widget_text_field`), so they get
+//! label and caret (`DrawContext::widget_button_with_sprites`, `DrawContext::widget_text_field`), so they get
 //! its narration and controller support, and a text field edits with the same core as the
 //! game's own ([`TextEdit`](crate::TextEdit)). Widget state and editing logic live in the mod.
 //! Only native builds connect the text fields' Copy, Cut and Paste shortcuts to the system clipboard.
@@ -23,6 +23,7 @@
 //! assert!(widgets.button(done).unwrap().active);
 //! ```
 use crate::{ClientHost, DrawContext, SoundPlay, Text};
+use std::sync::Arc;
 
 #[path = "widgets_text_edit.rs"]
 mod text_edit;
@@ -75,7 +76,44 @@ impl Outcome {
     }
 }
 
-/// A push button (`Button`): a label on the game's `widget/button` sprite.
+/// Custom GUI atlas sprites for a [`Button`], plus an optional label-only offset.
+///
+/// Any omitted or unresolved state sprite falls back to `normal`, and if `normal` is also missing
+/// from the GUI atlas the button falls back to the vanilla nine-slice sprite for its current state.
+/// Custom sprites stretch across the button rectangle as a single quad, ignoring any nine-slice
+/// metadata on the atlas entry.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ButtonSprites {
+    /// Sprite drawn when the button is active and neither hovered nor focused, and fallback when
+    /// `highlighted` or `disabled` is unset or unknown in the GUI atlas.
+    pub normal: String,
+    /// Sprite drawn when the button is active and hovered or focused; `None` falls back to
+    /// `normal`.
+    pub highlighted: Option<String>,
+    /// Sprite drawn when the button is inactive; `None` falls back to `normal`.
+    pub disabled: Option<String>,
+    /// Label-only offset `[dx, dy]` in GUI pixels. Moves only the drawn label, not the button
+    /// rectangle, hitbox, or overflow clip. Ignored if either coordinate is non-finite.
+    pub label_offset: [f32; 2],
+}
+
+impl ButtonSprites {
+    /// Custom button art with `normal` as its sprite, no per-state overrides, and zero label
+    /// offset.
+    pub fn new(normal: impl Into<String>) -> Self {
+        Self {
+            normal: normal.into(),
+            highlighted: None,
+            disabled: None,
+            label_offset: [0.0, 0.0],
+        }
+    }
+}
+
+/// A push button (`Button`): a label on the game's `widget/button` sprite, or custom GUI atlas
+/// sprites when [`Button::sprites`] is set.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -86,23 +124,45 @@ pub struct Button {
     pub label: Text,
     /// An inactive button is greyed out, takes no press and is skipped by Tab.
     pub active: bool,
+    /// Optional custom GUI atlas sprites and label offset; `None` draws the vanilla nine-slice
+    /// button art.
+    pub sprites: Option<ButtonSprites>,
 }
 
 impl Button {
-    /// An active button.
+    /// An active button with vanilla `widget/button` art.
     pub fn new(rect: [f32; 4], label: Text) -> Self {
         Self {
             rect,
             label,
             active: true,
+            sprites: None,
         }
+    }
+}
+
+type TextFormatterFn = dyn Fn(&str, usize) -> String + Send + Sync;
+
+/// Display-only transform for a [`TextField`]'s drawn and narrated text.
+#[derive(Clone)]
+struct TextFormatter(Arc<TextFormatterFn>);
+
+impl std::fmt::Debug for TextFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<formatter>")
+    }
+}
+
+impl PartialEq for TextFormatter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
 /// A single-line text field (`EditBox`).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
+// no wire: holds a display formatter closure; mod-side state, only TextFieldView crosses
 pub struct TextField {
     /// Where it is, `[x, y, width, height]` in GUI pixels (vanilla's are 20 high).
     pub rect: [f32; 4],
@@ -124,6 +184,8 @@ pub struct TextField {
     edges: Vec<f32>,
     /// `host.millis()` when the caret last moved: it blinks from there.
     moved_at: u64,
+    /// Optional display-only formatter for drawn and narrated text (`EditBox.setFormatter`).
+    formatter: Option<TextFormatter>,
 }
 
 impl TextField {
@@ -140,6 +202,7 @@ impl TextField {
             scroll: 0,
             edges: Vec::new(),
             moved_at: 0,
+            formatter: None,
         }
     }
 
@@ -152,6 +215,48 @@ impl TextField {
     pub fn set_value(&mut self, value: &str) {
         self.edit.set_value(value);
         self.scroll_to_cursor();
+    }
+
+    /// `EditBox.setFormatter`: sets a display-only transform applied to the drawn and narrated
+    /// text (for example, masking passwords with `*`). Storage ([`Self::value`], [`Self::edit`]),
+    /// editing, and clipboard shortcuts keep the real text.
+    ///
+    /// The cursor, selection, scroll and clicks count characters, so the formatter must answer
+    /// one character for each one it is given. A longer answer is cut to that length and a
+    /// shorter one is filled out with `*`.
+    pub fn set_formatter(
+        &mut self,
+        formatter: impl Fn(&str, usize) -> String + Send + Sync + 'static,
+    ) {
+        self.formatter = Some(TextFormatter(Arc::new(formatter)));
+    }
+
+    /// Builder form of [`Self::set_formatter`].
+    pub fn with_formatter(
+        mut self,
+        formatter: impl Fn(&str, usize) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.set_formatter(formatter);
+        self
+    }
+
+    /// Removes any display formatter set with [`Self::set_formatter`], drawing and narrating the
+    /// stored value verbatim again.
+    pub fn clear_formatter(&mut self) {
+        self.formatter = None;
+    }
+
+    /// The text as drawn and narrated: transformed by the formatter when one is set, otherwise
+    /// the stored value verbatim.
+    pub fn formatted_value(&self) -> String {
+        match &self.formatter {
+            Some(formatter) => (formatter.0)(&self.edit.value, 0)
+                .chars()
+                .chain(std::iter::repeat('*'))
+                .take(char_len(&self.edit.value))
+                .collect(),
+            None => self.edit.value.clone(),
+        }
     }
 
     /// `EditBox.scrollTo` without the font: back to the cursor when it is left of what shows,
@@ -187,12 +292,21 @@ impl TextField {
 
     /// What the game draws.
     fn view(&self, focused: bool, now: u64) -> TextFieldView {
+        let value = self.formatted_value();
+        // The game tells a full field (a bar for its caret) from the drawn text's UTF-16
+        // length, so move the limit to match whether the stored text fills the field.
+        let shown = utf16_len(&value);
+        let max_length = if utf16_len(&self.edit.value) >= self.edit.max_length {
+            self.edit.max_length.min(shown)
+        } else {
+            self.edit.max_length.max(shown + 1)
+        };
         TextFieldView {
             rect: self.rect,
-            value: self.edit.value.clone(),
+            value,
             cursor: self.edit.cursor,
             highlight: self.edit.highlight,
-            max_length: self.edit.max_length,
+            max_length,
             scroll: self.scroll,
             focused,
             caret_shown: focused
@@ -264,7 +378,7 @@ impl TextFieldLayout {
 /// A widget of a group.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
+// no wire: holds TextField and its formatter closure; mod-side state
 pub enum Widget {
     /// A button.
     Button(Button),
@@ -296,7 +410,7 @@ fn over([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
 /// The widgets of one screen in focus order, and which one has the keyboard focus.
 #[derive(Clone, Debug, Default, PartialEq)]
 // exhaustive: every field is private; mods build it with `Widgets::new`
-#[derive(horizon_mod_api_macros::Wire)]
+// no wire: holds Widget; mod-side state
 pub struct Widgets {
     widgets: Vec<Widget>,
     focus: Option<usize>,
@@ -403,7 +517,13 @@ impl Widgets {
             match widget {
                 Widget::Button(button) => {
                     let highlighted = button.active && (focused || over(button.rect, mouse));
-                    draw.widget_button(button.rect, &button.label, button.active, highlighted)?;
+                    draw.widget_button_with_sprites(
+                        button.rect,
+                        &button.label,
+                        button.active,
+                        highlighted,
+                        button.sprites.as_ref(),
+                    )?;
                 }
                 Widget::TextField(field) => {
                     let layout = draw.widget_text_field(&field.view(focused, now));

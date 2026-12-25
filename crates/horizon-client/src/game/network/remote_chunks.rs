@@ -5,8 +5,8 @@
 use super::Game;
 use horizon_client::{
     chunk::{
-        BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy, known_block_state,
-        known_blocks_only, shared_generation,
+        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, FullLight, Light, NibbleRows,
+        Section, block_strategy, known_block_state, known_blocks_only, shared_generation,
     },
     streaming::Streaming,
 };
@@ -14,7 +14,7 @@ use horizon_core::paletted::{PalettedContainer, Strategy, storage_len};
 use horizon_mod_runtime::attachments::Holder;
 use horizon_protocol::{
     buf::{Reader, bit},
-    chunk::{LightData, Paletted, SectionLight},
+    chunk::{LightData, Paletted, SectionLight, storage_get},
     packets::play::{self, Clientbound as C},
     registry::DimensionType,
 };
@@ -40,6 +40,8 @@ pub(super) struct ChunkFormat {
     pub(super) has_skylight: bool,
     biome_map: Vec<u16>,
     biome_bits: u8,
+    /// A biome per quart cell, as a server through 26.3 sends them; 26.4's come per block.
+    noise_biomes: bool,
 }
 
 /// Per-worker reusable scratch buffers for [`ChunkFormat::column_with_scratch`].
@@ -77,13 +79,25 @@ fn biome_container_from_cells(cells: &[u32; 64]) -> PalettedContainer {
     }
 }
 
-fn repeat_biome_layer(source: &PalettedContainer, layer: usize) -> PalettedContainer {
+/// A section of `source`'s biomes in every layer of its bottom (`top` false) or top layer: what the
+/// client column holds past the level's sections.
+fn repeat_biome_layer(source: &PalettedContainer, top: bool) -> PalettedContainer {
+    let strategy = source.strategy();
     if source.bits() == 0 {
-        return PalettedContainer::new(BIOME_STRATEGY, source.get(0));
+        return PalettedContainer::new(strategy, source.get(0));
     }
-    let base = layer * 16;
-    let cells: [u32; 64] = std::array::from_fn(|j| source.get(base + (j & 15)));
-    biome_container_from_cells(&cells)
+    // A layer of quart cells is 16 entries, one of blocks 256.
+    let layer = strategy.entries() / if strategy == BIOME_STRATEGY { 4 } else { 16 };
+    let base = if top { strategy.entries() - layer } else { 0 };
+    let cells: Vec<u32> = (0..strategy.entries())
+        .map(|j| source.get(base + j % layer))
+        .collect();
+    let first = cells[0];
+    if cells.iter().all(|&c| c == first) {
+        PalettedContainer::new(strategy, first)
+    } else {
+        PalettedContainer::from_values(strategy, &cells)
+    }
 }
 
 fn unpack_wire_biomes(words: &[u64], bits: u8, out: &mut [u32; 64]) {
@@ -208,10 +222,8 @@ fn uniform_nibble_layer(slice: &[u8]) -> Option<u8> {
 }
 
 #[inline]
-fn copy_nibble_layer(slice: &[u8]) -> Box<[u8; 2048]> {
-    let mut out = Box::new([0u8; 2048]);
-    out.copy_from_slice(slice);
-    out
+fn copy_nibble_layer(slice: &[u8]) -> NibbleRows {
+    NibbleRows::from_layer(slice.try_into().expect("a 2048-byte layer"))
 }
 
 #[inline]
@@ -233,14 +245,13 @@ fn nibble_slice(slice: &[u8], i: usize) -> u8 {
     (slice[i >> 1] >> ((i & 1) << 2)) & 15
 }
 
-fn combine_sky_and_block(sky: &[u8], block: &[u8]) -> Box<[u8; 4096]> {
-    let mut out = Box::new([0u8; 4096]);
-    let (pairs, _) = out.as_chunks_mut::<2>();
-    for (pair, (&s, &b)) in pairs.iter_mut().zip(sky.iter().zip(block)) {
-        pair[0] = ((s & 0x0F) << 4) | (b & 0x0F);
-        pair[1] = (s & 0xF0) | (b >> 4);
-    }
-    out
+/// Map wire ids to local biome ids when a recording lacks registry data.
+pub(super) fn default_biome_map(biomes: &horizon_client::biome::Biomes) -> Vec<u16> {
+    biomes
+        .registry_order()
+        .into_iter()
+        .map(|name| biomes.id(name))
+        .collect()
 }
 
 impl ChunkFormat {
@@ -252,7 +263,20 @@ impl ChunkFormat {
             has_skylight: dimension.has_skylight,
             biome_map,
             biome_bits,
+            noise_biomes: false,
         }
+    }
+    /// Reads a biome per quart cell (a server through 26.3) rather than per block.
+    pub(super) fn with_noise_biomes(self, noise_biomes: bool) -> Self {
+        Self {
+            noise_biomes,
+            ..self
+        }
+    }
+    /// Until a replay supplies its registry, local biomes only map ids. A zero
+    /// minimum lets each direct container use its recorded bits per entry.
+    pub(super) fn for_replay(biome_map: Vec<u16>) -> Self {
+        Self::new(&DimensionType::vanilla("minecraft:overworld"), biome_map, 0)
     }
     /// Decodes into chunks of `column`.
     pub(super) fn in_column(self, column: ColumnLayout) -> Self {
@@ -265,6 +289,7 @@ impl ChunkFormat {
     pub(super) fn with_dimension(&self, dimension: &DimensionType) -> Self {
         Self {
             column: self.column,
+            noise_biomes: self.noise_biomes,
             ..Self::new(dimension, self.biome_map.clone(), self.biome_bits)
         }
     }
@@ -279,6 +304,9 @@ impl ChunkFormat {
         r: &mut Reader<'_>,
         keep: bool,
     ) -> Result<Option<PalettedContainer>, String> {
+        if !self.noise_biomes {
+            return self.decode_block_biomes(r, keep);
+        }
         let wire = r.u8().map_err(|e| e.to_string())?;
         if wire == 0 {
             let raw = r.varint().map_err(|e| e.to_string())?;
@@ -360,6 +388,91 @@ impl ChunkFormat {
             *c = self.map_biome(*c as i32);
         }
         Ok(Some(biome_container_from_cells(&cells)))
+    }
+
+    /// 26.4's biome container (`Strategy.createForBiomes`, a biome per block): palettes up to 8 bits,
+    /// each as wide as the wire says, then the server's global palette.
+    fn decode_block_biomes(
+        &self,
+        r: &mut Reader<'_>,
+        keep: bool,
+    ) -> Result<Option<PalettedContainer>, String> {
+        const ENTRIES: usize = 4096;
+        let wire = r.u8().map_err(|e| e.to_string())?;
+        if wire == 0 {
+            let raw = r.varint().map_err(|e| e.to_string())?;
+            return Ok(
+                keep.then(|| PalettedContainer::new(BLOCK_BIOME_STRATEGY, self.map_biome(raw)))
+            );
+        }
+        let (has_palette, bits) = if wire <= 8 {
+            (true, wire)
+        } else {
+            (false, self.biome_bits.max(wire))
+        };
+        if bits > 32 {
+            return Err(format!("{bits} bits per entry, more than 32"));
+        }
+        let palette = if has_palette {
+            let n = r.count(1 << bits).map_err(|e| e.to_string())?;
+            (0..n)
+                .map(|_| r.varint().map_err(|e| e.to_string()))
+                .collect::<Result<Vec<i32>, String>>()?
+        } else {
+            Vec::new()
+        };
+        let raw_words = r
+            .bytes(storage_len(bits, ENTRIES) * 8)
+            .map_err(|e| e.to_string())?;
+        if !keep {
+            return Ok(None);
+        }
+        let words: Vec<u64> = raw_words
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|w| u64::from_be_bytes(*w))
+            .collect();
+        let mapped: Vec<u32> = palette.iter().map(|&b| self.map_biome(b)).collect();
+        if mapped.len() >= 2
+            && all_distinct(&mapped)
+            && let Ok(c) = PalettedContainer::from_wire(
+                BLOCK_BIOME_STRATEGY,
+                bits,
+                mapped.clone(),
+                words.clone(),
+            )
+        {
+            return Ok(Some(match c.uniform() {
+                Some(v) => PalettedContainer::new(BLOCK_BIOME_STRATEGY, v),
+                None => c,
+            }));
+        }
+        // A palette naming one biome twice (two server biomes the client has as one), or the global
+        // palette: biome by biome.
+        let per = 64 / usize::from(bits);
+        let mask = if bits == 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << bits) - 1
+        };
+        let default_biome = self.map_biome(0);
+        let cells: Vec<u32> = (0..ENTRIES)
+            .map(|i| {
+                let raw = (words[i / per] >> ((i % per) * usize::from(bits)) & mask) as usize;
+                if has_palette {
+                    mapped.get(raw).copied().unwrap_or(default_biome)
+                } else {
+                    self.map_biome(raw as i32)
+                }
+            })
+            .collect();
+        let first = cells[0];
+        Ok(Some(if cells.iter().all(|&c| c == first) {
+            PalettedContainer::new(BLOCK_BIOME_STRATEGY, first)
+        } else {
+            PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, &cells)
+        }))
     }
 
     fn decode_light_into(&self, light: &LightData, sections: &mut [Section]) {
@@ -463,7 +576,10 @@ impl ChunkFormat {
                         }
                         (None, None) => {
                             above_uniform = unpack_bottom_row(sl, &mut above);
-                            Light::Full(combine_sky_and_block(sl, bl))
+                            Light::Full(Box::new(FullLight {
+                                sky: copy_nibble_layer(sl),
+                                block: copy_nibble_layer(bl),
+                            }))
                         }
                     }
                 }
@@ -513,6 +629,28 @@ impl ChunkFormat {
         self.column_with_scratch(p, &mut scratch)
     }
 
+    /// One packet heightmap of `kind` (1 `WORLD_SURFACE`, 4 `MOTION_BLOCKING` -- the two
+    /// this client column keeps) as absolute heights, from its `SimpleBitStorage` longs
+    /// (`Heightmap.setRawData`: bits for the dimension's height, values offset from its
+    /// minimum Y). A map of the wrong length is ignored, so the column primes it from its
+    /// sections as vanilla does.
+    fn packet_heightmap(&self, heightmaps: &[(i32, Vec<i64>)], kind: i32) -> Option<[i16; 256]> {
+        let raw = &heightmaps.iter().find(|(t, _)| *t == kind)?.1;
+        let height = self.sections as i32 * 16;
+        let mut bits = 0u8;
+        while (1i64 << bits) < i64::from(height) + 1 {
+            bits += 1;
+        }
+        if bits == 0 || raw.len() != storage_len(bits, 256) {
+            return None;
+        }
+        let mut heights = [0i16; 256];
+        for (i, height) in heights.iter_mut().enumerate() {
+            *height = (self.min_y + storage_get(raw, bits, i) as i32) as i16;
+        }
+        Some(heights)
+    }
+
     fn column_with_scratch(
         &self,
         p: &play::LevelChunkWithLight,
@@ -552,19 +690,19 @@ impl ChunkFormat {
                 }
                 if let Some(biomes) = biomes {
                     if keep_first {
-                        first_biomes = Some(repeat_biome_layer(&biomes, 0));
+                        first_biomes = Some(repeat_biome_layer(&biomes, false));
                     }
                     if keep_last {
-                        last_biomes = Some(repeat_biome_layer(&biomes, 3));
+                        last_biomes = Some(repeat_biome_layer(&biomes, true));
                     }
                     slot.biomes = biomes;
                 }
             } else if let Some(biomes) = biomes {
                 if keep_first {
-                    first_biomes = Some(repeat_biome_layer(&biomes, 0));
+                    first_biomes = Some(repeat_biome_layer(&biomes, false));
                 }
                 if keep_last {
-                    last_biomes = Some(repeat_biome_layer(&biomes, 3));
+                    last_biomes = Some(repeat_biome_layer(&biomes, true));
                 }
             }
         }
@@ -591,6 +729,14 @@ impl ChunkFormat {
             self.column,
             &mut scratch.sections,
             generation,
+        );
+        // LevelChunk.replaceWithPacketData: the packet's heightmaps are installed
+        // (`ChunkAccess.setHeightmap`) on a new column and a resent one alike -- both
+        // reach `remote_chunk` as this decoded column.
+        chunk.install_packet_heightmaps(
+            self.packet_heightmap(&p.chunk.heightmaps, 1),
+            self.packet_heightmap(&p.chunk.heightmaps, 4),
+            self.min_y,
         );
         chunk.lit = true;
         chunk.light_loaded = true;
@@ -666,10 +812,10 @@ impl ChunkFormat {
                 self.decode_biome_container(&mut r, in_column || keep_first || keep_last)?;
             if let Some(biomes) = biomes {
                 if keep_first {
-                    first_biomes = Some(repeat_biome_layer(&biomes, 0));
+                    first_biomes = Some(repeat_biome_layer(&biomes, false));
                 }
                 if keep_last {
-                    last_biomes = Some(repeat_biome_layer(&biomes, 3));
+                    last_biomes = Some(repeat_biome_layer(&biomes, true));
                 }
                 if in_column {
                     parsed.push((target as usize, biomes));
@@ -799,6 +945,38 @@ struct Retirement {
     done: mpsc::Receiver<WorkResult>,
 }
 
+/// Between ticks, do only ready work. At a tick boundary the client must
+/// retire the entire captured turn before it can simulate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ingress {
+    Frame,
+    Tick,
+}
+
+impl Retirement {
+    /// Wait only for submitted work, never for another network packet. Keep
+    /// out-of-order results until their slot reaches the front.
+    fn take(&mut self, seq: u64, phase: Ingress) -> Option<Decoded> {
+        if let Some(decoded) = self.ready.remove(&seq) {
+            return Some(decoded);
+        }
+        if seq >= self.next_submit {
+            return None;
+        }
+        loop {
+            let result = match phase {
+                Ingress::Frame => self.done.try_recv().ok()?,
+                Ingress::Tick => self.done.recv().ok()?,
+            };
+            let decoded = (result.packet, result.column);
+            if result.seq == seq {
+                return Some(decoded);
+            }
+            self.ready.insert(result.seq, decoded);
+        }
+    }
+}
+
 /// Worker threads that decode chunk packets in parallel while returning
 /// results strictly in the order they arrived, one per `submit`.
 pub(super) struct ChunkDecoder {
@@ -809,6 +987,13 @@ pub(super) struct ChunkDecoder {
 
 impl ChunkDecoder {
     pub(super) fn new() -> Self {
+        Self::with_poll(horizon_threads::RELEASE_POLL, None)
+    }
+
+    fn with_poll(
+        poll: std::time::Duration,
+        on_release: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    ) -> Self {
         let (finished, done) = mpsc::channel();
         let queue = Arc::new((
             Mutex::new(DecoderQueue {
@@ -826,11 +1011,13 @@ impl ChunkDecoder {
             let queue = Arc::clone(&queue);
             let finished = finished.clone();
             let alive = Arc::clone(&workers_alive);
+            let on_release = on_release.clone();
             let builder = std::thread::Builder::new()
                 .name(format!("Chunk decoder {i}"))
                 .spawn(move || {
                     horizon_threads::chunk_decoder_current();
                     let mut scratch = DecodeScratch::default();
+                    let mut release_seen = horizon_threads::release_seen();
                     'worker: loop {
                         let job = {
                             let mut q = match queue.0.lock() {
@@ -844,10 +1031,25 @@ impl ChunkDecoder {
                                 if let Some(job) = q.jobs.pop_front() {
                                     break job;
                                 }
-                                q = match queue.1.wait(q) {
-                                    Ok(guard) => guard,
+                                let (next, wait) = match queue.1.wait_timeout(q, poll) {
+                                    Ok(res) => res,
                                     Err(_) => break 'worker,
                                 };
+                                q = next;
+                                if wait.timed_out()
+                                    && horizon_threads::release_asked(&mut release_seen)
+                                {
+                                    drop(q);
+                                    scratch.sections = Vec::new();
+                                    horizon_threads::release_free_memory();
+                                    if let Some(hook) = &on_release {
+                                        hook(scratch.sections.capacity());
+                                    }
+                                    q = match queue.0.lock() {
+                                        Ok(q) => q,
+                                        Err(_) => break 'worker,
+                                    };
+                                }
                             }
                         };
                         let result =
@@ -879,6 +1081,13 @@ impl ChunkDecoder {
                             .is_err()
                         {
                             break;
+                        }
+                        if horizon_threads::release_asked(&mut release_seen) {
+                            scratch.sections = Vec::new();
+                            horizon_threads::release_free_memory();
+                            if let Some(hook) = &on_release {
+                                hook(scratch.sections.capacity());
+                            }
                         }
                     }
                     alive.fetch_sub(1, Ordering::Relaxed);
@@ -934,46 +1143,43 @@ impl ChunkDecoder {
         None
     }
 
-    /// The oldest submitted packet and its column, unless it is still
-    /// decoding: a frame never waits for the decoder.
-    pub(super) fn next(&self) -> Next {
+    /// The oldest submitted packet and its column, in submission order.
+    pub(super) fn next(&self, phase: Ingress) -> Next {
         let mut ret = match self.retirement.lock() {
             Ok(r) => r,
             Err(_) => return Next::Lost,
         };
-        while let Ok(res) = ret.done.try_recv() {
-            ret.ready.insert(res.seq, (res.packet, res.column));
-        }
-        let next_deliver = ret.next_deliver;
-        if let Some(decoded) = ret.ready.remove(&next_deliver) {
+        let seq = ret.next_deliver;
+        if let Some(decoded) = ret.take(seq, phase) {
             ret.next_deliver += 1;
             return Next::Ready(decoded);
         }
         if self.workers_alive.load(Ordering::Relaxed) == 0 {
+            ret.next_deliver += u64::from(seq < ret.next_submit);
             return Next::Lost;
         }
         Next::Decoding
     }
 
-    /// How many of the next `required` submitted packets would deliver now,
-    /// in order, without waiting. A bundle asks for its own chunk count only,
-    /// so it never scans a whole decoded run; a bundle without chunks asks
-    /// for none and returns before touching the retirement lock.
-    pub(super) fn ready_run(&self, required: usize) -> usize {
+    /// Check only a closed bundle's own chunk slots before releasing any
+    /// of its members. A bundle without chunks never touches the lock.
+    pub(super) fn ready_run(&self, required: usize, phase: Ingress) -> usize {
         if required == 0 {
             return 0;
         }
         let mut ret = match self.retirement.lock() {
             Ok(r) => r,
-            Err(_) => return 0,
+            Err(_) => return usize::MAX,
         };
-        while let Ok(res) = ret.done.try_recv() {
-            ret.ready.insert(res.seq, (res.packet, res.column));
-        }
-        let mut seq = ret.next_deliver;
         let mut ready = 0;
-        while ready < required && ret.ready.contains_key(&seq) {
-            seq += 1;
+        while ready < required {
+            let seq = ret.next_deliver + ready as u64;
+            if !ret.ready.contains_key(&seq) {
+                let Some(decoded) = ret.take(seq, phase) else {
+                    break;
+                };
+                ret.ready.insert(seq, decoded);
+            }
             ready += 1;
         }
         // A dead decoder cannot make progress. Let the bundle through; `next`
@@ -1072,6 +1278,22 @@ impl Game<'_> {
             }
         };
         let (x, z) = (p.x, p.z);
+        // The column takes its ring slot, new or sent again. A replay also plays columns the
+        // recording client ignored as outside its view: those are tracked and evict nothing.
+        let evicted = match self.remote.as_mut() {
+            Some(r) if Self::chunk_inside_remote_range(r.chunk_center, r.view_distance, x, z) => {
+                r.chunk_slots.insert(r.view_distance, (x, z))
+            }
+            Some(r) => {
+                r.chunk_slots.record(r.view_distance, (x, z));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        if !evicted.is_empty() {
+            let mut gone = evicted.into_iter().collect();
+            self.forget_remote_columns(&mut gone, true);
+        }
         // A column sent again while it is resident (a bulk edit): only what changed is lit and meshed again.
         let resident = self.world.chunks.contains_key(&(x, z));
         if resident {
@@ -1180,6 +1402,8 @@ impl Game<'_> {
             return;
         }
         let layers = format.light_slices(&p.light);
+        self.streaming
+            .light_backlog_first(&mut self.world, [(p.x, p.z)]);
         let Some(changed) = self.world.chunks.mutate_chunk((p.x, p.z), |chunk| {
             horizon_client::light::update_light_layers(
                 Arc::make_mut(chunk),
@@ -1195,237 +1419,5 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_protocol::chunk::{ChunkData, Paletted, Section as Wire, Strategy as Wiring};
-
-    /// A column of `state` with biome 1 everywhere, unlit.
-    fn packet(x: i32, state: i32) -> Box<C> {
-        let section = Wire {
-            non_empty: 4096,
-            fluids: 0,
-            states: Paletted::from_values(&[state; 4096], Wiring::Blocks, 16),
-            biomes: Paletted::from_values(&[1; 64], Wiring::Biomes, 2),
-        };
-        let none = LightData {
-            sky_mask: Vec::new(),
-            block_mask: Vec::new(),
-            empty_sky_mask: Vec::new(),
-            empty_block_mask: Vec::new(),
-            sky: Vec::new(),
-            block: Vec::new(),
-        };
-        Box::new(C::LevelChunkWithLight(play::LevelChunkWithLight {
-            x,
-            z: -3,
-            chunk: ChunkData {
-                heightmaps: Vec::new(),
-                buffer: ChunkData::from_sections(&vec![section; 24]),
-                block_entities: Vec::new(),
-            },
-            light: none,
-        }))
-    }
-
-    /// Columns come back one per packet, in the order the packets went in,
-    /// as the frame would have decoded them itself.
-    #[test]
-    fn the_decoder_returns_columns_in_order() {
-        let overworld = DimensionType::vanilla("minecraft:overworld");
-        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
-        let decoder = ChunkDecoder::new();
-        for x in 0..20 {
-            assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
-        }
-        for x in 0..20 {
-            let (packet, column) = loop {
-                match decoder.next() {
-                    Next::Ready(decoded) => break decoded,
-                    Next::Decoding => std::thread::yield_now(),
-                    Next::Lost => panic!("the decoder stopped"),
-                }
-            };
-            let C::LevelChunkWithLight(p) = *packet else {
-                panic!("not a chunk packet");
-            };
-            let (column, direct) = (column.unwrap(), format.column(&p).unwrap());
-            assert_eq!((column.x, column.z), (x, -3));
-            for (cx, y, cz) in [(0, -64, 0), (5, 70, 9), (15, 319, 15)] {
-                assert_eq!(column.get(cx, y, cz), 1 + x as u32);
-                assert_eq!(column.get(cx, y, cz), direct.get(cx, y, cz));
-                // Wire biome 1 is our biome 7.
-                assert_eq!(column.biome(cx, y, cz), 7);
-            }
-        }
-        assert!(matches!(decoder.next(), Next::Decoding));
-    }
-
-    /// Large bursts of chunk packets (e.g. 128 columns arriving together)
-    /// decode concurrently and retire in strict sequential FIFO order.
-    #[test]
-    fn the_decoder_handles_large_bursts_in_strict_fifo() {
-        let overworld = DimensionType::vanilla("minecraft:overworld");
-        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
-        let decoder = ChunkDecoder::new();
-        for x in 0..128 {
-            assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
-        }
-        for x in 0..128 {
-            let (packet, column) = loop {
-                match decoder.next() {
-                    Next::Ready(decoded) => break decoded,
-                    Next::Decoding => std::thread::yield_now(),
-                    Next::Lost => panic!("the decoder stopped"),
-                }
-            };
-            let C::LevelChunkWithLight(p) = *packet else {
-                panic!("not a chunk packet");
-            };
-            assert_eq!(p.x, x);
-            let column = column.unwrap();
-            assert_eq!((column.x, column.z), (x, -3));
-        }
-        assert!(matches!(decoder.next(), Next::Decoding));
-    }
-
-    /// `ready_run` stops once the caller's count is reached: a bundle asks
-    /// only for its own chunks, not for everything decoded behind them.
-    #[test]
-    fn ready_run_stops_at_the_required_count() {
-        let overworld = DimensionType::vanilla("minecraft:overworld");
-        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
-        let decoder = ChunkDecoder::new();
-        assert_eq!(decoder.ready_run(0), 0);
-        for x in 0..4 {
-            assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
-        }
-        let start = std::time::Instant::now();
-        while decoder.ready_run(4) < 4 {
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
-                "the decoder stopped"
-            );
-            std::thread::yield_now();
-        }
-        assert_eq!(decoder.ready_run(0), 0);
-        assert_eq!(decoder.ready_run(1), 1);
-        assert_eq!(decoder.ready_run(2), 2);
-        assert_eq!(decoder.ready_run(4), 4);
-        assert_eq!(decoder.ready_run(5), 4);
-    }
-
-    /// `LevelChunk.replaceBiomes`: the packet's containers go to the
-    /// dimension's sections (y 0 to 255 in the Nether), mapped to our biome
-    /// table; the blocks stay, and the sections outside the dimension take
-    /// its nearest biomes as a chunk packet's do.
-    #[test]
-    fn chunks_biomes_replace_a_columns_biomes() {
-        let nether = DimensionType::vanilla("minecraft:the_nether");
-        let format = ChunkFormat::new(&nether, vec![0, 7, 9], 2);
-        let mut chunk = Chunk::empty(2, -3);
-        chunk.set(3, 70, 4, 5);
-        // Wire biome 1 everywhere, with 2 in the lowest and the highest cells.
-        let containers: Vec<Paletted> = (0..nether.sections())
-            .map(|i| {
-                let mut cells = [1; 64];
-                if i == 0 {
-                    cells[0] = 2;
-                }
-                if i == nether.sections() - 1 {
-                    cells[63] = 2;
-                }
-                Paletted::from_values(&cells, Wiring::Biomes, 2)
-            })
-            .collect();
-        let data = play::ChunkBiomeData::from_biomes([2, -3], &containers);
-        format.replace_biomes(&mut chunk, &data).unwrap();
-        assert_eq!(chunk.get(3, 70, 4), 5);
-        assert_eq!(chunk.biome(8, 70, 8), 7);
-        assert_eq!(chunk.biome(0, 0, 0), 9);
-        assert_eq!(chunk.biome(4, 0, 0), 7);
-        assert_eq!(chunk.biome(15, 255, 15), 9);
-        // Below and above the Nether: its bottom and top cell layers.
-        assert_eq!(chunk.biome(0, -64, 0), 9);
-        assert_eq!(chunk.biome(15, 319, 15), 9);
-        assert_eq!(chunk.biome(0, 319, 0), 7);
-        // A buffer short of the dimension's sections changes nothing.
-        let short = play::ChunkBiomeData::from_biomes([2, -3], &containers[..3]);
-        let mut other = Chunk::empty(2, -3);
-        assert!(format.replace_biomes(&mut other, &short).is_err());
-        assert_eq!(other.biome(8, 70, 8), 0);
-    }
-
-    #[test]
-    fn decoder_recovers_after_truncated_packet_and_preserves_fifo_order() {
-        let overworld = DimensionType::vanilla("minecraft:overworld");
-        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
-        let mixed_states: [i32; 4096] = std::array::from_fn(|i| (i & 3) as i32);
-        let mixed_section = Wire {
-            non_empty: 3072,
-            fluids: 0,
-            states: Paletted::from_values(&mixed_states, Wiring::Blocks, 16),
-            biomes: Paletted::from_values(&[1; 64], Wiring::Biomes, 2),
-        };
-        let truncated = Box::new(C::LevelChunkWithLight(play::LevelChunkWithLight {
-            x: 1,
-            z: -3,
-            chunk: ChunkData {
-                heightmaps: Vec::new(),
-                // Only 4 of 24 sections so column_with_scratch populates scratch.sections before failing.
-                buffer: ChunkData::from_sections(&vec![mixed_section; 4]),
-                block_entities: Vec::new(),
-            },
-            light: LightData {
-                sky_mask: Vec::new(),
-                block_mask: Vec::new(),
-                empty_sky_mask: Vec::new(),
-                empty_block_mask: Vec::new(),
-                sky: Vec::new(),
-                block: Vec::new(),
-            },
-        }));
-
-        let decoder = ChunkDecoder::new();
-        assert!(decoder.submit(format.clone(), packet(0, 1)).is_none());
-        assert!(decoder.submit(format.clone(), truncated).is_none());
-        assert!(decoder.submit(format.clone(), packet(2, 3)).is_none());
-
-        let mut results = Vec::new();
-        for _ in 0..3 {
-            let (pkt, col) = loop {
-                match decoder.next() {
-                    Next::Ready(decoded) => break decoded,
-                    Next::Decoding => std::thread::yield_now(),
-                    Next::Lost => panic!("the decoder stopped"),
-                }
-            };
-            let C::LevelChunkWithLight(p) = *pkt else {
-                panic!("not a chunk packet");
-            };
-            results.push((p.x, col));
-        }
-        assert_eq!(results[0].0, 0);
-        assert_eq!(results[0].1.as_ref().unwrap().get(0, 0, 0), 1);
-        assert_eq!(results[1].0, 1);
-        assert!(results[1].1.is_err());
-        assert_eq!(results[2].0, 2);
-        assert_eq!(results[2].1.as_ref().unwrap().get(0, 0, 0), 3);
-
-        // Borrowed light_slices matches the owned mod-point ChunkFormat::light layers.
-        let light = LightData {
-            sky_mask: vec![0b0000_0010],
-            block_mask: vec![0b0000_0100],
-            empty_sky_mask: vec![0b0000_0100],
-            empty_block_mask: vec![0b0000_0010],
-            sky: vec![vec![0x5A; 2048]],
-            block: vec![vec![0x3C; 2048]],
-        };
-        let (owned, _) = format.light(&light);
-        let borrowed = format.light_slices(&light);
-        assert_eq!(owned.len(), borrowed.len());
-        for (a, b) in owned.iter().zip(&borrowed) {
-            assert_eq!(a.0.as_deref(), b.0);
-            assert_eq!(a.1.as_deref(), b.1);
-        }
-    }
-}
+#[path = "remote_chunks/tests.rs"]
+mod tests;

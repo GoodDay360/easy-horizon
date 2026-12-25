@@ -13,11 +13,14 @@ use horizon_protocol::entity_data::Value;
 /// are synced ones (`DATA_WIDTH`, `DATA_HEIGHT`) or the saved `width`/`height`.
 fn box_at(position: Vec3, width: f32, height: f32) -> Aabb {
     let half = f64::from(width) / 2.0;
+    // `EntityDimensions.makeBoundingBox` builds the box with the `AABB`
+    // constructor, which min/max-sorts each axis: a negative synced or saved
+    // height (or width) flips the box rather than collapsing it.
     Aabb::new(
         Vec3::new(position.x - half, position.y, position.z - half),
         Vec3::new(
             position.x + half,
-            position.y + f64::from(height.max(0.0)),
+            position.y + f64::from(height),
             position.z + half,
         ),
     )
@@ -82,49 +85,6 @@ impl Game<'_> {
         };
         i.metadata(values);
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_box_is_centred_on_the_feet_and_grows_with_the_data() {
-        let mut i = RemoteInteraction::new([10.0, 64.0, -3.0]);
-        let b = i.bounds();
-        assert_eq!(
-            (b.min_position().components(), b.max_position().components()),
-            ([9.5, 64.0, -3.5], [10.5, 65.0, -2.5])
-        );
-        i.metadata(&[
-            (8, 0, Value::Float(2.2)),
-            (9, 0, Value::Float(2.2)),
-            (10, 0, Value::Bool(true)),
-        ]);
-        let b = i.bounds();
-        let half = f64::from(2.2f32) / 2.0;
-        let height = f64::from(2.2f32);
-        let (lo, hi) = (b.min_position().components(), b.max_position().components());
-        for (got, want) in lo.iter().zip([10.0 - half, 64.0, -3.0 - half]) {
-            assert!((got - want).abs() < 1e-6, "{lo:?}");
-        }
-        for (got, want) in hi.iter().zip([10.0 + half, 64.0 + height, -3.0 + half]) {
-            assert!((got - want).abs() < 1e-6, "{hi:?}");
-        }
-        assert!(i.response);
-    }
-    #[test]
-    fn a_riding_hitbox_moves_with_its_pivot() {
-        let mut i = RemoteInteraction::new([10.0, 64.0, -3.0]);
-        i.vehicle = Some(9);
-        i.ride_to(glam::DVec3::new(12.0, 65.5, -3.0));
-        assert_eq!(i.position, Vec3::new(12.0, 65.5, -3.0));
-        let b = i.bounds();
-        assert_eq!(
-            (b.min_position().components(), b.max_position().components()),
-            ([11.5, 65.5, -3.5], [12.5, 66.5, -2.5])
-        );
     }
 }
 
@@ -208,5 +168,68 @@ impl InteractionState {
             }
         }
         c.insert("response".into(), Tag::Byte(i8::from(self.response)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_box_is_centred_on_the_feet_and_grows_with_the_data() {
+        let mut i = RemoteInteraction::new([10.0, 64.0, -3.0]);
+        let b = i.bounds();
+        assert_eq!(
+            (b.min_position().components(), b.max_position().components()),
+            ([9.5, 64.0, -3.5], [10.5, 65.0, -2.5])
+        );
+        i.metadata(&[
+            (8, 0, Value::Float(2.2)),
+            (9, 0, Value::Float(2.2)),
+            (10, 0, Value::Bool(true)),
+        ]);
+        let b = i.bounds();
+        let half = f64::from(2.2f32) / 2.0;
+        let height = f64::from(2.2f32);
+        let (lo, hi) = (b.min_position().components(), b.max_position().components());
+        for (got, want) in lo.iter().zip([10.0 - half, 64.0, -3.0 - half]) {
+            assert!((got - want).abs() < 1e-6, "{lo:?}");
+        }
+        for (got, want) in hi.iter().zip([10.0 + half, 64.0 + height, -3.0 + half]) {
+            assert!((got - want).abs() < 1e-6, "{hi:?}");
+        }
+        assert!(i.response);
+    }
+    #[test]
+    fn a_negative_height_flips_the_box_like_the_aabb_constructor() {
+        // `AABB(double,double,double,double,double,double)` min/max-sorts
+        // every axis, so a negative height puts the box below the position
+        // instead of collapsing it to a plane at the feet.
+        let mut i = RemoteInteraction::new([10.0, 64.0, -3.0]);
+        i.metadata(&[(9, 0, Value::Float(-2.0))]);
+        let b = i.bounds();
+        assert_eq!(
+            (b.min_position().components(), b.max_position().components()),
+            ([9.5, 62.0, -3.5], [10.5, 64.0, -2.5])
+        );
+        // A negative width flips x and z the same way.
+        i.metadata(&[(8, 0, Value::Float(-2.0))]);
+        let b = i.bounds();
+        assert_eq!(
+            (b.min_position().components(), b.max_position().components()),
+            ([9.0, 62.0, -4.0], [11.0, 64.0, -2.0])
+        );
+    }
+    #[test]
+    fn a_riding_hitbox_moves_with_its_pivot() {
+        let mut i = RemoteInteraction::new([10.0, 64.0, -3.0]);
+        i.vehicle = Some(9);
+        i.ride_to(glam::DVec3::new(12.0, 65.5, -3.0));
+        assert_eq!(i.position, Vec3::new(12.0, 65.5, -3.0));
+        let b = i.bounds();
+        assert_eq!(
+            (b.min_position().components(), b.max_position().components()),
+            ([11.5, 65.5, -3.5], [12.5, 66.5, -2.5])
+        );
     }
 }

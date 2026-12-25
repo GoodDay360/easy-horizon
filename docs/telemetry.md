@@ -24,7 +24,7 @@ Nothing leaves the machine without consent:
 - `outbox::push` keeps an item only if its kind is allowed.
 - `upload::flush` reads the consent again before sending and deletes any waiting item whose kind the player has turned off since, so with everything off it never opens a connection.
 
-`tests/consent_gating.rs` checks this against a local mock server that counts connections.
+`crates/horizon-telemetry/tests/consent_gating.rs` checks this against a local mock server that counts connections.
 
 ## What is sent
 
@@ -112,7 +112,7 @@ The launcher reads the count when it opens and every minute after, and shows "N 
 ## Bug reports from the game
 
 The pause menu's Report Bugs opens Horizon's report screen instead of Mojang's bug tracker (the screen comes in a
-later merge request; this is the server's side). It is not data collection: nothing is kept on the machine or sent
+later pull request; this is the server's side). It is not data collection: nothing is kept on the machine or sent
 in the background, and no switch above covers it. The player picks "Something works wrong" or "Performance",
 writes a sentence, sees the whole issue as it will be posted, and clicking Send is the consent for that one report.
 
@@ -140,22 +140,22 @@ takes it and opens a public issue in horizon-rust/horizon:
 
 The issue gets `from-game`, plus `bug` and the area, or `perf`. Each piece of the player's text is made inert as
 the website's reports are (no mentions, cross-references or HTML); the log and the measurement sit in code
-blocks, and the log's start goes when the issue would pass GitLab's size limit. The server takes 20 a day from
+blocks, and the log's start goes when the issue would pass GitHub's size limit. The server takes 20 a day from
 everyone (`HORIZON_TELEMETRY_GAME_REPORTS_PER_DAY`), apart from the website's 30, at most 20 an hour and 3 a day from one
 address (`HORIZON_TELEMETRY_REPORTS_PER_ADDRESS_PER_DAY`), and the same report twice in a day gets the first one's issue. It keeps the report's text for 90 days and
-never the sender's address. The answer is the issue's link, which the game shows; the player gets no GitLab
+never the sender's address. The answer is the issue's link, which the game shows; the player gets no GitHub
 notifications.
 
 ## Server
 
 - `POST /v1/batch`
-- `DELETE /v1/installs/<install_id>`: deletes everything sent under that ID.
+- `DELETE /v1/installs/<install_id>`: deletes everything sent under that ID, given the install's delete secret as `Authorization: Bearer <secret>`. The secret is generated with the install ID at consent and kept only in `telemetry/consent.json` on the player's machine; batches carry only its SHA-256 (`delete_hash`), which is what the server stores. Knowing an install ID alone no longer deletes anything once a hash is registered. The exception is an install whose rows arrived before batches carried a hash and so has none registered yet: the first hash any batch registers for it sticks, so someone who knows that ID can register a hash of their own choosing with one crafted batch and then delete the install's earlier rows with the matching secret (and, by registering first, block the owner's own deletion). This lasts only until the owner's next post-fix batch registers its hash or the rows expire with the rest; from then on, a valid deletion removes those earlier rows too.
 - `GET /v1/aggregate`: the anonymous totals the website's results page reads. Its `breakdowns` split the play sessions of the period by hardware class (below), each class with its installs, sessions, hours and mean p50 and p99 frame times. Its `slow_frames` list what froze, per release and step: the slow frames, the sessions and installs that had one, and the longest frame and step, for steps at least as many installs had as the groups need.
 - `GET /v1/benchmarks/summary`: players' benchmark uploads grouped by GPU, CPU, render distance and game for playhorizon.dev/benchmarks. A group shows only with at least 3 different installs, and only its medians and counts: no install ID, day, OS version, driver, exact memory or screen. Uploads are never published one by one. Each group's `breakdowns` count its installs per hardware class.
 - `GET /v1/export/benchmarks` and `GET /v1/export/hardware`: for the maintainers' performance work only, behind a bearer token the public cannot use (404 while the server has none). The raw benchmark reports and the play sessions per machine description, including CPU threads and physical cores, with no minimum group size. Nothing identifying: no install ID, and only what a player already agreed to send (this page's lists).
 - `POST /v1/live` and `GET /v1/live`: the "I'm playing" ping and the live count.
 - `GET /v1/live/history?range=24h|7d|30d|all&series=players|official`: the live count, or the official server's, over time (above).
-- `POST /v1/report`: a bug report from the game, opened as a GitLab issue ([above](#bug-reports-from-the-game)).
+- `POST /v1/report`: a bug report from the game, opened as a GitHub issue ([above](#bug-reports-from-the-game)).
 
 Public output never holds a raw hardware value, only these classes (`src/classes.rs`, the same in the website's `scripts/benchmarks.mjs`, horizon-rust/horizon-site), and a class is published only with at least 3 different installs:
 

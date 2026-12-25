@@ -1,11 +1,11 @@
 diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index 5d0e6f0ce3..c2dc700739 100644
+index 633e7d7e66..f9033e795c 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -198,6 +198,10 @@ impl Launcher {
-             ),
-             proxy_focused: false,
-             proxy_focus: cx.focus_handle(),
+@@ -270,6 +270,10 @@ impl Launcher {
+                     .map(|err| tr(&err).to_string())
+             }),
+             cert_focus: cx.focus_handle(),
 +            offline_input: line_edit::LineEdit::new(String::new(), 16, 20),
 +            offline_focused: false,
 +            offline_focus: cx.focus_handle(),

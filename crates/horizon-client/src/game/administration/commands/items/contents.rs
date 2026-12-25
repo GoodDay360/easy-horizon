@@ -27,7 +27,7 @@ impl<'a> Provider<'a> {
 }
 impl Component {
     pub(super) fn named(name: &str) -> Option<Self> {
-        match name.strip_prefix("minecraft:").unwrap_or(name) {
+        match super::slot_sources::kind(name).as_str() {
             "container" => Some(Self::Container),
             "bundle_contents" => Some(Self::Bundle),
             "charged_projectiles" => Some(Self::Charged),
@@ -139,11 +139,11 @@ impl Game<'_> {
         match component {
             Component::Container => slots.len() < 256,
             Component::Charged => slots.len() < 1024,
-            Component::Bundle => !horizon_client::bundle::Contents::from_items(
+            Component::Bundle => horizon_client::bundle::Contents::from_items(
                 self.res.items(),
                 slots.iter().flatten().cloned().collect(),
             )
-            .is_full(),
+            .is_some_and(|contents| !contents.is_full()),
         }
     }
     fn contents_accepts(
@@ -157,7 +157,11 @@ impl Game<'_> {
             return true;
         }
         let Some(item) = item else { return true };
-        if !horizon_client::menu::container_items::can_be_in_bundle(&self.loop_context, item) {
+        if !horizon_client::menu::container_items::can_be_in_bundle(
+            &self.loop_context,
+            self.res.items(),
+            item,
+        ) {
             return false;
         }
         let rest = slots
@@ -167,11 +171,48 @@ impl Game<'_> {
             .filter_map(|(_, s)| s.clone())
             .collect();
         horizon_client::bundle::Contents::from_items(self.res.items(), rest)
-            .room_for(self.res.items(), item)
-            >= item.count
+            .is_some_and(|contents| contents.room_for(self.res.items(), item) >= item.count)
     }
-    /// ComponentSlotCollection.modifySlots: visit occupied slots only, then
-    /// commit the component through the same live parent slot.
+    /// `SlotCollection.FlatMapped` gives the component collection the live
+    /// parent stack. Editing it never calls the parent container's setItem
+    /// or setChanged, even when the saved stack exceeds its current limit.
+    pub(super) fn store_contents_parent(&mut self, parent: &Slot, stack: ItemStack) -> bool {
+        match parent {
+            Slot::Block(pos, index) => {
+                let key = (pos[0], pos[1], pos[2]);
+                if *index == 0
+                    && let Some(mut tag) = self.pot_tag(*pos)
+                {
+                    self.pot_store(key, &mut tag, Some(stack));
+                    return true;
+                }
+                let Some(live) = self
+                    .world
+                    .block_entities
+                    .get_mut(&key)
+                    .and_then(|entity| entity.slots_mut().get_mut(*index))
+                    .and_then(Option::as_mut)
+                else {
+                    return false;
+                };
+                live.extra = stack.extra;
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+                true
+            }
+            Slot::Ender(i) => self.store_ender_slot(*i, Some(stack)),
+            Slot::Guest(conn, slot) => self
+                .for_player(super::Target::Guest(*conn), |g| {
+                    g.store_contents_parent(slot, stack)
+                })
+                .unwrap_or(false),
+            _ => self.slot_set(parent, Some(stack)),
+        }
+    }
+
+    /// ComponentSlotCollection.modifySlots: SimpleMutableContainer visits
+    /// every slot in the list (empty placeholders included) and the 26.4
+    /// TrackingSlotSelector accepts them all, so an empty slot the modifier
+    /// leaves empty still counts as set; commit through the live parent slot.
     pub(super) fn modify_contents(
         &mut self,
         parent: &Slot,
@@ -185,22 +226,35 @@ impl Game<'_> {
         };
         let mut slots = component.items(&stack);
         let mut changed = 0;
+        let mut mints = Vec::new();
         for i in 0..slots.len() {
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), true) {
+            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
                 continue;
             }
-            let Some(current) = slots[i].clone() else {
-                continue;
-            };
-            let next =
+            let current = slots[i]
+                .clone()
+                .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
+            let original = self.provenance_on().then(|| current.clone());
+            let mut next =
                 modifier(self, current).filter(|s| s.count > 0 && &*s.item != "minecraft:air");
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
+                if let Some(stack) = &mut next
+                    && let Some(mint) =
+                        self.prepare_command_slot_mint(parent, stack, original.as_ref())
+                {
+                    mints.push(mint);
+                }
                 slots[i] = next;
                 changed += 1;
             }
         }
+        if changed == 0 {
+            return 0;
+        }
         component.store(&mut stack, slots);
-        if self.slot_set(parent, Some(stack)) {
+        if self.with_command_mints(parent, mints, |game| {
+            game.store_contents_parent(parent, stack)
+        }) {
             changed
         } else {
             0
@@ -225,6 +279,7 @@ impl Game<'_> {
             .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
         let mut slots = component.items(&stack);
         let mut changed = 0;
+        let mut mints = Vec::new();
         for i in 0..slots.len() {
             if !has_next(items, *position, mode) {
                 break;
@@ -232,8 +287,13 @@ impl Game<'_> {
             if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
                 continue;
             }
-            let next = next_item(items, position, mode);
+            let mut next = next_item(items, position, mode);
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
+                if let Some(stack) = &mut next
+                    && let Some(mint) = self.prepare_command_slot_mint(parent, stack, None)
+                {
+                    mints.push(mint);
+                }
                 slots[i] = next;
                 changed += 1;
             }
@@ -249,7 +309,13 @@ impl Game<'_> {
             if !self.contents_accepts(component, &slots, slots.len(), next.as_ref()) {
                 break;
             }
-            slots.push(next_item(items, position, mode));
+            let mut next = next_item(items, position, mode);
+            if let Some(stack) = &mut next
+                && let Some(mint) = self.prepare_command_slot_mint(parent, stack, None)
+            {
+                mints.push(mint);
+            }
+            slots.push(next);
             changed += 1;
         }
         // ItemStack.EMPTY cannot gain components, though its virtual mutable
@@ -257,8 +323,13 @@ impl Game<'_> {
         if original.is_none() {
             return changed;
         }
+        if changed == 0 {
+            return 0;
+        }
         component.store(&mut stack, slots);
-        if self.slot_set(parent, Some(stack)) {
+        if self.with_command_mints(parent, mints, |game| {
+            game.store_contents_parent(parent, stack)
+        }) {
             changed
         } else {
             0
@@ -334,6 +405,19 @@ mod tests {
             Some(&Tag::compound([("audit", Tag::Int(7))]))
         );
         assert_eq!(Component::Container.items(&parent), slots);
+    }
+
+    #[test]
+    fn leading_colon_component_names_use_the_default_namespace() {
+        assert_eq!(Component::named(":container"), Some(Component::Container));
+        assert_eq!(
+            Component::named(":bundle_contents"),
+            Some(Component::Bundle)
+        );
+        assert_eq!(
+            Component::named(":charged_projectiles"),
+            Some(Component::Charged)
+        );
     }
 
     #[test]

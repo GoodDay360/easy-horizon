@@ -52,7 +52,8 @@ impl Hooks for Containers {
                 )
             },
         );
-        r.item_capability(
+        // The game answers for a glass bottle itself (a third of a bucket of water).
+        r.item_capability_before_game(
             &ITEM_FLUIDS,
             "minecraft:glass_bottle",
             |_: &mut dyn ServerHost, place: &ItemPlace| {

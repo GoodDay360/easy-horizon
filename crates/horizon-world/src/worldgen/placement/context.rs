@@ -4,6 +4,7 @@ use crate::{heightmap::HeightmapType, worldgen::anchor::WorldGenerationContext};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlacementQueryError {
     Unavailable,
+    MissingTopFeature,
     WorkLimit,
     Failed(String),
 }
@@ -12,6 +13,7 @@ impl std::fmt::Display for PlacementQueryError {
         match self {
             Self::WorkLimit => f.write_str("predicate work limit exceeded"),
             Self::Unavailable => f.write_str("placement world query is unavailable"),
+            Self::MissingTopFeature => f.write_str("biome filter requires a top feature"),
             Self::Failed(message) => f.write_str(message),
         }
     }
@@ -64,6 +66,17 @@ pub trait PlacementContext {
         }
         self.block_state(position).map(Some)
     }
+    /// `section_block` for the blocks of one column from `low` up, all inside
+    /// the build height, read faster than one by one. `false`, with `states`
+    /// unspecified, when the world can't, or when a `set_section_block` in the
+    /// column could change how another of its blocks reads.
+    fn section_column(
+        &mut self,
+        _low: [i32; 3],
+        _states: &mut [crate::registry::BlockStateId],
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(false)
+    }
     /// Raw LevelChunkSection write: no heightmap, light, POI or neighbor effects.
     fn set_section_block(
         &mut self,
@@ -71,6 +84,17 @@ pub trait PlacementContext {
         _state: crate::registry::BlockStateId,
     ) -> Result<(), PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
+    }
+    /// `set_section_block` for `len` blocks from `low` up, which `section_column`
+    /// read as `old`.
+    fn set_section_run(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        len: i32,
+        _old: crate::registry::BlockStateId,
+        state: crate::registry::BlockStateId,
+    ) -> Result<(), PlacementQueryError> {
+        (y..y + len).try_for_each(|y| self.set_section_block([x, y, z], state))
     }
     /// ChunkAccess.setBlockState(pos, state, false) in generation (a
     /// ProtoChunk write with its heightmaps, no neighbour or block-entity
@@ -103,6 +127,10 @@ pub trait PlacementContext {
     }
     /// WorldGenLevel.getSeed: the world seed for seed-derived feature noise.
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
+    /// The level's dimension id (`minecraft:overworld`), when known.
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
     /// Set the entity type of the spawner block entity at `position`, when one
@@ -284,11 +312,20 @@ pub trait PlacementContext {
     fn unobstructed_block(&mut self, _position: [i32; 3]) -> Result<bool, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// A raw noise-biome cell in the generation palette, before biome zoom.
+    fn noise_biome_is(&mut self, _quart: [i32; 3], _id: &str) -> Result<bool, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     fn biome_identity(
         &mut self,
         _position: [i32; 3],
     ) -> Result<crate::worldgen::biome::BiomeId, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
+    }
+    /// Canonical biome id (`minecraft:plains`) for a [`BiomeId`] returned by
+    /// [`Self::biome_identity`].
+    fn biome_name(&self, _biome: crate::worldgen::biome::BiomeId) -> Option<&str> {
+        None
     }
     fn top_feature(&self) -> Option<FeatureIdentity> {
         None
@@ -343,6 +380,11 @@ pub trait PlacementContext {
         Ok(())
     }
     fn generation(&self) -> WorldGenerationContext;
+    /// The block registry this world's state ids belong to, for code that reads state ids by
+    /// name or attaches per-registry data; `None` where the world doesn't carry one.
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        None
+    }
     /// Recreate the generation bounds for a block-predicate invocation. World
     /// adapters may perform fallible level/generator queries here; ordinary
     /// placement retains its already-created immutable generation context.
@@ -352,7 +394,7 @@ pub trait PlacementContext {
     /// World minimum, which can differ from the generator's minimum.
     fn min_y(&mut self) -> Result<i32, PlacementQueryError>;
     fn height(&mut self, kind: HeightmapType, x: i32, z: i32) -> Result<i32, PlacementQueryError>;
-    /// Whether any column of the square `x..=x + size`, `z..=z + size` has
+    /// Whether any column of the square `x..x + size`, `z..z + size` has
     /// `height(kind)` at least `y`, read faster than column by column; `None`
     /// when the world can't (callers then ask `height` for each column).
     fn any_height_at_least(

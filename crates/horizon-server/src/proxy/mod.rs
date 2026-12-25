@@ -19,7 +19,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -33,7 +33,9 @@ const SECRET_FILE: &str = "forwarding.secret";
 const OWN_SECRET: &str = ".horizon/proxy-forwarding.secret";
 /// How long a client may take over its handshake and login.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bound a client write so holding or releasing this session cannot stall the rest of the proxy.
+/// Bound a client write before login (handshake, status, login) and during proxy-initiated
+/// holds/disconnects so a stalled peer cannot tie up the proxy; raised to `SEND_DEADLINE` for
+/// relayed play traffic once login completes.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often held players are looked after.
 const TICK: Duration = if cfg!(test) {
@@ -50,6 +52,11 @@ pub struct Inner {
     pub compression: i32,
     keys: Option<auth::Keys>,
     status_enabled: bool,
+    /// `prevent-proxy-connections`: the account service is told the player's address.
+    prevent_proxy: bool,
+    /// The places of players who logged in while there was no game to take them.
+    waiting: Admission,
+    accept_older_clients: bool,
     /// What the game is doing for the players: see [`Gate`].
     gate: Mutex<GameGate>,
     /// How long a held player waits for the game before it is sent away.
@@ -108,6 +115,95 @@ impl Inner {
             .clone()
     }
 
+    /// Runs `work` across every session matching `filter` concurrently, waiting at most `limit` so
+    /// a stalled client cannot hold up other players or the supervisor loop. When `cut_on_timeout`
+    /// is true, any session still unfinished at `limit` is closed immediately to unblock its writer.
+    fn fan_out_sessions(
+        &self,
+        thread_name: &str,
+        limit: Duration,
+        filter: impl Fn(&session::Session) -> bool,
+        work: impl Fn(&Arc<session::Session>) + Send + Sync + 'static,
+        cut_on_timeout: bool,
+    ) {
+        let targets: Vec<Arc<session::Session>> =
+            self.snapshot().into_iter().filter(|s| filter(s)).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let work = Arc::new(work);
+        let pending = Arc::new((Mutex::new(targets.len()), Condvar::new()));
+        let mut tracked: Vec<(Arc<session::Session>, Arc<AtomicBool>)> =
+            Vec::with_capacity(targets.len());
+        for session in targets {
+            let done = Arc::new(AtomicBool::new(false));
+            let worker_session = session.clone();
+            let worker_done = done.clone();
+            let worker_pending = pending.clone();
+            let worker_work = work.clone();
+            let spawned = thread::Builder::new()
+                .name(thread_name.into())
+                .spawn(move || {
+                    struct Finish {
+                        done: Arc<AtomicBool>,
+                        pending: Arc<(Mutex<usize>, Condvar)>,
+                    }
+                    impl Drop for Finish {
+                        fn drop(&mut self) {
+                            self.done.store(true, Ordering::Release);
+                            let (lock, cv) = &*self.pending;
+                            let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *left -= 1;
+                            if *left == 0 {
+                                cv.notify_all();
+                            }
+                        }
+                    }
+                    let _finish = Finish {
+                        done: worker_done,
+                        pending: worker_pending,
+                    };
+                    worker_work(&worker_session);
+                });
+            if spawned.is_ok() {
+                tracked.push((session, done));
+            } else {
+                if cut_on_timeout {
+                    session.force_close();
+                }
+                let (lock, cv) = &*pending;
+                let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *left -= 1;
+                if *left == 0 {
+                    cv.notify_all();
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + limit;
+        let (lock, cv) = &*pending;
+        let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *left > 0 {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (guard, wait_res) = cv
+                .wait_timeout(left, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            left = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        drop(left);
+        if cut_on_timeout {
+            for (session, done) in &tracked {
+                if !done.load(Ordering::Acquire) {
+                    session.force_close();
+                }
+            }
+        }
+    }
+
     /// The game is going away (a restart, a crash): every player is held, and the ones that come.
     fn stopping(&self, pid: Option<u32>) {
         let generation = {
@@ -118,9 +214,13 @@ impl Inner {
             gate.phase = Gate::Holding;
             gate.generation
         };
-        for s in self.snapshot() {
-            s.hold_game(generation);
-        }
+        self.fan_out_sessions(
+            "proxy-hold",
+            CLIENT_WRITE_TIMEOUT,
+            |s| s.needs_hold_game(generation),
+            move |s| s.hold_game(generation),
+            false,
+        );
     }
 
     fn game_up(&self) {
@@ -140,10 +240,17 @@ impl Inner {
     /// The game stopped and will not be started again: the players are sent away.
     fn release_all(&self) {
         self.gate().phase = Gate::Holding;
-        let reason = wire::translated("horizon.proxy.stopped", "The server was stopped");
-        for s in self.snapshot() {
-            s.disconnect(&reason);
-        }
+        let reason = Arc::new(wire::translated(
+            "horizon.proxy.stopped",
+            "The server was stopped",
+        ));
+        self.fan_out_sessions(
+            "proxy-disconnect",
+            CLIENT_WRITE_TIMEOUT,
+            |s| !s.is_ended(),
+            move |s| s.disconnect(&reason),
+            true,
+        );
     }
 
     pub fn note(&self, level: &str, line: &str) {
@@ -158,6 +265,26 @@ pub struct Proxy {
 }
 
 /// Starts listening on the public address. `dir` is the server folder; `log` receives (level, line).
+/// The address RCON and the query use, and tell clients: the game's own
+/// `server-ip`, unless the proxy rewrote it to loopback for the game alone.
+pub(crate) fn public_ip<'a>(
+    config: &'a horizon_server_launch::config::Config,
+    server_ip: &'a str,
+) -> &'a str {
+    if proxied(config) {
+        config.server.bind.as_str()
+    } else {
+        server_ip
+    }
+}
+
+/// `[proxy] enabled` as the supervisor applies it: with an automatic
+/// `game_port` it allocates one in memory and the stored value stays 0, while
+/// the file the game reads is still rewritten to loopback.
+fn proxied(config: &horizon_server_launch::config::Config) -> bool {
+    config.proxy.enabled
+}
+
 pub fn start(
     dir: &Path,
     config: &Config,
@@ -185,9 +312,15 @@ pub fn start(
         secret,
         compression: compression_threshold(config, dir),
         keys,
+        accept_older_clients: config.server.accept_older_clients,
         status_enabled: !config
             .effective_property(dir, "enable-status")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false")),
+        prevent_proxy: config
+            .effective_property(dir, "prevent-proxy-connections")
+            // `Boolean.parseBoolean`, as the game reads it: no trimming.
+            .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        waiting: Admission::new(config.server.max_players as usize),
         gate: Mutex::new(GameGate {
             phase: Gate::Holding,
             generation: 0,
@@ -465,11 +598,21 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
     };
     let hello =
         handshake::decode_intention(id, &payload, handshake::PROXY_HOST_LIMIT).map_err(e)?;
+    let connection_id = handshake::connection_id(&hello.host);
     match hello.intent {
         handshake::STATUS if !inner.status_enabled => Ok(()),
-        handshake::STATUS => serve_status(&mut c, inner, hello.protocol),
+        handshake::STATUS => serve_status(&mut c, inner, connection_id.as_deref()),
         handshake::LOGIN | handshake::TRANSFER => {
-            if hello.protocol != wire::PROTOCOL_VERSION {
+            use horizon_platform::protocol::adapter::ServerVersion;
+            if let Some(version) = ServerVersion::from_protocol(hello.protocol).filter(|v| {
+                inner.accept_older_clients
+                    && v.at_most(ServerVersion::V26_4)
+                    && !v.at_most(ServerVersion::V1_20_3)
+            }) {
+                // Translate on the client connection. The backend and restart relay
+                // keep speaking the current protocol through every configuration.
+                c.serve_older(version);
+            } else if hello.protocol != wire::PROTOCOL_VERSION {
                 let reason = wire::translated_json(
                     "multiplayer.disconnect.incompatible",
                     "Incompatible client! Please use the matching version",
@@ -482,7 +625,7 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
                 );
                 return Ok(());
             }
-            serve_login(c, inner, peer.ip(), hello.intent, deadline)
+            serve_login(c, inner, peer.ip(), hello.intent, connection_id, deadline)
         }
         other => Err(format!("unknown handshake intent {other}")),
     }
@@ -534,6 +677,7 @@ fn serve_login(
     inner: &Arc<Inner>,
     peer: IpAddr,
     intent: i32,
+    connection_id: Option<String>,
     deadline: Deadline,
 ) -> Result<(), String> {
     let e = |e: wire::Error| e.to_string();
@@ -545,9 +689,14 @@ fn serve_login(
     if !auth::valid_name(&name) {
         return Err(format!("{name:?} is not a player name"));
     }
-    match auth::profile(&mut c, inner.keys.as_ref(), &name)? {
+    match auth::profile(
+        &mut c,
+        inner.keys.as_ref(),
+        &name,
+        inner.prevent_proxy.then_some(peer),
+    )? {
         Ok(who) => {
-            session::run(inner, c, who, peer, intent, deadline);
+            session::run(inner, c, who, peer, intent, connection_id, deadline);
             Ok(())
         }
         Err(reason_json) => {
@@ -571,7 +720,11 @@ fn recv_unless_closed(c: &mut Connection) -> Result<Option<(i32, Vec<u8>)>, Stri
 }
 
 /// The server list: the game's own answer, or one that says it is restarting.
-fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result<(), String> {
+fn serve_status(
+    c: &mut Connection,
+    inner: &Arc<Inner>,
+    connection_id: Option<&str>,
+) -> Result<(), String> {
     let e = |e: wire::Error| e.to_string();
     // Like vanilla: one status request, then pings.
     let mut answered = false;
@@ -588,9 +741,9 @@ fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result
                 answered = true;
                 let json = inner
                     .is_up()
-                    .then(|| backend::status_json(inner.game).ok())
+                    .then(|| backend::status_json(inner.game, connection_id).ok())
                     .flatten()
-                    .unwrap_or_else(|| restarting_status(protocol));
+                    .unwrap_or_else(restarting_status);
                 c.send(
                     &status::Clientbound::StatusResponse(status::StatusResponse { json }).encode(),
                 )
@@ -606,10 +759,11 @@ fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result
     }
 }
 
-/// What the server list shows while the game is down.
-fn restarting_status(protocol: i32) -> String {
+/// What the server list shows while the game is down. It states the game's own protocol, never the asking
+/// client's: a Horizon client of a newer release picks its translation for older servers by it.
+fn restarting_status() -> String {
     serde_json::json!({
-        "version": { "name": wire::version_name(), "protocol": protocol },
+        "version": { "name": wire::version_name(), "protocol": wire::PROTOCOL_VERSION },
         "players": { "max": 0, "online": 0 },
         "description": { "translate": "horizon.proxy.restarting", "fallback": "Restarting, back in a moment" },
     })
@@ -622,9 +776,9 @@ mod tests {
 
     #[test]
     fn the_restarting_status_is_translated_and_valid_json() {
-        let v: serde_json::Value = serde_json::from_str(&restarting_status(777)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&restarting_status()).unwrap();
         assert_eq!(v["description"]["translate"], "horizon.proxy.restarting");
-        assert_eq!(v["version"]["protocol"], 777);
+        assert_eq!(v["version"]["protocol"], wire::PROTOCOL_VERSION);
     }
 
     #[test]

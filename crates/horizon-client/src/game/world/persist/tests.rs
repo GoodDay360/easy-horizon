@@ -4,6 +4,97 @@ use super::*;
 include!("position_load_tests.rs");
 
 #[test]
+fn raw_entity_data_does_not_restore_mob_flags_on_non_mobs() {
+    let raw = Tag::compound([
+        ("NoAI", Tag::Byte(1)),
+        ("PersistenceRequired", Tag::Byte(1)),
+        ("Invulnerable", Tag::Byte(1)),
+        ("data", Tag::compound([("NoAI", Tag::Byte(1))])),
+    ]);
+    for (kind, keep) in [
+        ("minecraft:falling_block", false),
+        ("minecraft:shulker_bullet", false),
+        ("minecraft:ender_dragon", true),
+        ("example:custom_entity", true),
+    ] {
+        let entity = Tag::compound([("id", Tag::String(kind.into()))]);
+        let saved = with_raw(entity, Some(&raw));
+        for key in ["NoAI", "PersistenceRequired"] {
+            assert_eq!(
+                saved.get(key),
+                keep.then_some(&Tag::Byte(1)),
+                "{kind} {key}"
+            );
+        }
+        assert_eq!(saved.get("Invulnerable"), raw.get("Invulnerable"));
+        assert_eq!(saved.get("data"), raw.get("data"));
+    }
+}
+
+/// An orb counts its `Fire` down live, so its save keeps that over the loaded
+/// value. Other kinds take the loaded one.
+#[test]
+fn an_orbs_live_fire_wins_over_the_loaded_one() {
+    let raw = Tag::compound([("Fire", Tag::Short(300)), ("Air", Tag::Short(137))]);
+    for (kind, fire) in [
+        ("minecraft:experience_orb", 280),
+        ("minecraft:falling_block", 300),
+    ] {
+        let entity = Tag::compound([
+            ("id", Tag::String(kind.into())),
+            ("Fire", Tag::Short(280)),
+            ("Air", Tag::Short(300)),
+        ]);
+        let saved = with_raw(entity, Some(&raw));
+        assert_eq!(saved.get("Fire"), Some(&Tag::Short(fire)), "{kind}");
+        assert_eq!(saved.get("Air"), Some(&Tag::Short(137)), "{kind}");
+    }
+}
+
+/// A chunk keeps its extras while it is loaded: the saved ticks the scheduler
+/// took must not leave their storage behind.
+#[test]
+fn consumed_saved_ticks_free_their_storage() {
+    use horizon_core::ticks::{SavedTick, TickPriority, TickTypeId};
+    let tick = SavedTick {
+        kind: TickTypeId(1),
+        pos: BlockPos::new(0, 64, 0),
+        delay: 0,
+        priority: TickPriority::Normal,
+    };
+    let extras = ChunkExtras {
+        block_ticks: vec![tick; 8],
+        fluid_ticks: vec![tick; 8],
+        ..Default::default()
+    };
+    let mut chunk = horizon_client::chunk::Chunk::empty(0, 0);
+    chunk.saved = Some(Arc::new(extras));
+    drop_saved_ticks(&mut chunk);
+    let saved = chunk.saved.unwrap();
+    assert_eq!(
+        (saved.block_ticks.capacity(), saved.fluid_ticks.capacity()),
+        (0, 0)
+    );
+}
+
+/// `Entity.entityTags` is a HashSet: a loaded mob's tags are kept once,
+/// in the set's iteration order, which `/data get entity` and saves show
+/// (#15158, mob_command_damage_vibration).
+#[test]
+fn loaded_tags_take_the_hash_set_order() {
+    let s = |v: &str| Tag::String(v.into());
+    let mut tag = Tag::compound([(
+        "Tags",
+        Tag::List(vec![s("h113_actor"), s("h113_stationary"), s("h113_actor")]),
+    )]);
+    Game::normalize_loaded_mob_tags(&mut tag);
+    assert_eq!(
+        tag.get("Tags"),
+        Some(&Tag::List(vec![s("h113_stationary"), s("h113_actor")]))
+    );
+}
+
+#[test]
 #[ignore = "daily"]
 fn neutral_load_restores_only_the_saved_live_target_with_or_without_listeners() {
     use std::sync::{Arc, Mutex};
@@ -1059,4 +1150,169 @@ fn a_loaded_orbs_duplicate_tags_save_once() {
         tags.sort();
         assert_eq!(tags, ["a", "b", "c"]);
     });
+}
+
+#[test]
+#[ignore = "daily"]
+fn entity_chunks_keep_stack_ids_while_the_network_tick_has_the_hub_out() {
+    // A panic in the network tick saves the world with the hub out of the game
+    // (`stop_after_crash`): the entities saved then still carry their anti-dupe IDs,
+    // as the chunks' block entities do, or the next start mints them again.
+    use horizon_client::{chunk::Chunk, items::ItemStack};
+    use horizon_core::provenance::StackId;
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        game.save.set_provenance(true);
+        game.world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.stack_id = StackId::from_raw(77);
+        game.dropped.push(crate::game::ItemEntity::new(
+            71,
+            sword,
+            horizon_core::geometry::Vec3::new(4.5, 64.0, 4.5),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        ));
+        let hub = game.lan.take();
+        let saved = game.entity_chunks(&std::collections::HashSet::from([(0, 0)]), false);
+        game.lan = hub;
+        let item = saved
+            .iter()
+            .flat_map(|(_, tags)| tags)
+            .find_map(|tag| tag.get("Item"))
+            .expect("the dropped item is saved");
+        assert!(
+            matches!(
+                item.get(horizon_core::provenance::STACK_ID_NBT_KEY),
+                Some(horizon_core::nbt::Tag::Long(77))
+            ),
+            "{item:?}"
+        );
+    });
+}
+
+fn unload_snapshot(
+    save: &horizon_client::save::SaveDir,
+    chunk: Arc<Chunk>,
+    trees: Vec<Tag>,
+) -> bool {
+    let key = (chunk.x, chunk.z);
+    let mut keys = HashSet::from([key]);
+    let mut chunks = vec![(key, trees)];
+    let place = horizon_core::provenance::Place::EntityChunk {
+        dim: 0,
+        cx: key.0,
+        cz: key.1,
+    };
+    let mut census = Some(vec![(place, Vec::new())]);
+    Game::select_unload(&[chunk], &mut keys, &mut chunks, &mut census);
+    save.save_entities_for_census(chunks, &keys, None).unwrap();
+    !census.unwrap().is_empty()
+}
+
+#[test]
+fn an_unreadable_column_stays_protected_across_a_region_handover() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let folder = save.root.join("entities");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("r.0.0.mca");
+    std::fs::create_dir(&path).unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut chunk);
+    let mut map = horizon_client::chunk_map::ChunkMap::default();
+    map.insert((0, 0), Arc::new(chunk));
+    let part = map.lend(1, |_| Some(0), None).pop().unwrap();
+    map.take_back(part);
+    std::fs::remove_dir(&path).unwrap();
+    let stored = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    save.save_entities(vec![((0, 0), vec![stored.clone()])])
+        .unwrap();
+    assert_eq!(
+        save.try_load_entities(0, 0).unwrap(),
+        std::slice::from_ref(&stored)
+    );
+    assert!(!unload_snapshot(
+        &save,
+        map.remove(&(0, 0)).unwrap(),
+        vec![]
+    ));
+    assert_eq!(
+        SaveDir::new(dir.path().into(), LevelShape::OVERWORLD).load_entities(0, 0),
+        [stored]
+    );
+}
+
+#[test]
+fn discarded_reads_do_not_replay_an_earlier_unload_or_append_uuid_less_tags() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let folder = save.root.join("entities");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("r.0.0.mca");
+    let raw = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    let spawned = Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![raw.clone()])])
+        .unwrap();
+    for trees in [vec![raw.clone(), spawned], vec![raw], vec![]] {
+        let mut held = Chunk::empty(0, 0);
+        save.read_chunk_entities(&mut held);
+        discard_failed_read(&save, &path);
+        assert!(unload_snapshot(&save, Arc::new(held), trees.clone()));
+        save.write_refused(true).unwrap();
+        save.flush_durable().unwrap();
+        assert_eq!(open().try_load_entities(0, 0).unwrap(), trees);
+    }
+}
+
+/// Make the codec unknown just for a speculative read on the same SaveDir.
+fn discard_failed_read(save: &horizon_client::save::SaveDir, path: &std::path::Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes = std::fs::read(path).unwrap();
+    let sector = u32::from_be_bytes(bytes[..4].try_into().unwrap()) >> 8;
+    let codec = sector as usize * 4096 + 4;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let mut set = |byte| {
+        file.seek(SeekFrom::Start(codec as u64)).unwrap();
+        file.write_all(&[byte]).unwrap();
+    };
+    set(127);
+    let mut discarded = Chunk::empty(0, 0);
+    save.read_chunk_entities(&mut discarded);
+    set(bytes[codec]);
+    assert!(discarded.entity_read == horizon_client::chunk::EntityRead::Unreadable);
+}
+
+#[test]
+fn a_discarded_failure_after_a_limbo_merge_does_not_skip_the_save() {
+    use horizon_client::save::{LevelShape, SaveDir};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SaveDir::new(dir.path().into(), LevelShape::OVERWORLD);
+    let save = open();
+    let raw = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    let cow = Tag::compound([
+        ("id", Tag::String("minecraft:cow".into())),
+        ("UUID", Tag::IntArray(vec![1, 2, 3, 4])),
+    ]);
+    save.save_entities(vec![((0, 0), vec![raw.clone()])])
+        .unwrap();
+    let mut batch = vec![((0, 0), vec![cow.clone()])];
+    let failed = stored_tree::merge(
+        &mut batch,
+        &HashSet::from([(0, 0)]),
+        &HashSet::new(),
+        |(x, z)| save.try_load_entities(x, z),
+        |_| false,
+    );
+    assert!(failed.is_empty());
+    discard_failed_read(&save, &save.root.join("entities/r.0.0.mca"));
+    save.save_entities_fenced(batch, true, None).unwrap();
+    assert_eq!(open().try_load_entities(0, 0).unwrap(), [raw, cow]);
 }

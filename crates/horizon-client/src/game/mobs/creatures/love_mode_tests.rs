@@ -163,7 +163,10 @@ fn check_love_feed(
     assert_eq!(animal.love_cause, None, "{case}");
     assert_eq!(animal.age, 0, "{case}");
     assert!(!game.love_cause.contains_key(&id), "{case}");
-    assert!(!game.lan_entity_events.contains(&(id as i32, 18)), "{case}");
+    assert!(
+        !game.queued_entity_packets().contains(&(id as i32, 18)),
+        "{case}"
+    );
     assert_eq!(food_left(game, 13), 1, "{case}: the animal ate the food");
     assert!(
         received_quota_message(&receivers[1]),
@@ -184,14 +187,15 @@ fn check_love_feed(
     assert_eq!(game.mobs[0].extra.in_love, 600, "{case}");
     assert!(game.mobs[0].extra.love_player, "{case}");
     assert_eq!(game.love_cause.get(&id), Some(&Some(12)), "{case}");
-    if kind == "minecraft:cow" {
-        assert_eq!(game.mobs[0].extra.love_cause, Some(uuid_ints(12)), "{case}");
-    }
+    // Animal.setInLove stores the feeder on the animal itself (saved as
+    // LoveCause), on every manual love path too.
+    assert_eq!(game.mobs[0].extra.love_cause, Some(uuid_ints(12)), "{case}");
     let hearts = game
-        .lan_entity_events
+        .queued_entity_packets()
         .iter()
-        .filter(|&&event| event == (id as i32, 18));
-    assert_eq!(hearts.count(), 1, "{case}");
+        .filter(|&&event| event == (id as i32, 18))
+        .count();
+    assert_eq!(hearts, 1, "{case}");
     assert_eq!(food_left(game, 12), 1, "{case}");
     assert_eq!(
         std::mem::take(&mut *probe.entries.lock().unwrap()),

@@ -4,14 +4,14 @@
 //! moment vanilla draws them. The item entities they make are added to the
 //! world as soon as the behaviour returns, within the same tick.
 use super::api_values::TryIntoApi;
-use super::{Game, GameLevel, Screen, storage::is_shulker_box};
+use super::{Game, GameLevel, commands::terrain_cmds::loot_location_block};
 use horizon_client::{
     block_entity_item, block_entity_nbt,
     containers::{Banner, BlockEntity},
     furnace::FurnaceCooking,
     item_data,
     items::{BlockLootRoll, ItemStack, Items},
-    save,
+    save::{self, PendingContainerLoot},
 };
 use horizon_core::position::BlockPos;
 use horizon_core::random::RandomSource;
@@ -31,13 +31,14 @@ use {
 #[derive(Default)]
 pub(super) struct Pending {
     pub(super) shulker: HashMap<[i32; 3], Vec<(u8, ItemStack)>>,
+    shulker_ids: HashMap<[i32; 3], horizon_core::provenance::StackId>,
     pub(super) banner: HashMap<[i32; 3], Banner>,
-    /// The block's item and the custom name.
+    /// The block and the custom name.
     pub(super) names: HashMap<[i32; 3], (String, Tag)>,
     /// A decorated pot's sherds (back, left, right, front).
     pub(super) pot: HashMap<[i32; 3], [Option<ItemStack>; 4]>,
     /// A head's profile, note block sound and name, or a hive's bees: the
-    /// dropped item and the component patch it takes.
+    /// block and the component patch its dropped item takes.
     pub(super) copied: HashMap<[i32; 3], (String, Compound)>,
 }
 impl Pending {
@@ -51,8 +52,17 @@ impl Pending {
         block: &str,
     ) {
         let key = (pos[0], pos[1], pos[2]);
-        let name = world.block_names.get(&key).cloned();
-        self.record(pos, entity, block, name, world.block_lock(key));
+        let name = world.block_name(key).cloned();
+        let loot = world.pending_loot(key);
+        self.record(pos, entity, block, name, world.block_lock(key), loot);
+        if horizon_client::containers::is_shulker_box_block(block) {
+            let id = world.block_stack_id(key);
+            if id.is_tracked() {
+                self.shulker_ids.insert(pos, id);
+            } else {
+                self.shulker_ids.remove(&pos);
+            }
+        }
     }
     /// Remember what the block entity at `pos` copies into its own drop.
     /// Name and lock live outside the model: snapshot the actual lock before
@@ -64,6 +74,7 @@ impl Pending {
         block: &str,
         name: Option<Tag>,
         lock: Option<&Tag>,
+        loot: Option<&PendingContainerLoot>,
     ) {
         if let BlockEntity::Banner(banner) = entity {
             self.banner.insert(pos, banner.clone());
@@ -77,40 +88,42 @@ impl Pending {
         }
         // `copy_components` from the block entity: the head tables copy the
         // profile (player heads), note block sound and name, the hive tables
-        // the bees, and shulker tables the actual external lock. This is the
+        // the bees, and shulker tables the external lock and pending loot. This is the
         // supported vanilla class policy, not a selected-table include filter.
         let include: &[&str] = match entity {
-            BlockEntity::Chest(_) if is_shulker_box(block) => &["minecraft:lock"],
+            BlockEntity::Chest(_) if horizon_client::containers::is_shulker_box_block(block) => {
+                &["minecraft:lock", "minecraft:container_loot"]
+            }
             BlockEntity::Skull(_) if block.starts_with("minecraft:player_") => &[
                 "minecraft:profile",
                 "minecraft:note_block_sound",
                 "minecraft:custom_name",
             ],
-            BlockEntity::Skull(_) => &["minecraft:custom_name"],
             BlockEntity::Beehive(_) => &["minecraft:bees"],
             // The statue loot tables copy the custom name of the golem it was.
-            BlockEntity::CopperGolemStatue(_) => &["minecraft:custom_name"],
+            BlockEntity::Skull(_) | BlockEntity::CopperGolemStatue(_) => &["minecraft:custom_name"],
             _ => &[],
         };
         if !include.is_empty() {
             let mut saved =
                 save::block_entity_encode::encode((pos[0], pos[1], pos[2]), entity, block);
-            if is_shulker_box(block)
-                && let (Some(lock), Tag::Compound(tag)) = (lock, &mut saved)
+            if horizon_client::containers::is_shulker_box_block(block)
+                && let Tag::Compound(tag) = &mut saved
             {
-                tag.insert("lock".into(), lock.clone());
+                tag.extend(lock.map(|lock| ("lock".into(), lock.clone())));
+                if let Some(loot) = loot {
+                    loot.write_beside_items(tag);
+                }
             }
             let mut patch = block_entity_nbt::canonical(&saved)
                 .map(|saved| block_entity_item::pick(&saved))
                 .unwrap_or_default();
             patch.retain(|k, _| include.contains(&k.to_string_lossy().as_str()));
             if !patch.is_empty() {
-                // `Blocks.wallVariant`: a wall head drops the standing item.
-                let item = block.replacen("_wall_", "_", 1);
-                self.copied.insert(pos, (item, patch));
+                self.copied.insert(pos, (block.to_owned(), patch));
             }
         }
-        if is_shulker_box(block)
+        if horizon_client::containers::is_shulker_box_block(block)
             && let BlockEntity::Chest(items) = entity
         {
             let kept = items
@@ -122,8 +135,13 @@ impl Pending {
         }
     }
     /// Copy what was remembered for `pos` into a drop of the block.
-    pub(super) fn attach(&mut self, pos: [i32; 3], stack: &mut ItemStack) {
-        if is_shulker_box(&stack.item)
+    pub(super) fn attach(&mut self, items: &Items, pos: [i32; 3], stack: &mut ItemStack) {
+        // By the block the item places: a mod's box item may have another id than its block.
+        let shulker = places_shulker_box(items, &stack.item);
+        if shulker && let Some(id) = self.shulker_ids.remove(&pos) {
+            stack.stack_id = id;
+        }
+        if shulker
             && let Some(contents) = self.shulker.remove(&pos)
             && !contents.is_empty()
         {
@@ -132,7 +150,7 @@ impl Pending {
         if self
             .names
             .get(&pos)
-            .is_some_and(|(item, _)| **item == *stack.item)
+            .is_some_and(|(block, _)| is_block_item(items, block, &stack.item))
             && let Some((_, name)) = self.names.remove(&pos)
         {
             stack.data_mut().custom_name = Some(name);
@@ -140,15 +158,26 @@ impl Pending {
         if self
             .copied
             .get(&pos)
-            .is_some_and(|(item, _)| **item == *stack.item)
+            // `Blocks.wallVariant`: a wall head drops the standing item.
+            .is_some_and(|(block, _)| {
+                is_block_item(items, block, &stack.item)
+                    || block.replacen("_wall_", "_", 1) == *stack.item
+            })
             && let Some((_, copied)) = self.copied.remove(&pos)
         {
+            let contents = stack
+                .extra
+                .as_mut()
+                .map(|data| std::mem::take(&mut std::sync::Arc::make_mut(data).container));
             let mut patch = match item_data::encode_components(stack) {
                 Some(Tag::Compound(c)) => c,
                 _ => Default::default(),
             };
             patch.extend(copied);
             (stack.damage, stack.extra) = item_data::decode_components(Some(&Tag::Compound(patch)));
+            if let Some(contents) = contents.filter(|contents| !contents.is_empty()) {
+                stack.data_mut().container = contents;
+            }
         }
         if &*stack.item == "minecraft:decorated_pot" {
             // The pot's block entity always copies its decorations, empty or not.
@@ -196,9 +225,23 @@ impl Pending {
         mut stacks: Vec<ItemStack>,
     ) -> Vec<ItemStack> {
         for stack in &mut stacks {
-            self.attach(pos, stack);
+            self.attach(items, pos, stack);
         }
         items.split_stacks(stacks)
+    }
+    /// The contents of a mod's box that no drop took (no drop at all, or none
+    /// whose item places a shulker box), to spill. A vanilla box keeps
+    /// vanilla's answer: they go with its loot table's drop or not at all.
+    pub(super) fn take_leftover(&mut self, pos: [i32; 3], block: &str) -> Vec<ItemStack> {
+        if block.starts_with("minecraft:") {
+            return Vec::new();
+        }
+        self.shulker
+            .remove(&pos)
+            .into_iter()
+            .flatten()
+            .map(|(_, stack)| stack)
+            .collect()
     }
     /// Remember a decorated pot's sherds from its saved block entity.
     pub(super) fn record_saved(&mut self, pos: [i32; 3], tag: &horizon_core::nbt::Tag) {
@@ -208,12 +251,7 @@ impl Pending {
         }
         let sherds = tag.get("sherds");
         let side = |name: &str| match sherds.and_then(|s| s.get(name)) {
-            Some(Tag::String(id)) => Some(ItemStack {
-                item: std::sync::Arc::from(id.to_string_lossy().as_str()),
-                count: 1,
-                damage: 0,
-                extra: None,
-            }),
+            Some(Tag::String(id)) => Some(ItemStack::new(id.to_string_lossy().as_str(), 1)),
             Some(t) => horizon_client::save::item_from_nbt(t),
             None => None,
         };
@@ -248,6 +286,7 @@ impl Pending {
     pub(super) fn clear(&mut self, pos: [i32; 3]) {
         self.pot.remove(&pos);
         self.shulker.remove(&pos);
+        self.shulker_ids.remove(&pos);
         self.banner.remove(&pos);
         self.names.remove(&pos);
         self.copied.remove(&pos);
@@ -334,6 +373,7 @@ pub(super) fn prepare_item_random(velocity: Option<[f64; 3]>) -> ItemRandom {
 /// An item entity to add: where, its motion (None: `new ItemEntity`'s own
 /// random motion) and its pickup delay.
 pub(super) struct Spawn {
+    mint_at: Option<[i32; 3]>,
     pub(super) random: Option<ItemRandom>,
     pub(super) stack: ItemStack,
     pub(super) pos: [f64; 3],
@@ -399,6 +439,11 @@ pub(super) struct Spill {
     /// Block entities the behaviour removed, for the game's own follow-ups
     /// (open screens, playing songs).
     pub(super) removed: Vec<([i32; 3], BlockEntity)>,
+    provenance_removed: Vec<(
+        [i32; 3],
+        horizon_core::provenance::StackId,
+        std::sync::Arc<str>,
+    )>,
     /// Runs of `spawns` a player's use popped (a picked berry bush), for the
     /// mods' `native_loot_drops`.
     pub(super) used: Vec<UsedDrops>,
@@ -421,6 +466,28 @@ impl Spill {
             && self.removed.is_empty()
             && self.used.is_empty()
     }
+    /// A region's spill after this one's: its runs of `spawns` move on by what this one holds.
+    pub(super) fn absorb(&mut self, other: Spill) {
+        let base = self.spawns.len();
+        self.used.extend(other.used.into_iter().map(|mut u| {
+            u.start += base;
+            u.end += base;
+            u
+        }));
+        self.spawns.extend(other.spawns);
+        self.orbs.extend(other.orbs);
+        self.removed.extend(other.removed);
+    }
+}
+impl Pending {
+    /// What a region's ticks recorded, with this one's.
+    pub(super) fn absorb(&mut self, other: Pending) {
+        self.shulker.extend(other.shulker);
+        self.banner.extend(other.banner);
+        self.names.extend(other.names);
+        self.pot.extend(other.pot);
+        self.copied.extend(other.copied);
+    }
 }
 
 /// Lets `say` change each use's run of `spawns`, newest first so the earlier
@@ -441,6 +508,7 @@ fn retell_runs(
             .into_iter()
             .enumerate()
             .map(|(i, stack)| Spawn {
+                mint_at: Some(used.pos),
                 random: run.get(i).and_then(|s| s.random),
                 stack,
                 pos: run.get(i).or(run.last()).map_or(top, |s| s.pos),
@@ -567,15 +635,58 @@ pub(super) fn put_saved_entity(
         });
 }
 
+/// Puts a saved block entity back as a transaction abort kept it, or removes
+/// one a tentative write created where none stood before.
+pub(super) fn restore_saved_entity(
+    world: &mut horizon_client::world::World,
+    pos: [i32; 3],
+    tag: Option<horizon_core::nbt::Tag>,
+) {
+    use horizon_core::nbt::Tag;
+    match tag {
+        Some(tag) => put_saved_entity(world, pos, tag),
+        None => {
+            world
+                .chunks
+                .mutate_chunk((pos[0] >> 4, pos[2] >> 4), |chunk| {
+                    let chunk = std::sync::Arc::make_mut(chunk);
+                    let Some(saved) = chunk.saved.as_mut() else {
+                        return;
+                    };
+                    let saved = std::sync::Arc::make_mut(saved);
+                    saved.block_entities.retain(|t| {
+                        t.get("x") != Some(&Tag::Int(pos[0]))
+                            || t.get("y") != Some(&Tag::Int(pos[1]))
+                            || t.get("z") != Some(&Tag::Int(pos[2]))
+                    });
+                });
+        }
+    }
+}
+
+/// Java's `Block.byItem(item) instanceof ShulkerBoxBlock`.
+pub(super) fn places_shulker_box(items: &Items, item: &str) -> bool {
+    items.get(item).map_or_else(
+        || horizon_client::containers::is_vanilla_shulker_box_item(item),
+        |info| info.places_shulker_box,
+    )
+}
+
+/// Whether `item` is `block`'s own (`Block.asItem`), which may have another id.
+fn is_block_item(items: &Items, block: &str, item: &str) -> bool {
+    block == item || items.block_items.get(block).is_some_and(|own| own == item)
+}
+
 impl GameLevel<'_> {
     fn pop_resource(&mut self, pos: [i32; 3], mut stack: ItemStack) {
-        self.pending.attach(pos, &mut stack);
+        self.pending.attach(self.items, pos, &mut stack);
         let at = pop_position(&mut self.world.random, pos);
         // `Block.popResource` draws its three offsets, then its private
         // overload reads `GameRules.BLOCK_DROPS` and pops nothing while it is
         // off: the level random advances either way.
         if self.rules.block_drops {
             self.spill.spawns.push(Spawn {
+                mint_at: Some(pos),
                 random: None,
                 stack,
                 pos: at,
@@ -596,8 +707,9 @@ impl GameLevel<'_> {
     /// An item `atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(random,
     /// 0.7)` with the default pickup delay (`ComposterBlock.extractProduce`).
     pub(super) fn pop_above(&mut self, pos: BlockPos, item: std::sync::Arc<str>) {
-        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+        let at = removal::pop_above_position(&mut self.world.random, pos);
         self.spill.spawns.push(Spawn {
+            mint_at: None,
             random: None,
             stack: ItemStack::new(&item, 1),
             pos: at,
@@ -644,6 +756,11 @@ impl GameLevel<'_> {
     pub(super) fn drop_resources_now(&mut self, pos: BlockPos, state: BlockStateId) {
         let key = (pos.x, pos.y, pos.z);
         let at = [pos.x, pos.y, pos.z];
+        // Playerless: the breaker this level knows (`drop_entity`) is a mob,
+        // a machine or nobody, never a player. A player's break unpacks a
+        // loot shulker with the breaker in `break_block_as_player`, before
+        // the block goes, so this roll matches vanilla's `getDrops` with a
+        // non-player breaker.
         self.unpack_loot(super::container_loot::LootTarget::Block(key), None);
         if let Some(entity) = self.world.block_entities.get(&key) {
             let entity = entity.clone();
@@ -678,6 +795,7 @@ impl GameLevel<'_> {
                 kept.push(item.stack);
             } else {
                 self.spill.spawns.push(Spawn {
+                    mint_at: Some(at),
                     random: item.random_with_state(),
                     stack: item.stack,
                     pos: item.position,
@@ -711,13 +829,14 @@ impl GameLevel<'_> {
         let at = [pos.x, pos.y, pos.z];
         let mut copied = Pending::default();
         if let Some(block_entity) = self.world.block_entities.get(&key) {
-            let name = self.world.block_names.get(&key).cloned();
+            let name = self.world.block_name(key).cloned();
             copied.record(
                 at,
                 block_entity,
                 &self.facts.get(state).name,
                 name,
                 self.world.block_lock(key),
+                self.world.pending_loot(key),
             );
         } else if let Some(tag) = saved_entity(self.world, at) {
             copied.record_saved(at, &tag);
@@ -755,25 +874,28 @@ impl GameLevel<'_> {
             .into_iter()
             .filter(|stack| &*stack.item != "minecraft:air" && stack.count > 0)
             .collect();
-        let items = self
-            .pending
-            .attach_and_split(self.items, at, stacks)
+        let name = self.facts.get(state).name.clone();
+        let mut stacks = self.pending.attach_and_split(self.items, at, stacks);
+        stacks.extend(self.pending.take_leftover(at, &name));
+        let items = stacks
             .into_iter()
             .map(|stack| self.block_drop_item(at, stack))
             .collect();
         // `tryDropExperience` samples before the silk touch effect zeroes the
         // part/vanilla starting amount before the global break_block event; a
         // spawner ignores the tool. An explicit global override is applied as given.
-        let name = self.facts.get(state).name.clone();
+        let kind = self.facts.experience(&name);
+        // The spawner's own `spawnAfterBreak` ignores the tool; so does a block copying it.
+        let spawner = kind == Some(removal::BreakExperience::Spawner);
         let silk = tool.is_some_and(|tool| tool.enchantment_level("minecraft:silk_touch") > 0);
         let experience = exp_to_drop
             .or_else(|| self.part_break_experience(pos, state, breaker, tool))
             .unwrap_or_else(|| {
-                removal::break_experience(&mut self.world.random, &name)
-                    .filter(|_| !silk || &*name == "minecraft:spawner")
+                removal::break_experience(&mut self.world.random, kind)
+                    .filter(|_| !silk || spawner)
                     .unwrap_or(0)
             });
-        let experience = if exp_to_drop.is_none() && silk && &*name != "minecraft:spawner" {
+        let experience = if exp_to_drop.is_none() && silk && !spawner {
             0
         } else {
             experience
@@ -882,6 +1004,10 @@ impl GameLevel<'_> {
         side_effects: bool,
     ) -> u8 {
         let key = (pos.x, pos.y, pos.z);
+        // Playerless: `preRemoveSideEffects` reads a container's items with
+        // no player. A shulker a player broke was already unpacked with the
+        // breaker by the break that drops it; a bare removal discards a
+        // shulker's contents either way.
         self.unpack_loot(super::container_loot::LootTarget::Block(key), None);
         // A replacement is a new block entity, even at the same position.
         // Headless servers cannot rely on renderer visibility to discard this state.
@@ -889,7 +1015,9 @@ impl GameLevel<'_> {
             self.positions.gateways.remove(&[pos.x, pos.y, pos.z]);
         }
         if self.remove_saved_entity(pos, old, side_effects) {
-            self.positions.hoppers.remove(&key);
+            self.positions
+                .hoppers
+                .remove(&self.world.block_entities.stored(key));
             return 0;
         }
         // Sculk blocks and creaking hearts notice their removal on their own tick.
@@ -917,9 +1045,19 @@ impl GameLevel<'_> {
                 .put(lease, BlockEntity::Mod(entity));
         }
         let entity = self.world.block_entities.remove(&key);
-        self.positions.hoppers.remove(&key);
-        self.world.block_names.remove(&key);
-        self.world.forget_block_entity_source(key);
+        self.positions
+            .hoppers
+            .remove(&self.world.block_entities.stored(key));
+        self.world.set_block_name(key, None);
+        let id = self.world.take_block_entity_source_stack_id(key);
+        if id.is_tracked() {
+            let item = self.facts.get(old).item.clone();
+            let at = [pos.x, pos.y, pos.z];
+            self.spill.provenance_removed.push((at, id, item));
+            if side_effects && self.drop_breaker_at == Some(pos) {
+                self.pending.shulker_ids.insert(at, id);
+            }
+        }
         let name = self.facts.get(old).name.clone();
         let kind = match &entity {
             // BaseContainerBlockEntity.preRemoveSideEffects: Containers.dropContents, unless the
@@ -936,7 +1074,7 @@ impl GameLevel<'_> {
                     furnace: false,
                 }
             }
-            _ => removal::pre_remove(&name),
+            _ => removal::pre_remove(self.behaviours, old),
         };
         let mut neighbour_updates = 0;
         if side_effects {
@@ -985,8 +1123,11 @@ impl GameLevel<'_> {
                             self.jukebox_stopped(pos, old);
                             neighbour_updates += 1;
                         }
-                        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+                        let playlist = self.behaviours.jukebox_is_in_playlist_mode(&*self, pos);
+                        let at =
+                            removal::jukebox_pop_position(&mut self.world.random, pos, playlist);
                         self.spill.spawns.push(Spawn {
+                            mint_at: None,
                             random: None,
                             stack: record,
                             pos: at,
@@ -1012,6 +1153,7 @@ impl GameLevel<'_> {
                         && let Some(book) = l.book.clone()
                     {
                         self.spill.spawns.push(Spawn {
+                            mint_at: None,
                             random: None,
                             stack: book,
                             pos: removal::lectern_book_position(pos, step),
@@ -1104,21 +1246,36 @@ impl GameLevel<'_> {
             return true;
         }
         let name = self.facts.get(old).name.clone();
-        let items = match removal::pre_remove(&name) {
+        let items = match removal::pre_remove(self.behaviours, old) {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
+                let mint = &self.provenance_mint;
+                let items = self.items;
                 super::decorated_pot::unpack_loot(
                     &mut tag,
                     self.loot.as_deref(),
                     &mut self.world.random,
                     self.rand_sequences,
                     self.seed,
+                    |stack| {
+                        if let Some(mint) = mint.as_ref() {
+                            mint.loot_stack(
+                                items,
+                                stack,
+                                horizon_core::provenance::Actor::Server,
+                                [pos.x, pos.y, pos.z],
+                                0,
+                            );
+                        }
+                    },
                 );
                 let mut items = vec![None; slots];
-                items[0] = tag
-                    .get("item")
-                    .and_then(horizon_client::save::item_from_nbt);
+                items[0] =
+                    horizon_client::lan::provenance::maybe_disk_codec(mint.is_some(), || {
+                        tag.get("item")
+                            .and_then(horizon_client::save::item_from_nbt)
+                    });
                 items
             }
             PreRemove::Contents { slots, .. } => {
@@ -1152,6 +1309,7 @@ impl GameLevel<'_> {
         for piece in removal::drop_item_stack(&mut self.world.random, pos, count) {
             let Some(stack) = &stack else { break };
             self.spill.spawns.push(Spawn {
+                mint_at: None,
                 random: None,
                 stack: ItemStack {
                     count: piece.count,
@@ -1180,8 +1338,17 @@ impl Game<'_> {
             let entity = self.loot_entity_ref(entity);
             return self.with_level(|_, level, _| level.roll_block_loot(at, state, entity, roll));
         }
-        world_items!(self).block_drops(
-            self.pack.assets.registry,
+        let (items, registry) = (world_items!(self), self.pack.assets.registry);
+        let chunks = &self.world.chunks;
+        let location = |condition: &serde_json::Value| {
+            loot_location_block(condition, pos, chunks, registry, items)
+        };
+        let roll = BlockLootRoll {
+            location: Some(&location),
+            ..roll
+        };
+        items.block_drops(
+            registry,
             state,
             roll,
             &mut self.world.random,
@@ -1193,17 +1360,139 @@ impl Game<'_> {
         let epoch = self.native_lifecycle.epoch()?;
         Some(EntityRef::new(epoch, id.filter(|id| *id != 0)?))
     }
+    pub(in crate::game) fn provenance_block_departure(
+        &self,
+        pos: [i32; 3],
+    ) -> Option<Vec<horizon_core::provenance::Held>> {
+        let observer = self.lan.as_ref()?.hub.provenance_host()?;
+        let entity = self.world.block_entities.get(&(pos[0], pos[1], pos[2]))?;
+        let mut slots = entity.slots().to_vec();
+        let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let mut view = observer.snapshot(&max);
+        for (slot, stack) in slots.iter_mut().enumerate() {
+            view.slot(
+                horizon_core::provenance::Location::Block {
+                    dim,
+                    pos,
+                    slot: slot as u16,
+                },
+                stack,
+            );
+        }
+        let mut held = view.finish();
+        let id = self.world.block_stack_id((pos[0], pos[1], pos[2]));
+        if id.is_tracked() {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            held.push(super::saving::placed_shulker(
+                dim,
+                pos,
+                id,
+                self.res.facts().get(state).item.clone(),
+            ));
+        }
+        (!held.is_empty()).then_some(held)
+    }
+
+    /// Snapshot the entity IDs currently in `self.dropped` so provenance observations find newly
+    /// spawned item entities without assuming monotonic entity IDs across regions (regions
+    /// allocate disjoint ID blocks, so pre-existing items from another region can have IDs above
+    /// `self.next_entity`).
+    pub(in crate::game) fn provenance_dropped_snapshot(
+        &self,
+    ) -> horizon_client::fast_hash::FxHashSet<u32> {
+        self.dropped.iter().map(|item| item.id).collect()
+    }
+
+    pub(super) fn record_provenance_block_departure(
+        &mut self,
+        existing_dropped: &horizon_client::fast_hash::FxHashSet<u32>,
+        before: &[horizon_core::provenance::Held],
+    ) {
+        self.record_provenance_departure(
+            existing_dropped,
+            before,
+            &[],
+            horizon_core::provenance::Cause::Drop,
+        );
+    }
+
+    pub(in crate::game) fn record_provenance_departure(
+        &mut self,
+        existing_dropped: &horizon_client::fast_hash::FxHashSet<u32>,
+        before: &[horizon_core::provenance::Held],
+        destroyed: &[horizon_core::provenance::Held],
+        cause: horizon_core::provenance::Cause,
+    ) {
+        use horizon_core::provenance::{Actor, Cause, Location, Transaction};
+        let entities: Vec<_> = self
+            .dropped
+            .iter()
+            .filter(|item| !existing_dropped.contains(&item.id))
+            .map(|item| item.id)
+            .collect();
+        let entities: std::collections::HashMap<_, _> = entities
+            .into_iter()
+            .map(|id| (id, self.provenance_entity_uuid(id)))
+            .collect();
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        let tick = host.hub.ticks;
+        let Some(mut observer) = host.hub.provenance_host_mut() else {
+            return;
+        };
+        let mut view = observer.hygiene_and_collect(&max);
+        for item in self.dropped.iter_mut() {
+            if let Some(&uuid) = entities.get(&item.id)
+                && (!matches!(cause, Cause::Destroy(_))
+                    || !item.stack.stack_id.is_tracked()
+                    || before
+                        .iter()
+                        .any(|held| held.id.same_id(item.stack.stack_id)))
+            {
+                view.stack(Location::Entity { uuid, slot: 0 }, &mut item.stack);
+            }
+        }
+        let after = view.finish();
+        observer.transaction(
+            &Transaction::new(tick, Actor::Server, cause)
+                .before(before)
+                .after(&after)
+                .destroyed(destroyed),
+        );
+    }
+
     /// Apply the shared block-drop event's item entities and experience unchanged.
     pub(super) fn spawn_block_drops(&mut self, pos: [i32; 3], dropped: BlockDrops) {
         for item in dropped.items {
-            self.add_item_drop(item);
+            self.add_item_drop(item, Some(pos));
         }
         if dropped.experience > 0 {
             self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), dropped.experience);
         }
     }
     /// Adds a drop's item entity, with the state a drop hook set.
-    pub(super) fn add_item_drop(&mut self, drop: BlockItemDrop) {
+    pub(super) fn add_item_drop(&mut self, mut drop: BlockItemDrop, origin: Option<[i32; 3]>) {
+        if self.provenance_on() {
+            let actor = self.block_drop_actor();
+            let pos = origin.unwrap_or_else(|| drop.position.map(|v| v.floor() as i32));
+            self.provenance_minted(
+                [&mut drop.stack],
+                horizon_core::provenance::MintSource::BlockBreak,
+                actor,
+                pos,
+            );
+        }
+        self.spawn_prepared_drop(drop);
+    }
+
+    fn block_drop_actor(&self) -> horizon_core::provenance::Actor {
+        self.provenance_player_actor(self.lan_break_pos.and(self.lan_acting_uuid))
+    }
+
+    pub(super) fn spawn_prepared_drop(&mut self, drop: BlockItemDrop) {
         let random = drop.random_with_state();
         let velocity = Some(drop.velocity);
         self.add_item_entity_prepared(
@@ -1238,8 +1527,46 @@ impl Game<'_> {
                 drops,
             );
         });
-        for s in spill.spawns {
+        let before = self.lan.as_ref().and_then(|host| {
+            let observer = host.hub.provenance_host()?;
+            let dim = horizon_client::lan::provenance::dimension_id(self.dim.id());
+            let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+            let mut view = observer.snapshot(&max);
+            for (pos, entity) in &spill.removed {
+                for (slot, stack) in entity.slots().iter().enumerate() {
+                    if let Some(mut stack) = stack.clone() {
+                        view.stack(
+                            horizon_core::provenance::Location::Block {
+                                dim,
+                                pos: *pos,
+                                slot: slot as u16,
+                            },
+                            &mut stack,
+                        );
+                    }
+                }
+            }
+            let mut held = view.finish();
+            held.extend(spill.provenance_removed.iter().map(|(pos, id, item)| {
+                super::saving::placed_shulker(dim, *pos, *id, item.clone())
+            }));
+            (!held.is_empty()).then_some(held)
+        });
+        let existing_dropped = before.as_ref().map(|_| self.provenance_dropped_snapshot());
+        let actor = self.provenance_on().then(|| self.block_drop_actor());
+        for mut s in spill.spawns {
+            if let (Some(actor), Some(pos)) = (actor, s.mint_at) {
+                self.provenance_minted(
+                    [&mut s.stack],
+                    horizon_core::provenance::MintSource::BlockBreak,
+                    actor,
+                    pos,
+                );
+            }
             self.add_item_entity_prepared(s.stack, s.pos, s.motion, s.delay, s.random);
+        }
+        if let (Some(before), Some(existing_dropped)) = (before, existing_dropped) {
+            self.record_provenance_block_departure(&existing_dropped, &before);
         }
         for (at, value, merge_id) in spill.orbs {
             self.award_orb(at, value, merge_id);
@@ -1249,18 +1576,74 @@ impl Game<'_> {
             if matches!(entity, BlockEntity::Jukebox(_)) {
                 self.jukebox_removed(pos);
             }
-            if self.container == Some(key) {
-                self.container_opener_event(key, false);
-                self.container = None;
-                self.set_screen(Screen::Playing);
-            }
+            self.container_block_removed(key, entity);
         }
     }
 }
 
 #[cfg(test)]
+#[path = "tests/mod_shulker_break_tests.rs"]
+mod mod_shulker_break_tests;
+
+#[cfg(test)]
+#[path = "tests/double_plant_drop_tests.rs"]
+mod double_plant_drop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contents_no_drop_took_spill_from_a_mods_box_only() {
+        let pos = [0, 64, 0];
+        let diamond = ItemStack::new("minecraft:diamond", 5);
+        for (block, spilled) in [
+            ("test:box", vec![diamond.clone()]),
+            // A vanilla box loses them with its drop, as vanilla does.
+            ("minecraft:shulker_box", Vec::new()),
+        ] {
+            let mut pending = Pending::default();
+            pending.shulker.insert(pos, vec![(3, diamond.clone())]);
+            assert_eq!(pending.take_leftover(pos, block), spilled, "{block}");
+        }
+    }
+
+    #[test]
+    fn provenance_clearing_pending_drops_discards_the_shulker_shell_identity() {
+        use horizon_core::provenance::StackId;
+        let pos = [0, 64, 0];
+        let mut pending = Pending::default();
+        pending.shulker_ids.insert(pos, StackId::from_raw(17));
+        pending.clear(pos);
+        let mut next = ItemStack::new("minecraft:shulker_box", 1);
+        pending.attach(&Items::empty(), pos, &mut next);
+        assert!(!next.stack_id.is_tracked());
+    }
+
+    #[test]
+    fn provenance_shulker_break_preserves_typed_contents_when_copying_the_lock() {
+        let pos = [0, 64, 0];
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.stack_id = horizon_core::provenance::StackId::new(17, 9);
+        let mut pending = Pending::default();
+        pending.record(
+            pos,
+            &BlockEntity::Chest(vec![Some(sword.clone())]),
+            "minecraft:shulker_box",
+            None,
+            Some(&Tag::compound([(
+                "items",
+                Tag::String("minecraft:tripwire_hook".into()),
+            )])),
+            None,
+        );
+        assert!(pending.copied.contains_key(&pos));
+        let mut shell = ItemStack::new("minecraft:shulker_box", 1);
+        pending.attach(&Items::empty(), pos, &mut shell);
+        let contents = &shell.data().unwrap().container;
+        assert_eq!(contents.len(), 1);
+        assert!(contents[0].1.stack_id.same_id(sword.stack_id));
+    }
 
     /// Listens to `block_drops`: takes any break of dirt, adds 2 points to the rest.
     struct DropsMod;
@@ -1655,6 +2038,7 @@ mod tests {
     #[test]
     fn a_used_run_is_retold_in_place() {
         let spawn = |item: &str, x: f64| Spawn {
+            mint_at: None,
             random: None,
             stack: ItemStack::new(item, 1),
             pos: [x, 0.0, 0.0],
@@ -1712,9 +2096,9 @@ mod tests {
             };
             assert_eq!(banner.layers.len(), item_data::OMINOUS_LAYERS.len());
             let mut pending = Pending::default();
-            pending.record([pos.0, pos.1, pos.2], &loaded, block, None, None);
+            pending.record([pos.0, pos.1, pos.2], &loaded, block, None, None, None);
             let mut dropped = ItemStack::new("minecraft:white_banner", 1);
-            pending.attach([pos.0, pos.1, pos.2], &mut dropped);
+            pending.attach(&Items::empty(), [pos.0, pos.1, pos.2], &mut dropped);
             assert!(dropped.data().unwrap().ominous_banner);
             assert!(horizon_client::banner::tooltip_layers(&dropped).is_empty());
             assert_eq!(
@@ -1781,7 +2165,7 @@ mod crafter_drop_name_tests {
                     "minecraft:stone"
                 );
                 assert_eq!(
-                    game.world.block_names.get(&key),
+                    game.world.block_name(key),
                     name.map(|n| Tag::String(n.into())).as_ref()
                 );
                 let entity = game
@@ -2026,10 +2410,10 @@ mod saved_sherd_tests {
         );
         assert!(tag == saved, "the saved template is left as written");
         let mut pot = ItemStack::new("minecraft:decorated_pot", 1);
-        pending.attach([0, 0, 0], &mut pot);
+        pending.attach(game.items(), [0, 0, 0], &mut pot);
         let sides = pot
             .extra
-            .and_then(|d| d.pot_decorations)
+            .and_then(|d| std::sync::Arc::unwrap_or_clone(d).pot_decorations)
             .expect("pot decorations");
         assert_eq!(sides[3], template, "an intact pot keeps the sherd as saved");
     }

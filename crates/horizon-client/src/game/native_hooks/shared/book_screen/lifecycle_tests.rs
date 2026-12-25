@@ -77,11 +77,14 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
             game.mod_screen = Some(OpenNativeScreen {
                 layout_revision: 4,
                 key: (i32::MIN, 0, 0),
+                block_origin: None,
                 window: 1,
                 block: Some("bound:block".into()),
+                equipment: [None; 2],
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap(),
+                slot_icons: Vec::new(),
             });
             // Negotiation completed before the user opened the machine. As in
             // remote_open_screen, the declaration exists before Inventory is shown.
@@ -106,6 +109,44 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
             assert_eq!(window.nonce, 4);
             assert!(game.native_net.placement.deadline.is_some());
         });
+    });
+}
+/// The host sends a changed data slot once, so a menu under a mod's own screen takes it too.
+#[test]
+#[ignore = "daily"]
+fn a_covered_menu_keeps_the_data_sent_meanwhile() {
+    use horizon_protocol::menu_data::{Values, encode};
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let key = (i32::MIN, 0, 0);
+        game.container = Some(key);
+        game.mod_screen = Some(OpenNativeScreen {
+            layout_revision: 0,
+            key,
+            block_origin: None,
+            window: 4,
+            block: None,
+            equipment: [None; 2],
+            data: vec![1, 1],
+            extra: None,
+            screen: mod_api::Screen::default(),
+            slot_icons: Vec::new(),
+        });
+        game.screen = Screen::Mod;
+        assert!(!game.native_screen_shown());
+        game.receive_menu_data(&encode(&Values {
+            window: 4,
+            slots: vec![(0, 100_000)],
+        }));
+        assert!(game.native_screen_data(4, 0, 100_000_i32 as i16));
+        assert!(game.native_screen_data(4, 1, 7));
+        // Another window's values are not this menu's.
+        game.receive_menu_data(&encode(&Values {
+            window: 3,
+            slots: vec![(0, 5)],
+        }));
+        assert!(!game.native_screen_data(3, 1, 5));
+        game.screen = Screen::Inventory;
+        assert_eq!(game.shown_native_screen().unwrap().data, [100_000, 7]);
     });
 }
 fn geometry(game: &Game<'_>) -> ((f32, f32), Vec<(usize, [f32; 4])>) {
@@ -142,8 +183,10 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
             game.mod_screen = Some(OpenNativeScreen {
                 layout_revision: 0,
                 key: (i32::MIN, 0, 0),
+                block_origin: None,
                 window: 1,
                 block: Some("minecraft:stone".into()),
+                equipment: [None; 2],
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::Screen {
@@ -157,6 +200,7 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
                     recipe_book: Some(key.clone()),
                     recipe_book_toggle: None,
                 },
+                slot_icons: Vec::new(),
             });
             // A snapshot may precede the first draw. The build itself must
             // collect declarations, not wait for the render refresh path.
@@ -296,6 +340,28 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
             assert_eq!(geometry(game), opened);
             game.reset_book_view();
             assert_eq!(geometry(game), closed);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn blockless_open_native_screen_applies_registered_recipe_book_layout() {
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("bound", Box::new(BoundBookMod))].into();
+    mod_platform::testing::with_mods(mods, || {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            mod_api::__private::resolve_menus(["bound:menu"]).unwrap();
+            game.open_native_screen((i32::MIN, 0, 0), None, 1, "bound:menu", None)
+                .unwrap();
+            let screen = game
+                .mod_screen
+                .as_ref()
+                .expect("registered recipe-book layout applied to blockless menu");
+            assert!(screen.block.is_none());
+            assert_eq!(
+                screen.screen,
+                mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap()
+            );
         });
     });
 }

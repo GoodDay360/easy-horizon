@@ -19,6 +19,10 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.append(str(ROOT))
+from tools.layering.rust_text import blank  # noqa: E402
+
 EXPORTS = "crates/horizon-mod-vocab/src/exports"
 LIMIT = 12
 
@@ -27,7 +31,6 @@ LIMIT = 12
 # until it is removed, so an exemption ends with its list.
 LONG_LISTS = {
     "built.rs": (17, "no planned PR removes it"),
-    "game.rs": (24, "no planned PR removes it"),
     # The Parts runtime and lookups of parts/shared.rs that the game reaches through `__private`.
     "parts_shared.rs": (15, "one parts file's game-side names"),
     "payload.rs": (17, "no planned PR removes it"),
@@ -44,7 +47,6 @@ RETIRED = {
 }
 
 USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]*);")
-COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
 
 def use_names(tree):
@@ -72,7 +74,7 @@ def use_names(tree):
 def longest_list(source):
     """Names in the longest braced `pub use` of a Rust source (0 when none has braces)."""
     best = 0
-    for m in USE.finditer(COMMENT.sub("", source)):
+    for m in USE.finditer(blank(source)):
         tree = m.group(1)
         if "{" not in tree:
             continue

@@ -139,7 +139,7 @@ impl NaturalLevel for Column<'_> {
         _x: i32,
         _y: i32,
         _z: i32,
-    ) -> Option<&HashMap<String, Vec<horizon_client::biome::SpawnEntry>>> {
+    ) -> Option<&horizon_client::biome::BiomeSpawns> {
         None
     }
     fn spawn_cost(&self, _entity: &str, _x: i32, _y: i32, _z: i32) -> Option<SpawnCost> {
@@ -147,6 +147,9 @@ impl NaturalLevel for Column<'_> {
     }
     fn creature_probability(&self, _x: i32, _y: i32, _z: i32) -> f32 {
         0.0
+    }
+    fn chunk_has_structures(&self, _x: i32, _z: i32) -> bool {
+        false
     }
     fn structures_at(
         &self,
@@ -305,6 +308,17 @@ pub fn main() -> horizon_client::Result<()> {
             unobstructed: !get("unobstructed", "1").eq("0"),
             structure_spawns: StructureSpawns::default(),
         };
+        if c.get("mode") == Some(&"empty_spawn") {
+            let s = kind.species;
+            let empty = spawn_rules::is_valid_empty_spawn(s, &level, x0, y, z0);
+            let state = level.state(x0, y, z0);
+            let signal = data
+                .states
+                .get(state.0 as usize)
+                .is_some_and(|s| s.flags & horizon_client::mobs::data::SIGNAL_SOURCE != 0);
+            let _ = writeln!(out, "{name} empty={empty} signal={signal}");
+            continue;
+        }
         if c.get("mode") == Some(&"obstruction") {
             let s = kind.species;
             let bounds = spawn_aabb(

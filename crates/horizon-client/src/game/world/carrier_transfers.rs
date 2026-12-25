@@ -245,6 +245,11 @@ impl Game<'_> {
             .unwrap_or(MAX_CARRIERS);
         #[cfg(not(test))]
         let capacity = MAX_CARRIERS;
+        // An autosave's `level.dat` may still be in flight: the store reads its in-use flag
+        // from the file, and `first_use` replaces it, so it must be the last write of it.
+        if let Err(error) = self.world_writes.flush() {
+            log::warn!("Horizon: an autosave's level.dat did not reach the disk: {error}");
+        }
         let mut store = match Store::open_with_capacity(&self.world_root, capacity) {
             Ok(crate::carrier_store::Opened::Live(store)) => store,
             Ok(crate::carrier_store::Opened::NeverUsed) => {
@@ -444,7 +449,7 @@ impl Game<'_> {
                 level.remove_block_entity(*pos, old, false);
                 _b.set_block(level, ticks, *pos, air, 3);
             });
-            self.world.modified.insert((pos.x >> 4, pos.z >> 4));
+            self.world.mark_dirty((pos.x >> 4, pos.z >> 4));
         }
         // Fence the world cells and the carrier until the barrier lifts.
         for pos in cells {
@@ -699,7 +704,7 @@ impl Game<'_> {
             self.with_level(|_b, level, ticks| {
                 _b.set_block(level, ticks, pos, state, 3);
             });
-            self.world.modified.insert((pos.x >> 4, pos.z >> 4));
+            self.world.mark_dirty((pos.x >> 4, pos.z >> 4));
             if let Some(Tag::Compound(map)) = cell.after.entity.clone() {
                 self.with_level(|_b, level, _ticks| {
                     level.load_block_entity(pos, map);
@@ -982,13 +987,25 @@ impl Game<'_> {
         if store.journal().in_progress.is_none() {
             return Ok(());
         }
-        // SaveDir::root is the dimension folder; the regions live in its
-        // region/ child.
-        let region = self.save.root.join("region");
         let states = crate::carrier_store::RegistryStates::new(self.pack.assets.registry);
-        crate::carrier_store::recover(&mut store, &region, &states, self.dim.id())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        if let Some(mut chunks) = crate::carrier_store::BackendRecovery::from_save(
+            &self.save,
+            &self.pack.assets,
+            world_biomes!(self),
+        ) {
+            crate::carrier_store::recover_with(&mut store, &mut chunks, &states, self.dim.id())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else if crate::save::is_native_world(&self.world_root) {
+            Err("carrier recovery on a native world requires the native chunk backend".into())
+        } else {
+            // SaveDir::root is the dimension folder; the regions live in its
+            // region/ child.
+            let region = self.save.root.join("region");
+            crate::carrier_store::recover(&mut store, &region, &states, self.dim.id())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
     }
 
     /// Saves every affected chunk and waits for the writer's barrier, so
@@ -1009,9 +1026,15 @@ impl Game<'_> {
         if chunks.is_empty() {
             return Ok(());
         }
-        self.save
-            .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
-        self.save.flush()
+        let poi_claims = self.poi_claim_snapshot();
+        self.save.save_later_with_poi_claims(
+            &chunks,
+            self.pack.assets.registry,
+            world_biomes!(self),
+            self.regions.abandoned.as_deref(),
+            Some(poi_claims),
+        )?;
+        self.save.flush_durable()
     }
 }
 
@@ -1039,6 +1062,27 @@ mod tests {
     use horizon_core::position::BlockPos;
     use std::sync::Arc;
 
+    fn set_transfer_root(game: &mut Game<'_>, root: &std::path::Path) {
+        game.world_root = root.to_path_buf();
+        // The fixture world already has its data folder when opened.
+        game.world.carrier_data_existed_at_open = true;
+    }
+
+    fn insert_transfer_chunk(game: &mut Game<'_>) {
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+    }
+
+    fn prepare_saved_transfer(game: &mut Game<'_>, root: &std::path::Path) {
+        set_transfer_root(game, root);
+        game.save = Arc::new(horizon_client::save::SaveDir::new(
+            root.join("dimensions/minecraft/overworld"),
+            horizon_client::save::LevelShape::OVERWORLD,
+        ));
+        insert_transfer_chunk(game);
+    }
+
     /// One transfer's whole life: the chest moves to the carrier, its
     /// cell becomes air, the operation commits, and the block has
     /// exactly one owner — the carrier file, decoded back.
@@ -1060,13 +1104,8 @@ mod tests {
         with_game(|game| {
             // The harness's world root is empty: give the transfer a
             // throwaway world of its own, as the save tests do.
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            set_transfer_root(game, &root);
+            insert_transfer_chunk(game);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             let air = registry.default_state("minecraft:air").unwrap();
@@ -1169,17 +1208,7 @@ mod tests {
     fn an_overflowing_destination_refuses() {
         let root = transfer_root("overflow");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -1208,17 +1237,7 @@ mod tests {
     fn a_ticking_block_entity_refuses_before_the_lift() {
         let root = transfer_root("passive");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let furnace = registry.default_state("minecraft:furnace").unwrap();
             game.world.set(4, 64, 4, furnace).unwrap();
@@ -1262,17 +1281,7 @@ mod tests {
     fn repeated_transfers_beyond_the_index_capacity_stay_bounded() {
         let root = transfer_root("capacity");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             // Eight live index entries are allowed; tombstones have their
@@ -1316,15 +1325,7 @@ mod tests {
     fn capacity_refusal_leaves_world_untouched() {
         let root = transfer_root("admission");
         with_game(|game| {
-            game.world_root = root.clone();
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.carrier_fences.capacity_override = Some(0);
@@ -1352,15 +1353,7 @@ mod tests {
     fn saved_tag_refuses_assembly_and_disassembly_without_mutation() {
         let root = transfer_root("saved-tag");
         with_game(|game| {
-            game.world_root = root.clone();
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             let air = registry.default_state("minecraft:air").unwrap();
@@ -1368,6 +1361,7 @@ mod tests {
             let entity = horizon_client::chunk::block_entity::BlockEntity::Chest(vec![
                 None,
                 Some(horizon_client::items::ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 3,
                     damage: 0,
@@ -1428,21 +1422,14 @@ mod tests {
     fn assembly_revalidation_refuses_saved_tag_without_mutation() {
         let root = transfer_root("assembly-revalidation-saved-tag");
         with_game(|game| {
-            game.world_root = root.clone();
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
             let entity = horizon_client::chunk::block_entity::BlockEntity::Chest(vec![
                 None,
                 Some(horizon_client::items::ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
                     item: "minecraft:stone".into(),
                     count: 3,
                     damage: 0,
@@ -1511,17 +1498,7 @@ mod tests {
     fn a_crash_after_a_finished_disassembly_recovers_clean() {
         let root = transfer_root("post-disassembly");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -1565,17 +1542,7 @@ mod tests {
             BlockPos::new(7, 71, 9),
         ];
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             for pos in sparse {
@@ -1629,17 +1596,7 @@ mod tests {
     fn non_default_states_survive_the_round_trip() {
         let root = transfer_root("states");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             // Oak stairs, facing north, half bottom — not the default
             // (the default stairs face north only by luck; resolve the
@@ -1705,17 +1662,7 @@ mod tests {
     fn the_live_assembly_publishes_the_cargo_before_prepared() {
         let root = transfer_root("live-cargo");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             let air = registry.default_state("minecraft:air").unwrap();
@@ -1730,6 +1677,7 @@ mod tests {
                 horizon_client::chunk::block_entity::BlockEntity::Chest(vec![
                     None,
                     Some(horizon_client::items::ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: "minecraft:stone".into(),
                         count: 3,
                         damage: 0,
@@ -1799,17 +1747,7 @@ mod tests {
         std::fs::create_dir_all(root.join("data")).unwrap();
         write_level_dat(&root);
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -1870,17 +1808,7 @@ mod tests {
     fn a_failed_commit_stops_the_session_until_recovery() {
         let root = transfer_root("fail-closed");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -1965,13 +1893,8 @@ mod tests {
     fn assemble_then_disassemble_keeps_one_owner_at_every_step() {
         let root = transfer_root("cycle");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            set_transfer_root(game, &root);
+            insert_transfer_chunk(game);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             let air = registry.default_state("minecraft:air").unwrap();
@@ -2005,13 +1928,8 @@ mod tests {
     fn a_destination_with_a_block_entity_refuses() {
         let root = transfer_root("dest");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            set_transfer_root(game, &root);
+            insert_transfer_chunk(game);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -2042,13 +1960,8 @@ mod tests {
     fn rotations_refuse_without_symmetry_or_an_adapter() {
         let root = transfer_root("rot");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            set_transfer_root(game, &root);
+            insert_transfer_chunk(game);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -2132,10 +2045,7 @@ mod tests {
         // that lookup; the test harness points its sibling variable at
         // the same folder).
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
+            set_transfer_root(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
 
@@ -2213,10 +2123,7 @@ mod tests {
     fn an_unknown_dimension_refuses_the_load_without_touching_levels() {
         let root = transfer_root("nope");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
+            set_transfer_root(game, &root);
             // A prepared operation whose journal names minecraft:nope.
             let mut store = crate::carrier_store::Store::first_use(&root, true).unwrap();
             store
@@ -2265,10 +2172,7 @@ mod tests {
     fn an_older_snapshot_completing_late_cannot_overwrite_the_post_state() {
         let root = transfer_root("writer");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
+            set_transfer_root(game, &root);
             let save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
                 root.join("dimensions/minecraft/overworld"),
                 horizon_client::save::LevelShape::OVERWORLD,
@@ -2321,13 +2225,8 @@ mod tests {
     fn every_save_route_refuses_under_the_obligation_and_admits_after_commit() {
         let root = transfer_root("saves");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            set_transfer_root(game, &root);
+            insert_transfer_chunk(game);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -2361,17 +2260,7 @@ mod tests {
     fn the_supported_backup_restores_identical_carriers_and_chunks() {
         let root = transfer_root("backup");
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.save = std::sync::Arc::new(horizon_client::save::SaveDir::new(
-                root.join("dimensions/minecraft/overworld"),
-                horizon_client::save::LevelShape::OVERWORLD,
-            ));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            prepare_saved_transfer(game, &root);
             let registry = game.pack.assets.registry;
             let chest = registry.default_state("minecraft:chest").unwrap();
             game.world.set(4, 64, 4, chest).unwrap();
@@ -2471,7 +2360,7 @@ mod tests {
         let mut data = horizon_core::nbt::Compound::new();
         data.insert(
             "DataVersion".into(),
-            horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
+            horizon_core::nbt::Tag::Int(horizon_world::WORLD_DATA_VERSION),
         );
         crate::save::write_dat(
             &root.join("level.dat"),
@@ -2502,13 +2391,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("data")).unwrap();
         with_game(|game| {
-            game.world_root = root.clone();
-            // The fixture world pre-exists with its data folder, as an
-            // opened world would.
-            game.world.carrier_data_existed_at_open = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            set_transfer_root(game, &root);
+            insert_transfer_chunk(game);
             let registry = game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             game.world.set(4, 64, 4, stone).unwrap();

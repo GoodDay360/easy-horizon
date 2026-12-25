@@ -1,8 +1,8 @@
 diff --git a/launcher/src/backend/developer_play.rs b/launcher/src/backend/developer_play.rs
-index 49ab9791fe..6d7042b365 100644
+index b57493ee4b..b034993885 100644
 --- a/launcher/src/backend/developer_play.rs
 +++ b/launcher/src/backend/developer_play.rs
-@@ -35,6 +35,10 @@ pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
+@@ -91,6 +91,10 @@ pub fn client_leaving_unsaved(
          if let Some(file) = session.file {
              cmd.arg("--session-file").arg(file);
          }

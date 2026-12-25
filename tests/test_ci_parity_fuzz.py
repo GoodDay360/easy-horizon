@@ -1,6 +1,7 @@
-"""parity-fuzz.yml handles the vanilla data by parity-hosted.yml's rules: the step that holds a secret is that file's,
-line for line, and what it leaves out stays out (no other trigger, no cache read or written, no Cargo build beside the
-data, no secret or data in the build job)."""
+"""parity-fuzz.yml, and game-build.yml's exporters and smoke test, handle the vanilla data by parity-hosted.yml's rules:
+the step that holds a secret is that file's, line for line, and what it leaves out stays out (no cache read or written,
+no Cargo build beside the data, no secret or data in the build job; for parity-fuzz, no other trigger)."""
+import json
 import os
 import re
 import subprocess
@@ -14,11 +15,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml
 
+if __package__:
+    from .environment import bash_at_least, bash_runs
+else:
+    from environment import bash_at_least, bash_runs
+
 FUZZ = ROOT / ".github/workflows/parity-fuzz.yml"
 HOSTED = ROOT / ".github/workflows/parity-hosted.yml"
-SECRET = re.compile(r"secrets\.[A-Z_]+")
+SECRET = re.compile(r"secrets\.[A-Z0-9_]+")
 GIT_BASH = Path("C:/Program Files/Git/bin/bash.exe")
 BASH = str(GIT_BASH) if os.name == "nt" and GIT_BASH.exists() else "bash"
+EMPTY_ARRAYS = (bash_at_least(BASH, 4, 4), "the step expands an empty array under set -u: needs bash 4.4")
+GNU_STAT = (bash_runs(BASH, "stat -c %h ."), "the step counts a file's links with GNU stat, which macOS lacks")
 
 
 def steps(workflow, job):
@@ -65,6 +73,13 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
             needs = self.fuzz["jobs"][job]["needs"]
             self.assertIn("plan", [needs] if isinstance(needs, str) else needs)
 
+    def test_dataset_matches_the_locked_game(self):
+        version = json.loads((ROOT / "research-lock.json").read_text(encoding="utf-8"))["minecraft"]["version"]
+        for workflow, job in ((self.hosted, "run"), (self.fuzz, "fuzz")):
+            self.assertEqual(workflow["jobs"][job]["env"]["DATASET"], f"{version}-linux-x64", job)
+            fetch = named(workflow, job, "Fetch the vanilla data")
+            self.assertEqual(fetch["env"]["VANILLA_DATA_PASSPHRASE"], "${{ secrets.VANILLA_DATA_PASSPHRASE_26_4_1 }}")
+
     def test_the_fetch_step_is_hosted_paritys(self):
         for name in ("Folders for the data, outside the checkout", "Fetch the vanilla data"):
             self.assertEqual(named(self.fuzz, "fuzz", name), named(self.hosted, "run", name), name)
@@ -76,7 +91,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
                 found = set(SECRET.findall(yaml.safe_dump(step)))
                 if found:
                     holders[(job, step.get("name"))] = found
-        key, passphrase = "secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE"
+        key, passphrase = "secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE_26_4_1"
         self.assertEqual(holders, {
             ("plan", "Access to the vanilla data"): {key, passphrase},  # only whether they are set
             ("fuzz", "Fetch the vanilla data"): {key, passphrase},
@@ -126,6 +141,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         self.assertLess(given, script.index("cargo build --release --locked -p horizon-prepare"))
         self.assertIn('resource-export "$RUNNER_TEMP/prepare.log" "$preparer"', script)
 
+    @unittest.skipUnless(*GNU_STAT)
     def test_only_the_slices_staged_results_are_uploaded(self):
         fuzz = steps(self.fuzz, "fuzz")
         names = [step.get("name") for step in fuzz]
@@ -219,6 +235,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
         except OSError:
             self.skipTest("this account cannot make links")
 
+    @unittest.skipUnless(*EMPTY_ARRAYS)
     def test_the_summary_fails_for_a_download_that_failed_or_a_planned_slice_without_a_result(self):
         self.assertEqual(self.fuzz["jobs"]["plan"]["outputs"]["slices"], "${{ steps.slices.outputs.slices }}")
         summary = steps(self.fuzz, "summary")
@@ -265,6 +282,7 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
             for step in steps(self.fuzz, job):
                 self.assertNotIn("${{", step.get("run", ""), step.get("name"))
 
+    @unittest.skipUnless(*EMPTY_ARRAYS)
     def test_the_plan_takes_inputs_only_in_their_shapes_and_a_seed_once(self):
         run = named(self.fuzz, "plan", "The slices, by runner")["run"]
         base = {"FAMILY": "commands", "SEED": "08", "COUNT": "200", "RUNNERS": "2", "SEEDS": "", "SHRINK": "0"}
@@ -296,6 +314,123 @@ class ParityFuzzWorkflowTests(unittest.TestCase):
                     {"COUNT": "401"}, {"COUNT": "0"}, {"RUNNERS": "9"}, {"SHRINK": "7"}, {"SEED": "-1"}):
             code, output = planned(**bad)
             self.assertEqual((code, output), (1, ""), bad)
+
+
+GAME = ROOT / ".github/workflows/game-build.yml"
+NIGHTLY_BUILD = ROOT / ".github/workflows/nightly-build.yml"
+DATA_JOBS = ("exporters", "smoke")
+
+
+class GameBuildDataTests(unittest.TestCase):
+    """game-build.yml's exporters and smoke test take the vanilla data by the same rules: hosted parity's steps line for
+    line, the secrets in its fetch step only, no cache and no Cargo beside the data, and only for main's commit or
+    an off-main dry run's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = GAME.read_text(encoding="utf-8")
+        cls.game = yaml.safe_load(cls.text)
+        cls.fuzz = yaml.safe_load(FUZZ.read_text(encoding="utf-8"))
+        cls.hosted = yaml.safe_load(HOSTED.read_text(encoding="utf-8"))
+
+    def test_the_secret_steps_are_hosted_paritys(self):
+        for name in ("Access to the vanilla data", "The commit of the trusted scripts"):
+            self.assertEqual(named(self.game, "plan", name), named(self.hosted, "plan", name), name)
+        for job in DATA_JOBS:
+            for name in ("Folders for the data, outside the checkout", "Fetch the vanilla data"):
+                self.assertEqual(named(self.game, job, name), named(self.hosted, "run", name), (job, name))
+            self.assertEqual(named(self.game, job, "The plan's JDK is a number"),
+                             named(self.fuzz, "fuzz", "The plan's JDK is a number"), job)
+            # A version port that misses one job leaves it without an imported Minecraft.
+            self.assertEqual(self.game["jobs"][job]["env"]["DATASET"], self.hosted["jobs"]["run"]["env"]["DATASET"], job)
+
+    def test_only_the_fetch_steps_hold_a_secret_and_only_the_two_are_passed(self):
+        holders = {}
+        for job in self.game["jobs"]:
+            for step in steps(self.game, job):
+                found = set(SECRET.findall(yaml.safe_dump(step)))
+                if found:
+                    holders[(job, step.get("name"))] = found
+        both = {"secrets.VANILLA_DATA_DEPLOY_KEY", "secrets.VANILLA_DATA_PASSPHRASE_26_4_1"}
+        self.assertEqual(holders, {("plan", "Access to the vanilla data"): both,
+                                   ("exporters", "Fetch the vanilla data"): both,
+                                   ("smoke", "Fetch the vanilla data"): both})
+        self.assertEqual(len(SECRET.findall(self.text)), 6)
+        self.assertEqual(set(self.game[True]["workflow_call"]["secrets"]),
+                         {"VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE_26_4_1"})
+        caller = yaml.safe_load(NIGHTLY_BUILD.read_text(encoding="utf-8"))["jobs"]["build"]
+        self.assertEqual(caller["secrets"], {name: f"${{{{ secrets.{name} }}}}" for name in
+                                             ("VANILLA_DATA_DEPLOY_KEY", "VANILLA_DATA_PASSPHRASE_26_4_1")})
+        self.assertNotIn("secrets: inherit", self.text + NIGHTLY_BUILD.read_text(encoding="utf-8"))
+
+    def test_before_the_secret_the_runner_has_only_pinned_actions_work(self):
+        for job in DATA_JOBS:
+            found = steps(self.game, job)
+            secret = [i for i, step in enumerate(found) if SECRET.search(yaml.safe_dump(step))]
+            self.assertEqual(len(secret), 1, job)
+            before = found[:secret[0]]
+            self.assertEqual([step["uses"].split("@")[0] for step in before if "uses" in step], ["actions/setup-java"])
+            for step in before:
+                self.assertNotRegex(step.get("run", ""), r"python3?\b|cargo\b|bash \S|\./", (job, step.get("name")))
+            after = found[secret[0] + 1]
+            self.assertIn("actions/checkout@", after.get("uses", ""), job)
+            self.assertEqual(after["with"]["ref"], "${{ inputs.ref }}", job)
+
+    def test_no_cache_and_no_cargo_beside_the_data(self):
+        for job in DATA_JOBS:
+            body = yaml.safe_dump(self.game["jobs"][job])
+            for word in ("actions/cache", "rust-cache", "rust-toolchain", "sccache"):
+                self.assertNotIn(word, body, job)
+            for step in steps(self.game, job):
+                self.assertNotRegex(step.get("run", ""), r"\bcargo\b", (job, step.get("name")))
+        # The preparer they run is built where there is neither: no secret, no data, nothing downloaded.
+        preparer = yaml.safe_dump(self.game["jobs"]["preparer"])
+        for word in ("secrets.", "VANILLA", "download-artifact", "GH_TOKEN", "github.token", "actions/cache"):
+            self.assertNotIn(word, preparer)
+        self.assertEqual(self.game["jobs"]["exporters"]["needs"], ["plan", "preparer"])
+        self.assertIn("plan", self.game["jobs"]["smoke"]["needs"])
+
+    def test_nothing_of_the_runs_own_reaches_the_releases_files(self):
+        # The callers' sign and publish jobs download every artifact named horizon-*: only the build legs' archives.
+        uploads = {step["with"]["name"]: job for job in self.game["jobs"] for step in steps(self.game, job)
+                   if step.get("uses", "").startswith("actions/upload-artifact@")}
+        self.assertEqual({name: job for name, job in uploads.items() if not name.startswith("${{")},
+                         {"wasm-std": "wasm-std", "preparer-built": "preparer", "original-exporters": "exporters",
+                          "smoke-test.json": "smoke"})
+
+    def test_the_plan_fails_without_the_data(self):
+        gate = named(self.game, "plan", "No run without the data")
+        for data, code in (("true", 0), ("false", 1), ("", 1)):
+            result = subprocess.run([BASH, "-c", gate["run"]], env={**os.environ, "DATA": data},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, code, (data, result.stdout, result.stderr))
+
+    def test_only_mains_commit_or_a_dry_run_branchs_gets_the_data(self):
+        run = named(self.game, "plan", "The commit to build, on main or a dry-run/* branch")["run"]
+        ref, main, dry = "a" * 40, "b" * 40, "c" * 40
+
+        def checked(statuses, ref=ref, heads=dry):
+            # A stand-in for gh: the compare API's status for `ref...<branch>`, and the dry-run/* heads.
+            with tempfile.TemporaryDirectory() as folder:
+                stub = Path(folder) / "gh"
+                cases = "".join(f'  *"/compare/{ref}...{sha}?per_page=1"*) echo {status} ;;\n'
+                                for sha, status in statuses.items())
+                stub.write_text("#!/bin/sh\ncase \"$*\" in\n" + cases
+                                + f'  *"matching-refs/heads/dry-run/"*) echo "{heads}" ;;\n  *) exit 1 ;;\nesac\n')
+                stub.chmod(0o755)
+                result = subprocess.run([BASH, "-c", run], capture_output=True, text=True, env={
+                    **os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "REF": ref, "MAIN": main,
+                    "GITHUB_REPOSITORY": "horizon-rust/horizon"})
+                return result.returncode
+
+        self.assertEqual(checked({main: "identical"}), 0)
+        self.assertEqual(checked({main: "ahead"}), 0)
+        self.assertEqual(checked({main: "diverged", dry: "ahead"}), 0)
+        self.assertEqual(checked({main: "diverged", dry: "diverged"}), 1)
+        self.assertEqual(checked({main: "behind"}, heads=""), 1)
+        self.assertEqual(checked({}), 1)  # an API error is no answer
+        self.assertEqual(checked({main: "identical"}, ref="a" * 39), 1)
+        self.assertEqual(checked({main: "identical"}, ref="main"), 1)
 
 
 if __name__ == "__main__":

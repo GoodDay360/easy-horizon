@@ -7,11 +7,17 @@ mod native_libraries;
 pub use native_libraries::{GAME_BUILD_ID, RUSTC_VERSION, main};
 
 mod loading;
-pub use loading::main_with;
+pub use loading::{BuiltinMod, main_with, register_builtin};
+mod mods_button;
 
 /// Establish main-thread stack capacity before compiler-child handling.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
 pub use horizon_mod_wasm::compile_child;
+
+/// Registers platform gameplay runners that live beside `horizon-client` before `prepare()`.
+pub fn register_platform() {
+    let _ = horizon_pregen_runner::register();
+}
 
 /// Handles the private compiler invocation before any game startup work.
 pub fn exit_if_compile_child() {

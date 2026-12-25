@@ -11,16 +11,24 @@ use std::fmt::Write as _;
 /// entity reads not supported by the scoped context remain typed refusals.
 pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_position",
+    "entity_previous_position",
     "entity_block_position",
     "entity_velocity",
     "entity_rotation",
+    "entity_previous_rotation",
+    "entity_is_alive",
     "entity_head_yaw",
     "entity_bounding_box",
     "entity_eye_height",
     "entity_eye_position",
     "entity_distance_to_sqr",
     "entity_on_ground",
+    "entity_horizontal_collision",
+    "entity_vertical_collision",
+    "entity_vertical_collision_below",
+    "entity_fall_distance",
     "entity_kind",
+    "entity_known_uuid",
     "living_health",
     "living_max_health",
     "living_alive",
@@ -46,11 +54,14 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_portal_cooldown",
     "entity_invulnerable_to_damage",
     "living_is_climbing",
+    "living_last_hurt_mob",
     "living_last_attacker",
     "living_kill_credit",
     "entity_direction",
     "entity_pose",
+    "entity_main_arm",
     "entity_is_crouching",
+    "entity_is_sitting",
     "entity_view_vector",
     "entity_up_vector",
     "entity_level",
@@ -59,6 +70,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_sound_source",
     "entity_leash_holder",
     "entity_pick",
+    "entity_pick_with_fluids",
     "living_attribute_value",
     "living_attribute_base",
     "living_attributes",
@@ -67,11 +79,13 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "mob_can_use_portal",
     "mob_target",
     "mob_raid",
+    "entity_custom_name",
     "entity_custom_name_visible",
     "entity_classification",
     "entity_permanently_invulnerable",
     "entity_invulnerable_time",
     "entity_damage_cooldown_time",
+    "entity_hurt_time",
     "entity_invulnerable_to_piercing_weapon",
     "entity_no_physics",
     "entity_spectator",
@@ -104,6 +118,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "living_equipment",
     "living_hand_item",
     "living_is_tamed",
+    "living_is_in_sitting_pose",
     "living_owner",
     "living_dimensions_for_pose",
     "living_can_freeze",
@@ -404,12 +419,13 @@ pub(super) fn areas_source(root: &Path) -> Result<String, String> {
         "{modules}/// Every host trait of every area: bring it into scope to implement the game's side or a test double.\npub mod prelude {{\n{prelude}}}\n{macros}"
     ))
 }
-
+pub(crate) mod access_refusals;
 /// Generate every area impl explicitly. Full-path calls plus a hard recursion lint
 /// refuse a missing inherent implementation instead of inheriting a trait default.
 pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
+    let refusals = access_refusals::access_refusals(root)?;
     let mut code = String::from(
-        "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_write, TryIntoApi, TryIntoEngine};\nuse mod_api::*;\n",
+        "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_state_write, call_write, TryIntoApi, TryIntoEngine, TryIntoEnginePreservingCount};\nuse mod_api::*;\n",
     );
     for area in load(root)? {
         for (tier, entries) in &area.tiers {
@@ -437,7 +453,23 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                     return Err(format!("{name}: unknown access level {level}"));
                 }
                 let raw_text = entry.attrs.iter().any(|a| a.path().is_ident("raw_text"));
-                let (setup, args, checked_write) = boundary_arguments(&entry.sig, name, raw_text)?;
+                let display_counts = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("display_counts"));
+                let forward_api_inputs = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("forward_api_inputs"));
+                let forward_api_output = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("forward_api_output"));
+                let (setup, args, checked_write) = if forward_api_inputs {
+                    (String::new(), signature_args(&entry.sig, name)?, false)
+                } else {
+                    boundary_arguments(&entry.sig, name, raw_text, display_counts)?
+                };
                 let static_call = entry.attrs.iter().any(|a| a.path().is_ident("static_call"));
                 let args = if static_call {
                     args
@@ -447,7 +479,14 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                     format!("self, {args}")
                 };
                 let sig = entry.sig.to_token_stream();
-                let call = if entry.attrs.iter().any(|a| a.path().is_ident("service")) {
+                let call = if let Some(attr) =
+                    entry.attrs.iter().find(|a| a.path().is_ident("published"))
+                {
+                    let func = attr
+                        .parse_args::<syn::Ident>()
+                        .map_err(|error| format!("{name}: {error}"))?;
+                    format!("mod_api::__private::{func}()")
+                } else if entry.attrs.iter().any(|a| a.path().is_ident("service")) {
                     "self".into()
                 } else {
                     let target = entry
@@ -461,14 +500,16 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                         .map_err(|error| format!("{name}: {error}"))?;
                     format!("Game::{target}({args})")
                 };
-                let crosses_output = match &entry.sig.output {
-                    syn::ReturnType::Type(_, ty) => boundary_value(ty),
-                    syn::ReturnType::Default => false,
-                };
-                let text_output = match &entry.sig.output {
-                    syn::ReturnType::Type(_, ty) => text_value(ty),
-                    syn::ReturnType::Default => false,
-                };
+                let crosses_output = !forward_api_output
+                    && match &entry.sig.output {
+                        syn::ReturnType::Type(_, ty) => boundary_value(ty),
+                        syn::ReturnType::Default => false,
+                    };
+                let text_output = !forward_api_output
+                    && match &entry.sig.output {
+                        syn::ReturnType::Type(_, ty) => text_value(ty),
+                        syn::ReturnType::Default => false,
+                    };
                 let text_result = result_error(&entry.sig.output)
                     .is_some_and(|error| outer_type(error, "TextFormError"));
                 let call = if text_output {
@@ -496,7 +537,13 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                     }
                 } else if checked_write {
                     if crosses_output {
-                        format!("call_stack_write(|| {call})")
+                        if result_error(&entry.sig.output)
+                            .is_some_and(|error| outer_type(error, "LevelWriteError"))
+                        {
+                            format!("call_state_write(|| {call})")
+                        } else {
+                            format!("call_stack_write(|| {call})")
+                        }
                     } else {
                         format!("call_write(|| {call})")
                     }
@@ -516,17 +563,26 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                 } else {
                     call
                 };
-                let typed_access_error = result_error(&entry.sig.output).filter(|error| {
-                    outer_type(error, "LevelReadError") || outer_type(error, "LevelWriteError")
-                });
+                let call = if matches!(
+                    &entry.sig.output,
+                    syn::ReturnType::Type(_, ty) if contains_value(ty, &["ItemStack", "ItemResource"])
+                ) {
+                    format!(
+                        "{{ let held = self.native_provenance_held(); crate::game::api_values::with_mod_held(held, || {{ {call} }}) }}"
+                    )
+                } else {
+                    call
+                };
+                let typed_access_error = result_error(&entry.sig.output)
+                    .filter(|error| refusals.iter().any(|name| outer_type(error, name)));
                 let default_on_unavailable = entry
                     .attrs
                     .iter()
                     .any(|attr| attr.path().is_ident("default_on_unavailable"));
                 let access = if let Some(error) = typed_access_error {
-                    let error = error.to_token_stream();
+                    let refusal = access_refusals::expression(&error.to_token_stream().to_string());
                     format!(
-                        "if !mod_api::__private::access_allowed({name:?}, mod_api::__private::LoadAccess::{level}) {{ return Err({error}::Unavailable); }}"
+                        "if !mod_api::__private::access_allowed({name:?}, mod_api::__private::LoadAccess::{level}) {{ return Err({refusal}); }}"
                     )
                 } else if default_on_unavailable {
                     format!(
@@ -604,159 +660,9 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
     Ok(prettyplease::unparse(&parsed))
 }
 
-/// API records whose game representation is owned by another crate. Conversions are
-/// implemented once by the game; this rule only selects the boundary, never its behaviour.
-fn text_value(ty: &Type) -> bool {
-    contains_value(ty, &["Text", "GuiDraw"])
-}
-
-fn boundary_value(ty: &Type) -> bool {
-    contains_value(
-        ty,
-        &[
-            "ItemStack",
-            "BlockState",
-            "GameRuleValue",
-            "ItemResource",
-            "ItemCost",
-            "MerchantOffer",
-            "Ingredient",
-            "Recipe",
-            "RecipeRule",
-            "RecipeTemplate",
-            "RecipeTrimPattern",
-            "FireworkShapeIngredient",
-            "AnvilResult",
-            "AnvilCraft",
-            "AnvilUpdate",
-            "GrindstonePlace",
-            "GrindstoneTake",
-            "ParticleOptions",
-        ],
-    )
-}
-
-fn contains_value(ty: &Type, names: &[&str]) -> bool {
-    struct Values<'a>(bool, &'a [&'a str]);
-    impl<'ast> Visit<'ast> for Values<'_> {
-        fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
-            self.0 |= path
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| self.1.contains(&segment.ident.to_string().as_str()));
-            syn::visit::visit_type_path(self, path);
-        }
-    }
-    let mut values = Values(false, names);
-    values.visit_type(ty);
-    values.0
-}
-
-fn result_error(output: &syn::ReturnType) -> Option<&Type> {
-    let syn::ReturnType::Type(_, ty) = output else {
-        return None;
-    };
-    let Type::Path(path) = &**ty else { return None };
-    let segment = path.path.segments.last()?;
-    if segment.ident != "Result" {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return None;
-    };
-    let syn::GenericArgument::Type(error) = args.args.last()? else {
-        return None;
-    };
-    Some(error)
-}
-
-/// A borrowed `&ItemStack`: outside a checked write, the method only reads it.
-fn read_only_stack(ty: &Type) -> bool {
-    matches!(ty, Type::Reference(reference) if outer_type(&reference.elem, "ItemStack"))
-}
-
-fn outer_type(ty: &Type, expected: &str) -> bool {
-    matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == expected))
-}
-
-/// The conversion code for a host method's boundary arguments, the arguments to pass on, and
-/// whether it is a checked write (`&mut self`, a `Result`, a converted value). A checked write
-/// refuses an invalid value with its error; a read converts a borrowed stack without the write
-/// limits, and any other refused value makes the method return its default. With `raw_text`
-/// (`#[raw_text]`) a `Text` argument reaches the game's method as the mod's own value instead of
-/// the engine's, for a method that must read what the engine form drops (typed payload tags).
-fn boundary_arguments(
-    sig: &syn::Signature,
-    method: &str,
-    raw_text: bool,
-) -> Result<(String, String, bool), String> {
-    let mutable = sig
-        .receiver()
-        .is_some_and(|receiver| receiver.mutability.is_some());
-    let typed = sig
-        .inputs
-        .iter()
-        .filter_map(|arg| match arg {
-            FnArg::Typed(arg) => Some(arg),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let checked_write = mutable
-        && result_error(&sig.output).is_some()
-        && typed
-            .iter()
-            .any(|arg| boundary_value(&arg.ty) && !contains_value(&arg.ty, &["ParticleOptions"]));
-    let mut setup = String::new();
-    let mut args = Vec::new();
-    for arg in typed {
-        let Pat::Ident(pat) = &*arg.pat else {
-            return Err(format!("{method}: unsupported argument"));
-        };
-        let name = pat.ident.to_string();
-        let text = text_value(&arg.ty) && !raw_text;
-        if !boundary_value(&arg.ty) && !text {
-            args.push(name);
-            continue;
-        }
-        let conversion = if text {
-            format!("{name}.try_into_engine(&())")
-        } else if !checked_write && read_only_stack(&arg.ty) {
-            // Only a write imposes resident maxima: a stack vanilla stores (damage above its
-            // maximum, say) still answers a read.
-            format!("crate::game::api_values::stack_value({name})")
-        } else {
-            format!("{name}.try_into_engine(self.items())")
-        };
-        let value = if contains_value(&arg.ty, &["ParticleOptions"]) {
-            format!(
-                "match {name}.try_into_engine(self.items()) {{ Ok(value) => value, Err(_) => return Default::default() }}"
-            )
-        } else if text || checked_write {
-            format!("{conversion}?")
-        } else if result_error(&sig.output).is_some() {
-            format!(
-                "match {conversion} {{ Ok(value) => value, Err(_) => return Err(mod_api::NoBackend::no_backend()) }}"
-            )
-        } else {
-            format!(
-                "match {conversion} {{ Ok(value) => value, Err(_) => return Default::default() }}"
-            )
-        };
-        setup.push_str(&format!("let {name} = {value};\n"));
-        args.push(match &*arg.ty {
-            Type::Reference(_) => format!("&{name}"),
-            Type::Path(path) if outer_type(&arg.ty, "Option") => {
-                let segment = path.path.segments.last().unwrap();
-                let borrowed = matches!(&segment.arguments, syn::PathArguments::AngleBracketed(args)
-                    if args.args.iter().any(|arg| matches!(arg, syn::GenericArgument::Type(Type::Reference(_)))));
-                if borrowed { format!("{name}.as_ref()") } else { name }
-            }
-            _ => name,
-        });
-    }
-    Ok((setup, args.join(", "), checked_write))
-}
+#[path = "host_boundary.rs"]
+mod boundary;
+use boundary::*;
 
 fn standard_imports(file: &syn::File) -> String {
     struct StdTypes {
@@ -891,6 +797,13 @@ fn handle_method(
     // them (arismoko/horizon#1077).
     if GOAL_VIEW_READS.contains(&name) {
         docs.push_str("///\n/// In a mob's goal tick ([`GoalContext::host`](crate::GoalContext::host)) this reads\n/// the active mob or a disjoint live mob when available; player reads use the\n/// game host. Other unsupported reads retain their typed refusal.\n");
+    }
+    if let Some(deprecated) = entry
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("deprecated"))
+    {
+        docs.push_str(&format!("{}\n", deprecated.to_token_stream()));
     }
     let backend = match (mutable, tier.client()) {
         (true, true) => "client_backend_mut_of",
@@ -1114,7 +1027,9 @@ fn goal_view(
                 }
             })
             .collect();
-        let body = if entity_data && !game_entities.is_empty() {
+        // A player's last victim can itself be the mob lent to this tick;
+        // the goal view must resolve that result even for a resident player.
+        let body = if entity_data && !game_entities.is_empty() && name != "living_last_hurt_mob" {
             let all_available = game_entities
                 .iter()
                 .map(|entity| format!("self.is_game_entity({entity})"))
@@ -1193,365 +1108,4 @@ impl Impls {
 mod state_write_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(source: &str) -> Entry {
-        let method: syn::TraitItemFn = syn::parse_str(source).unwrap();
-        Entry {
-            name: method.sig.ident.to_string(),
-            sig: method.sig,
-            attrs: method.attrs,
-        }
-    }
-
-    fn handles(source: &str) -> BTreeMap<String, String> {
-        api_types(source).unwrap().handles
-    }
-
-    #[test]
-    fn immutable_result_arguments_refuse_conversion_with_a_typed_error() {
-        let method = entry(
-            "fn read(&self, ingredient: &Ingredient) -> Result<Arc<[ItemKey]>, IngredientKeysError>;",
-        );
-        let (setup, _, checked_write) = boundary_arguments(&method.sig, "read", false).unwrap();
-        assert!(!checked_write);
-        assert!(setup.contains("return Err(mod_api::NoBackend::no_backend())"));
-        assert!(!setup.contains("Default::default()"));
-    }
-
-    #[test]
-    fn borrowed_stacks_are_read_without_write_validation_outside_checked_writes() {
-        let read = entry("fn item_resource_damageable(&self, stack: &ItemStack) -> bool;");
-        let (setup, args, checked_write) = boundary_arguments(&read.sig, "read", false).unwrap();
-        assert!(!checked_write);
-        assert!(setup.contains("crate::game::api_values::stack_value(stack)"));
-        assert!(!setup.contains("try_into_engine"));
-        assert_eq!(args, "&stack");
-        let write = entry(
-            "fn living_apply_consume_effect(&mut self, stack: &ItemStack) -> Result<bool, StackWriteError>;",
-        );
-        let (setup, _, checked_write) = boundary_arguments(&write.sig, "write", false).unwrap();
-        assert!(checked_write);
-        assert!(setup.contains("stack.try_into_engine(self.items())?"));
-        let owned = entry("fn drop_at(&mut self, stack: ItemStack) -> bool;");
-        let (setup, _, _) = boundary_arguments(&owned.sig, "owned", false).unwrap();
-        assert!(setup.contains("stack.try_into_engine(self.items())"));
-    }
-
-    #[test]
-    fn a_method_is_a_handles_when_it_takes_one_first_and_is_named_for_it() {
-        let handles = handles("pub struct EntityRef; pub struct LevelRef; pub struct BlockKey;");
-        let read = entry(
-            "/// Where it is.\nfn entity_position(&self, entity: EntityRef, scale: f64) -> Option<[f64; 3]>;",
-        );
-        let (handle, code) = handle_method(&read, Tier::Backend, &handles)
-            .unwrap()
-            .unwrap();
-        assert_eq!(handle, "EntityRef");
-        assert!(code.starts_with("/// Where it is.\n"));
-        assert!(code.contains("pub fn position (self , host : & dyn Host , scale : f64)"));
-        assert!(code.contains("backend_of(host)?.entity_position(self, scale)"));
-        // A client read borrows the client host, a write the mutable one of its side.
-        let (_, client) = handle_method(&read, Tier::ClientBackend, &handles)
-            .unwrap()
-            .unwrap();
-        assert!(client.contains("host : & dyn ClientHost"));
-        let write = entry("fn level_set(&mut self, level: LevelRef) -> bool;");
-        let (_, code) = handle_method(&write, Tier::BackendMut, &handles)
-            .unwrap()
-            .unwrap();
-        assert!(code.contains("host : & mut dyn ServerHost"));
-        assert!(code.contains(
-            "backend_mut_of(host).map(|backend| backend.level_set(self)).unwrap_or(false)"
-        ));
-        let (_, code) = handle_method(&write, Tier::ClientBackendMut, &handles)
-            .unwrap()
-            .unwrap();
-        assert!(code.contains("host : & mut dyn ClientHost"));
-        assert!(code.contains("client_backend_mut_of(host)"));
-        // A command result refuses with an unsuccessful run and no feedback.
-        let command = entry(
-            "fn entity_run_command_with_output(&mut self, entity: EntityRef, line: &str, level: PermissionLevel) -> CommandResult;",
-        );
-        let (handle, code) = handle_method(&command, Tier::BackendMut, &handles)
-            .unwrap()
-            .unwrap();
-        assert_eq!(handle, "EntityRef");
-        assert!(code.contains(
-            "backend_mut_of(host).map(|backend| backend.entity_run_command_with_output(self, line, level)).unwrap_or_default()"
-        ));
-        // A `Result` method refuses with its error's `NoBackend` value on a host without a game.
-        let tried = entry("fn level_attempt(&mut self, level: LevelRef) -> Result<u8, Refused>;");
-        let (_, code) = handle_method(&tried, Tier::BackendMut, &handles)
-            .unwrap()
-            .unwrap();
-        assert!(code.contains(
-            "backend_mut_of(host).map_or_else(|| Err(crate::NoBackend::no_backend()), |backend| backend.level_attempt(self))"
-        ));
-        // A key's name is read with an owned answer.
-        let key = entry("fn block_key_id(&self, key: BlockKey) -> String;");
-        let (handle, code) = handle_method(&key, Tier::Backend, &handles)
-            .unwrap()
-            .unwrap();
-        assert_eq!(handle, "BlockKey");
-        assert!(code.contains("backend_of(host).expect("));
-    }
-
-    #[test]
-    fn other_methods_are_the_backends_alone_and_a_wrong_shape_is_refused() {
-        let handles = handles("pub struct EntityRef; pub struct LevelRef;");
-        // Not named for its handle, or not taking one first: a backend method only.
-        for source in [
-            "fn mob_x(&self, entity: EntityRef) -> Option<()>;",
-            "fn entity_x(&self, level: LevelRef) -> Option<()>;",
-            "fn entity_x(&self, count: u32) -> Option<()>;",
-            "fn entity_x(&self) -> Option<()>;",
-        ] {
-            assert!(
-                handle_method(&entry(source), Tier::Backend, &handles)
-                    .unwrap()
-                    .is_none(),
-                "{source}"
-            );
-        }
-        for (source, tier, error) in [
-            (
-                "fn entity_type(&self, entity: EntityRef) -> Option<()>;",
-                Tier::Backend,
-                "not a method name",
-            ),
-            (
-                "fn entity_x(&self, entity: EntityRef);",
-                Tier::Backend,
-                "returns Option, bool, CommandResult or Result",
-            ),
-            (
-                "fn entity_x(&mut self, entity: EntityRef) -> bool;",
-                Tier::Backend,
-                "disagree",
-            ),
-        ] {
-            assert!(
-                handle_method(&entry(source), tier, &handles)
-                    .unwrap_err()
-                    .contains(error),
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn public_ref_structs_define_receivers_without_registration() {
-        let types = api_types(
-            "pub struct BlockEntityRef; pub struct HTTPRequestRef;
-             struct HiddenRef; pub(crate) struct InternalRef;
-             pub enum EnumRef {} pub type AliasRef = BlockEntityRef; pub struct Plain;",
-        )
-        .unwrap();
-        for (receiver, ty) in [
-            ("block_entity", "BlockEntityRef"),
-            ("http_request", "HTTPRequestRef"),
-        ] {
-            let name = format!("{receiver}_kind");
-            let method = entry(&format!("fn {name}(&self, value: {ty}) -> Option<()>;"));
-            let (handle, code) = handle_method(&method, Tier::Backend, &types.handles)
-                .unwrap()
-                .unwrap();
-            assert_eq!(handle, ty);
-            assert!(code.contains(&format!("backend_of(host)?.{name}(self)")));
-        }
-        let hidden = entry("fn hidden_kind(&self, value: HiddenRef) -> Option<()>;");
-        assert!(
-            handle_method(&hidden, Tier::Backend, &types.handles)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            api_types("pub struct URLRef; pub struct UrlRef;")
-                .err()
-                .unwrap(),
-            "duplicate handle receiver url",
-        );
-    }
-
-    #[test]
-    fn a_raw_text_argument_reaches_the_game_unconverted() {
-        let read = entry("fn read_text(&self, text: &Text) -> Result<Tag, TextFormError>;");
-        let (setup, args, _) = boundary_arguments(&read.sig, "read_text", true).unwrap();
-        assert!(setup.is_empty());
-        assert_eq!(args, "text");
-        let (setup, _, _) = boundary_arguments(&read.sig, "read_text", false).unwrap();
-        assert!(setup.contains("text.try_into_engine(&())?"));
-    }
-
-    #[test]
-    fn text_arguments_refuse_before_even_checked_stack_writes() {
-        let text = entry("fn set_text(&mut self, text: &Text) -> Result<(), TextFormError>;");
-        let (setup, args, checked) = boundary_arguments(&text.sig, "set_text", false).unwrap();
-        assert!(!checked);
-        assert!(setup.contains("text.try_into_engine(&())?"));
-        assert_eq!(args, "&text");
-        let mixed = entry(
-            "fn update(&mut self, stack: ItemStack, text: Option<&Text>) -> Result<Text, Refused>;",
-        );
-        let (setup, args, checked) = boundary_arguments(&mixed.sig, "update", false).unwrap();
-        assert!(checked);
-        assert!(setup.contains("stack.try_into_engine(self.items())?"));
-        assert!(setup.contains("text.try_into_engine(&())?"));
-        assert_eq!(args, "stack, text.as_ref()");
-        let syn::ReturnType::Type(_, output) = &mixed.sig.output else {
-            panic!()
-        };
-        assert!(text_value(output));
-        assert!(!boundary_value(output));
-    }
-
-    #[test]
-    fn game_provides_every_area_method_explicitly() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        use std::collections::BTreeSet;
-        let expected: BTreeSet<_> = load(&root)
-            .unwrap()
-            .into_iter()
-            .flat_map(|area| {
-                area.tiers.into_iter().flat_map(move |(tier, entries)| {
-                    let owner = format!("{}{}", area.camel, tier.suffix());
-                    entries
-                        .into_iter()
-                        .map(move |entry| (owner.clone(), entry.name))
-                })
-            })
-            .collect();
-        let source = game_forwarders(&root).unwrap();
-        let file = syn::parse_file(&source).unwrap();
-        let mut actual = BTreeSet::new();
-        for item in file.items {
-            if let Item::Impl(item) = item {
-                assert!(item.attrs.iter().any(|attr| {
-                    attr.path().is_ident("deny")
-                        && attr
-                            .parse_args::<syn::Ident>()
-                            .is_ok_and(|lint| lint == "unconditional_recursion")
-                }));
-                // The generator also emits a read-only EquipHost implementation.
-                // This assertion covers Game's complete backend surface.
-                let syn::Type::Path(receiver) = &*item.self_ty else {
-                    panic!("expected named host")
-                };
-                if receiver.path.segments.last().unwrap().ident != "Game" {
-                    continue;
-                }
-                let owner = item
-                    .trait_
-                    .unwrap()
-                    .1
-                    .segments
-                    .last()
-                    .unwrap()
-                    .ident
-                    .to_string();
-                for member in item.items {
-                    let syn::ImplItem::Fn(method) = member else {
-                        panic!("non-method in Game impl")
-                    };
-                    let name = method.sig.ident.to_string();
-                    assert!(actual.insert((owner.clone(), name)));
-                }
-            }
-        }
-        assert_eq!(actual, expected, "Game must not inherit an area default");
-        // Other area traits must not be in scope. The current impl's own trait is
-        // implicitly in scope; deny(unconditional_recursion) rejects that fallback.
-        assert!(!source.contains("prelude::*"));
-    }
-
-    #[test]
-    fn an_area_file_reads_its_tier_traits() {
-        let file = syn::parse_str(
-            "pub trait ItemsHost { fn a(&self); } pub trait ItemsBackendMut { fn b(&mut self); }",
-        )
-        .unwrap();
-        let tiers = area_tiers("Items", file).unwrap();
-        assert_eq!(
-            tiers.keys().copied().collect::<Vec<_>>(),
-            [Tier::Host, Tier::BackendMut]
-        );
-        assert_eq!(tiers[&Tier::Host][0].name, "a");
-    }
-
-    #[test]
-    fn an_unrecognised_area_trait_is_refused() {
-        for wrong in [
-            "ItemHost",
-            "ItemsReadBackend",
-            "OtherServerHost",
-            "ReviewProbeHosts",
-            "Unrelated",
-        ] {
-            for recognised in ["", "pub trait ItemsHost { fn known(&self); }"] {
-                let file = syn::parse_str(&format!(
-                    "{recognised} pub trait {wrong} {{ fn a(&self) -> &std::path::Path; }}"
-                ))
-                .unwrap();
-                let error = area_tiers("Items", file).err().unwrap();
-                assert!(error.contains(wrong), "{error}");
-            }
-        }
-    }
-
-    #[test]
-    fn declarations_cannot_hide_in_modules_or_macros() {
-        for (kind, source) in [
-            (
-                "module",
-                "pub mod inner { pub trait ItemsHost { fn unsupported(&self) -> &std::path::Path; } }",
-            ),
-            (
-                "macro",
-                "macro_rules! hidden { () => { pub trait ItemsHost { fn unsupported(&self) -> &std::path::Path; } }; } hidden!();",
-            ),
-            (
-                "macro",
-                "hidden! { pub trait ItemsHost { fn unsupported(&self) -> &std::path::Path; } }",
-            ),
-        ] {
-            let file = syn::parse_file(source).unwrap();
-            let error = area_tiers("Items", file).err().unwrap();
-            assert!(error.contains(&format!("unsupported {kind}")), "{error}");
-            assert!(error.contains("Items"), "{error}");
-        }
-    }
-
-    #[test]
-    fn imports_and_attributes_are_allowed() {
-        let file = syn::parse_file(
-            "#![allow(unused_variables)] use crate::*; /// An area's methods.\n #[doc(hidden)] pub trait ItemsBackend {}",
-        )
-        .unwrap();
-        let tiers = area_tiers("Items", file).unwrap();
-        assert!(tiers.contains_key(&Tier::Backend));
-    }
-
-    #[test]
-    fn non_host_traits_are_allowed_only_in_their_own_file() {
-        for (area, name) in [("Draw", "DrawContext"), ("Services", "Commands")] {
-            let file = syn::parse_file(&format!("pub trait {name} {{}}")).unwrap();
-            assert!(area_tiers(area, file.clone()).unwrap().is_empty());
-            assert!(area_tiers("Items", file).is_err());
-        }
-    }
-
-    #[test]
-    fn every_area_file_of_the_checkout_loads() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let areas = load(&root).unwrap();
-        assert!(areas.iter().any(|area| area.stem == "config"));
-        assert!(
-            areas
-                .iter()
-                .filter(|area| area.tiers.is_empty())
-                .all(|area| matches!(area.stem.as_str(), "draw" | "services"))
-        );
-    }
-}
+mod tests;

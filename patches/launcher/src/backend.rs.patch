@@ -1,8 +1,8 @@
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 25f4c77cdd..957a6af73d 100644
+index 94bb84c8a7..00529e6bbe 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
-@@ -744,6 +744,8 @@ pub(crate) fn parse_releases(
+@@ -791,6 +791,8 @@ pub(crate) fn parse_releases(
      out
  }
  
@@ -11,7 +11,7 @@ index 25f4c77cdd..957a6af73d 100644
  fn is_launcher_tag(tag: &str) -> bool {
      launcher_version(tag).is_some()
  }
-@@ -802,9 +804,11 @@ fn game_releases_with(
+@@ -855,9 +857,11 @@ fn game_releases_with(
      out
  }
  
@@ -25,7 +25,7 @@ index 25f4c77cdd..957a6af73d 100644
  }
  
  /// The newest Horizon release that has a build for this platform.
-@@ -3173,8 +3177,9 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
+@@ -3931,8 +3935,9 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
              .ok_or_else(|| format!("{tag} is not installed."));
      }
      let settings = Settings::load();
@@ -36,7 +36,7 @@ index 25f4c77cdd..957a6af73d 100644
          &installed,
          settings.selected.as_deref(),
      )
-@@ -3759,7 +3764,8 @@ pub fn update_target() -> PathBuf {
+@@ -4601,7 +4606,8 @@ pub fn update_target() -> PathBuf {
  /// The launcher archive this build installs from: the AppImage's when it runs from one (a `.tar.gz`
  /// binary would be written inside the read-only mount), this platform's otherwise.
  pub fn launcher_asset() -> Option<&'static str> {
@@ -46,7 +46,7 @@ index 25f4c77cdd..957a6af73d 100644
  }
  
  fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
-@@ -4338,8 +4344,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
+@@ -5192,8 +5198,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
          return Ok(None);
      }
      let asset = launcher_asset().unwrap_or_default();
@@ -57,7 +57,7 @@ index 25f4c77cdd..957a6af73d 100644
      let work = update_work_dir();
      remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
      let stage = new_stage_folder(&work)?;
-@@ -4356,6 +4362,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
+@@ -5210,6 +5216,8 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
      staged.map(Some)
  }
  
@@ -66,7 +66,7 @@ index 25f4c77cdd..957a6af73d 100644
  /// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
  /// the `SHA256SUMS` and signature that prove it. Each base's pair is checked together: a wrong
  /// pair gives way to the next base.
-@@ -4378,6 +4386,8 @@ pub(crate) fn launcher_pinned(
+@@ -5232,6 +5240,8 @@ pub(crate) fn launcher_pinned(
      Ok((pinned_file(bases, entry, asset)?, proof))
  }
  
@@ -75,7 +75,7 @@ index 25f4c77cdd..957a6af73d 100644
  /// `tag` and its file `asset` when the snapshot offers them as an update for the launcher `own`:
  /// only a strictly newer launcher the list names.
  fn offered_launcher<'a>(
-@@ -4400,6 +4410,8 @@ fn offered_launcher<'a>(
+@@ -5254,6 +5264,8 @@ fn offered_launcher<'a>(
      Ok((entry, entry.file(asset).ok_or_else(not_offered)?))
  }
  

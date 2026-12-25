@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    sync::RwLock,
 };
 
 /// A state: its name and property strings as `strings` indexes.
@@ -35,6 +34,8 @@ pub(crate) struct Snapshot {
     collided: Vec<(WireState, u32)>,
     /// Block name → default state id.
     defaults: Vec<(u32, u32)>,
+    /// Mod block name → its template's.
+    templates: Vec<(u32, u32)>,
 }
 
 /// The snapshot's string table while it is written: indexes each new string.
@@ -97,6 +98,12 @@ pub(crate) fn capture(registry: &BlockRegistry, flags: &[(bool, bool)]) -> Snaps
         .iter()
         .map(|(name, id)| (strings.get(name.as_str()), id.0))
         .collect();
+    let templates = registry
+        .data
+        .templates
+        .iter()
+        .map(|(name, template)| (strings.get(name), strings.get(template)))
+        .collect();
     Snapshot {
         strings: strings.strings,
         states,
@@ -104,6 +111,7 @@ pub(crate) fn capture(registry: &BlockRegistry, flags: &[(bool, bool)]) -> Snaps
         ids,
         collided,
         defaults,
+        templates,
     }
 }
 
@@ -115,6 +123,7 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
         ids,
         collided,
         defaults,
+        templates,
     } = snapshot;
     if states.is_empty()
         || states.len() > i32::MAX as usize
@@ -133,7 +142,7 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
             .copied()
             .ok_or_else(|| invalid("cached registry string out of range"))
     };
-    let state_of = |wire: WireState| -> io::Result<BlockState> {
+    let mut state_of = |wire: WireState| -> io::Result<BlockState> {
         // No block has more than a handful of properties; a crafted cache
         // file could otherwise make restore build tens of millions of pairs.
         if wire.properties.len() > 32 {
@@ -146,12 +155,12 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
             .collect::<io::Result<Vec<_>>>()?;
         Ok(BlockState {
             name: (*at(wire.name)?).clone(),
-            properties: BlockProperties::from_shared(properties),
+            properties: BlockProperties::from_shared_list(properties, &mut shared),
         })
     };
     let states = states
         .into_iter()
-        .map(state_of)
+        .map(&mut state_of)
         .collect::<io::Result<Vec<_>>>()?;
     // `from_states` puts every state in `ids` or `collided`: require that.
     let mut seen = vec![false; states.len()];
@@ -198,6 +207,10 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
             return Err(invalid("cached registry defaults duplicate a name"));
         }
     }
+    let templates = templates
+        .into_iter()
+        .map(|(name, template)| Ok(((*at(name)?).clone(), (*at(template)?).clone())))
+        .collect::<io::Result<_>>()?;
     let flags = flags.iter().map(|f| (f & 1 != 0, f & 2 != 0)).collect();
     Ok((
         BlockRegistry {
@@ -209,8 +222,9 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
                 ids: id_map,
                 collided: collided_map,
                 defaults: default_map,
+                templates,
             }),
-            saved_states: RwLock::new(horizon_core::fast_hash::FxHashMap::default()),
+            saved_states: Default::default(),
         },
         flags,
     ))

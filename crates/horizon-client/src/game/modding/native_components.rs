@@ -67,6 +67,7 @@ impl Game<'_> {
             return false;
         };
         let material = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.id.clone(),
             count: 1,
             damage: 0,
@@ -95,25 +96,69 @@ impl Game<'_> {
             prototype.get(component)?,
         ))
     }
+    /// `Item.getDefaultAttributeModifiers(slot)`: item type `item`'s prototype
+    /// `minecraft:attribute_modifiers` list, filtered to `slot`, as API entries. None for an
+    /// item the registry does not hold.
+    pub(super) fn item_default_attribute_modifiers(
+        &self,
+        item: mod_api::ItemKey,
+        slot: mod_api::EquipmentSlot,
+    ) -> Option<Vec<mod_api::ItemAttributeModifier>> {
+        let item = mod_api::__private::item_key_id(item)?;
+        let info = self.items().get(item)?;
+        Some(horizon_client::item_attributes::modifiers_for_slot(
+            &info.modifiers,
+            slot,
+        ))
+    }
+    /// `damage` after `stack`'s enchantments, for a blow at no particular target
+    /// ([`super::enchant_effects::untargeted_enchanted_damage`]). Draws from a copy of the level
+    /// random. None for an item the registry does not hold.
+    pub(in crate::game) fn item_modify_damage(
+        &self,
+        stack: &ItemStack,
+        damage: f32,
+    ) -> Option<f32> {
+        self.items().get(&stack.item)?;
+        let effective = self.item_combat_stack(stack);
+        Some(super::enchant_effects::untargeted_enchanted_damage(
+            self.active_enchantment_definitions(),
+            &effective,
+            &self.world.random,
+            damage,
+        ))
+    }
     /// Item `item`'s cooking-fuel burn time in ticks (`FuelValues.burnDuration` of its `cooking_fuel`
     /// component, the data pack's context int provider resolved), None where it is no fuel. API
     /// @API:item_components@.
     pub(super) fn item_burn_time(&self, item: mod_api::ItemKey) -> Option<i32> {
         let item = mod_api::__private::item_key_id(item)?;
         let (time, _) = self.items().get(item)?.fuel.as_ref()?;
-        Some(self.res.providers().int_value(time))
+        Some(self.active_providers().int_value(time))
     }
     /// Item `item`'s chance to raise a composter's level (its `compostable` component's layers provider
     /// resolved), None where it is not compostable. API @API:item_components@.
     pub(super) fn item_compost_chance(&self, item: mod_api::ItemKey) -> Option<f32> {
         let item = mod_api::__private::item_key_id(item)?;
         let layers = self.items().get(item)?.compostable.as_ref()?;
-        Some(self.res.providers().layer_chance(layers))
+        Some(self.active_providers().layer_chance(layers))
     }
     /// The slot `stack` is equipped to (`Equippable.slot`) after its component patch, behind
     /// `ItemResource::equippable_slot`, through the opaque backend. API @API:item_components@.
     pub(in crate::game) fn item_equippable_slot(&self, stack: &ItemStack) -> Option<String> {
         horizon_client::item_sync::equippable_slot(stack, self.items())
+    }
+    /// `JukeboxSong.fromStack`: the resolved jukebox song facts for `stack`'s effective
+    /// `minecraft:jukebox_playable` component on both sides, without playing anything.
+    pub(in crate::game) fn jukebox_song(
+        &self,
+        stack: &ItemStack,
+    ) -> Option<mod_api::JukeboxSongInfo> {
+        resolve_jukebox_song(
+            stack,
+            self.items(),
+            self.remote.as_ref().map(|r| &*r.registries),
+        )
     }
     /// `InstrumentItem.getUseDuration`: effective named or inline instrument; no instrument means zero.
     pub(in crate::game) fn native_item_instrument_duration(&self, stack: &ItemStack) -> i32 {
@@ -165,6 +210,14 @@ impl Game<'_> {
         self.items().get(&stack.item)?;
         Some(self.use_duration(stack))
     }
+    /// `ItemStack.getUseAnimation` for the mod's stack read.
+    pub(in crate::game) fn item_stack_use_animation(
+        &self,
+        stack: &ItemStack,
+    ) -> Option<horizon_core::use_animation::UseAnimation> {
+        self.items().get(&stack.item)?;
+        Some(self.item_use_animation(stack))
+    }
     /// `IItemExtension.getCreatorModId`, behind ItemResource's read: the item
     /// id's namespace, or what the item's `creator_mod_id` Part answers.
     pub(in crate::game) fn item_resource_creator_mod_id(
@@ -195,6 +248,7 @@ impl Game<'_> {
             let patch = Tag::compound([("minecraft:bundle_contents", contents)]);
             let (damage, extra) = horizon_items::item_data::decode_components(Some(&patch));
             let effective = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: stack.item.clone(),
                 count: 1,
                 damage,
@@ -303,6 +357,40 @@ impl Game<'_> {
 
     /// Materialize the effective enchantments for both attacks and detached previews.
     pub(in crate::game) fn item_combat_stack(&self, stack: &ItemStack) -> ItemStack {
+        // Inside one strike (`pvp_strike`) the view of the held stack is built once;
+        // the next ask for a stack the same in every field takes it.
+        if let Some(kept) = horizon_client::stack_memo::strike::kept(stack) {
+            debug_assert!(
+                horizon_client::stack_memo::same_stack(&kept, &self.item_combat_stack_built(stack)),
+                "the kept combat view differs from a built one"
+            );
+            return kept;
+        }
+        // Across strikes the view of the same weapon at any damage is kept (a sword wears with every hit).
+        let models = self.pack.item_renderer.generation();
+        let built = match horizon_client::stack_memo::combat::kept(stack, models) {
+            Some(kept) => {
+                debug_assert!(
+                    horizon_client::stack_memo::same_stack(
+                        &kept,
+                        &self.item_combat_stack_built(stack)
+                    ),
+                    "the combat view kept across strikes differs from a built one"
+                );
+                kept
+            }
+            None => {
+                let built = self.item_combat_stack_built(stack);
+                horizon_client::stack_memo::combat::keep(stack, models, &built);
+                built
+            }
+        };
+        horizon_client::stack_memo::strike::keep(stack, &built);
+        built
+    }
+
+    /// [`Self::item_combat_stack`], built from the stack's components now.
+    fn item_combat_stack_built(&self, stack: &ItemStack) -> ItemStack {
         let mut effective = stack.clone();
         let enchantments = self
             .item_combat_component(stack, "minecraft:enchantments")
@@ -329,6 +417,8 @@ impl Game<'_> {
             return None;
         }
         self.native_entity_read_target(target)?;
+        // `Enchantment.damageContext`: ORIGIN is the victim's position.
+        let origin = self.entity_position(target);
         let target = self.entity_kind(target).map(|kind| kind.id(self))?;
         let actor = self
             .entity_kind(attacker.entity())
@@ -344,6 +434,7 @@ impl Game<'_> {
             damage_type: Some(&source),
             items: Some(world_items!(self)),
             direct_motion: Some((fall, flying)),
+            origin,
             ..Default::default()
         };
         Some(stack_attack_bonus_preview(
@@ -352,6 +443,182 @@ impl Game<'_> {
             &ctx,
             &self.world.random,
             base_damage,
+        ))
+    }
+
+    /// Motion `(fall_distance, is_flying)` of a target entity for enchantment requirements.
+    fn enchantment_target_motion(&self, target: super::commands::Target) -> Option<(f64, bool)> {
+        use super::commands::Target;
+        match target {
+            Target::Player => self
+                .player
+                .as_ref()
+                .map(|p| (p.fall_distance, p.fall_flying || p.flying)),
+            Target::Guest(conn) => self
+                .command_guest(conn)
+                .and_then(|g| g.motion.as_ref())
+                .map(|p| (p.fall_distance, p.fall_flying || p.flying)),
+            Target::Trident(id) => self
+                .tridents
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| (t.fall_distance, false)),
+            Target::Mob(id) => self
+                .mob_by_id(id)
+                .map(|m| (m.fall_distance, m.extra.fall_flying)),
+            Target::Stand(id) => self
+                .armor_stands
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.enchantment_fall_distance, false)),
+            Target::Cart(id) => self
+                .carts
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| (c.fall_distance, false)),
+            _ => Some((0.0, false)),
+        }
+    }
+
+    /// Copy of `target`'s own random stream (`victim.getRandom()`), without advancing it.
+    fn damage_victim_random_copy(
+        &self,
+        target: super::commands::Target,
+    ) -> horizon_core::random::EntityRandom {
+        use super::commands::Target;
+        let own = match target {
+            Target::Player => self.player.as_ref().map(|p| p.random.clone()),
+            Target::Guest(conn) => self
+                .command_guest(conn)
+                .and_then(|g| g.motion.as_ref().map(|p| p.random.clone())),
+            Target::Mob(id) => self.mob_by_id(id).map(|m| m.random.clone()),
+            Target::Dragon(id) => self
+                .dragon
+                .get(id)
+                .map(|d| horizon_core::random::EntityRandom::own(d.random.clone())),
+            Target::DragonPart(id) => self
+                .resident_dragon_part(id)
+                .map(|(d, _)| horizon_core::random::EntityRandom::own(d.random.clone())),
+            Target::Boat(id) => self
+                .boats
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.random.clone()),
+            Target::Cart(id) => self
+                .carts
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.random.clone()),
+            Target::Item(id) => self
+                .dropped
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.random.clone()),
+            Target::Projectile(id) => self
+                .creatures
+                .projectiles
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.random.0.clone()),
+            Target::Trident(id) => self
+                .tridents
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.random.clone()),
+            _ => None,
+        };
+        own.unwrap_or_else(|| {
+            horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::clone(
+                &self.world.random,
+            ))
+        })
+    }
+
+    /// Resolve an optional source entity (`direct` or `causing`) for a level-local query.
+    /// A stale handle counts as absent (`Ok(None)`); a live entity in another level refuses (`Err(())`).
+    fn knockback_source_entity(
+        &self,
+        entity: Option<mod_api::EntityRef>,
+    ) -> Result<Option<(mod_api::EntityRef, super::commands::Target)>, ()> {
+        let Some(entity) = entity else {
+            return Ok(None);
+        };
+        if self.held_out.contains(&entity.id())
+            || self.native_lifecycle.epoch() != Some(entity.epoch())
+        {
+            return Ok(None);
+        }
+        if let Some(target) = self.native_entity_target(entity) {
+            if self.target_level(target) != self.dim {
+                return Err(());
+            }
+            return Ok(Some((entity, target)));
+        }
+        if matches!(
+            self.server_resident_entity(entity.id()),
+            horizon_client::join_seq::residency::table::EntityLookup::Found { location, .. }
+                if location.owner.dimension != self.dim.key()
+        ) {
+            return Err(());
+        }
+        Ok(None)
+    }
+
+    /// Server-only `EnchantmentHelper.modifyKnockback` preview over cloned level and victim RNGs.
+    pub(in crate::game) fn item_resource_modify_knockback(
+        &self,
+        stack: &ItemStack,
+        victim: mod_api::EntityRef,
+        damage_type: &str,
+        direct: Option<mod_api::EntityRef>,
+        causing: Option<mod_api::EntityRef>,
+        base: f32,
+    ) -> Option<f32> {
+        if !self.is_logical_server() {
+            return None;
+        }
+        self.items().get(&stack.item)?;
+        self.health_resources.damage.id(damage_type)?;
+        let victim_target = self.native_entity_target(victim)?;
+        if self.target_level(victim_target) != self.dim {
+            return None;
+        }
+        let direct = self.knockback_source_entity(direct).ok()?;
+        let causing = self.knockback_source_entity(causing).ok()?;
+        let causing = causing.or(direct);
+        let is_direct = direct.map(|(e, _)| e) == causing.map(|(e, _)| e);
+        let victim_kind = self.entity_kind(victim)?.id(self);
+        let direct_kind = direct.and_then(|(e, _)| self.entity_kind(e).map(|k| k.id(self)));
+        let causing_kind = causing.and_then(|(e, _)| self.entity_kind(e).map(|k| k.id(self)));
+        let origin = self.target_position(victim_target);
+        let place = origin.map(|origin| self.loot_place_at(origin, None));
+        let this_motion = self.enchantment_target_motion(victim_target);
+        let direct_motion = direct.and_then(|(_, t)| self.enchantment_target_motion(t));
+        let attacker_motion = causing.and_then(|(_, t)| self.enchantment_target_motion(t));
+        let effective = self.item_combat_stack(stack);
+        let ctx = horizon_items::enchant::EffectContext {
+            this: Some(&victim_kind),
+            attacker: causing_kind.as_deref(),
+            direct_attacker: direct_kind.as_deref(),
+            is_direct,
+            damage_type: Some(damage_type),
+            this_motion,
+            attacker_motion,
+            direct_motion,
+            items: Some(world_items!(self)),
+            origin,
+            place: place.as_ref(),
+            ..Default::default()
+        };
+        let mut level_random = self.world.random.clone();
+        let mut victim_random = self.damage_victim_random_copy(victim_target);
+        Some(super::enchant_effects::stack_enchanted_knockback(
+            &world_stations!(self).enchantments,
+            &effective,
+            &ctx,
+            &mut level_random,
+            &mut victim_random,
+            base,
         ))
     }
 
@@ -390,6 +657,41 @@ impl Game<'_> {
             stack, picked,
         ))
     }
+    /// Wear a detached stack through the game's own durability logic (`ItemStack.hurtAndBreak`).
+    pub(in crate::game) fn item_stack_hurt_and_break(
+        &mut self,
+        stack: &ItemStack,
+        level: mod_api::LevelRef,
+        amount: i32,
+        player: Option<mod_api::PlayerRef>,
+    ) -> Result<Option<ItemStack>, mod_api::StackWriteError> {
+        if !self.level_in_place(level) {
+            return Err(mod_api::StackWriteError::Unavailable);
+        }
+        let Some(player) = player else {
+            let (updated, _) =
+                self.damage_stack_worn(stack, amount, super::durability::Wearer::Nobody);
+            return Ok(updated);
+        };
+        let conn = match self.player_handle_read(player) {
+            Some(super::native_server::PlayerRead::Acting { .. }) => None,
+            Some(super::native_server::PlayerRead::Guest(guest))
+                if guest.dimension == self.dim.id() =>
+            {
+                Some(guest.conn)
+            }
+            _ => return Err(mod_api::StackWriteError::Unavailable),
+        };
+        let (updated, _) = match conn {
+            None => self.damage_stack_worn(stack, amount, super::durability::Wearer::Player),
+            Some(conn) => self
+                .as_guest(conn, |game| {
+                    game.damage_stack_worn(stack, amount, super::durability::Wearer::Player)
+                })
+                .ok_or(mod_api::StackWriteError::Unavailable)?,
+        };
+        Ok(updated)
+    }
     /// Whether an enchantment on `stack` has effect component `effect`, by the world's
     /// enchantment definitions (`EnchantmentHelper.has`), behind
     /// `ItemResource::has_enchantment_effect`, through the opaque backend. API
@@ -398,6 +700,22 @@ impl Game<'_> {
         world_stations!(self)
             .enchantments
             .has_component(stack, effect)
+    }
+    /// `EnchantmentHelper.modifyDurabilityToRepairFromXp`, behind
+    /// `ItemResource::durability_to_repair_from_xp`, through the opaque backend. API
+    /// @API:item_components@.
+    pub(super) fn item_durability_to_repair_from_xp(
+        &mut self,
+        stack: &ItemStack,
+        points: u32,
+    ) -> u32 {
+        super::enchant_effects::repair_from_xp(
+            &world_stations!(self).enchantments,
+            Some(world_items!(self)),
+            stack,
+            points,
+            &mut self.world.random,
+        )
     }
 }
 
@@ -493,86 +811,8 @@ mod equippable_slot_tests {
 }
 
 #[cfg(test)]
-mod enchantment_conflict_tests {
-    use super::ItemStack;
-    use crate::game::api_values::{stack_value, test_snapshot};
-    use crate::game::native_entity_refs::tests::with_game;
-    use horizon_core::random::RandomSource;
-    use mod_api::{Identifier, ItemResource, LevelRef, WorldEpoch};
-
-    #[test]
-    #[ignore = "daily"]
-    fn enchanting_a_resource_uses_the_active_levels_random_and_preserves_the_input() {
-        with_game(|game| {
-            let level = game.level("minecraft:overworld").unwrap();
-            let stale = LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
-            let stack = ItemStack::new("minecraft:book", 1);
-            let resource = ItemResource::of(&test_snapshot(&stack));
-            let pool = Identifier::parse("minecraft:in_enchanting_table").unwrap();
-            let missing = Identifier::parse("fixture:missing").unwrap();
-            let mut expected_random = game.world.random.clone();
-
-            assert!(
-                resource
-                    .enchant_randomly(game, stale, 30, &pool)
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                resource
-                    .enchant_randomly(game, level, 30, &missing)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(
-                game.world.random.clone().next_long(),
-                expected_random.clone().next_long()
-            );
-
-            // Vanilla still rolls enchantments and advances the RNG at zero power.
-            let power = 0;
-            let definitions = &game.stations().enchantments;
-            let expected = definitions.select(
-                game.items(),
-                &mut expected_random,
-                &stack,
-                power,
-                definitions.tag("minecraft:in_enchanting_table"),
-            );
-            assert!(!expected.is_empty());
-            let result = resource
-                .enchant_randomly(game, level, power, &pool)
-                .unwrap()
-                .unwrap();
-            let result = stack_value(result.as_stack()).unwrap();
-            assert_eq!(&*result.item, "minecraft:enchanted_book");
-            assert_eq!(result.stored_enchantments().len(), expected.len());
-            for (id, level) in expected {
-                assert!(result.stored_enchantments().contains(&(id, level)));
-            }
-            assert!(
-                stack_value(resource.as_stack())
-                    .unwrap()
-                    .all_enchantments()
-                    .is_empty()
-            );
-            assert_eq!(game.world.random.next_long(), expected_random.next_long());
-        });
-    }
-
-    /// `Enchantment.areCompatible`: the same enchantment twice and the exclusive sets conflict,
-    /// others and unknown ids do not.
-    #[test]
-    #[ignore = "daily"]
-    fn enchantments_compatible_follows_the_exclusive_sets() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            assert!(!game.enchantments_compatible("minecraft:sharpness", "minecraft:smite"));
-            assert!(!game.enchantments_compatible("minecraft:sharpness", "minecraft:sharpness"));
-            assert!(game.enchantments_compatible("minecraft:sharpness", "minecraft:unbreaking"));
-            assert!(game.enchantments_compatible("minecraft:sharpness", "mod:unknown"));
-        });
-    }
-}
+#[path = "native_components/enchantment_conflict_tests.rs"]
+mod enchantment_conflict_tests;
 
 #[cfg(test)]
 mod item_resource_property_tests {
@@ -865,354 +1105,8 @@ mod hot_key_tests {
 }
 
 #[cfg(test)]
-mod combat_query_tests {
-    use super::super::api_values::test_snapshot;
-    use super::super::native_entity_refs::tests::with_game;
-    use super::*;
-    use horizon_client::motion::PlayerMotion;
-    use horizon_core::geometry::{Aabb, Vec3};
-    use horizon_core::random::RandomSource;
-
-    fn actor(game: &mut Game<'_>) -> mod_api::LivingRef {
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-        crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
-        mod_api::LivingRef::new(game.entity(20).unwrap())
-    }
-    fn resource(stack: &ItemStack) -> mod_api::ItemResource {
-        mod_api::ItemResource::of(&test_snapshot(stack))
-    }
-    fn patch(stack: &mut ItemStack, id: &str, value: serde_json::Value) {
-        stack
-            .data_mut()
-            .set_other(id, Some(horizon_client::scoreboard::json_to_tag(&value)));
-    }
-
-    #[test]
-    fn stack_combat_random_preview_repeats_without_consuming_attack_rng() {
-        use horizon_core::random::LegacyRandom;
-        use horizon_items::enchant::{EffectContext, Enchantments};
-        let definition = serde_json::json!({
-            "max_level": 1,
-            "effects": {"minecraft:damage": [{
-                "requirements": {"condition": "minecraft:random_chance", "chance": 0.5},
-                "effect": {"type": "minecraft:add", "value": 5.0}
-            }]}
-        });
-        let enchantments = Enchantments::default()
-            .with_entries([("test:random_damage", &definition)])
-            .unwrap()
-            .unwrap();
-        let mut stack = ItemStack::new("minecraft:diamond_sword", 1);
-        stack.enchant("test:random_damage", 1);
-        for (seed, expected) in [(0, 0.0), (4096, 5.0)] {
-            let mut live = LegacyRandom::new(seed);
-            let ctx = EffectContext::default();
-            for _ in 0..3 {
-                assert_eq!(
-                    stack_attack_bonus_preview(&enchantments, &stack, &ctx, &live, 7.0),
-                    expected
-                );
-            }
-            // The actual attack still sees the first random draw after all previews.
-            assert_eq!(
-                super::super::enchant_effects::stack_enchanted_damage(
-                    &enchantments,
-                    &stack,
-                    &ctx,
-                    &mut live,
-                    7.0
-                ) - 7.0,
-                expected
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn stack_combat_queries_match_attacks_and_preserve_equipment_and_rng() {
-        with_game(|game| {
-            let attacker = actor(game);
-            let target = attacker.entity();
-            let sword = ItemStack::new("minecraft:diamond_sword", 1);
-            game.inventory[game.selected] = Some(sword.clone());
-            let plain = resource(&sword);
-            assert_eq!(
-                plain.attack_damage_bonus(game, attacker, target, 7.0),
-                Some(0.0)
-            );
-            assert_eq!(
-                plain
-                    .damage_source(game, attacker)
-                    .unwrap()
-                    .damage_type
-                    .to_string(),
-                "minecraft:player_attack"
-            );
-            let range = plain.entity_attack_range(game, attacker).unwrap();
-            assert_eq!((range.min, range.max, range.hitbox_margin), (0.0, 3.0, 0.0));
-            let mut weapon = sword.clone();
-            weapon.enchant("minecraft:sharpness", 3);
-            let enchanted = resource(&weapon);
-            let mut random = game.world.random.clone();
-            assert_eq!(
-                enchanted.attack_damage_bonus(game, attacker, target, 7.0),
-                Some(2.0)
-            );
-            assert_eq!(game.world.random.next_float(), random.next_float());
-            assert_eq!(
-                game.held().unwrap().enchantments().len(),
-                0,
-                "query did not equip the weapon"
-            );
-            game.inventory[game.selected] = Some(weapon.clone());
-            assert_eq!(
-                enchanted
-                    .attack_damage_bonus(game, attacker, target, 7.0)
-                    .unwrap(),
-                game.enchanted_damage("minecraft:player", 7.0, Some(target.id())) - 7.0
-            );
-            patch(
-                &mut weapon,
-                "!minecraft:enchantments",
-                serde_json::json!({}),
-            );
-            // Explicit removal is tested on a stack without a simultaneous positive override.
-            weapon.data_mut().enchantments.clear();
-            assert_eq!(
-                resource(&weapon).attack_damage_bonus(game, attacker, target, 7.0),
-                Some(0.0)
-            );
-
-            let mut spear = ItemStack::new("minecraft:wooden_spear", 1);
-            patch(
-                &mut spear,
-                "minecraft:attack_range",
-                serde_json::json!({"min_reach": 2.0, "max_reach": 4.5, "hitbox_margin": 0.125}),
-            );
-            let range = resource(&spear)
-                .entity_attack_range(game, attacker)
-                .unwrap();
-            assert_eq!(
-                (range.min, range.max, range.hitbox_margin),
-                (2.0, 4.5, 0.125)
-            );
-            game.inventory[game.selected] = Some(spear.clone());
-            let eye = game.eye_position().unwrap();
-            for distance in [1.875, 4.625, 7.625, 7.626] {
-                let box_ = Aabb::new(
-                    Vec3::new(eye[0] - 0.3, eye[1] - 1.0, eye[2] + distance),
-                    Vec3::new(eye[0] + 0.3, eye[1] + 1.0, eye[2] + distance + 0.6),
-                );
-                assert_eq!(
-                    game.within_attack_range(&box_),
-                    range.contains(distance, 3.0)
-                );
-            }
-            spear.data_mut().set_other("minecraft:attack_range", None);
-            patch(&mut spear, "!minecraft:attack_range", serde_json::json!({}));
-            assert_eq!(
-                resource(&spear)
-                    .entity_attack_range(game, attacker)
-                    .unwrap(),
-                plain.entity_attack_range(game, attacker).unwrap()
-            );
-
-            let mut mace = ItemStack::new("minecraft:mace", 1);
-            mace.enchant("minecraft:density", 2);
-            game.player.as_mut().unwrap().fall_distance = 4.0;
-            let preview = resource(&mace);
-            assert_eq!(
-                preview
-                    .damage_source(game, attacker)
-                    .unwrap()
-                    .damage_type
-                    .to_string(),
-                "minecraft:mace_smash"
-            );
-            assert_eq!(
-                preview.attack_damage_bonus(game, attacker, target, 6.0),
-                Some(18.0)
-            );
-            game.inventory[game.selected] = Some(mace.clone());
-            assert_eq!(game.smash_damage_bonus("minecraft:player"), 18.0);
-            patch(
-                &mut mace,
-                "minecraft:damage_type",
-                serde_json::json!("minecraft:magic"),
-            );
-            let overridden = resource(&mace).damage_source(game, attacker).unwrap();
-            assert_eq!(overridden.damage_type.to_string(), "minecraft:magic");
-            assert_eq!(overridden.direct, Some(target));
-            assert_eq!(overridden.causing, Some(target));
-            game.inventory[game.selected] = Some(mace);
-            assert_eq!(
-                super::super::creatures::source_damage_type(game.attack_source([0.0; 3])),
-                "minecraft:magic"
-            );
-
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:zombie")
-                .unwrap()
-                .clone();
-            game.mobs
-                .push(horizon_client::mobs::Mob::new(21, kind, Vec3::ZERO, 0.0));
-            let zombie = mod_api::LivingRef::new(game.entity(21).unwrap());
-            assert_eq!(
-                plain
-                    .damage_source(game, zombie)
-                    .unwrap()
-                    .damage_type
-                    .to_string(),
-                "minecraft:mob_attack"
-            );
-            assert_eq!(plain.entity_attack_range(game, zombie).unwrap().max, 3.0);
-            let mob_spear = resource(&ItemStack::new("minecraft:wooden_spear", 1))
-                .entity_attack_range(game, zombie)
-                .unwrap();
-            assert_eq!(
-                (mob_spear.min, mob_spear.max, mob_spear.hitbox_margin),
-                (1.0, 2.25, 0.125)
-            );
-            assert_eq!(
-                enchanted.attack_damage_bonus(game, zombie, target, 7.0),
-                Some(2.0)
-            );
-            let stale =
-                mod_api::LivingRef::new(mod_api::EntityRef::new(mod_api::WorldEpoch::new(999), 20));
-            assert!(plain.entity_attack_range(game, stale).is_none());
-            assert!(plain.damage_source(game, stale).is_none());
-            assert!(
-                plain
-                    .attack_damage_bonus(game, stale, target, 1.0)
-                    .is_none()
-            );
-            assert!(
-                plain
-                    .attack_damage_bonus(game, attacker, stale.entity(), 1.0)
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn stack_combat_immunity_honors_default_override_tag_and_removal() {
-        with_game(|game| {
-            let attacker = actor(game);
-            let mut stack = ItemStack::new("minecraft:netherite_chestplate", 1);
-            let mut source = resource(&stack).damage_source(game, attacker).unwrap();
-            source.damage_type = mod_api::Identifier::parse("minecraft:lava").unwrap();
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), Some(false));
-            assert_eq!(
-                game.stack_can_be_hurt_by(&stack, "minecraft:lava"),
-                Some(false)
-            );
-            source.damage_type = mod_api::Identifier::parse("minecraft:cactus").unwrap();
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), Some(true));
-            patch(
-                &mut stack,
-                "minecraft:damage_resistant",
-                serde_json::json!({"types": ["minecraft:cactus"]}),
-            );
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), Some(false));
-            assert_eq!(
-                game.stack_can_be_hurt_by(&stack, "minecraft:cactus"),
-                Some(false)
-            );
-            source.damage_type = mod_api::Identifier::parse("minecraft:lava").unwrap();
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), Some(true));
-            patch(
-                &mut stack,
-                "minecraft:damage_resistant",
-                serde_json::json!({"types": "#minecraft:is_fire"}),
-            );
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), Some(false));
-            stack
-                .data_mut()
-                .set_other("minecraft:damage_resistant", None);
-            patch(
-                &mut stack,
-                "!minecraft:damage_resistant",
-                serde_json::json!({}),
-            );
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), Some(true));
-            source.damage_type = mod_api::Identifier::parse("test:unknown").unwrap();
-            assert_eq!(resource(&stack).can_be_hurt_by(game, &source), None);
-        });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn stack_combat_prototype_overrides_and_removals_match_attacks() {
-        with_game(|game| {
-            let attacker = actor(game);
-            let target = attacker.entity();
-            let prototypes = std::sync::Arc::make_mut(
-                &mut std::sync::Arc::get_mut(&mut game.pack.item_renderer)
-                    .expect("fixture owns its renderer")
-                    .models
-                    .prototypes,
-            );
-            let prototype = prototypes.get_mut("minecraft:diamond_sword").unwrap();
-            prototype.insert(
-                "minecraft:enchantments".into(),
-                serde_json::json!({"minecraft:sharpness": 3}),
-            );
-            prototype.insert(
-                "minecraft:damage_type".into(),
-                serde_json::json!("minecraft:magic"),
-            );
-            let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
-            let defaults = resource(&sword);
-            assert_eq!(
-                defaults.attack_damage_bonus(game, attacker, target, 7.0),
-                Some(2.0)
-            );
-            assert_eq!(
-                defaults
-                    .damage_source(game, attacker)
-                    .unwrap()
-                    .damage_type
-                    .to_string(),
-                "minecraft:magic"
-            );
-            game.inventory[game.selected] = Some(sword.clone());
-            assert_eq!(
-                game.enchanted_damage("minecraft:player", 7.0, Some(target.id())),
-                9.0
-            );
-            assert_eq!(
-                super::super::creatures::source_damage_type(game.attack_source([0.0; 3])),
-                "minecraft:magic"
-            );
-            patch(&mut sword, "!minecraft:enchantments", serde_json::json!({}));
-            patch(&mut sword, "!minecraft:damage_type", serde_json::json!({}));
-            let removed = resource(&sword);
-            assert_eq!(
-                removed.attack_damage_bonus(game, attacker, target, 7.0),
-                Some(0.0)
-            );
-            assert_eq!(
-                removed
-                    .damage_source(game, attacker)
-                    .unwrap()
-                    .damage_type
-                    .to_string(),
-                "minecraft:player_attack"
-            );
-            game.inventory[game.selected] = Some(sword);
-            assert_eq!(
-                game.enchanted_damage("minecraft:player", 7.0, Some(target.id())),
-                7.0
-            );
-            assert_eq!(
-                super::super::creatures::source_damage_type(game.attack_source([0.0; 3])),
-                "minecraft:player_attack"
-            );
-        });
-    }
-}
+#[path = "native_components/combat_query_tests.rs"]
+mod combat_query_tests;
 
 /// Supply the gameplay component snapshot to the shared stack rule.
 pub(in crate::game) fn stack_can_be_hurt_by(
@@ -1228,16 +1122,103 @@ pub(in crate::game) fn stack_can_be_hurt_by(
     horizon_client::item_damage::stack_can_be_hurt_by(default, catalog, stack, name)
 }
 
-pub(in crate::game) const ITEM_ENVIRONMENT_DAMAGE: [&str; 4] = [
-    "minecraft:on_fire",
-    "minecraft:lava",
-    "minecraft:in_fire",
-    "minecraft:cactus",
-];
-
 pub(in crate::game) fn item_damage_resolver<'a>(
     models: &'a horizon_assets::item_model::ItemModels,
     catalog: &'a horizon_world::damage_source::Catalog,
 ) -> impl Fn(&ItemStack, &str) -> bool + 'a {
     move |stack, damage| stack_can_be_hurt_by(models, catalog, stack, damage).unwrap_or(true)
 }
+
+fn resolve_jukebox_song(
+    stack: &ItemStack,
+    items: &horizon_client::items::Items,
+    remote_registries: Option<&horizon_protocol::registry::Dynamic>,
+) -> Option<mod_api::JukeboxSongInfo> {
+    let raw_song = super::jukebox::song_of_record(stack, items)?;
+    let song_id = mod_api::Identifier::parse(&raw_song).ok()?;
+    let song_key = song_id.to_string();
+    if let Some(remote) = remote_registries {
+        let entries = remote.registries.get("minecraft:jukebox_song")?;
+        let (_, synced_data) = entries.iter().find(|(name, _)| name == &song_key)?;
+        return match synced_data {
+            Some(tag) => song_info_from_tag(song_id, tag),
+            None => song_info_from_song(song_id, items.songs.get(&song_key)?),
+        };
+    }
+    song_info_from_song(song_id, items.songs.get(&song_key)?)
+}
+
+fn song_info_from_song(
+    id: mod_api::Identifier,
+    song: &horizon_items::items::Song,
+) -> Option<mod_api::JukeboxSongInfo> {
+    use super::api_values::TryIntoApi;
+    let sound_event = mod_api::Identifier::parse(&song.sound).ok()?;
+    let length_ticks = u32::try_from(song.length_ticks).ok()?;
+    let comparator_output = u8::try_from(song.comparator).ok()?;
+    let description = horizon_client::scoreboard::comp_text(&song.description)
+        .try_into_api()
+        .ok()?;
+    Some(mod_api::JukeboxSongInfo::new(
+        id,
+        sound_event,
+        length_ticks,
+        comparator_output,
+        description,
+    ))
+}
+
+fn song_info_from_tag(id: mod_api::Identifier, tag: &Tag) -> Option<mod_api::JukeboxSongInfo> {
+    use super::api_values::TryIntoApi;
+    let sound_str = match tag.get("sound_event")? {
+        Tag::String(s) => s.to_string_lossy(),
+        other => match other.get("sound_id")? {
+            Tag::String(s) => s.to_string_lossy(),
+            _ => return None,
+        },
+    };
+    let sound_event = mod_api::Identifier::parse(&sound_str).ok()?;
+    let length_seconds = match tag.get("length_in_seconds")? {
+        Tag::Float(bits) => f32::from_bits(*bits),
+        Tag::Double(bits) => f64::from_bits(*bits) as f32,
+        Tag::Byte(v) => f32::from(*v),
+        Tag::Short(v) => f32::from(*v),
+        Tag::Int(v) => *v as f32,
+        Tag::Long(v) => *v as f32,
+        _ => return None,
+    };
+    if !length_seconds.is_finite() || length_seconds < 0.0 {
+        return None;
+    }
+    let length_ticks = u32::try_from((length_seconds * 20.0).ceil() as i64).ok()?;
+    let comparator_raw = match tag.get("comparator_output") {
+        Some(Tag::Byte(v)) => i64::from(*v),
+        Some(Tag::Short(v)) => i64::from(*v),
+        Some(Tag::Int(v)) => i64::from(*v),
+        Some(Tag::Long(v)) => *v,
+        None => 0,
+        Some(_) => return None,
+    };
+    let comparator_output = u8::try_from(comparator_raw).ok()?;
+    let desc_json = tag
+        .get("description")
+        .map(horizon_client::scoreboard::tag_to_json)
+        .unwrap_or(serde_json::Value::Null);
+    let description = horizon_client::scoreboard::comp_text(&desc_json)
+        .try_into_api()
+        .ok()?;
+    Some(mod_api::JukeboxSongInfo::new(
+        id,
+        sound_event,
+        length_ticks,
+        comparator_output,
+        description,
+    ))
+}
+
+#[cfg(test)]
+#[path = "native_components/jukebox_song_tests.rs"]
+mod jukebox_song_tests;
+#[cfg(test)]
+#[path = "native_components/stack_attribute_read_tests.rs"]
+mod stack_attribute_read_tests;

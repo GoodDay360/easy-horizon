@@ -36,7 +36,7 @@ pub struct SpanRow {
     pub parent: Option<String>,
     pub depth: u32,
     pub wall_ms: f64,
-    pub cpu_ms: f64,
+    pub cpu_ms: Option<f64>,
     pub seen: u64,
 }
 
@@ -81,7 +81,7 @@ struct Acc {
     parents: HashMap<Option<String>, (f64, u64)>,
     depth: u32,
     wall_ms: f64,
-    cpu_ms: f64,
+    cpu_ms: Option<f64>,
 }
 
 #[derive(Default)]
@@ -97,14 +97,16 @@ impl Merger {
         parent: Option<&str>,
         depth: u32,
         wall: f64,
-        cpu: f64,
+        cpu: Option<f64>,
         seen: u64,
     ) {
         let is_new = !self.by_name.contains_key(name);
         let acc = self.by_name.entry(name.to_string()).or_default();
         acc.depth = if is_new { depth } else { acc.depth.min(depth) };
         acc.wall_ms += wall;
-        acc.cpu_ms += cpu;
+        if let Some(cpu) = cpu {
+            acc.cpu_ms = Some(acc.cpu_ms.unwrap_or(0.0) + cpu);
+        }
         let entry = acc.parents.entry(parent.map(str::to_string)).or_default();
         entry.0 += wall;
         entry.1 += seen;
@@ -142,7 +144,7 @@ pub struct TickSpan {
     pub name: String,
     pub depth: u32,
     pub wall_ms: f64,
-    pub cpu_ms: f64,
+    pub cpu_ms: Option<f64>,
 }
 
 /// One tick or frame kept with its spans.
@@ -151,7 +153,7 @@ pub struct TickUnit {
     pub counter: u64,
     pub t: f64,
     pub wall_ms: f64,
-    pub cpu_ms: f64,
+    pub cpu_ms: Option<f64>,
     pub spans: Vec<TickSpan>,
     /// The whole span tree, not just the 8 largest spans.
     pub complete: bool,
@@ -174,7 +176,16 @@ pub struct Snapshot {
     pub values: Vec<(String, f64)>,
 }
 
+/// The row of a snapshot written without the single-player server thread's part.
+pub const SERVER_PART_MISSING: &str = "server_part_missing";
+
 impl Snapshot {
+    /// Whether `path` was measured in only one of the two because the other lacks the server's part: no change to report.
+    pub fn unmeasured(&self, other: &Self, path: &str) -> bool {
+        let absent = |s: &Self| s.get(SERVER_PART_MISSING).is_some() && s.get(path).is_none();
+        path == SERVER_PART_MISSING || absent(self) || absent(other)
+    }
+
     pub fn get(&self, path: &str) -> Option<f64> {
         self.values.iter().find(|(p, _)| p == path).map(|(_, v)| *v)
     }
@@ -304,6 +315,14 @@ impl<'a> View<'a> {
         if let Some((id, _)) = threads.iter().find(|(_, name)| name == wanted) {
             return Ok(*id);
         }
+        // The sampler calls it "tick", while the server's span recorder uses
+        // the operating-system thread name. A region stream makes it non-unique.
+        if requested.is_none()
+            && side == Side::Server
+            && let Some((id, _)) = threads.iter().find(|(_, name)| name == "Server thread")
+        {
+            return Ok(*id);
+        }
         match (requested, threads.as_slice()) {
             (None, [(id, _)]) => Ok(*id),
             (_, []) => Err(format!(
@@ -344,7 +363,7 @@ impl<'a> View<'a> {
                 parent.as_deref(),
                 s.depth,
                 s.wall_ms,
-                s.cpu_ms,
+                (!s.cpu_unmeasured).then_some(s.cpu_ms),
                 s.seen,
             );
         }
@@ -368,12 +387,14 @@ impl<'a> View<'a> {
             for (i, &name) in block.span.iter().enumerate() {
                 let parent = block.parent.get(i).and_then(|&p| self.opt_text(side, p));
                 let depth = Self::block_depth(block, i);
+                let cpu = (!block.cpu_unmeasured.get(i).copied().unwrap_or(false))
+                    .then_some(f64::from(block.cpu_ms.get(i).copied().unwrap_or(0.0)));
                 merger.add(
                     &self.text(side, name),
                     parent.as_deref(),
                     depth,
                     f64::from(block.wall_ms.get(i).copied().unwrap_or(0.0)),
-                    f64::from(block.cpu_ms.get(i).copied().unwrap_or(0.0)),
+                    cpu,
                     u64::from(block.seen.get(i).copied().unwrap_or(0)),
                 );
             }
@@ -438,14 +459,16 @@ impl<'a> View<'a> {
         let events = self.slow_events(side, unit, window);
         let mut merger = Merger::default();
         for event in &events {
-            let mut once: HashMap<String, (u32, f64, f64)> = HashMap::new();
+            let mut once: HashMap<String, (u32, f64, Option<f64>)> = HashMap::new();
             for cost in &event.top {
                 let e = once
                     .entry(self.text(side, cost.name).into_owned())
                     .or_default();
                 e.0 = e.0.min(cost.depth);
                 e.1 += f64::from(cost.wall_ms);
-                e.2 += f64::from(cost.cpu_ms);
+                if !cost.cpu_unmeasured {
+                    e.2 = Some(e.2.unwrap_or(0.0) + f64::from(cost.cpu_ms));
+                }
             }
             for (name, (depth, wall, cpu)) in once {
                 merger.add(&name, None, depth, wall, cpu, 1);
@@ -461,26 +484,31 @@ impl<'a> View<'a> {
 
     /// Every kept tick or frame: the worst of each summary with whole trees, then the slow events.
     pub fn tick_units(&self, side: Side, unit: Unit) -> Vec<TickUnit> {
+        self.thread_units(side, unit, self.resolve_thread(side, None).ok())
+    }
+
+    /// Each thread has its own counter space. The slow ring belongs to the main thread only.
+    pub fn thread_units(&self, side: Side, unit: Unit, thread: Option<u32>) -> Vec<TickUnit> {
         let mut seen: HashMap<u64, ()> = HashMap::new();
         let mut units = Vec::new();
-        for summary in self
-            .capture
-            .spans
-            .iter()
-            .filter(|s| s.side() == side && s.unit() == unit)
-        {
+        for summary in self.capture.spans.iter().filter(|s| {
+            s.side() == side && s.unit() == unit && thread.is_none_or(|id| s.thread == id)
+        }) {
             for w in &summary.worst {
                 if seen.insert(w.counter, ()).is_none() {
                     units.push(TickUnit {
                         counter: w.counter,
                         t: w.t,
                         wall_ms: f64::from(w.wall_ms),
-                        cpu_ms: f64::from(w.cpu_ms),
+                        cpu_ms: (!w.cpu_unmeasured).then_some(f64::from(w.cpu_ms)),
                         spans: self.tick_spans(side, &w.spans),
                         complete: true,
                     });
                 }
             }
+        }
+        if thread.is_some() && thread != self.resolve_thread(side, None).ok() {
+            return units;
         }
         for e in self.capture.slow.iter().chain(&self.capture.slow_history) {
             if e.side() == side && e.unit() == unit && seen.insert(e.counter, ()).is_none() {
@@ -488,7 +516,7 @@ impl<'a> View<'a> {
                     counter: e.counter,
                     t: e.t,
                     wall_ms: f64::from(e.wall_ms),
-                    cpu_ms: f64::from(e.cpu_ms),
+                    cpu_ms: (!e.cpu_unmeasured).then_some(f64::from(e.cpu_ms)),
                     spans: self.tick_spans(side, &e.top),
                     complete: false,
                 });
@@ -504,7 +532,7 @@ impl<'a> View<'a> {
                 name: self.text(side, c.name).into_owned(),
                 depth: c.depth,
                 wall_ms: f64::from(c.wall_ms),
-                cpu_ms: f64::from(c.cpu_ms),
+                cpu_ms: (!c.cpu_unmeasured).then_some(f64::from(c.cpu_ms)),
             })
             .collect()
     }

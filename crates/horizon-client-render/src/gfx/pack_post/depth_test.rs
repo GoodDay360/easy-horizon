@@ -6,20 +6,23 @@ use wgpu::{TextureFormat as T, util::DeviceExt};
 pub(super) const SIZE: [u32; 2] = [16, 16];
 
 pub(super) struct Gpu {
-    adapter: wgpu::Adapter,
+    pub(super) adapter: wgpu::Adapter,
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
 }
 impl Gpu {
     pub(super) fn new() -> Option<Self> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
-            ..Default::default()
-        }))
-        .expect("GPU device required: setup failure is not a contract pass");
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        let (device, queue) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                required_features: adapter.features()
+                    & (wgpu::Features::FLOAT32_FILTERABLE
+                        | wgpu::Features::VERTEX_WRITABLE_STORAGE),
+                ..Default::default()
+            },
+        )?;
         eprintln!("DEPTH_FIXTURE_ADAPTER {:?}", adapter.get_info());
         Some(Self {
             adapter,
@@ -44,6 +47,7 @@ impl Gpu {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     }
@@ -322,7 +326,7 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
     let hand = matches!(scene, Scene::Terrain { hand: true, .. });
     let water = matches!(scene, Scene::Terrain { water: true, .. } | Scene::WaterOnly);
     let inputs=horizon_shaders::GameInputs {
-        terrain:terrain.then(|| horizon_shaders::GbuffersInputs { declarations:"layout(location=0)in vec3 fixture_position;\n".into(),body:"hz_Vertex=vec4(fixture_position,1.0);hz_Color=vec4(1.0);hz_MultiTexCoord0=vec4(0.0);hz_MultiTexCoord1=vec4(240.0);hz_MultiTexCoord2=vec4(240.0);hz_Normal=vec3(0.0,0.0,1.0);\n".into(),attributes:vec![],after:String::new(),alpha_test:None,parts:None,item_id_declared:false,far_depth:false,paged_maps:false,water_mask:false,water_patches:false }),
+        terrain:terrain.then(|| horizon_shaders::GbuffersInputs { declarations:"layout(location=0)in vec3 fixture_position;\n".into(),body:"hz_Vertex=vec4(fixture_position,1.0);hz_Color=vec4(1.0);hz_MultiTexCoord0=vec4(0.0);hz_MultiTexCoord1=vec4(240.0);hz_MultiTexCoord2=vec4(240.0);hz_Normal=vec3(0.0,0.0,1.0);\n".into(),attributes:vec![],after:String::new(),alpha_test:None,parts:None,item_id_declared:false,far_depth:false,paged_maps:false,water_mask:false,water_patches:false,part_clip:None,const_draw_stage:None }),
         hand:hand.then(crate::gfx::pack_hand::inputs),..Default::default()
     };
     let mut post = gpu.load(
@@ -415,12 +419,18 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
     if hand {
         frame.hand = &quad;
     }
-    let actual = gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
-        if list == TerrainList::Solid || (water && list == TerrainList::Translucent) {
-            rp.set_vertex_buffer(0, vertices.slice(..));
-            rp.draw(0..6, 0..1);
-        }
-    });
+    let actual = gpu.render(
+        &mut post,
+        &color,
+        &depth,
+        &frame,
+        &mut |rp, list, _, _, _| {
+            if list == TerrainList::Solid || (water && list == TerrainList::Translucent) {
+                rp.set_vertex_buffer(0, vertices.slice(..));
+                rp.draw(0..6, 0..1);
+            }
+        },
+    );
     all_pixels(&actual, expected, &format!("{sampler} {stage:?} {scene:?}"));
 }
 
@@ -597,8 +607,10 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: crate::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,
@@ -616,7 +628,7 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -737,6 +749,8 @@ fn shadow_depth_map_reads(
             paged_maps: false,
             water_mask: false,
             water_patches: false,
+            part_clip: None,
+            const_draw_stage: None,
         }),
         ..Default::default()
     };
@@ -791,14 +805,18 @@ fn shadow_depth_map_reads(
         });
     let hud = HudBatch::scratch(SIZE);
     let frame = fixture_frame(&hud);
-    Some(
-        gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
+    Some(gpu.render(
+        &mut post,
+        &color,
+        &depth,
+        &frame,
+        &mut |rp, list, _, _, _| {
             if list == TerrainList::ShadowSolid {
                 rp.set_vertex_buffer(0, vertices.slice(..));
                 rp.draw(0..6, 0..1);
             }
-        }),
-    )
+        },
+    ))
 }
 
 #[test]
@@ -927,7 +945,7 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
             frame.yaw = yaw;
             frame.pitch = pitch;
             gpu.clear(&color, &depth, 0.0);
-            let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+            let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
             all_pixels(
                 &pixels,
                 [255, 0, 0, 255],
@@ -937,7 +955,7 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
     }
     // A pre-existing foreground depth must survive the sky, as must its colour.
     gpu.clear(&color, &depth, 0.5);
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
     all_pixels(
         &pixels,
         [16, 16, 16, 128],

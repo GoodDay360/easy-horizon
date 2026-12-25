@@ -59,8 +59,10 @@ pub struct SculkSpreader {
 }
 impl SculkSpreader {
     /// `addCursors`: charge in chunks of at most 1000, at most 32 cursors.
+    /// Once full, the remaining charge is discarded as before, without looping
+    /// over it.
     pub fn add_cursors(&mut self, start: BlockPos, mut charge: i32) {
-        while charge > 0 {
+        while charge > 0 && self.cursors.len() < MAX_CURSORS {
             let current = charge.min(MAX_CHARGE);
             self.add_cursor(ChargeCursor::new(start, current));
             charge -= current;
@@ -801,14 +803,19 @@ impl Behaviours {
         ticks: &mut Ticks,
         pos: BlockPos,
         power: i32,
+        active_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
-        let active_ticks = if self.block(state) == self.named.calibrated_sculk_sensor {
-            CALIBRATED_ACTIVE_TICKS
-        } else {
-            SENSOR_ACTIVE_TICKS
-        };
+        let active_ticks = active_ticks
+            .map(|ticks| ticks.clamp(1, 200))
+            .unwrap_or_else(|| {
+                if self.block(state) == self.named.calibrated_sculk_sensor {
+                    CALIBRATED_ACTIVE_TICKS
+                } else {
+                    SENSOR_ACTIVE_TICKS
+                }
+            });
         sim.sculk_sensor_activate(pos, state, power, active_ticks);
     }
     /// The click sound after an activation.
@@ -840,6 +847,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        bloom_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
@@ -849,7 +857,11 @@ impl Behaviours {
         let next = self.table.set_bool(state, self.props.bloom, true);
         sim.set_block_and_update(pos, next);
         let block = self.block(state);
-        sim.schedule_tick(pos, block, PULSE_TICKS);
+        sim.schedule_tick(
+            pos,
+            block,
+            bloom_ticks.map_or(PULSE_TICKS, |ticks| ticks.clamp(1, 200)),
+        );
     }
     /// `SculkShriekerBlockEntity.shriek`'s block half: `shrieking` for 90 ticks.
     pub fn sculk_shrieker_shriek<L: LevelAccess + ?Sized>(
@@ -857,6 +869,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        shriek_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
@@ -866,7 +879,11 @@ impl Behaviours {
         let next = self.table.set_bool(state, self.props.shrieking, true);
         sim.set_block(pos, next, 2);
         let block = self.block(state);
-        sim.schedule_tick(pos, block, SHRIEKING_TICKS);
+        sim.schedule_tick(
+            pos,
+            block,
+            shriek_ticks.map_or(SHRIEKING_TICKS, |ticks| ticks.clamp(1, 200)),
+        );
         sim.level_event(3007, pos, 0);
     }
     /// `SculkSpreader.updateCursors` for a catalyst at `origin`.
@@ -880,5 +897,27 @@ impl Behaviours {
     ) {
         self.sim(level, ticks)
             .sculk_update_cursors(spreader, origin, spread_veins);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_cursors_stops_when_the_cursor_list_is_full() {
+        let mut spreader = SculkSpreader::default();
+        spreader.add_cursors(BlockPos::new(0, 0, 0), i32::MAX);
+        assert_eq!(spreader.cursors.len(), MAX_CURSORS);
+        assert!(spreader.cursors.iter().all(|c| c.charge == MAX_CHARGE));
+
+        let mut partial = SculkSpreader::default();
+        for _ in 1..MAX_CURSORS {
+            partial.add_cursor(ChargeCursor::new(BlockPos::new(0, 0, 0), 1));
+        }
+        partial.add_cursors(BlockPos::new(1, 2, 3), 40);
+        assert_eq!(partial.cursors.len(), MAX_CURSORS);
+        assert_eq!(partial.cursors[MAX_CURSORS - 1].charge, 40);
+        assert_eq!(partial.cursors[MAX_CURSORS - 1].pos, BlockPos::new(1, 2, 3));
     }
 }

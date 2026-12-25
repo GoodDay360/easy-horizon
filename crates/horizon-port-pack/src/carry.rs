@@ -4,12 +4,13 @@
 //! definitions, and each blockstate gets a vanilla template guessed from its
 //! properties until the oracle's facts replace the guess.
 use crate::{jar::JarInfo, oracle::Facts};
+use horizon_mod_package::dependencies::parse_version;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// What `check` and the report say of a jar made for 1.20 or older that is not carried.
@@ -118,9 +119,13 @@ pub struct Report {
     #[serde(skip_serializing_if = "is_zero")]
     pub recipes_old_result: usize,
     /// Recipes whose result is one of the mod's own items that isn't declared (its block was
-    /// left out), moved to `outside/`: vanilla refuses a recipe for an unknown item, and the
-    /// game would craft air.
+    /// left out), or that name one of the mod's own data components, moved to `outside/`:
+    /// vanilla refuses a recipe for an unknown item or component, and the game would craft air.
     pub recipes_unregistered: Vec<String>,
+    /// Loot tables naming one of the mod's own items that isn't declared, or one of its own
+    /// tables that isn't carried, moved to `outside/`: vanilla refuses the registry for one
+    /// unknown item or unbound table, and no world opens.
+    pub loot_tables_unregistered: Vec<String>,
     /// Recipes whose NeoForge conditions don't pass (the oracle didn't load them), in `outside/`.
     pub recipes_off: Vec<String>,
     pub item_definitions_added: usize,
@@ -134,6 +139,9 @@ pub struct Report {
     /// Blocks left out, and why.
     pub blocks_unknown: BTreeMap<String, String>,
     pub items: usize,
+    /// Items carried without their timed action, with the rejected operation.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsupported_item_use: BTreeMap<String, String>,
     /// Equipment assets written from 1.21.1 armour materials.
     pub equipment: usize,
     /// Items left out, and why (oracle only).
@@ -148,6 +156,12 @@ pub struct Report {
     pub convention_biome_tags: usize,
     /// The loader's convention item tags the recipes name, carried or merged into the mod's.
     pub convention_item_tags: usize,
+    /// Machine declarations written from the mod's own processing recipes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub machines: usize,
+    /// Processing recipes they hold.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub machine_recipes: usize,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -609,9 +623,9 @@ fn loot_condition(kind: &str) -> bool {
 /// one `condition` (`all_of` for several), `functions` become `modifier`,
 /// and conditions and functions name their kind in `type`. A tool match on
 /// silk touch alone, or on shears alone, becomes 26.3's
-/// `minecraft:tool/can_silk_touch` or `minecraft:tool/can_shear`. Number
-/// providers written as a bare `{min, max}` get their `type`
-/// ([`type_number`]).
+/// `minecraft:tool/can_silk_touch` or `minecraft:tool/can_shear`. A tag
+/// entry's `name` becomes `items`. Number providers written as a bare
+/// `{min, max}` get their `type` ([`type_number`]).
 pub fn upgrade_loot(v: &mut Value) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(upgrade_loot),
@@ -632,6 +646,7 @@ pub fn upgrade_loot(v: &mut Value) {
                             type_number(n);
                         }
                     }
+                    upgrade_tag_entries(pool.get_mut("entries"));
                 }
             }
             if let Some(Value::Array(mut list)) = o.remove("conditions") {
@@ -643,21 +658,77 @@ pub fn upgrade_loot(v: &mut Value) {
                 o.insert("condition".to_owned(), one);
             }
             if let Some(Value::Array(mut list)) = o.remove("functions") {
-                for f in &mut list {
-                    rename_kind(f, "function");
-                    type_function_numbers(f);
-                    upgrade_loot(f);
-                }
+                list.iter_mut().for_each(upgrade_function);
                 o.insert("modifier".to_owned(), Value::Array(list));
             }
+            // `condition` and `modifier` are not walked again. The others hold item data
+            // (`set_components`, `set_custom_data`, `filtered`), where custom data may look
+            // like loot.
             for (k, x) in o.iter_mut() {
-                if k != "condition" && k != "modifier" {
+                if !matches!(
+                    k.as_str(),
+                    "condition" | "modifier" | "components" | "tag" | "item_filter"
+                ) {
                     upgrade_loot(x);
                 }
             }
         }
         _ => {}
     }
+}
+
+/// The tag entries of one list of loot entries and of its composite entries' `children`, in
+/// 26.3's shape: 1.21.1's TagEntry named its tag in `name`, 26.3 requires `items`, with a `#`.
+/// Only called on entry lists: custom data may hold an object that looks like a tag entry.
+fn upgrade_tag_entries(entries: Option<&mut Value>) {
+    for entry in entries
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        if matches!(
+            entry.get("type").and_then(Value::as_str),
+            Some("minecraft:tag" | "tag")
+        ) && let Some(Value::String(tag)) = entry.remove("name")
+        {
+            entry
+                .entry("items")
+                .or_insert_with(|| json!(format!("#{tag}")));
+        }
+        upgrade_tag_entries(entry.get_mut("children"));
+    }
+}
+
+/// One 1.21.1 loot function in 26.3's shape. 26.3 has no `minecraft:reference`: a
+/// function naming an item modifier file is that file's id (one with its own
+/// conditions has no such form, and stays). A `minecraft:sequence` keeps its steps in
+/// `functions`, where every other list of functions is a `modifier`.
+fn upgrade_function(f: &mut Value) {
+    rename_kind(f, "function");
+    let kind = f["type"].as_str().unwrap_or_default();
+    match kind.strip_prefix("minecraft:").unwrap_or(kind) {
+        "reference" if f.get("conditions").is_none() => {
+            if let Some(name) = f.get("name").filter(|n| n.is_string()) {
+                *f = name.clone();
+                return;
+            }
+        }
+        "set_contents" => upgrade_tag_entries(f.get_mut("entries")),
+        "sequence" => {
+            if let Some(Value::Array(mut steps)) =
+                f.as_object_mut().and_then(|o| o.remove("functions"))
+            {
+                steps.iter_mut().for_each(upgrade_function);
+                upgrade_loot(f);
+                f["functions"] = Value::Array(steps);
+                return;
+            }
+        }
+        _ => {}
+    }
+    type_function_numbers(f);
+    upgrade_loot(f);
 }
 
 /// A number provider in 26.3's shape, in place. 1.21.1 read a `{min, max}`
@@ -783,6 +854,17 @@ fn upgrade_condition(c: &mut Value) {
     {
         *c = name.clone();
         return;
+    }
+    // 26.3 folded LootItemBlockStatePropertyCondition into `match_block`, a block predicate.
+    if c["type"] == "minecraft:block_state_property"
+        && let Some(o) = c.as_object_mut()
+    {
+        o.insert("type".to_owned(), json!("minecraft:match_block"));
+        for (old, new) in [("block", "blocks"), ("properties", "state")] {
+            if let Some(v) = o.remove(old) {
+                o.insert(new.to_owned(), v);
+            }
+        }
     }
     if let Some(term) = c.get_mut("term") {
         upgrade_condition(term);
@@ -1279,6 +1361,8 @@ pub fn carry(
     // The convention item tags the mod's own item tags include (`#c:dusts/redstone` in its
     // `c:dusts`): they need the loader's as much as a recipe naming them does.
     let mut item_tag_conventions = BTreeSet::new();
+    // Recipes of the mod's own types, by (zip entry, recipe file, json), for machine declarations.
+    let mut machine_files: Vec<(String, String, Value)> = Vec::new();
     let set_tags = crate::worldgen::structure_set_tags(&mut zip);
     let piece_counts = crate::worldgen::piece_counts(&mut zip);
     let mut java_carvers = crate::worldgen::java_carvers(&mut zip);
@@ -1392,6 +1476,15 @@ pub fn carry(
                     }
                     if upgraded || renamed {
                         bytes = serde_json::to_vec_pretty(&recipe).unwrap_or(bytes);
+                    }
+                    // A custom type of the mod's own is a machine's, if its
+                    // recipes are plain processing ones ([crate::machine]).
+                    if recipe["type"]
+                        .as_str()
+                        .and_then(|t| t.split_once(':'))
+                        .is_some_and(|(ns, _)| ns == id.as_str())
+                    {
+                        machine_files.push((name.clone(), file.to_owned(), recipe.clone()));
                     }
                 }
             } else if let Some(kind) = rel
@@ -1683,6 +1776,13 @@ pub fn carry(
                 continue;
             };
             let mut v = json!({"template": choice.template, "properties": choice.properties});
+            if !choice.state_properties.is_empty() {
+                v["state_properties"] = json!(choice.state_properties);
+                v["default_state"] = json!(choice.default_state);
+            }
+            for (key, table) in choice.shapes {
+                v[key] = table;
+            }
             if block.item == "minecraft:air" {
                 v["item"] = json!(false);
             } else if block.item != *full {
@@ -1810,8 +1910,16 @@ pub fn carry(
             }
         }
     } else {
+        // A block the jar tags `mineable/pickaxe` is stone, not the oak the shape alone guesses:
+        // it neither burns nor takes oak's sounds, tool, hardness or press rules.
+        let pickaxe = tagged_pickaxe(&inside);
         for (b, state) in &blockstates {
-            match block_template(b, state) {
+            let template =
+                block_template(b, state).map(|t| match pickaxe.contains(&format!("{id}:{b}")) {
+                    true => stone_template(t),
+                    false => t,
+                });
+            match template {
                 Some(t) if allowed(t) => {
                     write_decl("block", b, &json!({"template": t}))?;
                     report.blocks.insert(b.clone(), t.to_owned());
@@ -1831,12 +1939,20 @@ pub fn carry(
         }
         // Without the oracle's classes an armour piece is known by its vanilla armour tag:
         // worn in its slot, one to a stack.
+        let timed = crate::classes::finish::collect(&mut zip, id);
         let armor = tagged_armor(&inside);
         for m in item_models.iter().filter(|m| !blockstates.contains_key(*m)) {
             let mut v = json!({"template": "minecraft:stick"});
             if let Some(slot) = armor.get(&format!("{id}:{m}")) {
                 v["max_stack_size"] = json!(1);
                 v["components"] = json!({"minecraft:equippable": {"slot": slot}});
+            } else if let Some(action) = timed.get(m) {
+                match action {
+                    Ok(ticks) => v["shrink_after_ticks"] = json!(ticks),
+                    Err(why) => {
+                        report.unsupported_item_use.insert(m.clone(), why.clone());
+                    }
+                }
             }
             write_decl("item", m, &v)?;
             report.items += 1;
@@ -1892,7 +2008,51 @@ pub fn carry(
     }
     let owned: Vec<String> = owned.iter().map(|n| n.to_string()).collect();
     let owned: Vec<&str> = owned.iter().map(String::as_str).collect();
-    unregistered_recipes(&inside, &outside, id, &owned, &mut report)?;
+    unregistered_files(&inside, &outside, id, &owned, &mut report)?;
+    // A mod's own processing recipes become machine declarations the game ticks
+    // from when no native mod claims the block (`horizon/machine/`). A recipe
+    // moved to `outside/` above leaves its machine out too.
+    let carried: Vec<(&str, &Value)> = machine_files
+        .iter()
+        .filter(|(entry, _, _)| !report.recipes_unregistered.contains(entry))
+        .map(|(_, file, recipe)| (file.as_str(), recipe))
+        .collect();
+    let mut converted_files: BTreeMap<&str, usize> = BTreeMap::new();
+    for (kind, (machine, sources)) in crate::machine::machines_with_files(carried, id) {
+        let Some((ns, path)) = kind.split_once(':') else {
+            continue;
+        };
+        // The type names a folder under machine/: no component may climb out of it.
+        if !crate::machine::safe_path(path) {
+            continue;
+        }
+        let bytes = serde_json::to_vec_pretty(&machine).unwrap_or_default();
+        // The loader refuses a declaration file this big, and the whole mod with it.
+        if bytes.len() as u64 > horizon_mod_package::content::MAX_FILE {
+            continue;
+        }
+        write(
+            &inside.join(format!("data/{ns}/horizon/machine/{path}.json")),
+            &bytes,
+        )?;
+        report.machines += 1;
+        report.machine_recipes += machine.recipes.len();
+        for file in sources {
+            *converted_files.entry(file).or_default() += 1;
+        }
+    }
+    // Recipes written as machine declarations are ported, not skipped custom types.
+    if !converted_files.is_empty() {
+        report
+            .recipes_kept
+            .retain(|f| match converted_files.get_mut(f.as_str()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    false
+                }
+                _ => true,
+            });
+    }
     let q = |s: &str| toml::Value::String(s.to_owned()).to_string();
     if folder != *id {
         report.namespaces.retain(|n| *n != folder);
@@ -1903,7 +2063,7 @@ pub fn carry(
         "# Carried over from {jar} by horizon-port-pack, for local use only.\n# Licence: {license}\nid = {}\nname = {}\nversion = {}\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
         q(&folder),
         q(name),
-        q(&info.version),
+        q(&manifest_version(&info.version)),
         // In a `#` comment: a line break from the jar would end it and write keys of its own.
         jar = jar
             .file_name()
@@ -1965,18 +2125,175 @@ fn recipe_off(
     }
 }
 
-/// The item a recipe makes: `result.id` (1.21 and later), `result.item` or a bare id.
-fn recipe_result(recipe: &Value) -> Option<&str> {
-    let r = &recipe["result"];
-    r.as_str()
-        .or_else(|| r["id"].as_str())
-        .or_else(|| r["item"].as_str())
+/// The items a recipe makes, from every output key the machine converter reads
+/// (`result`, `output`, `results`, `outputs`): a bare id, an object's `id` or `item`, or a list
+/// of them.
+fn recipe_results(recipe: &Value) -> Vec<&str> {
+    ["result", "output", "results", "outputs"]
+        .iter()
+        .filter_map(|key| recipe.get(*key))
+        .flat_map(|v| match v {
+            Value::Array(list) => list.iter().collect::<Vec<&Value>>(),
+            one => vec![one],
+        })
+        .filter_map(|v| {
+            v.as_str()
+                .or_else(|| v["id"].as_str())
+                .or_else(|| v["item"].as_str())
+        })
+        .collect()
 }
 
-/// Moves the recipes whose result is an undeclared item of the mod's own namespaces from
-/// `inside` to `outside` ([`Report::recipes_unregistered`]). The declared items are the blocks
-/// with their item and the items under `data/<id>/horizon/`.
-fn unregistered_recipes(
+/// The jar's version as the game reads one ([`parse_version`]): kept when it parses; else its leading numbers
+/// (`0.0.0` when it has none, as for a NeoForge `${file.jarVersion}` with no `Implementation-Version`, which
+/// NeoForge itself shows as `0.0NONE`) with the jar's own text as build metadata. The game refuses a manifest
+/// whose version doesn't parse, so the whole mod would be left out.
+fn manifest_version(version: &str) -> String {
+    if parse_version(version).is_ok() {
+        return version.to_owned();
+    }
+    let numbers = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .map_or(version, |end| &version[..end]);
+    let mut core: Vec<&str> = numbers
+        .split('.')
+        .filter(|n| !n.is_empty())
+        .take(3)
+        .collect();
+    core.resize(3, "0");
+    let core = core
+        .iter()
+        .map(|n| n.trim_start_matches('0').to_owned())
+        .map(|n| if n.is_empty() { "0".to_owned() } else { n })
+        .collect::<Vec<_>>()
+        .join(".");
+    // A number too large for the game's reader (over u64) keeps only the build metadata.
+    let core = if parse_version(&core).is_ok() {
+        core
+    } else {
+        "0.0.0".to_owned()
+    };
+    let build: String = version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    if build.is_empty() {
+        core
+    } else {
+        format!("{core}+{build}")
+    }
+}
+
+/// The items a recipe takes, in any of vanilla's ingredient keys: a bare id, an object's `item`, or
+/// a list or pattern map of them. A `#tag` isn't an item.
+fn recipe_ingredients(recipe: &Value) -> Vec<&str> {
+    fn items<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(item) if !item.starts_with('#') => out.push(item),
+            Value::Array(list) => list.iter().for_each(|v| items(v, out)),
+            Value::Object(map) => out.extend(map.get("item").and_then(Value::as_str)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for key in ["ingredient", "ingredients", "base", "addition", "template"] {
+        items(&recipe[key], &mut out);
+    }
+    for symbol in recipe["key"]
+        .as_object()
+        .into_iter()
+        .flat_map(|key| key.values())
+    {
+        items(symbol, &mut out);
+    }
+    out
+}
+
+/// What a loot table names, at any depth. `items`: its item entries, `set_item`'s item and the item
+/// predicates' `items`. `tables`: its nested tables and `set_loot_table`'s, the ones the game binds
+/// at load. A `#tag` is neither, and custom data isn't read: its keys are the mod's.
+fn loot_names<'a>(table: &'a Value, items: &mut Vec<&'a str>, tables: &mut Vec<&'a str>) {
+    fn names<'a>(v: Option<&'a Value>, out: &mut Vec<&'a str>) {
+        match v {
+            Some(Value::String(name)) => out.push(name),
+            Some(Value::Array(names)) => out.extend(names.iter().filter_map(Value::as_str)),
+            _ => {}
+        }
+    }
+    match table {
+        Value::Array(list) => list.iter().for_each(|v| loot_names(v, items, tables)),
+        Value::Object(map) => {
+            let is = |key: &str, kind: &str| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.strip_prefix("minecraft:").unwrap_or(v) == kind)
+            };
+            if is("type", "item") {
+                items.extend(map.get("name").and_then(Value::as_str));
+            }
+            if is("type", "set_item") || is("function", "set_item") {
+                items.extend(map.get("item").and_then(Value::as_str));
+            }
+            names(map.get("items"), items);
+            if is("type", "loot_table") {
+                names(map.get("value"), tables);
+            }
+            if is("type", "set_loot_table") || is("function", "set_loot_table") {
+                tables.extend(map.get("loot_table_id").and_then(Value::as_str));
+            }
+            let sets_data = is("type", "set_custom_data") || is("function", "set_custom_data");
+            for (key, v) in map {
+                let custom = key.strip_prefix("minecraft:").unwrap_or(key) == "custom_data";
+                if !custom && !(sets_data && key == "tag") {
+                    loot_names(v, items, tables);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a recipe or loot table names a data component of the mod's own namespaces in any
+/// `components` patch (a result's, an ingredient's, `set_components`', a predicate's; `!` removals
+/// too). A content mod declares no component types, so the game finds the id unregistered and
+/// refuses the whole pack ("is not a persistent component").
+fn own_components(v: &Value, owned: &[&str]) -> bool {
+    match v {
+        Value::Array(list) => list.iter().any(|v| own_components(v, owned)),
+        Value::Object(map) => map.iter().any(|(key, v)| {
+            // Custom data is opaque NBT, not a patch (as in `loot_names`).
+            let sets_data = ["function", "type"].iter().any(|k| {
+                map.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f.strip_prefix("minecraft:").unwrap_or(f) == "set_custom_data")
+            });
+            if key.strip_prefix("minecraft:").unwrap_or(key) == "custom_data"
+                || (sets_data && key == "tag")
+            {
+                return false;
+            }
+            // `minecraft:components`: an entity predicate's, as `upgrade_entity_predicate` writes it.
+            let own = key.strip_prefix("minecraft:").unwrap_or(key) == "components"
+                && v.as_object().is_some_and(|patch| {
+                    patch.keys().any(|id| {
+                        id.trim_start_matches('!')
+                            .split_once(':')
+                            .is_some_and(|(ns, _)| owned.contains(&ns))
+                    })
+                });
+            own || own_components(v, owned)
+        }),
+        _ => false,
+    }
+}
+
+/// Moves the recipes making or taking an undeclared item of the mod's own namespaces, or naming
+/// one of its own data components ([`own_components`]), and the loot tables doing either, from
+/// `inside` to `outside` ([`Report::recipes_unregistered`], [`Report::loot_tables_unregistered`]).
+/// The declared items are the blocks with their item and the items under `data/<id>/horizon/`.
+/// A loot table naming one of the mod's own that isn't in `inside` goes too: the game would find
+/// that name unbound.
+fn unregistered_files(
     inside: &Path,
     outside: &Path,
     id: &str,
@@ -1986,28 +2303,8 @@ fn unregistered_recipes(
     let decl = inside.join(format!("data/{id}/horizon"));
     let mut declared = BTreeSet::new();
     for kind in ["block", "item"] {
-        for f in fs::read_dir(decl.join(kind))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let path = f.path();
-            let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let has_item = kind == "item"
-                || fs::read(&path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .is_none_or(|v| v["item"] != json!(false));
-            if has_item {
-                declared.insert(format!("{id}:{name}"));
-            }
-        }
-    }
-    for ns in owned {
-        let dir = inside.join(format!("data/{ns}/recipe"));
-        let mut stack = vec![dir.clone()];
+        let root = decl.join(kind);
+        let mut stack = vec![root.clone()];
         while let Some(d) = stack.pop() {
             for f in fs::read_dir(&d).into_iter().flatten().flatten() {
                 let path = f.path();
@@ -2015,35 +2312,104 @@ fn unregistered_recipes(
                     stack.push(path);
                     continue;
                 }
-                let Some(recipe) = fs::read(&path)
+                // A declaration in a folder has the folder in its id, as the content loader reads it.
+                let rel = path.with_extension("");
+                let Some(name) = rel.strip_prefix(&root).ok().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let has_item = kind == "item"
+                    || fs::read(&path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .is_none_or(|v| v["item"] != json!(false));
+                if has_item {
+                    declared.insert(format!("{id}:{}", name.replace('\\', "/")));
+                }
+            }
+        }
+    }
+    let move_out = |path: &Path, moved: &mut Vec<String>| -> Result<(), String> {
+        let rel = path.strip_prefix(inside).map_err(|e| e.to_string())?;
+        let to = outside.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        fs::rename(path, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        moved.push(rel.to_string_lossy().replace('\\', "/"));
+        Ok(())
+    };
+    // The tables kept so far that name others, with those names.
+    let mut nesting: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let folders = owned
+        .iter()
+        .flat_map(|ns| ["recipe", "loot_table"].map(|kind| (ns, kind)));
+    for (ns, kind) in folders {
+        let mut stack = vec![inside.join(format!("data/{ns}/{kind}"))];
+        while let Some(d) = stack.pop() {
+            for f in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let path = f.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let Some(file) = fs::read(&path)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 else {
                     continue;
                 };
-                let Some(result) = recipe_result(&recipe) else {
-                    continue;
-                };
-                let unknown = result
-                    .split_once(':')
-                    .is_some_and(|(n, _)| owned.contains(&n) && !declared.contains(result));
+                let mut items = Vec::new();
+                let mut tables = Vec::new();
+                if kind == "recipe" {
+                    items = recipe_results(&file);
+                    items.extend(recipe_ingredients(&file));
+                } else {
+                    loot_names(&file, &mut items, &mut tables);
+                }
+                let unknown = items.iter().any(|item| {
+                    item.split_once(':')
+                        .is_some_and(|(n, _)| owned.contains(&n) && !declared.contains(*item))
+                }) || own_components(&file, owned);
                 if !unknown {
+                    if !tables.is_empty() {
+                        let tables = tables.into_iter().map(str::to_owned).collect();
+                        nesting.push((path, tables));
+                    }
                     continue;
                 }
-                let rel = path.strip_prefix(inside).map_err(|e| e.to_string())?;
-                let to = outside.join(rel);
-                if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-                fs::rename(&path, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                let moved = if kind == "recipe" {
+                    &mut report.recipes_unregistered
+                } else {
+                    &mut report.loot_tables_unregistered
+                };
+                move_out(&path, moved)?;
                 report.copied = report.copied.saturating_sub(1);
-                report
-                    .recipes_unregistered
-                    .push(rel.to_string_lossy().into_owned());
             }
         }
     }
+    let absent = |table: &String| {
+        table.split_once(':').is_some_and(|(ns, path)| {
+            owned.contains(&ns)
+                && !inside
+                    .join(format!("data/{ns}/loot_table/{path}.json"))
+                    .exists()
+        })
+    };
+    // Moving a table can strand the ones naming it, so this repeats until none is left.
+    loop {
+        let stranded: Vec<_> = nesting
+            .extract_if(.., |(_, tables)| tables.iter().any(absent))
+            .collect();
+        if stranded.is_empty() {
+            break;
+        }
+        for (path, _) in &stranded {
+            move_out(path, &mut report.loot_tables_unregistered)?;
+            report.copied = report.copied.saturating_sub(1);
+        }
+    }
     report.recipes_unregistered.sort();
+    report.loot_tables_unregistered.sort();
     Ok(())
 }
 
@@ -2078,6 +2444,52 @@ fn tagged_armor(inside: &Path) -> BTreeMap<String, &'static str> {
         members(inside, &format!("minecraft:{tag}"), 0, &mut ids);
         for id in ids {
             out.entry(id).or_insert(slot);
+        }
+    }
+    out
+}
+
+/// The stone block of a shape [`TEMPLATES`] guesses as oak: a slab, stairs, button or
+/// pressure plate a pickaxe mines. Other templates have no stone twin and stay as they are.
+fn stone_template(template: &'static str) -> &'static str {
+    match template {
+        "minecraft:oak_slab" => "minecraft:stone_slab",
+        "minecraft:oak_stairs" => "minecraft:stone_stairs",
+        "minecraft:oak_button" => "minecraft:stone_button",
+        "minecraft:oak_pressure_plate" => "minecraft:stone_pressure_plate",
+        other => other,
+    }
+}
+
+/// The blocks the carried `minecraft:mineable/pickaxe` tag names, 1.21's `tags/block` and
+/// 1.20's `tags/blocks`, `#tag`s followed through the carried block tags.
+fn tagged_pickaxe(inside: &Path) -> BTreeSet<String> {
+    // Each tag is read once (repeats and cycles are skipped), with no depth limit, as the
+    // game's resolver does. A bare `#path` is `minecraft:`'s, and a tag's `tags/block/` file
+    // takes precedence over a stale `tags/blocks/` copy the rename kept in place.
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = vec!["minecraft:mineable/pickaxe".to_owned()];
+    while let Some(tag) = todo.pop() {
+        if !seen.insert(tag.clone()) {
+            continue;
+        }
+        let (ns, path) = tag.split_once(':').unwrap_or(("minecraft", &tag));
+        let Some(bytes) = ["block", "blocks"].iter().find_map(|folder| {
+            fs::read(inside.join(format!("data/{ns}/tags/{folder}/{path}.json"))).ok()
+        }) else {
+            continue;
+        };
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        for e in v["values"].as_array().into_iter().flatten() {
+            let id = e.as_str().or_else(|| e["id"].as_str()).unwrap_or_default();
+            match id.strip_prefix('#') {
+                Some(t) if t.contains(':') => todo.push(t.to_owned()),
+                Some(t) => todo.push(format!("minecraft:{t}")),
+                None => {
+                    out.insert(id.to_owned());
+                }
+            }
         }
     }
     out
@@ -2384,6 +2796,7 @@ mod tests {
     fn carry_alone(jar: &Path, out: &Path) -> Result<Report, String> {
         let info = crate::jar::JarInfo {
             mod_id: "example".into(),
+            version: "1.0".into(),
             ..Default::default()
         };
         let pack = Pack {
@@ -2402,6 +2815,102 @@ mod tests {
             std::env::temp_dir().join(format!("horizon-{tag}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Without the oracle a slab, stairs, button or pressure plate is guessed from its
+    /// properties alone, which are oak's: one the jar tags `mineable/pickaxe` is stone's
+    /// instead, so it doesn't burn or press like wood. One without the tag stays oak.
+    #[test]
+    fn a_pickaxe_tagged_shape_is_carried_as_stone_not_oak() {
+        let dir = temp_dir("stone-shapes");
+        let jar = dir.join("shapes.jar");
+        let slab = br#"{"variants":{"type=bottom":{"model":"minecraft:block/stone_slab"},"type=top":{"model":"minecraft:block/stone_slab_top"},"type=double":{"model":"minecraft:block/stone"}}}"#;
+        let stairs = br#"{"variants":{"facing=north,half=bottom,shape=straight":{"model":"minecraft:block/stone_stairs"}}}"#;
+        let button = br#"{"variants":{"face=floor,facing=north,powered=false":{"model":"minecraft:block/stone_button"}}}"#;
+        let plate = br#"{"variants":{"powered=false":{"model":"minecraft:block/stone_pressure_plate"},"powered=true":{"model":"minecraft:block/stone_pressure_plate_down"}}}"#;
+        write_jar(
+            &jar,
+            &[
+                ("assets/example/blockstates/test_stone_slab.json", slab),
+                ("assets/example/blockstates/test_stone_stairs.json", stairs),
+                ("assets/example/blockstates/test_stone_button.json", button),
+                ("assets/example/blockstates/test_stone_plate.json", plate),
+                ("assets/example/blockstates/test_plank_slab.json", slab),
+                (
+                    "data/minecraft/tags/block/mineable/pickaxe.json",
+                    br##"{"values":["example:test_stone_slab","example:test_stone_stairs","#example:stone_redstone"]}"##,
+                ),
+                (
+                    "data/example/tags/block/stone_redstone.json",
+                    br#"{"values":["example:test_stone_button",{"id":"example:test_stone_plate","required":false}]}"#,
+                ),
+            ],
+        );
+        let report = carry_alone(&jar, &dir.join("out")).unwrap();
+        assert_eq!(report.blocks["test_stone_slab"], "minecraft:stone_slab");
+        assert_eq!(report.blocks["test_stone_stairs"], "minecraft:stone_stairs");
+        assert_eq!(report.blocks["test_stone_button"], "minecraft:stone_button");
+        assert_eq!(
+            report.blocks["test_stone_plate"],
+            "minecraft:stone_pressure_plate"
+        );
+        assert_eq!(report.blocks["test_plank_slab"], "minecraft:oak_slab");
+    }
+
+    /// The pickaxe tag is followed as the game resolves tags: a bare `#path` is
+    /// `minecraft:`'s, a chain has no depth limit, a tag named twice is read once, and a tag's
+    /// `tags/block/` file wins over a stale `tags/blocks/` copy kept beside it.
+    #[test]
+    fn the_pickaxe_tag_resolves_as_the_game_resolves_tags() {
+        let dir = temp_dir("pickaxe-tags");
+        let jar = dir.join("tags.jar");
+        let slab = br#"{"variants":{"type=bottom":{"model":"minecraft:block/stone_slab"}}}"#;
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            (
+                "assets/example/blockstates/deep_slab.json".into(),
+                slab.to_vec(),
+            ),
+            (
+                "assets/example/blockstates/bare_slab.json".into(),
+                slab.to_vec(),
+            ),
+            (
+                "assets/example/blockstates/stale_slab.json".into(),
+                slab.to_vec(),
+            ),
+            (
+                "data/minecraft/tags/block/mineable/pickaxe.json".into(),
+                br##"{"values":["#example:t0","#example:t0","#custom_stone"]}"##.to_vec(),
+            ),
+            (
+                "data/minecraft/tags/block/custom_stone.json".into(),
+                br#"{"values":["example:bare_slab"]}"#.to_vec(),
+            ),
+            (
+                "data/minecraft/tags/blocks/mineable/pickaxe.json".into(),
+                br#"{"values":["example:stale_slab"]}"#.to_vec(),
+            ),
+        ];
+        for i in 0..12 {
+            let next = if i < 11 {
+                format!(r##"{{"values":["#example:t{}","#example:t0"]}}"##, i + 1)
+            } else {
+                r#"{"values":["example:deep_slab"]}"#.to_owned()
+            };
+            files.push((
+                format!("data/example/tags/block/t{i}.json"),
+                next.into_bytes(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        write_jar(&jar, &refs);
+        let report = carry_alone(&jar, &dir.join("out")).unwrap();
+        assert_eq!(report.blocks["deep_slab"], "minecraft:stone_slab");
+        assert_eq!(report.blocks["bare_slab"], "minecraft:stone_slab");
+        assert_eq!(report.blocks["stale_slab"], "minecraft:oak_slab");
     }
 
     /// A jar made for 1.20 or older names its data folders as before 1.21 (`recipes/`,
@@ -2503,7 +3012,7 @@ mod tests {
         assert!(!row.reason.contains("  "), "{}", row.reason);
         assert!(
             row.reason
-                .contains("(1 recipe result names `item`, which 26.3 skips; NBT"),
+                .contains("(1 recipe result names `item`, which 26.4 skips; NBT"),
             "{}",
             row.reason
         );
@@ -2959,6 +3468,94 @@ mod tests {
         );
     }
 
+    /// 26.3 names a tag entry's tag in `items`, and refuses to open a world over a table still
+    /// using `name`. An item entry keeps its `name`, and custom data is the mod's own.
+    #[test]
+    fn loot_tag_entries_name_their_tag_in_items() {
+        let mut table = json!({"pools": [{"rolls": 1.0, "entries": [
+            {"type": "minecraft:tag", "name": "m:gems", "expand": true, "weight": 3},
+            {"type": "minecraft:alternatives", "children": [
+                {"type": "minecraft:group", "children": [
+                    {"type": "tag", "name": "m:gems", "expand": false}]},
+                {"type": "minecraft:item", "name": "m:bag", "functions": [
+                    {"function": "minecraft:set_contents", "component": "minecraft:container",
+                        "entries": [{"type": "minecraft:tag", "name": "c:ingots", "expand": true}]},
+                    {"function": "minecraft:set_components", "components": {
+                        "minecraft:custom_data": {"pools": [{"entries": [{"type": "tag", "name": "quest_key"}]}]}}},
+                    {"function": "minecraft:set_custom_data",
+                        "tag": {"pools": [{"entries": [{"type": "minecraft:tag", "name": "m:marker"}]}]}}]}]},
+            {"type": "minecraft:loot_table", "value": {"pools": [{"rolls": 1.0, "entries": [
+                {"type": "minecraft:tag", "name": "m:gems", "expand": true}]}]}}]}]});
+        upgrade_loot(&mut table);
+        assert_eq!(
+            table["pools"][0]["entries"],
+            json!([{"type": "minecraft:tag", "items": "#m:gems", "expand": true, "weight": 3},
+                {"type": "minecraft:alternatives", "children": [
+                    {"type": "minecraft:group", "children": [
+                        {"type": "tag", "items": "#m:gems", "expand": false}]},
+                    {"type": "minecraft:item", "name": "m:bag", "modifier": [
+                        {"type": "minecraft:set_contents", "component": "minecraft:container",
+                            "entries": [{"type": "minecraft:tag", "items": "#c:ingots", "expand": true}]},
+                        {"type": "minecraft:set_components", "components": {
+                            "minecraft:custom_data": {"pools": [{"entries": [{"type": "tag", "name": "quest_key"}]}]}}},
+                        {"type": "minecraft:set_custom_data",
+                            "tag": {"pools": [{"entries": [{"type": "minecraft:tag", "name": "m:marker"}]}]}}]}]},
+                {"type": "minecraft:loot_table", "value": {"pools": [{"rolls": 1.0, "entries": [
+                    {"type": "minecraft:tag", "items": "#m:gems", "expand": true}]}]}}])
+        );
+        let done = table.clone();
+        upgrade_loot(&mut table);
+        assert_eq!(table, done, "a table already in 26.3's shape is left alone");
+    }
+
+    /// 26.3 has neither `block_state_property` nor a `reference` function, and refuses to open a
+    /// world over a table naming one; a `sequence` keeps its steps in `functions`.
+    #[test]
+    fn loot_names_26_3_dropped_are_rewritten() {
+        let state = |old: bool| {
+            if old {
+                json!({"condition": "block_state_property", "block": "m:crop", "properties": {"age": {"min": "3"}}})
+            } else {
+                json!({"type": "minecraft:match_block", "blocks": "m:crop", "state": {"age": {"min": "3"}}})
+            }
+        };
+        let mut table = json!({"pools": [{"rolls": 1.0, "entries": [],
+            "conditions": [{"condition": "minecraft:inverted", "term": state(true)}]},
+            {"rolls": 1.0, "entries": [],
+            "conditions": [{"condition": "minecraft:any_of", "terms": [state(true),
+                {"condition": "minecraft:block_state_property", "block": "m:crop"}]}]}],
+            "functions": [{"function": "minecraft:reference", "name": "m:double_it"},
+                {"function": "reference", "name": "m:bare"},
+                {"function": "minecraft:sequence", "functions": [
+                    {"function": "minecraft:reference", "name": "m:inner"},
+                    {"function": "minecraft:set_count", "count": 2.0, "conditions": [state(true)]}]}]});
+        upgrade_loot(&mut table);
+        assert_eq!(
+            table["pools"][0]["condition"],
+            json!({"type": "minecraft:inverted", "term": state(false)})
+        );
+        assert_eq!(
+            table["pools"][1]["condition"]["terms"],
+            json!([state(false), {"type": "minecraft:match_block", "blocks": "m:crop"}])
+        );
+        assert_eq!(
+            table["modifier"],
+            json!(["m:double_it", "m:bare", {"type": "minecraft:sequence", "functions": ["m:inner",
+                {"type": "minecraft:set_count", "count": 2.0, "condition": state(false)}]}])
+        );
+        let done = table.clone();
+        upgrade_loot(&mut table);
+        assert_eq!(table, done, "a table already in 26.3's shape is left alone");
+        // A conditional reference has no 26.3 form as a bare id: its condition must not be lost.
+        let mut conditional = json!({"functions": [{"function": "minecraft:reference", "name": "m:x",
+            "conditions": [{"condition": "minecraft:survives_explosion"}]}]});
+        upgrade_loot(&mut conditional);
+        assert_eq!(
+            conditional["modifier"][0]["condition"],
+            json!({"type": "minecraft:survives_explosion"})
+        );
+    }
+
     #[test]
     fn upgrades_loot_tables() {
         let mut slab = json!({"type": "minecraft:block", "pools": [{"rolls": 1.0, "entries": [{
@@ -2971,8 +3568,8 @@ mod tests {
         assert_eq!(
             slab["pools"][0]["entries"][0]["modifier"][0],
             json!({"type": "minecraft:set_count", "count": 2.0, "add": false,
-                "condition": {"type": "minecraft:block_state_property", "block": "m:slab",
-                    "properties": {"type": "double"}}})
+                "condition": {"type": "minecraft:match_block", "blocks": "m:slab",
+                    "state": {"type": "double"}}})
         );
         let silk = json!({"condition": "minecraft:match_tool", "predicate": {"predicates": {
             "minecraft:enchantments": [{"enchantments": "minecraft:silk_touch", "levels": {"min": 1}}]}}});
@@ -3430,6 +4027,350 @@ mod tests {
         assert_eq!(blocks, ["gem:gem_block", "gem:gem_door"]);
         assert_eq!(content.items.len(), 1);
         assert_eq!(content.items[0].id, "gem:gem");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A loot table naming an item the carry left out stays outside, wherever it names it;
+    /// tables with only declared items, vanilla's items or tags are carried.
+    #[test]
+    fn loot_tables_naming_an_undeclared_item_stay_outside() {
+        let dir = temp_dir("loot-unregistered");
+        let jar = dir.join("loot.jar");
+        let entry = |name: &str, more: &str| {
+            String::from(
+                r#"{"type": "minecraft:block", "pools": [{"rolls": 1, "entries": [{"type": "minecraft:alternatives", "children": [{"type": "minecraft:item", "name": "NAME"MORE}]}]}]}"#
+            )
+            .replace("NAME", name)
+            .replace("MORE", more)
+        };
+        let tool = |items: &str| {
+            String::from(
+                r#", "conditions": [{"condition": "minecraft:match_tool", "predicate": {"items": ITEMS}}]"#
+            )
+            .replace("ITEMS", items)
+        };
+        let set = r#", "functions": [{"function": "minecraft:set_item", "item": "example:ghost"}]"#;
+        // Custom data is the mod's own: an `items` in it isn't a predicate's.
+        let data = r#", "functions": [{"function": "minecraft:set_components", "components": {"minecraft:custom_data": {"items": "example:ghost"}}}, {"function": "minecraft:set_custom_data", "tag": {"items": "example:ghost"}}]"#;
+        let tables = [
+            ("dust", entry("example:dust", ""), true),
+            ("dirt", entry("minecraft:dirt", ""), true),
+            (
+                "tagged",
+                entry("example:dust", &tool("\"#example:ghost\"")),
+                true,
+            ),
+            ("folder", entry("example:materials/dust", ""), true),
+            ("data", entry("example:dust", data), true),
+            ("ghost", entry("example:ghost", ""), false),
+            ("nested/set", entry("example:dust", set), false),
+            (
+                "tool",
+                entry("example:dust", &tool("\"example:ghost\"")),
+                false,
+            ),
+            (
+                "tools",
+                entry("example:dust", &tool("[\"example:ghost\"]")),
+                false,
+            ),
+        ]
+        .map(|(name, table, kept)| {
+            (
+                format!("data/example/loot_table/blocks/{name}.json"),
+                table,
+                kept,
+            )
+        });
+        let model: &[u8] = br#"{"parent": "minecraft:item/generated"}"#;
+        let mut files = vec![
+            ("assets/example/models/item/dust.json", model),
+            ("assets/example/models/item/materials/dust.json", model),
+        ];
+        files.extend(
+            tables
+                .iter()
+                .map(|(name, table, _)| (name.as_str(), table.as_bytes())),
+        );
+        write_jar(&jar, &files);
+        let out = dir.join("out");
+        let report = carry_alone(&jar, &out).unwrap();
+        for (name, _, kept) in &tables {
+            assert_eq!(out.join("carry").join(name).exists(), *kept, "{name}");
+            assert_eq!(out.join("outside").join(name).exists(), !kept, "{name}");
+            assert_eq!(
+                report.loot_tables_unregistered.contains(name),
+                !kept,
+                "{name}"
+            );
+        }
+        assert!(report.recipes_unregistered.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A table naming one of the mod's own tables that isn't carried (moved out, unreadable or
+    /// not in the jar) goes out too, however long the chain; one naming a carried table, or
+    /// another namespace's, stays.
+    #[test]
+    fn loot_tables_naming_a_table_not_carried_stay_outside() {
+        let dir = temp_dir("loot-nested");
+        let jar = dir.join("nested.jar");
+        let table = |entry: &str| {
+            format!(
+                r#"{{"type": "minecraft:chest", "pools": [{{"rolls": 1, "entries": [{entry}]}}]}}"#
+            )
+        };
+        let nests = |value: &str| {
+            table(&format!(
+                r#"{{"type": "minecraft:loot_table", "value": {value}}}"#
+            ))
+        };
+        let dust = |function: &str| {
+            table(&format!(
+                r#"{{"type": "minecraft:item", "name": "example:dust", "functions": [{function}]}}"#
+            ))
+        };
+        let tables = [
+            ("bad", table(r#"{"type": "minecraft:item", "name": "example:ghost"}"#), false),
+            ("good", dust(""), true),
+            // The names run against the chain, so no walk order moves it in one pass.
+            ("a_third", nests(r#""example:chests/b_second""#), false),
+            ("b_second", nests(r#""example:chests/c_first""#), false),
+            ("c_first", nests(r#""example:bad""#), false),
+            ("list", nests(r#"["example:good", "example:bad"]"#), false),
+            ("inline", nests(&nests(r#""example:bad""#)), false),
+            (
+                "container",
+                dust(r#"{"type": "minecraft:set_loot_table", "loot_table_id": "example:bad"}"#),
+                false,
+            ),
+            ("nests_broken", nests(r#""example:broken""#), false),
+            ("nests_absent", nests(r#""example:absent""#), false),
+            ("nests_good", nests(r#""example:good""#), true),
+            ("nests_vanilla", nests(r#""minecraft:chests/simple_dungeon""#), true),
+            ("cycle", nests(r#""example:chests/cycle""#), true),
+            (
+                "data",
+                dust(r#"{"function": "minecraft:set_custom_data", "tag": {"type": "minecraft:loot_table", "value": "example:bad"}}"#),
+                true,
+            ),
+        ]
+        .map(|(name, table, kept)| {
+            let folder = if ["bad", "good"].contains(&name) { "" } else { "chests/" };
+            (format!("data/example/loot_table/{folder}{name}.json"), table, kept)
+        });
+        let model: &[u8] = br#"{"parent": "minecraft:item/generated"}"#;
+        let mut files = vec![
+            ("assets/example/models/item/dust.json", model),
+            ("data/example/loot_table/broken.json", b"{"),
+        ];
+        files.extend(
+            tables
+                .iter()
+                .map(|(name, table, _)| (name.as_str(), table.as_bytes())),
+        );
+        write_jar(&jar, &files);
+        let out = dir.join("out");
+        let report = carry_alone(&jar, &out).unwrap();
+        for (name, _, kept) in &tables {
+            assert_eq!(out.join("carry").join(name).exists(), *kept, "{name}");
+            assert_eq!(out.join("outside").join(name).exists(), !kept, "{name}");
+            assert_eq!(
+                report.loot_tables_unregistered.contains(name),
+                !kept,
+                "{name}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A recipe or loot table naming one of the mod's own data components (a content mod declares
+    /// none) is moved out like one naming an undeclared item: the game refuses the whole pack for
+    /// it. Vanilla components and another namespace's stay.
+    #[test]
+    fn own_data_components_move_out() {
+        let dir = temp_dir("own-components");
+        let jar = dir.join("own-components.jar");
+        let model: &[u8] = br#"{"parent": "minecraft:item/generated"}"#;
+        let files: [(&str, &[u8], bool); 9] = [
+            (
+                "data/example/recipe/filled.json",
+                br#"{"type": "minecraft:crafting_shapeless", "ingredients": ["minecraft:glass_bottle"], "result": {"id": "example:bottle", "components": {"example:contents": {"amount": 250}}}}"#,
+                false,
+            ),
+            (
+                "data/example/recipe/emptied.json",
+                br#"{"type": "minecraft:crafting_shapeless", "ingredients": [{"item": "example:bottle", "components": {"!example:contents": {}}}], "result": {"id": "minecraft:glass_bottle"}}"#,
+                false,
+            ),
+            (
+                "data/example/recipe/named.json",
+                br#"{"type": "minecraft:crafting_shapeless", "ingredients": ["minecraft:glass_bottle"], "result": {"id": "example:bottle", "components": {"minecraft:custom_name": "'Bottle'"}}}"#,
+                true,
+            ),
+            (
+                "data/example/recipe/plain.json",
+                br#"{"type": "minecraft:crafting_shapeless", "ingredients": ["minecraft:glass_bottle"], "result": {"id": "example:bottle"}}"#,
+                true,
+            ),
+            (
+                "data/example/loot_table/blocks/filled.json",
+                br#"{"type": "minecraft:block", "pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "example:bottle", "functions": [{"function": "minecraft:set_components", "components": {"example:contents": {"amount": 1}}}]}]}]}"#,
+                false,
+            ),
+            (
+                "data/example/recipe/tagged.json",
+                br#"{"type": "minecraft:crafting_shapeless", "ingredients": ["minecraft:glass_bottle"], "result": {"id": "example:bottle", "components": {"minecraft:custom_data": {"components": {"example:contents": 1}}}}}"#,
+                true,
+            ),
+            (
+                "data/example/loot_table/blocks/tagged.json",
+                br#"{"type": "minecraft:block", "pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "example:bottle", "functions": [{"function": "minecraft:set_custom_data", "tag": {"components": {"example:contents": 1}}}]}]}]}"#,
+                true,
+            ),
+            (
+                "data/example/loot_table/blocks/sheared.json",
+                br#"{"type": "minecraft:block", "pools": [{"rolls": 1, "conditions": [{"condition": "minecraft:entity_properties", "entity": "this", "predicate": {"components": {"example:contents": {}}}}], "entries": [{"type": "minecraft:item", "name": "example:bottle"}]}]}"#,
+                false,
+            ),
+            (
+                "data/example/loot_table/blocks/plain.json",
+                br#"{"type": "minecraft:block", "pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "example:bottle"}]}]}"#,
+                true,
+            ),
+        ];
+        let mut all = vec![("assets/example/models/item/bottle.json", model)];
+        all.extend(files.iter().map(|(name, bytes, _)| (*name, *bytes)));
+        write_jar(&jar, &all);
+        let out = dir.join("out");
+        let report = carry_alone(&jar, &out).unwrap();
+        for (name, _, kept) in &files {
+            assert_eq!(out.join("carry").join(name).exists(), *kept, "{name}");
+            assert_eq!(out.join("outside").join(name).exists(), !kept, "{name}");
+            let rel = name.to_string();
+            let moved = report.recipes_unregistered.contains(&rel)
+                || report.loot_tables_unregistered.contains(&rel);
+            assert_eq!(moved, !kept, "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A jar version the game can't read (none at all, as a NeoForge `${file.jarVersion}` with no
+    /// `Implementation-Version` gives, or one that isn't semver) is written so the game's manifest
+    /// reader takes the carried mod, keeping the jar's text; a readable one is kept as it is.
+    #[test]
+    fn a_jar_version_the_game_cant_read_is_made_readable() {
+        let dir = temp_dir("jar-version");
+        let jar = dir.join("version.jar");
+        let model: &[u8] = br#"{"parent": "minecraft:item/generated"}"#;
+        write_jar(&jar, &[("assets/example/models/item/dust.json", model)]);
+        for (version, written) in [
+            ("", "0.0.0"),
+            ("0.22.0A02-1.21.1", "0.22.0+0-22-0A02-1-21-1"),
+            ("1.21.1-1.4.2", "1.21.1-1.4.2"),
+            ("2.0", "2.0"),
+            ("99999999999999999999.0", "0.0.0+99999999999999999999-0"),
+        ] {
+            let info = crate::jar::JarInfo {
+                mod_id: "example".into(),
+                version: version.into(),
+                ..Default::default()
+            };
+            let pack = Pack {
+                loaded: &|_| true,
+                mods: &|_| false,
+            };
+            let out = dir.join(format!("out-{written}"));
+            carry(&jar, &info, &out, None, &|_| true, &pack, &BTreeMap::new()).unwrap();
+            let text = fs::read_to_string(out.join("carry/horizon-mod.toml")).unwrap();
+            let manifest = horizon_mod_package::Manifest::parse(&text);
+            assert!(manifest.is_ok(), "{version:?}: {manifest:?}");
+            assert_eq!(manifest.unwrap().version, written, "{version:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A mod's own processing recipes become machine declarations the content
+    /// loader reads, grouped by recipe type; another mod's type stays out, and a
+    /// recipe the game would refuse (an undeclared result) leaves its machine out.
+    #[test]
+    fn machine_recipes_become_machine_declarations() {
+        let dir = temp_dir("machines");
+        let jar = dir.join("machines.jar");
+        let model: &[u8] = br#"{"parent": "minecraft:item/generated"}"#;
+        write_jar(
+            &jar,
+            &[
+                ("assets/example/models/item/crusher.json", model),
+                ("assets/example/models/item/dust.json", model),
+                (
+                    "assets/example/blockstates/crusher.json",
+                    br#"{"variants": {"": {"model": "example:block/crusher"}}}"#,
+                ),
+                (
+                    "data/example/recipe/crushing/iron.json",
+                    br#"{"type": "example:crushing", "ingredients": [{"item": "example:dust"}], "result": {"id": "example:dust", "count": 2}, "processing_time": 100, "energy": 20}"#,
+                ),
+                (
+                    "data/example/recipe/crushing/gold.json",
+                    br#"{"type": "example:crushing", "ingredients": [{"tag": "c:raw_materials"}], "result": {"item": "example:dust"}, "processing_time": 60}"#,
+                ),
+                (
+                    "data/example/recipe/crushing/ghost.json",
+                    br#"{"type": "example:crushing", "ingredients": [{"item": "example:dust"}], "result": {"id": "example:ghost"}, "processing_time": 10}"#,
+                ),
+                (
+                    "data/example/recipe/from_ghost.json",
+                    br#"{"type": "minecraft:crafting_shapeless", "ingredients": [{"item": "example:ghost"}], "result": {"id": "example:dust"}}"#,
+                ),
+                (
+                    "data/example/recipe/shaped_ghost.json",
+                    br##"{"type": "minecraft:crafting_shaped", "pattern": ["#"], "key": {"#": {"item": "example:ghost"}}, "result": {"id": "example:dust"}}"##,
+                ),
+                (
+                    "data/example/recipe/other.json",
+                    br#"{"type": "other:crushing", "ingredients": [{"item": "example:dust"}], "result": {"id": "example:dust"}, "time": 10}"#,
+                ),
+            ],
+        );
+        let out = dir.join("out");
+        let report = carry_alone(&jar, &out).unwrap();
+        assert_eq!((report.machines, report.machine_recipes), (1, 2));
+        assert_eq!(
+            report.recipes_unregistered,
+            [
+                "data/example/recipe/crushing/ghost.json",
+                "data/example/recipe/from_ghost.json",
+                "data/example/recipe/shaped_ghost.json",
+            ]
+        );
+        // Converted machine recipes are no longer reported as kept unknown types.
+        assert!(
+            !report
+                .recipes_kept
+                .iter()
+                .any(|f| f == "crushing/iron.json" || f == "crushing/gold.json")
+        );
+        assert!(report.recipes_kept.iter().any(|f| f == "other.json"));
+        let machine: Value = serde_json::from_slice(
+            &fs::read(out.join("carry/data/example/horizon/machine/crushing.json")).unwrap(),
+        )
+        .unwrap();
+        let recipes = machine["recipes"].as_array().unwrap();
+        assert_eq!(recipes.len(), 2);
+        assert_eq!(recipes[0]["inputs"], json!(["example:dust"]));
+        assert_eq!(recipes[0]["time"], 100);
+        assert_eq!(recipes[0]["energy"], 20);
+        assert_eq!(
+            recipes[1]["outputs"],
+            json!([{"id": "example:dust", "count": 1}])
+        );
+        // The content loader reads it as a machine.
+        let carried = out.join("carry");
+        let package = horizon_mod_package::Package::read(&carried).unwrap();
+        let content = horizon_mod_package::Content::read(&carried, &package.manifest).unwrap();
+        assert_eq!(content.machines.len(), 1);
+        assert_eq!(content.machines[0].id, "example:crushing");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4001,6 +4942,80 @@ mod tests {
             .find(|i| i.id == "gem:cabbage_seeds")
             .unwrap();
         assert_eq!(item.block.as_deref(), Some("gem:cabbages"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A block lower than its template is carried with its own boxes, and one that can be walked through
+    /// with none to collide with.
+    #[test]
+    fn blocks_are_carried_with_their_own_shapes() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-port-pack-shapes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("gem-1.0.jar");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&jar).unwrap());
+        zip.start_file(
+            "META-INF/neoforge.mods.toml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"license = \"MIT\"\n[[mods]]\nmodId = \"gem\"\nversion = \"1.0\"\n")
+            .unwrap();
+        zip.finish().unwrap();
+        let info = crate::jar::read(&jar).unwrap();
+        let block = |class: &str, item: &str, outline: &Value, collision: &Value| {
+            json!({"class": [class, "net.minecraft.world.level.block.Block"], "properties": {}, "default": "",
+                "item": item, "explosion_resistance": 3.0, "friction": 0.6, "speed_factor": 1.0,
+                "jump_factor": 1.0, "states": {"": {"hardness": 2.0, "emission": 0, "requires_tool": false,
+                    "map_color_id": 13, "sound": {"break": "wood"}, "outline": outline,
+                    "collision": collision}}})
+        };
+        let item = |b: &str| {
+            json!({"class": "net.minecraft.world.item.BlockItem", "max_stack_size": 64,
+                "rarity": "common", "block": b})
+        };
+        let (cube, low) = (json!([[0, 0, 0, 1, 1, 1]]), json!([[0, 0, 0, 1, 0.5, 1]]));
+        let facts: Facts = serde_json::from_value(json!({
+            "blocks": {
+                "minecraft:oak_planks":
+                    block("net.minecraft.world.level.block.Block", "minecraft:oak_planks", &cube, &cube),
+                "gem:bench": block("gem.Bench", "gem:bench", &low, &low),
+                "gem:curtain": block("gem.Curtain", "gem:curtain", &low, &json!([])),
+                "gem:crate": block("gem.Crate", "gem:crate", &cube, &cube),
+            },
+            "items": {"gem:bench": item("gem:bench"), "gem:curtain": item("gem:curtain"),
+                "gem:crate": item("gem:crate")}
+        }))
+        .unwrap();
+        let pack = Pack {
+            loaded: &|_| true,
+            mods: &|_| false,
+        };
+        let out = dir.join("out");
+        carry(
+            &jar,
+            &info,
+            &out,
+            Some(&facts),
+            &|_| true,
+            &pack,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        // What was written loads as a content mod.
+        let carried = out.join("carry");
+        let package = horizon_mod_package::Package::read(&carried).unwrap();
+        horizon_mod_package::Content::read(&carried, &package.manifest).unwrap();
+        let shapes = |name: &str| {
+            let file = carried.join(format!("data/gem/horizon/block/{name}.json"));
+            let v: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            (v.get("shapes").cloned(), v.get("collision_shapes").cloned())
+        };
+        let only = |boxes: Value| Some(json!({ "default": boxes }));
+        assert_eq!(shapes("bench"), (only(low.clone()), None));
+        assert_eq!(shapes("curtain"), (only(low), only(json!([]))));
+        assert_eq!(shapes("crate"), (None, None));
         fs::remove_dir_all(&dir).unwrap();
     }
 

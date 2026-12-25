@@ -8,7 +8,7 @@
 use super::{Game, lan::LanHost};
 use horizon_client::{
     items::ItemStack,
-    lan::{data::component_nbt, menu::NativeMenuEvent},
+    lan::{containers::MenuIcons, data::component_nbt, menu::NativeMenuEvent},
     text::Text,
 };
 use mod_api::__private::game::*;
@@ -18,7 +18,6 @@ use mod_api::{MenuRef, MenuReplace};
 /// of a native menu of `size` slots landed on, when it is the player's
 /// inventory below the menu (`ChestMenu`: the menu's slots, then the
 /// inventory's 27, then the hotbar's 9).
-#[allow(dead_code)]
 pub(crate) fn native_menu_inventory_slot(size: usize, slot: i32) -> Option<usize> {
     let n = usize::try_from(slot).ok()?.checked_sub(size)?;
     match n {
@@ -39,6 +38,12 @@ pub(super) fn fit(
     for stack in gets {
         let mut left = stack.count;
         let max = max(stack).max(1);
+        if stack.has_provenance() {
+            if !crate::game::place_whole_in_empty(inventory, max, stack) {
+                return false;
+            }
+            continue;
+        }
         for slot in inventory.iter_mut().take(36).flatten() {
             if left > 0 && slot.same_item_same_components(stack) && slot.count < max {
                 let n = (max - slot.count).min(left);
@@ -63,18 +68,14 @@ pub(super) fn fit(
     true
 }
 
-/// Server menus, for server mods. The players are named by UUID;
-/// none of these runs while a player's state is swapped in (inside
-/// `native_run_mod_command`, the menus can be opened and filled).
+/// Server menus for mods, including menus opened inside the player's turn.
 #[allow(dead_code)]
 impl Game<'_> {
     pub(super) fn native_conn(&self, uuid: u128) -> Option<u32> {
         let host = self.lan.as_ref()?;
-        let g = host
-            .hub
-            .guests
-            .iter()
-            .find(|g| g.placed && g.participates_online() && g.uuid == uuid)?;
+        let g = host.hub.guests.iter().find(|g| {
+            g.placed && !g.disconnect_pending && g.receives_packets() && g.uuid == uuid
+        })?;
         Some(g.conn)
     }
     /// Opens a chest menu of `rows` rows (1 to 6) titled `title` for the
@@ -87,28 +88,137 @@ impl Game<'_> {
         uuid: u128,
         rows: u8,
         title: Text,
-        items: Vec<Option<ItemStack>>,
+        mut items: Vec<Option<ItemStack>>,
         replace: MenuReplace,
     ) -> Option<i32> {
         let conn = self.native_conn(uuid)?;
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            for stack in items.iter_mut().flatten() {
+                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+            }
+        }
+        let icons = self.menu_icons(items);
+        self.open_player_window(conn, replace, |host| {
+            host.hub
+                .open_native_menu(conn, rows, component_nbt(&title.component()), icons)
+        })
+    }
+
+    /// A mod's icons as the menu keeps them: a count above the item's limit is only shown,
+    /// and the stack stays at the limit, so nothing can take more.
+    fn menu_icons(&self, mut items: Vec<Option<ItemStack>>) -> MenuIcons {
+        let counts = items
+            .iter_mut()
+            .map(|stack| {
+                let stack = stack.as_mut()?;
+                let max = self.stack_max_size(stack);
+                (stack.count > max).then(|| std::mem::replace(&mut stack.count, max))
+            })
+            .collect();
+        MenuIcons { items, counts }
+    }
+
+    /// `ServerPlayer.openMenu` only replaces a non-inventory window. Otherwise the
+    /// cursor belongs in the new menu's initial contents, not back in the inventory.
+    fn close_for_open(&mut self, conn: u32, replace: MenuReplace) {
+        if self.guest_window_open(conn) {
+            match replace {
+                MenuReplace::CloseFirst => self.guest_close_menus_and_tell(conn),
+                MenuReplace::InPlace => self.guest_close_all(conn),
+            }
+        }
+    }
+
+    /// Mods that back their slots immediately need the window id inside the turn.
+    /// Lend the live slots to the hub for its initial contents and sent-slot baseline
+    /// only, never across a game callback.
+    pub(super) fn open_player_window(
+        &mut self,
+        conn: u32,
+        replace: MenuReplace,
+        open: impl FnOnce(&mut LanHost) -> Option<i32>,
+    ) -> Option<i32> {
+        let acting = self.lan_acting == Some(conn);
+        if !acting && self.lan_guest_swaps.contains(&conn) {
+            return None;
+        }
         self.close_for_open(conn, replace);
-        let window = self.lan.as_mut()?.hub.open_native_menu(
-            conn,
-            rows,
-            component_nbt(&title.component()),
-            items,
-        )?;
+        let window = self.open_with_own_items(conn, open)?;
         self.player_menu_opening(conn);
         Some(window)
     }
-    /// `ServerPlayer.openMenu`'s close of the menu that was open: `closeContainer`, which then
-    /// tells the client, or `doCloseContainer` for a provider that skips the client's close.
-    /// Either way the old menu's `removed` runs and the mods hear it close.
-    fn close_for_open(&mut self, conn: u32, replace: MenuReplace) {
-        match replace {
-            MenuReplace::CloseFirst => self.guest_close_menus_and_tell(conn),
-            MenuReplace::InPlace => self.guest_close_all(conn),
+
+    /// Runs `open`, which sends a menu's first contents, with the player's own inventory and
+    /// cursor in their record: in their own turn those are in the game's fields.
+    pub(in crate::game) fn open_with_own_items(
+        &mut self,
+        conn: u32,
+        open: impl FnOnce(&mut LanHost) -> Option<i32>,
+    ) -> Option<i32> {
+        let host = self.lan.as_mut()?;
+        if self.lan_acting == Some(conn) {
+            let index = host.hub.guests.connection_index(conn)?;
+            let mut swap = |guest: &mut horizon_client::lan::guest::Guest| {
+                std::mem::swap(&mut self.inventory, &mut guest.inventory);
+                std::mem::swap(&mut self.carried, &mut guest.carried);
+            };
+            host.hub.guests.update_nameless(index, &mut swap);
+            let result = open(host);
+            host.hub.guests.update_nameless(index, swap);
+            result
+        } else {
+            open(host)
         }
+    }
+    /// [`Self::open_menu`] for a hopper's menu (`minecraft:hopper`, 5 slots).
+    pub(super) fn open_hopper_menu(
+        &mut self,
+        uuid: u128,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Option<i32> {
+        self.open_menu_of(uuid, "minecraft:hopper", 5, title, items, replace)
+    }
+    /// [`Self::open_menu`] for a dispenser's or dropper's menu (`minecraft:generic_3x3`, 9
+    /// slots).
+    pub(super) fn open_dispenser_menu(
+        &mut self,
+        uuid: u128,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Option<i32> {
+        self.open_menu_of(uuid, "minecraft:generic_3x3", 9, title, items, replace)
+    }
+    fn open_menu_of(
+        &mut self,
+        uuid: u128,
+        menu: &str,
+        size: usize,
+        title: Text,
+        mut items: Vec<Option<ItemStack>>,
+        replace: MenuReplace,
+    ) -> Option<i32> {
+        let conn = self.native_conn(uuid)?;
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            for stack in items.iter_mut().flatten() {
+                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+            }
+        }
+        let icons = self.menu_icons(items);
+        self.open_player_window(conn, replace, |host| {
+            host.hub
+                .open_native_menu_of(conn, menu, size, component_nbt(&title.component()), icons)
+        })
     }
     /// `ServerPlayer.openMenu(provider, extraDataWriter)` for a content mod menu type and no
     /// block: the type's container slots show empty and their clicks reach the mods, as
@@ -127,6 +237,9 @@ impl Game<'_> {
         let id = self.menu_key_id(menu);
         let kind =
             horizon_client::containers::mod_menu_type(&id).ok_or(OpenMenuError::NotModMenu)?;
+        if kind.player_equipment {
+            return Err(OpenMenuError::PlayerEquipmentWithoutBlock);
+        }
         if extra.len() > horizon_protocol::menu_extra::MAX_DATA {
             return Err(OpenMenuError::TooLarge);
         }
@@ -146,24 +259,26 @@ impl Game<'_> {
             return Err(OpenMenuError::PlayerUnavailable);
         }
         // The mods may stop the menu, as for a block's.
-        if !self.guest_may_open(conn, &id, pos) {
+        if !self.guest_may_open(conn, &id, pos, false) {
             return Ok(None);
         }
-        self.close_for_open(conn, replace);
-        let host = self.lan.as_mut().ok_or(OpenMenuError::PlayerUnavailable)?;
-        let window = host.hub.open_menu_window(
-            conn,
-            &id,
-            component_nbt(&title.component()),
-            pos.map(|[x, y, z]| (x, y, z)),
-            horizon_client::lan::menu::Slots::Native,
-            vec![None; kind.slots],
-            Some(extra),
-        );
-        if window.is_some() {
-            self.player_menu_opening(conn);
-        }
-        Ok(window)
+        let hidden = Self::registered_menu_hidden_slots(&id, kind.slots);
+        Ok(self.open_player_window(conn, replace, |host| {
+            let window = host.hub.open_menu_window(
+                conn,
+                &id,
+                Some(kind),
+                component_nbt(&title.component()),
+                pos.map(|[x, y, z]| (x, y, z)),
+                horizon_client::lan::menu::Slots::Native,
+                vec![None; kind.slots],
+                Some(extra),
+            );
+            if window.is_some() && !hidden.is_empty() {
+                host.hub.hide_menu_slots(conn, hidden);
+            }
+            window
+        }))
     }
     /// The native menu the player has open as window `window`, for its slots;
     /// None for another window, a menu the game opened, or a player not here.
@@ -194,8 +309,14 @@ impl Game<'_> {
             return Err(MenuItemsRefusal::Client);
         }
         let conn = self.native_conn(uuid).ok_or(MenuItemsRefusal::NoPlayer)?;
+        let mut icons = self.menu_icons(items);
         let host = self.lan.as_mut().ok_or(MenuItemsRefusal::NoPlayer)?;
-        if host.hub.set_native_menu_items(conn, window, items) {
+        if host.hub.provenance_on() {
+            for stack in icons.items.iter_mut().flatten() {
+                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+            }
+        }
+        if host.hub.set_native_menu_items(conn, window, icons) {
             Ok(())
         } else {
             Err(MenuItemsRefusal::NotOpen)
@@ -392,721 +513,9 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::api_values::TryIntoApi;
-    use super::super::native_entity_refs::tests::with_game;
-    use super::super::native_item_places::tests::{guest, open_to_lan};
-    use super::*;
-    use horizon_client::lan::{Out, PlayerSender};
-    use horizon_protocol::{
-        buf::Reader,
-        packets::play::{self, Clientbound as C, Serverbound as S},
-    };
-    use mod_api::{HostTransaction, ItemPlace, ItemResource, ServerHost};
-    use std::sync::{Arc, mpsc};
+#[path = "native_menus/tests.rs"]
+mod tests;
 
-    /// Guest 1 (UUID 123) on a world open to LAN, and what their client is sent.
-    fn watched_guest(game: &mut Game<'_>) -> mpsc::Receiver<Out> {
-        open_to_lan(game);
-        let (tx, rx) = mpsc::channel();
-        let mut player = guest(1);
-        player.sender = PlayerSender::new(tx, Arc::default());
-        game.lan.as_mut().unwrap().hub.guests.push(player);
-        rx
-    }
-
-    /// The packets sent since the last call.
-    fn sent(rx: &mpsc::Receiver<Out>) -> Vec<C> {
-        rx.try_iter()
-            .flat_map(|out| match out {
-                Out::Packet(body) => vec![body],
-                Out::Packets(bodies) => bodies,
-                _ => Vec::new(),
-            })
-            .map(|body| {
-                let mut reader = Reader::new(&body);
-                let id = reader.varint().unwrap();
-                C::decode(id, reader.rest()).unwrap()
-            })
-            .collect()
-    }
-
-    fn open(game: &mut Game<'_>, rows: u8, title: &str, replace: MenuReplace) -> i32 {
-        let host: &mut dyn ServerHost = game;
-        host.open_menu(
-            123,
-            rows,
-            mod_api::Text::literal(title),
-            Vec::new(),
-            replace,
-        )
-        .unwrap()
-        .unwrap()
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn container_hooks_follow_actual_open_boundaries_without_a_tick() {
-        use mod_api::{Hooks, ModEntry, Mods, PlayerContainerCloseEvent, PlayerContainerOpenEvent};
-        use std::sync::Mutex;
-        if super::super::native_entity_refs::tests::run_fresh_cases(
-            "game::native_menus::tests::container_hooks_follow_actual_open_boundaries_without_a_tick",
-            "HORIZON_CONTAINER_BOUNDARY_CASE",
-            &["same_tick", "replace", "mount", "guest"],
-        ) {
-            return;
-        }
-        struct Watch {
-            events: Arc<Mutex<Vec<(bool, String)>>>,
-            packets: Arc<Mutex<Option<mpsc::Receiver<Out>>>>,
-        }
-        #[mod_api::__subscriptions]
-        impl Hooks for Watch {
-            fn player_container_open(
-                &self,
-                _host: &mut dyn ServerHost,
-                event: &mut PlayerContainerOpenEvent<'_>,
-            ) {
-                // Both packets must precede the callback, not just the open's return.
-                let packets = self.packets.lock().unwrap();
-                let packets = sent(packets.as_ref().unwrap());
-                let open = packets
-                    .iter()
-                    .find_map(|packet| match packet {
-                        C::OpenScreen(p) => Some(p.container),
-                        C::MountScreenOpen(p) => Some(p.container),
-                        _ => None,
-                    })
-                    .unwrap();
-                assert!(packets.iter().any(|packet| {
-                    matches!(packet, C::ContainerSetContent(p) if p.container == open)
-                }));
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push((true, event.menu.to_string()));
-            }
-            fn player_container_close(
-                &self,
-                _host: &mut dyn ServerHost,
-                event: &mut PlayerContainerCloseEvent<'_>,
-            ) {
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push((false, event.menu.to_string()));
-            }
-        }
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let packets = Arc::new(Mutex::new(None));
-        let mods: Mods = vec![ModEntry::new(
-            "watch",
-            Box::new(Watch {
-                events: events.clone(),
-                packets: packets.clone(),
-            }),
-        )]
-        .into();
-        mod_platform::__private::install(mods.clone());
-        crate::game::api_values::install_parts(&mods).unwrap();
-        with_game(|game| {
-            *packets.lock().unwrap() = Some(watched_guest(game));
-            let case = std::env::var("HORIZON_CONTAINER_BOUNDARY_CASE").unwrap();
-            // Own inventory and unsuccessful construction have no open boundary.
-            game.lan_guest_packet(1, S::ContainerClose(play::ContainerClose { container: 0 }));
-            game.lan_open_mount(1, u32::MAX);
-            assert!(!game.lan_open_container(1, (0, 64, 0)));
-            assert!(events.lock().unwrap().is_empty());
-            if case == "mount" {
-                game.mobs.push(horizon_client::mobs::Mob::new(
-                    31,
-                    game.res.mob_types().get("minecraft:horse").unwrap().clone(),
-                    horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
-                    0.0,
-                ));
-                game.lan_open_mount(1, 31);
-                assert_eq!(
-                    open_menu_of(game.lan.as_ref().unwrap(), 1),
-                    Some((1, "horizon:mount_inventory", None))
-                );
-                game.lan_guest_packet(1, S::ContainerClose(play::ContainerClose { container: 1 }));
-                assert_eq!(
-                    *events.lock().unwrap(),
-                    vec![
-                        (true, "horizon:mount_inventory".into()),
-                        (false, "horizon:mount_inventory".into()),
-                    ]
-                );
-                return;
-            }
-            let first = if case == "guest" {
-                let mut window = None;
-                game.as_guest(1, |game| {
-                    window = Some(open(game, 1, "first", MenuReplace::CloseFirst));
-                });
-                window.unwrap()
-            } else {
-                open(game, 1, "first", MenuReplace::CloseFirst)
-            };
-            assert_eq!(first, 1);
-            assert_eq!(
-                open_menu_of(game.lan.as_ref().unwrap(), 1),
-                Some((1, "minecraft:generic_9x1", None))
-            );
-            assert_eq!(
-                *events.lock().unwrap(),
-                vec![(true, "minecraft:generic_9x1".into())]
-            );
-            if case == "replace" {
-                assert_eq!(open(game, 2, "second", MenuReplace::InPlace), 2);
-                // A stale close must not notify the replacement.
-                game.lan_guest_packet(1, S::ContainerClose(play::ContainerClose { container: 1 }));
-                assert_eq!(
-                    *events.lock().unwrap(),
-                    vec![
-                        (true, "minecraft:generic_9x1".into()),
-                        (false, "minecraft:generic_9x1".into()),
-                        (true, "minecraft:generic_9x2".into()),
-                    ]
-                );
-                game.close_menu(123);
-                assert_eq!(
-                    *events.lock().unwrap(),
-                    vec![
-                        (true, "minecraft:generic_9x1".into()),
-                        (false, "minecraft:generic_9x1".into()),
-                        (true, "minecraft:generic_9x2".into()),
-                        (false, "minecraft:generic_9x2".into()),
-                    ]
-                );
-            } else {
-                game.lan_guest_packet(
-                    1,
-                    S::ContainerClose(play::ContainerClose { container: first }),
-                );
-                assert_eq!(
-                    *events.lock().unwrap(),
-                    vec![
-                        (true, "minecraft:generic_9x1".into()),
-                        (false, "minecraft:generic_9x1".into()),
-                    ]
-                );
-            }
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_slot_written_outside_a_click_is_one_set_slot_at_the_next_sync() {
-        with_game(|game| {
-            let rx = watched_guest(game);
-            let window = open(game, 1, "shop", MenuReplace::CloseFirst);
-            assert_eq!(window, 1);
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(host.menu(123, 2), None, "another window");
-            assert_eq!(host.menu(124, 1), None, "another player");
-            let menu = host.menu(123, 1).unwrap();
-            assert_eq!(menu.container_id(host), Some(1));
-            sent(&rx);
-
-            let diamond = ItemStack::new("minecraft:diamond", 1)
-                .try_into_api()
-                .unwrap();
-            let slot = ItemPlace::MenuSlot { menu, slot: 4 };
-            let written = host.transaction(|host, tx| {
-                Ok::<_, ()>(slot.insert(host, tx, &ItemResource::of(&diamond), 3))
-            });
-            assert_eq!(written, Ok(3));
-            assert!(sent(&rx).is_empty(), "nothing before the tick's sync");
-
-            game.lan.as_mut().unwrap().hub.sync_containers(&game.world);
-            let packets = sent(&rx);
-            assert_eq!(packets.len(), 1, "{packets:?}");
-            let C::ContainerSetSlot(set) = &packets[0] else {
-                panic!("{packets:?}");
-            };
-            // The open's content took state 1; this is the next.
-            assert_eq!((set.container, set.state, set.slot), (1, 2, 4));
-            assert_eq!(set.item.as_ref().map(|item| item.count), Some(3));
-            game.lan.as_mut().unwrap().hub.sync_containers(&game.world);
-            assert!(sent(&rx).is_empty(), "sent once");
-
-            // Closed, the menu answers nothing.
-            game.close_menu(123);
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(host.menu(123, 1), None);
-        });
-    }
-
-    /// `menu_set_items` sends the whole contents of the open menu in one packet for its window,
-    /// padded to its slots and cut at them, and the screen, the title and the cursor stay.
-    #[test]
-    #[ignore = "daily"]
-    fn a_menus_items_are_replaced_in_one_packet_without_reopening() {
-        with_game(|game| {
-            let rx = watched_guest(game);
-            let window = open(game, 1, "shop", MenuReplace::CloseFirst);
-            let stone = ItemStack::new("minecraft:stone", 3);
-            let cursor = ItemStack::new("minecraft:dirt", 2);
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |g| g.carried = Some(cursor.clone()));
-            sent(&rx);
-            let api = |stack: &ItemStack| stack.clone().try_into_api().unwrap();
-            let host: &mut dyn ServerHost = game;
-            // Two stacks, then enough empty slots to be cut at the menu's nine.
-            let mut items = vec![None, Some(api(&stone))];
-            items.resize(12, None);
-            items[11] = Some(api(&stone));
-            assert_eq!(host.menu_set_items(123, window, items), Ok(()));
-            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(guest.native_menu.len(), 9, "cut at the menu's slots");
-            assert_eq!(guest.native_menu[1], Some(stone.clone()));
-            assert_eq!(
-                guest.native_menu[8], None,
-                "the tenth to twelfth are dropped"
-            );
-            assert_eq!(guest.carried, Some(cursor), "the cursor stays");
-            let packets = sent(&rx);
-            assert_eq!(packets.len(), 1, "one packet: {packets:?}");
-            let C::ContainerSetContent(content) = &packets[0] else {
-                panic!("{packets:?}");
-            };
-            assert_eq!(content.container, window);
-            assert_eq!(content.items.len(), 9 + 36, "the menu, then the inventory");
-            assert_eq!(content.items[1].as_ref().map(|item| item.count), Some(3));
-            assert!(
-                content.items[0].is_none(),
-                "padded and empty slots are empty"
-            );
-            assert!(content.carried.is_some(), "the cursor is sent with it");
-            let host: &mut dyn ServerHost = game;
-            assert!(host.menu(123, window).is_some(), "still the open menu");
-        });
-    }
-
-    /// Each refusal has its own name and sends and changes nothing: another window or none
-    /// open, no such player, a stack the game refuses, and a client.
-    #[test]
-    #[ignore = "daily"]
-    fn each_menu_items_refusal_has_its_own_name_and_sends_nothing() {
-        use mod_api::{MenuItemsRefusal, StackWriteError};
-        with_game(|game| {
-            let rx = watched_guest(game);
-            let api = |stack: ItemStack| stack.try_into_api().unwrap();
-            let one = vec![Some(api(ItemStack::new("minecraft:stone", 1)))];
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(
-                host.menu_set_items(123, 1, one.clone()),
-                Err(MenuItemsRefusal::NotOpen),
-                "no menu open"
-            );
-            let window = open(game, 1, "shop", MenuReplace::CloseFirst);
-            sent(&rx);
-            let before = game.lan.as_ref().unwrap().hub.guests[0].native_menu.clone();
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(
-                host.menu_set_items(123, window + 1, one.clone()),
-                Err(MenuItemsRefusal::NotOpen),
-                "another window"
-            );
-            assert_eq!(
-                host.menu_set_items(999, window, one.clone()),
-                Err(MenuItemsRefusal::NoPlayer)
-            );
-            let mut too_many = api(ItemStack::new("minecraft:stone", 1));
-            too_many.set_count(65).unwrap();
-            assert_eq!(
-                host.menu_set_items(123, window, vec![Some(too_many)]),
-                Err(MenuItemsRefusal::Stack(StackWriteError::CountExceeded {
-                    maximum: 64
-                }))
-            );
-            assert!(sent(&rx).is_empty(), "nothing was sent");
-            assert_eq!(
-                game.lan.as_ref().unwrap().hub.guests[0].native_menu,
-                before,
-                "nothing was changed"
-            );
-            game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
-            game.connect_local(client, "MenuItemsRefusalTest").unwrap();
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(
-                host.menu_set_items(123, window, one),
-                Err(MenuItemsRefusal::Client)
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_menu_opened_in_place_sends_no_close_returns_the_cursor_and_ignores_the_old_window() {
-        with_game(|game| {
-            let rx = watched_guest(game);
-            let closes = |packets: &[C]| -> Vec<i32> {
-                packets
-                    .iter()
-                    .filter_map(|p| match p {
-                        C::ContainerClose(close) => Some(close.container),
-                        _ => None,
-                    })
-                    .collect()
-            };
-            let opens = |packets: &[C]| -> Vec<(i32, horizon_core::nbt::Tag)> {
-                packets
-                    .iter()
-                    .filter_map(|p| match p {
-                        C::OpenScreen(open) => Some((open.container, open.title.clone())),
-                        _ => None,
-                    })
-                    .collect()
-            };
-            // From the inventory nothing is open, so nothing closes.
-            assert_eq!(open(game, 1, "one", MenuReplace::CloseFirst), 1);
-            let packets = sent(&rx);
-            assert_eq!(closes(&packets), Vec::<i32>::new());
-            assert_eq!(opens(&packets).len(), 1);
-
-            let stone = ItemStack::new("minecraft:stone", 4);
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |g| g.carried = Some(stone.clone()));
-            game.lan.as_mut().unwrap().hub.native_menu_events.clear();
-            assert_eq!(open(game, 2, "two", MenuReplace::InPlace), 2);
-            let packets = sent(&rx);
-            assert_eq!(
-                closes(&packets),
-                Vec::<i32>::new(),
-                "no close: the mouse stays"
-            );
-            assert_eq!(
-                opens(&packets),
-                vec![(2, component_nbt(&Text::literal("two").component()))]
-            );
-            let g = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(g.carried, None, "the cursor stack went back");
-            assert_eq!(
-                g.inventory.iter().flatten().cloned().collect::<Vec<_>>(),
-                vec![stone]
-            );
-            assert_eq!(g.menu.as_ref().map(|m| (m.window, m.size)), Some((2, 18)));
-            assert_eq!(
-                game.lan.as_ref().unwrap().hub.native_menu_events,
-                vec![NativeMenuEvent::Closed {
-                    uuid: 123,
-                    window: 1
-                }],
-                "the old menu closed on the server"
-            );
-
-            // The old window's click and close land on nothing.
-            game.lan.as_mut().unwrap().hub.native_menu_events.clear();
-            game.lan_guest_packet(
-                1,
-                S::ContainerClick(play::ContainerClick {
-                    container: 1,
-                    state: 1,
-                    slot: 0,
-                    button: 0,
-                    input: 0,
-                    changed: Vec::new(),
-                    carried: None,
-                }),
-            );
-            game.lan_guest_packet(1, S::ContainerClose(play::ContainerClose { container: 1 }));
-            assert_eq!(
-                game.lan.as_ref().unwrap().hub.native_menu_events,
-                Vec::new()
-            );
-            let host: &mut dyn ServerHost = game;
-            assert_eq!(host.menu(123, 1), None);
-            assert!(host.menu(123, 2).is_some(), "the new menu stays open");
-
-            // The default sends the close first.
-            sent(&rx);
-            assert_eq!(open(game, 3, "three", MenuReplace::CloseFirst), 3);
-            let packets = sent(&rx);
-            assert_eq!(closes(&packets), vec![2]);
-            assert_eq!(opens(&packets).len(), 1);
-            let close_at = packets
-                .iter()
-                .position(|p| matches!(p, C::ContainerClose(_)))
-                .unwrap();
-            let open_at = packets
-                .iter()
-                .position(|p| matches!(p, C::OpenScreen(_)))
-                .unwrap();
-            assert!(close_at < open_at);
-        });
-    }
-
-    /// The content mod menu type the mod-menu tests open: a prepared registry slot
-    /// (`minecraft:generic_9x1`) for a synthetic definition, in the fresh process each case
-    /// runs in, which keeps the one-shot menu table out of other fixtures.
-    const MOD_MENU: &str = "minecraft:generic_9x1";
-
-    fn register_mod_menu() {
-        assert!(horizon_client::containers::register_mod_menu_types([(
-            MOD_MENU.into(),
-            9,
-            0,
-            Vec::new(),
-            None,
-            None,
-        )]));
-    }
-
-    /// [`watched_guest`] on a Horizon client that reads a menu opened with no block, and the
-    /// key of [`MOD_MENU`].
-    fn mod_menu_guest(game: &mut Game<'_>) -> (mpsc::Receiver<Out>, mod_api::MenuKey) {
-        let rx = watched_guest(game);
-        game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-            g.brand = "horizon".into();
-            g.sender.menu_extra_rev = 1;
-        });
-        let key = mod_api::__private::menu_keys()
-            .into_iter()
-            .find(|key| mod_api::__private::menu_key_id(*key).as_deref() == Some(MOD_MENU))
-            .unwrap();
-        (rx, key)
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_mod_menu_opened_in_place_sends_no_close_and_still_closes_the_old_menu() {
-        use mod_api::{PlayerContainerCloseEvent, PlayerContainerOpenEvent};
-        use std::sync::Mutex;
-        const CASE: &str = "HORIZON_MOD_MENU_REPLACE_CHILD";
-        if super::super::native_entity_refs::tests::run_fresh_cases(
-            "game::native_menus::tests::a_mod_menu_opened_in_place_sends_no_close_and_still_closes_the_old_menu",
-            CASE,
-            &["close_first", "in_place"],
-        ) {
-            return;
-        }
-        // What the mods heard, in order.
-        static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        struct Listen;
-        #[mod_api::__subscriptions]
-        impl mod_api::Hooks for Listen {
-            fn player_container_open(
-                &self,
-                _: &mut dyn ServerHost,
-                event: &mut PlayerContainerOpenEvent<'_>,
-            ) {
-                HEARD.lock().unwrap().push(format!("open {}", event.menu));
-            }
-            fn player_container_close(
-                &self,
-                _: &mut dyn ServerHost,
-                event: &mut PlayerContainerCloseEvent<'_>,
-            ) {
-                HEARD.lock().unwrap().push(format!("close {}", event.menu));
-            }
-        }
-        let heard = || std::mem::take(&mut *HEARD.lock().unwrap());
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("listen", Box::new(Listen))].into();
-        mod_platform::__private::install(mods.clone());
-        crate::game::api_values::install_parts(&mods).unwrap();
-        let replace = match std::env::var(CASE).unwrap().as_str() {
-            "close_first" => MenuReplace::CloseFirst,
-            _ => MenuReplace::InPlace,
-        };
-        register_mod_menu();
-        with_game(|game| {
-            let (rx, key) = mod_menu_guest(game);
-            // Where the game keeps what the mods last heard the player open.
-            game.lan.as_mut().unwrap().play.entry(1).or_default();
-            let player = game.player(123).unwrap();
-            assert_eq!(open(game, 3, "old", MenuReplace::CloseFirst), 1);
-            assert_eq!(heard(), ["open minecraft:generic_9x3"]);
-            sent(&rx);
-            let stone = ItemStack::new("minecraft:stone", 4);
-            game.lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |g| g.carried = Some(stone.clone()));
-
-            let window = game
-                .player_open_mod_menu(player, key, Text::literal("new"), vec![7], None, replace)
-                .unwrap()
-                .unwrap();
-            assert_eq!(window, 2);
-            // The old menu's close, heard once, before anything of the new one.
-            assert_eq!(
-                heard(),
-                [
-                    "close minecraft:generic_9x3".to_owned(),
-                    format!("open {MOD_MENU}")
-                ]
-            );
-            let packets: Vec<String> = sent(&rx)
-                .iter()
-                .map(|p| match p {
-                    C::ContainerClose(close) => format!("close {}", close.container),
-                    C::CustomPayload(payload) => format!("payload {}", payload.channel),
-                    C::OpenScreen(open) => format!("open {}", open.container),
-                    C::ContainerSetContent(content) => format!(
-                        "content {} state {} slots {}",
-                        content.container,
-                        content.state,
-                        content.items.len()
-                    ),
-                    other => format!("{other:?}"),
-                })
-                .collect();
-            // The client's close of the old window for `CloseFirst` only (queued before the
-            // removal, as `closeContainer` does), the inventory with the cursor stack back in
-            // it, then the new menu's extra data, screen and contents.
-            let mut expected = vec![
-                "content 0 state 1 slots 46",
-                "payload horizon:menu_extra",
-                "open 2",
-                "content 2 state 1 slots 45",
-            ];
-            if replace == MenuReplace::CloseFirst {
-                expected.insert(0, "close 1");
-            }
-            assert_eq!(packets, expected);
-            let g = &game.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(g.carried, None, "the cursor stack went back");
-            assert_eq!(
-                g.inventory.iter().flatten().cloned().collect::<Vec<_>>(),
-                vec![stone]
-            );
-            assert_eq!(g.menu.as_ref().map(|m| (m.window, m.size)), Some((2, 9)));
-            assert_eq!(
-                game.lan.as_ref().unwrap().hub.native_menu_events,
-                vec![NativeMenuEvent::Closed {
-                    uuid: 123,
-                    window: 1
-                }],
-                "the old menu closed on the server"
-            );
-
-            // Both notifications were delivered inline, without a second close.
-            assert!(heard().is_empty());
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn mod_menu_backend_payload_and_refusals() {
-        if super::super::native_entity_refs::tests::run_fresh_cases(
-            "game::native_menus::tests::mod_menu_backend_payload_and_refusals",
-            "HORIZON_MOD_MENU_BACKEND_CHILD",
-            &["backend"],
-        ) {
-            return;
-        }
-        register_mod_menu();
-        with_game(|game| {
-            let (rx, key) = mod_menu_guest(game);
-            let player = game.player(123).unwrap();
-            let old = open(game, 1, "old", MenuReplace::CloseFirst);
-            sent(&rx);
-            let bytes = vec![0, 255, 17];
-            let window = game
-                .player_open_mod_menu(
-                    player,
-                    key,
-                    Text::literal("new"),
-                    bytes.clone(),
-                    None,
-                    MenuReplace::CloseFirst,
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(window, old + 1);
-            let packets = sent(&rx);
-            let payload_at = packets
-                .iter()
-                .position(|p| {
-                    matches!(p,
-                        C::CustomPayload(p) if p.channel == horizon_protocol::menu_extra::CHANNEL
-                    )
-                })
-                .unwrap();
-            let open_at = packets
-                .iter()
-                .position(|p| {
-                    matches!(p,
-                        C::OpenScreen(p) if p.container == window
-                    )
-                })
-                .unwrap();
-            assert!(payload_at < open_at, "extra data must precede its window");
-            let C::CustomPayload(payload) = &packets[payload_at] else {
-                unreachable!()
-            };
-            assert_eq!(
-                horizon_protocol::menu_extra::decode(&payload.data).unwrap(),
-                horizon_protocol::menu_extra::Message {
-                    window,
-                    pos: None,
-                    data: bytes
-                }
-            );
-            assert_eq!(
-                game.lan.as_ref().unwrap().hub.guests[0]
-                    .menu
-                    .as_ref()
-                    .map(|m| (m.window, m.pos)),
-                Some((window, None))
-            );
-
-            for (revision, extra, expected) in [
-                (1, vec![0; 33 * 1024], mod_api::OpenMenuError::TooLarge),
-                (0, vec![1], mod_api::OpenMenuError::PlayerUnavailable),
-            ] {
-                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                    g.sender.menu_extra_rev = revision;
-                });
-                game.lan.as_mut().unwrap().hub.native_menu_events.clear();
-                assert_eq!(
-                    game.player_open_mod_menu(
-                        player,
-                        key,
-                        Text::literal("refused"),
-                        extra,
-                        None,
-                        MenuReplace::InPlace,
-                    ),
-                    Err(expected)
-                );
-                assert_eq!(
-                    game.lan.as_ref().unwrap().hub.guests[0]
-                        .menu
-                        .as_ref()
-                        .map(|m| m.window),
-                    Some(window),
-                    "refusal preserves the current menu"
-                );
-                assert!(game.lan.as_ref().unwrap().hub.native_menu_events.is_empty());
-                assert!(sent(&rx).is_empty(), "refusal sends neither close nor open");
-            }
-        });
-    }
-
-    #[test]
-    fn menu_clicks_map_to_the_inventory_below() {
-        // A 6-row chest: 54 slots, then the inventory's 27, then the hotbar.
-        assert_eq!(native_menu_inventory_slot(54, 3), None);
-        assert_eq!(native_menu_inventory_slot(54, 54), Some(9));
-        assert_eq!(native_menu_inventory_slot(54, 80), Some(35));
-        assert_eq!(native_menu_inventory_slot(54, 81), Some(0));
-        assert_eq!(native_menu_inventory_slot(54, 89), Some(8));
-        assert_eq!(native_menu_inventory_slot(54, 90), None);
-        assert_eq!(native_menu_inventory_slot(54, -999), None);
-        assert_eq!(native_menu_inventory_slot(9, 9), Some(9));
-    }
-}
+#[cfg(test)]
+#[path = "native_menus/typed_menu_tests.rs"]
+mod typed_menu_tests;

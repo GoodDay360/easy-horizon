@@ -3,8 +3,10 @@
 //! fluid slowdown and falling adjustment), fluid immersion heights, fall
 //! damage, fire and the walk animation.
 use super::{Mob, MobEvent, MobWorld};
+use crate::block_contact::{FallBreak, FallCell};
 use crate::health::DamageLevel;
 use crate::{blocks::Fluid, collisions::SceneCollisions};
+use horizon_core::jmath::Floor;
 use horizon_core::{
     geometry::{Aabb, Vec3, trig},
     position::BlockPos,
@@ -14,7 +16,7 @@ use horizon_world::native_load_context::{LoopContext, LoopSide};
 use horizon_world::{
     block_landing::LandingEntityKind,
     entity_fluid::{CurrentAccumulator, CurrentTarget},
-    entity_move::MoverType,
+    entity_move::{MovementRecord, MoverType},
     fluid::{FluidKind, FluidState},
     fluid_flow::FluidFlowWorld,
     move_gate::MoveGate,
@@ -53,13 +55,13 @@ pub(super) fn totem_death_effects() -> Vec<crate::items::ConsumeEffect> {
 /// (`(int)(min(0.2F + power / 15, 2.5) * 150)`), none when the fall is within
 /// `safe_fall_distance` (`power = max(floor(fall + 1.0E-6 - safe), 0)`).
 fn landing_dust_count(fall_distance: f64, safe_fall_distance: f64) -> Option<i32> {
-    let power = f64::from(((fall_distance + 1.0e-6 - safe_fall_distance).floor() as i32).max(0));
+    let power = f64::from(((fall_distance + 1.0e-6 - safe_fall_distance).floor_i32()).max(0));
     (power > 0.0).then(|| (150.0 * (f64::from(0.2_f32) + power / 15.0).min(2.5)) as i32)
 }
 /// Where the dust starts: at the mob, or, when its own block is not the one it
 /// landed on (`landing`), on that block's face toward the mob.
 fn landing_dust_at(position: Vec3, landing: [i32; 3]) -> Vec3 {
-    if landing[0] == position.x.floor() as i32 && landing[2] == position.z.floor() as i32 {
+    if landing[0] == position.x.floor_i32() && landing[2] == position.z.floor_i32() {
         return position;
     }
     let dx = position.x - f64::from(landing[0]) - 0.5;
@@ -110,6 +112,35 @@ pub struct Fluids {
     pub in_lava: bool,
     pub eye_in_water: bool,
     pub eye_in_lava: bool,
+    /// `EntityFluidInteraction.Tracker.touchedWhileMoving` for water: a move since the last
+    /// `update_fluids` passed through some, however shallow.
+    pub touched_water: bool,
+}
+impl Fluids {
+    /// No water or lava in the box, and no boat interaction: the dry state
+    /// `update_fluids` leaves with no current, splash or fall reset to repeat.
+    fn is_dry(&self) -> bool {
+        self.boat.is_none()
+            && !self.in_water
+            && !self.in_lava
+            && !self.eye_in_water
+            && !self.eye_in_lava
+            && self.water.to_bits() == 0
+            && self.lava.to_bits() == 0
+    }
+}
+/// The deflated box can change inside a cell, notably when a mod makes
+/// an entity thinner than twice the deflation. Fluid surfaces are compared
+/// with its exact lower bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FluidMeasureStamp {
+    lo_bits: [u64; 3],
+    hi_bits: [u64; 3],
+    bottom_bits: u64,
+    eye_y_bits: u64,
+    world_revision: u64,
+    chunks_revision: u64,
+    mod_effect_ticks: u64,
 }
 /// `FluidFlowWorld` over the mob's scene: the neighbours a flow vector reads.
 struct FlowScene<'a, 'w>(&'a MobWorld<'w>);
@@ -137,7 +168,7 @@ impl FluidFlowWorld for FlowScene<'_, '_> {
         Ok(self.0.fluid_tables.sturdy(s, d))
     }
 }
-/// The mob's velocity, for `CurrentAccumulator::apply_to`.
+/// The mob's velocity, for `CurrentTarget::add_delta_movement`.
 struct Pushed<'a>(&'a mut Vec3);
 impl CurrentTarget for Pushed<'_> {
     type Error = std::convert::Infallible;
@@ -179,9 +210,9 @@ impl MobWorld<'_> {
         let (lo, hi) = (b.min_position(), b.max_position());
         let mut scene = FlowScene(self);
         let (mut water, mut lava) = (CurrentAccumulator::default(), CurrentAccumulator::default());
-        for x in lo.x.floor() as i32..=(hi.x.ceil() as i32 - 1) {
-            for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
-                for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
+        for x in lo.x.floor_i32()..=(hi.x.ceil() as i32 - 1) {
+            for y in lo.y.floor_i32()..=(hi.y.ceil() as i32 - 1) {
+                for z in lo.z.floor_i32()..=(hi.z.ceil() as i32 - 1) {
                     let p = BlockPos::new(x, y, z);
                     let state = self.fluid_tables.fluid(self.world.block(x, y, z));
                     let current = match state.kind() {
@@ -210,20 +241,34 @@ impl MobWorld<'_> {
     /// `Entity.updateFluidInteraction`'s pushes for an entity fluids push
     /// (`isPushedByFluid`) with the box `bounds`: its `velocity` after the
     /// water's and the lava's currents (`EntityFluidInteraction.applyCurrentTo`).
-    pub fn pushed_by_currents(&self, bounds: Aabb, mut velocity: Vec3) -> Vec3 {
+    pub fn pushed_by_currents(&self, bounds: Aabb, velocity: Vec3) -> Vec3 {
         let (water, lava) = self.fluid_currents(bounds);
+        self.apply_fluid_currents(&water, &lava, velocity)
+    }
+    /// `EntityFluidInteraction.applyCurrentTo` for the currents a scan
+    /// accumulated: the water's and the lava's pushes on `velocity`.
+    fn apply_fluid_currents(
+        &self,
+        water: &CurrentAccumulator,
+        lava: &CurrentAccumulator,
+        mut velocity: Vec3,
+    ) -> Vec3 {
         let lava_scale = if self.dimension_type.fast_lava {
             0.007
         } else {
             0.0023333333333333335
         };
-        let mut pushed = Pushed(&mut velocity);
-        if water.height > 0.0 {
-            let _ = water.apply_to(&mut pushed, 0.014);
+        let mut total = water
+            .impulse(false, 0.014)
+            .add_vector(lava.impulse(false, lava_scale));
+        let summed = (velocity.x + total.x, velocity.z + total.z);
+        if summed.0 * summed.0 + summed.1 * summed.1 < 9.0e-6
+            && total.length() > f64::from(1.0e-5f32)
+            && total.length() < 0.0045000000000000005
+        {
+            total = total.normalize().scale(0.0045000000000000005);
         }
-        if lava.height > 0.0 {
-            let _ = lava.apply_to(&mut pushed, lava_scale);
-        }
+        let _ = Pushed(&mut velocity).add_delta_movement(total);
         velocity
     }
     /// `BlockState.getCollisionShape(level, pos)` (the empty collision
@@ -235,9 +280,9 @@ impl MobWorld<'_> {
             .unwrap_or_default()
     }
     /// Whether the block's collision shape (empty context) has a box meeting `area`.
-    fn block_collides_with(&self, x: i32, y: i32, z: i32, area: Aabb) -> bool {
+    fn block_collides_with(&self, state: BlockStateId, x: i32, y: i32, z: i32, area: Aabb) -> bool {
         let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
-        self.block_shape(x, y, z).is_some_and(|shape| {
+        self.block_shape_at(state, x, y, z).is_some_and(|shape| {
             shape
                 .boxes()
                 .iter()
@@ -245,12 +290,21 @@ impl MobWorld<'_> {
         })
     }
     fn block_shape(&self, x: i32, y: i32, z: i32) -> Option<horizon_core::geometry::VoxelShape> {
+        let state = self.world.block(x, y, z);
+        self.block_shape_at(state, x, y, z)
+    }
+    fn block_shape_at(
+        &self,
+        state: BlockStateId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<horizon_core::geometry::VoxelShape> {
         let mut scene = SceneCollisions {
             world: self.world,
             binding: self.collision,
             subject: None,
         };
-        let state = self.world.block(x, y, z);
         let at = horizon_core::position::BlockPos::new(x, y, z);
         let context = horizon_world::collision_context::CollisionContext::empty(false);
         self.collision
@@ -268,8 +322,7 @@ impl MobWorld<'_> {
     pub fn supporting_block(&self, area: Aabb, from: Vec3) -> Option<[i32; 3]> {
         use horizon_core::geometry::Axis;
         let range = |axis| {
-            (area.min(axis) - 1.0e-7).floor() as i32 - 1
-                ..=(area.max(axis) + 1.0e-7).floor() as i32 + 1
+            (area.min(axis) - 1.0e-7).floor_i32() - 1..=(area.max(axis) + 1.0e-7).floor_i32() + 1
         };
         // Aabb.intersects of the unit cell at `c` along one axis.
         let meets = |axis, c: i32| {
@@ -284,31 +337,45 @@ impl MobWorld<'_> {
             [*rx.end(), *ry.end(), *rz.end()],
             |s| self.collision.reaches_out(s),
         );
+        // Without such a block, the cursor is just the cells meeting `area`.
+        let meeting = |axis, r: std::ops::RangeInclusive<i32>| {
+            if outer {
+                return r;
+            }
+            let lo = r.clone().find(|&c| meets(axis, c));
+            let hi = r.rev().find(|&c| meets(axis, c));
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => lo..=hi,
+                _ => std::ops::RangeInclusive::new(1, 0),
+            }
+        };
+        let (rx, ry, rz) = (
+            meeting(Axis::X, rx),
+            meeting(Axis::Y, ry),
+            meeting(Axis::Z, rz),
+        );
         let mut best: Option<(f64, [i32; 3])> = None;
         for x in rx {
             for z in rz.clone() {
                 let column = meets(Axis::X, x) && meets(Axis::Z, z);
-                if !outer && !column {
-                    continue;
-                }
                 let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4)) else {
                     continue;
                 };
                 for y in ry.clone() {
-                    if !outer && !meets(Axis::Y, y) {
-                        continue;
-                    }
                     let state = chunk.block(x & 15, y, z & 15);
                     let Ok(block) = self.collision.collision_block(state) else {
                         continue;
                     };
-                    if !(block.large_collision_shape
-                        || block.moving_piston
-                        || (column && meets(Axis::Y, y)))
+                    let inside = column && meets(Axis::Y, y);
+                    if block.empty_shape
+                        || !(block.large_collision_shape || block.moving_piston || inside)
                     {
                         continue;
                     }
-                    if !self.block_collides_with(x, y, z, area) {
+                    // A unit cube in a cell meeting `area` meets it.
+                    if !(inside && self.collision.is_full_cube(state)
+                        || self.block_collides_with(state, x, y, z, area))
+                    {
                         continue;
                     }
                     let d = (f64::from(x) + 0.5 - from.x).powi(2)
@@ -335,16 +402,8 @@ impl MobWorld<'_> {
     /// corner to the block holding its maximum corner.
     pub fn contains_any_liquid(&self, b: Aabb) -> bool {
         let (lo, hi) = (b.min_position(), b.max_position());
-        let (x0, y0, z0) = (
-            lo.x.floor() as i32,
-            lo.y.floor() as i32,
-            lo.z.floor() as i32,
-        );
-        let (x1, y1, z1) = (
-            hi.x.floor() as i32,
-            hi.y.floor() as i32,
-            hi.z.floor() as i32,
-        );
+        let (x0, y0, z0) = (lo.x.floor_i32(), lo.y.floor_i32(), lo.z.floor_i32());
+        let (x1, y1, z1) = (hi.x.floor_i32(), hi.y.floor_i32(), hi.z.floor_i32());
         (x0..=x1).any(|x| {
             (y0..=y1).any(|y| {
                 (z0..=z1).any(|z| self.facts.get(self.world.block(x, y, z)).fluid != Fluid::None)
@@ -449,10 +508,20 @@ impl Mob {
     pub fn vanilla_dims(&self) -> [f32; 3] {
         dims_array(self.dims_in_pose(self.pose()))
     }
-    /// The pose this mob is in (`Entity.getPose`): the stance its species
-    /// keeps in its own fields — a villager's bed, a camel's sit flag, an
-    /// avatar's stance — else the synced pose id.
+    /// The pose this mob is in (`Entity.getPose`): for a client copy, its
+    /// synched `DATA_POSE` (a player's or mannequin's `synced_pose`, any other
+    /// mob's `pose`); on the server, the stance its species keeps in its own
+    /// fields — a villager's bed, a camel's sit flag, an avatar's stance — else
+    /// the pose id.
     pub fn pose(&self) -> mod_api::Pose {
+        if self.client_copy {
+            let id = if matches!(&*self.kind.id, "minecraft:player" | "minecraft:mannequin") {
+                self.extra.synced_pose
+            } else {
+                self.extra.pose
+            };
+            return mod_api::Pose::from_id(i32::from(id));
+        }
         if super::villager::sleeping(self) {
             return mod_api::Pose::Sleeping;
         }
@@ -497,6 +566,28 @@ impl Mob {
             );
         }
         let (mut w, mut h, mut e) = (k.width as f32, k.height as f32, k.eye_height as f32);
+        // Most mobs have no state-dependent box: an adult at its natural scale, standing, with
+        // no slime, phantom or cube size. Their box is the type's, as vanilla's cached
+        // `EntityDimensions` is; skip the state checks below on every `bounds` call.
+        if pose == mod_api::Pose::Standing
+            && scale == 1.0
+            && !self.is_baby()
+            && self.extra.size <= 0
+            && !matches!(
+                k.species,
+                super::Species::Sniffer
+                    | super::Species::Goat
+                    | super::Species::Camel
+                    | super::Species::Warden
+                    | super::Species::Pufferfish
+                    | super::Species::Phantom
+                    | super::Species::Shulker
+                    | super::Species::Salmon
+                    | super::Species::PolarBear
+            )
+        {
+            return (f64::from(w), f64::from(h), f64::from(e));
+        }
         // Sniffer.DIGGING_DIMENSIONS: 0.4 lower, its eyes at 0.81.
         if k.species == super::Species::Sniffer && super::sniffer::digging(self) {
             (h, e) = (h - 0.4, 0.81);
@@ -634,13 +725,16 @@ impl Mob {
             }
         }
     }
-    /// `AgeableMob.isBaby`: `canBeABaby() && getAge() < 0`. The age alone is
-    /// not enough — a frog, a parrot, a zombie nautilus, a camel husk, a slime,
-    /// a magma cube, a piglin brute, a tadpole, or anything that is not an
-    /// `AgeableMob` at all is an adult whatever `Age` says, so its box, voice,
-    /// breeding, growth, drops and goals stay an adult's.
+    /// `AgeableMob.isBaby`: `canBeABaby() && getAge() < 0`, or a content type
+    /// with `baby: true`, which is always a baby whatever its age. The age
+    /// alone is not enough — a frog, a parrot, a zombie nautilus, a camel
+    /// husk, a slime, a magma cube, a piglin brute, a tadpole, or anything that
+    /// is not an `AgeableMob` at all is an adult whatever `Age` says, so its
+    /// box, voice, breeding, growth, drops and goals stay an adult's — unless
+    /// the type is always a baby.
     pub fn is_baby(&self) -> bool {
-        self.extra.age < 0 && super::species::can_be_a_baby(self.kind.species)
+        self.kind.always_baby
+            || (self.extra.age < 0 && super::species::can_be_a_baby(self.kind.species))
     }
     pub fn fluid_jump_threshold(&self) -> f64 {
         // Breeze.getFluidJumpThreshold: its eye height.
@@ -686,16 +780,21 @@ impl Mob {
     fn affected_by_fluids(&self) -> bool {
         true
     }
-    /// Entity.moveRelative: input rotated by yaw and scaled to `speed`.
+    /// Entity.moveRelative: input rotated by yaw and scaled to `speed`,
+    /// added through `addDeltaMovement`: a nonfinite input vector, or a
+    /// nonfinite sum, leaves the motion standing.
     pub fn move_relative(&mut self, speed: f32, input: Vec3) {
         let len_sq = input.x * input.x + input.y * input.y + input.z * input.z;
         if len_sq < 1.0e-7 {
             // `getInputVector` is `Vec3.ZERO`, still added to the motion: a -0.0 becomes 0.0.
-            self.velocity = Vec3::new(
+            let sum = Vec3::new(
                 self.velocity.x + 0.0,
                 self.velocity.y + 0.0,
                 self.velocity.z + 0.0,
             );
+            if sum.is_finite() {
+                self.velocity = sum;
+            }
             return;
         }
         let v = if len_sq > 1.0 {
@@ -716,11 +815,15 @@ impl Mob {
         );
         let angle = f64::from(self.yaw * trig::DEG_TO_RAD);
         let (s, c) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
-        self.velocity = Vec3::new(
-            self.velocity.x + (v.x * c - v.z * s),
-            self.velocity.y + v.y,
-            self.velocity.z + (v.z * c + v.x * s),
-        );
+        // 26.4 `Entity.addDeltaMovement` drops a non-finite delta entirely.
+        let rotated = Vec3::new(v.x * c - v.z * s, v.y, v.z * c + v.x * s);
+        if rotated.is_finite() {
+            self.velocity = Vec3::new(
+                self.velocity.x + rotated.x,
+                self.velocity.y + rotated.y,
+                self.velocity.z + rotated.z,
+            );
+        }
     }
     /// Entity.move with block collisions and step-up; updates collision flags
     /// and fall distance (Entity.checkFallDamage).
@@ -741,7 +844,7 @@ impl Mob {
                 && s.bounds.intersects(area)
                 && !self.passenger_of_same_vehicle(s.id, s.vehicle)
         };
-        match w.others_solid {
+        let mut boxes: Vec<Aabb> = match w.others_solid {
             Some(slots) => slots
                 .iter()
                 .map(|&i| &w.others[i as usize])
@@ -749,7 +852,16 @@ impl Mob {
                 .map(|s| s.bounds)
                 .collect(),
             None => w.others.iter().filter(blocks).map(|s| s.bounds).collect(),
+        };
+        for &(id, vehicle, bounds) in w.solid_entities {
+            if id != self.id
+                && bounds.intersects(area)
+                && !self.passenger_of_same_vehicle(id, vehicle)
+            {
+                boxes.push(bounds);
+            }
         }
+        boxes
     }
     /// `Entity.isPassengerOfSameVehicle` toward the entity `id` riding
     /// `vehicle`: one rides the other, or both ride the same one.
@@ -782,6 +894,7 @@ impl Mob {
         if self.no_physics {
             self.position = self.position.add_vector(wanted);
             self.horizontal_collision = false;
+            self.vertical_collision = false;
             self.vertical_collision_below = false;
             return;
         }
@@ -797,7 +910,11 @@ impl Mob {
         let scene = SceneCollisions {
             world: w.world,
             binding: w.collision,
-            subject: Some(self.collision_subject()),
+            subject: Some(self.collision_subject().with_walkable(
+                w.loop_context,
+                self.id,
+                crate::motion::powder_snow_walkable,
+            )),
         };
         // Entity.collide: the world border's walls stop the mob too, and so
         // do the entities it may not pass through.
@@ -816,16 +933,19 @@ impl Mob {
         .unwrap_or(Vec3::ZERO);
         let length = moved.x * moved.x + moved.y * moved.y + moved.z * moved.z;
         let wanted_length = wanted.x * wanted.x + wanted.y * wanted.y + wanted.z * wanted.z;
+        // Since 26.4 `Entity.move` records an `Entity.Movement(from, to)` for
+        // the applied position change, and `applyEffectsFromBlocks` feeds the
+        // fall update the summed `to.y - from.y` of those records — the
+        // position difference, not the collide delta (they differ by rounding
+        // at the position's magnitude).
+        let mut fall_dy = 0.0;
         if length > 1.0e-7 || wanted_length - length < 1.0e-7 {
-            if self.fall_distance != 0.0 && length >= 1.0 && fall_reset_hit(w, self.position, moved)
-            {
-                self.fall_distance = 0.0;
-            }
             self.position = Vec3::new(
                 self.position.x + moved.x,
                 self.position.y + moved.y,
                 self.position.z + moved.z,
             );
+            fall_dy = self.position.y - from.y;
             super::living::section_writes::record_with(
                 self.id,
                 self.join,
@@ -842,18 +962,29 @@ impl Mob {
         // A server's mobs are authoritative (`isLocalInstanceAuthoritative`):
         // the vertical flags update even without vertical movement.
         let vertical = wanted.y != moved.y;
+        self.vertical_collision = vertical;
         self.vertical_collision_below = vertical && wanted.y < 0.0;
         self.on_ground = self.vertical_collision_below;
         // Entity.setOnGroundWithMovement's checkSupportingBlock, before
         // checkFallDamage reads the landing block (getOnPosLegacy).
-        self.supporting = self.supporting_block(w, moved);
-        // Strider.checkFallDamage: lava breaks any fall, and the fluid state
-        // waits for the next baseTick; Bat and Bee.checkFallDamage do nothing.
-        if self.kind.flags.lava_walker && self.fluids.in_lava {
-            self.fall_distance = 0.0;
-        } else if !matches!(self.kind.species, super::Species::Bat | super::Species::Bee) {
-            self.check_fall_damage(w, level, moved, events);
+        self.check_supporting_block(w, Some(moved));
+        // `Entity.updateFallDistanceAndCheckFallDamage` then the species'
+        // `checkFallDamage`: Strider's lava breaks the fall, and Bat and
+        // Bee's do nothing (the accumulation still happened). The fall sees
+        // this move's recorded position difference (`fall_dy` above), as
+        // `applyEffectsFromBlocks` sums the tick's `Movement` records.
+        let fall_moved = Vec3::new(moved.x, fall_dy, moved.z);
+        if self.fall_distance > 0.0 || fall_dy < 0.0 {
+            self.break_fall(
+                w,
+                MovementRecord {
+                    from,
+                    to: self.position,
+                    original: Some(wanted),
+                },
+            );
         }
+        self.check_fall_damage(w, level, fall_moved, events);
         self.restitute_movement(w, level, wanted, moved);
         self.movement_emission(w, moved, events);
         // Entity.move's last step: soul sand, honey and the like slow the
@@ -878,16 +1009,33 @@ impl Mob {
         // block, a bed), whichever is larger. A mob never sneaks, so nothing
         // suppresses its bounce there.
         if wanted.y.abs() > 0.0 && vertical || x_hit || z_hit {
+            let collision_below = vertical && wanted.y < 0.0;
+            // The block under the mob is only read by the restitution when a
+            // bounce can come from it: with no bounciness of its own, a mob
+            // whose fall speed this move does not exceed its gravity (the
+            // grounded standstill: gravity is reapplied after the move)
+            // bounces by zero come what may, and no bounce event fires. Then
+            // the block is never asked, so it is not read here either.
+            let below_faster_than_gravity = collision_below
+                && matches!(
+                    (-self.velocity.y).partial_cmp(&self.effective_gravity()),
+                    Some(std::cmp::Ordering::Greater) | None
+                );
+            let needs_block = self.entity_bounciness() != 0.0 || below_faster_than_gravity;
             // Entity.getOnPos(0.2F): the block whose bounce this move sees, the supporting
             // block's column where one holds the mob (a fence or wall's own position).
-            let [x, y, z] = self.block_on_legacy(w);
-            let on = (x, y, z);
+            let (block, on) = if needs_block {
+                let [x, y, z] = self.block_on_legacy(w);
+                (w.world.block(x, y, z), BlockPos::new(x, y, z))
+            } else {
+                (BlockStateId(0), BlockPos::new(0, 0, 0))
+            };
             let input = RestitutionInput {
-                block: w.world.block(on.0, on.1, on.2),
+                block,
                 collided_x: x_hit,
                 collided_z: z_hit,
                 vertical_collision: vertical,
-                collision_below: vertical && wanted.y < 0.0,
+                collision_below,
                 living: true,
                 resolved_movement: moved,
                 fall_distance: self.fall_distance,
@@ -899,7 +1047,7 @@ impl Mob {
                     mob: self,
                     world: w,
                     level,
-                    on: BlockPos::new(on.0, on.1, on.2),
+                    on,
                 },
                 input,
             );
@@ -907,7 +1055,7 @@ impl Mob {
     }
     /// `LivingEntity.getBlockSpeedFactor`: `Entity.getBlockSpeedFactor` at the mob's
     /// feet, lerped toward 1 by its `movement_efficiency` (Soul Speed's modifier).
-    fn block_speed_factor(&self, w: &MobWorld) -> f32 {
+    pub(crate) fn block_speed_factor(&self, w: &MobWorld) -> f32 {
         let factor = crate::motion::block_speed_factor_at(
             w.world,
             w.movement,
@@ -973,11 +1121,7 @@ impl Mob {
         moved: Vec3,
         events: &mut Vec<MobEvent>,
     ) {
-        if self.kind.flags.lava_walker && self.fluids.in_lava {
-            self.fall_distance = 0.0;
-        } else if !matches!(self.kind.species, super::Species::Bat | super::Species::Bee) {
-            self.check_fall_damage(w, level, moved, events);
-        }
+        self.check_fall_damage(w, level, moved, events);
     }
     /// `handleMoveVehicle` for a mount its rider's client moves, after the move:
     /// `setOnGroundWithMovement` with the client's ground (`checkSupportingBlock`),
@@ -992,7 +1136,7 @@ impl Mob {
         events: &mut Vec<MobEvent>,
     ) {
         self.on_ground = on_ground;
-        self.supporting = self.supporting_block(w, delta);
+        self.check_supporting_block(w, Some(delta));
         self.species_check_fall_damage(w, level, delta, events);
     }
     /// `Entity.move(PLAYER, delta)` in `handleMoveVehicle` for a mount its
@@ -1015,16 +1159,100 @@ impl Mob {
     ) {
         let before = self.position;
         self.position = from.add_vector(movement);
-        if delta.y.abs() > 0.0 {
-            // verticalCollisionBelow, then checkSupportingBlock.
-            self.on_ground = delta.y != movement.y && delta.y < 0.0;
-            self.supporting = self.supporting_block(w, movement);
+        if self.no_physics {
+            self.horizontal_collision = false;
+            self.vertical_collision = false;
+            self.vertical_collision_below = false;
+        } else {
+            let differs = |a: f64, b: f64| (b - a).abs() >= f64::from(1.0e-5_f32);
+            self.horizontal_collision =
+                differs(delta.x, movement.x) || differs(delta.z, movement.z);
+            if delta.y.abs() > 0.0 {
+                let vertical = delta.y != movement.y;
+                self.vertical_collision = vertical;
+                self.vertical_collision_below = vertical && delta.y < 0.0;
+                // verticalCollisionBelow, then checkSupportingBlock.
+                self.on_ground = self.vertical_collision_below;
+                self.check_supporting_block(w, Some(movement));
+            }
         }
         self.movement_emission(w, movement, events);
         self.position = before;
     }
-    /// LivingEntity.checkFallDamage: the fluid state refreshed out of water
-    /// (touching water resets the fall), then Entity.checkFallDamage.
+    /// `LivingEntity.setIgnoreFallDamageFromCurrentImpulse`: waive fall
+    /// damage from the current impulse (a mace smash), credited only below
+    /// `impact` for the grace the context keeps (40 ticks, counted down in
+    /// the tick beside `base_tick`).
+    pub(super) fn set_ignore_fall_damage(&mut self, ignore: bool, impact: Option<Vec3>) {
+        if ignore {
+            self.impulse_grace_time = self.impulse_grace_time.max(40);
+            self.impulse_impact_pos = impact;
+        } else {
+            self.impulse_grace_time = 0;
+        }
+    }
+    /// `LivingEntity.resetCurrentImpulseContext`.
+    pub(super) fn reset_impulse(&mut self) {
+        self.impulse_grace_time = 0;
+        self.impulse_impact_pos = None;
+    }
+    /// `LivingEntity.tryResetCurrentImpulseContext`: the context ends once
+    /// its grace has run out.
+    pub(super) fn try_reset_impulse(&mut self) {
+        if self.impulse_grace_time == 0 {
+            self.reset_impulse();
+        }
+    }
+    /// Whether a fall waiver is in force (`isIgnoringFallDamageFromCurrentImpulse`).
+    pub(super) fn is_ignoring_fall_damage(&self) -> bool {
+        self.impulse_impact_pos.is_some()
+    }
+    /// Take back an impulse context recorded for a blow that turned out not
+    /// to land (`MaceItem.hurtEnemy` runs only inside `wasHurt`, which the
+    /// tick cannot know), restoring the context that stood before the blow:
+    /// only if the recorded one still stands, so a landing that already
+    /// ended it keeps it ended.
+    pub fn restore_impulse(&mut self, recorded: Vec3, prev: Option<Vec3>, prev_grace: i32) {
+        if self.impulse_impact_pos == Some(recorded) {
+            self.impulse_impact_pos = prev;
+            self.impulse_grace_time = prev_grace;
+        }
+    }
+    /// The part of `Entity.checkInsideBlocks` the fall check waits for: a resetting block the
+    /// move's centre passes through (`Entity.onInsideBlock`) and water its box touches
+    /// (`visitedFluidDuringMovement`). The rest of the walk is `effects_from_blocks`.
+    fn break_fall(&mut self, w: &MobWorld, movement: MovementRecord) {
+        let resetting = w.block_tags.get("minecraft:fall_damage_resetting");
+        let resets = |state| resetting.is_some_and(|tag| tag.contains(&*w.facts.get(state).name));
+        let (lo, hi) = crate::block_contact::swept_cells(
+            self.bounds_at(movement.from),
+            self.bounds_at(movement.to),
+        );
+        if !crate::block_contact::may_hold_near(w.world, lo, hi, |state| {
+            w.facts.get(state).fluid == Fluid::Water || resets(state)
+        }) {
+            return;
+        }
+        let broken = FallBreak::along(
+            movement,
+            |at| self.bounds_at(at),
+            |at| {
+                let (fluid, height) = w.fluid_height(at.x, at.y, at.z);
+                FallCell {
+                    resets: resets(w.world.block(at.x, at.y, at.z)),
+                    water: (fluid == Fluid::Water).then(|| FallCell::fluid_box(at, height as f32)),
+                }
+            },
+        );
+        if broken.reset {
+            self.fall_distance = 0.0;
+        }
+        self.fluids.touched_water |= broken.water;
+    }
+    /// `Entity.updateFallDistanceAndCheckFallDamage(moved.y, onGround, …)`
+    /// dispatching to the species' `checkFallDamage`: the drop accumulates
+    /// in double and scales by the fluids multiplier (water 0, lava 0.5)
+    /// before any species' landing logic reads the fall.
     fn check_fall_damage(
         &mut self,
         w: &MobWorld,
@@ -1032,9 +1260,29 @@ impl Mob {
         moved: Vec3,
         events: &mut Vec<MobEvent>,
     ) {
-        if !self.fluids.in_water {
-            self.update_fluids(w, events);
+        // 26.4 `Entity.updateFallDistanceAndCheckFallDamage` reads the
+        // tick-start fluid interaction state and the water the move itself
+        // touched (`break_fall`); fluids are not recomputed after the move
+        // (that recomputation, and its splash, moved to the tick's
+        // `updateFluidInteraction`).
+        if moved.y < 0.0 {
+            self.fall_distance -= moved.y;
         }
+        self.fall_distance *= if self.fluids.in_water || self.fluids.touched_water {
+            0.0
+        } else if self.fluids.in_lava {
+            0.5
+        } else {
+            1.0
+        };
+        // Bat.checkFallDamage and Bee.checkFallDamage do nothing: the fall
+        // they accumulated above is left standing.
+        if matches!(self.species(), super::Species::Bat | super::Species::Bee) {
+            return;
+        }
+        // The stamp records the tick-start sample only; 26.4 does not
+        // remeasure after moving, which would splash and reset the fall early.
+        self.clear_fluid_measure();
         // Strider.checkFallDamage: in lava the fall is reset and the base never
         // runs, so a strider that drops into a lava sea lands with no damage and
         // no dust, and walks out of it owing nothing.
@@ -1042,14 +1290,10 @@ impl Mob {
             self.fall_distance = 0.0;
             return;
         }
-        let fallen = self.fall_distance;
-        if !self.fluids.in_water && moved.y < 0.0 {
-            self.fall_distance -= f64::from(moved.y as f32);
-        }
         if self.on_ground {
             // LivingEntity.checkFallDamage: landing runs the worn enchantments'
             // location effects (`onChangedBlock`), which the game does for the mob.
-            if fallen > 0.0
+            if self.fall_distance > 0.0
                 && let Some(location) = self.extra.location_effects.as_mut()
             {
                 location.landed = true;
@@ -1093,19 +1337,59 @@ impl Mob {
     /// all of a passenger it reaches the head of, so a mob sitting in a boat
     /// on a lake is neither in the water (it burns in daylight, isn't pushed
     /// by the flow) nor splashes.
-    fn fluid_interaction(&self, w: &MobWorld, boat: Option<crate::motion::RiddenBoat>) -> Fluids {
+    fn fluid_interaction(
+        &self,
+        w: &MobWorld,
+        boat: Option<crate::motion::RiddenBoat>,
+    ) -> (
+        Fluids,
+        bool,
+        Option<(CurrentAccumulator, CurrentAccumulator)>,
+    ) {
         let b = self.bounds();
         let Some(boat) = boat.filter(|boat| !boat.under_water) else {
-            return w.fluids(b, self.eye_y());
+            // The unmodified box: its currents come from the same scan,
+            // unless this mob is not pushed by fluid and never reads them.
+            return if self.pushed_by_fluid() {
+                let (fluids, currents) = w.fluids_and_currents(b, self.eye_y());
+                (fluids, true, Some(currents))
+            } else {
+                (w.fluids(b, self.eye_y()), true, None)
+            };
         };
         // `fluids` deflates the box by 0.001 itself: the deflated top against
         // the boat's, and the deflated bottom raised to it, as vanilla does.
         let (lo, hi) = (b.min_position(), b.max_position());
         if boat.max_y >= hi.y - 0.001 {
-            return Fluids::default();
+            return (Fluids::default(), false, None);
         }
         let lo = Vec3::new(lo.x, lo.y.max(boat.max_y - 0.001), lo.z);
-        w.fluids_from(Aabb::new(lo, hi), b.min_position().y, self.eye_y())
+        (
+            w.fluids_from(Aabb::new(lo, hi), b.min_position().y, self.eye_y()),
+            false,
+            None,
+        )
+    }
+    /// The inputs `MobWorld::fluids_from` reads for the mob's own box, in the
+    /// same arithmetic order, for comparing against a later measure.
+    fn fluid_measure_stamp(&self, w: &MobWorld) -> FluidMeasureStamp {
+        let bounds = self.bounds();
+        let b = bounds.deflate(Vec3::new(0.001, 0.001, 0.001));
+        let (lo, hi) = (b.min_position(), b.max_position());
+        FluidMeasureStamp {
+            lo_bits: [lo.x.to_bits(), lo.y.to_bits(), lo.z.to_bits()],
+            hi_bits: [hi.x.to_bits(), hi.y.to_bits(), hi.z.to_bits()],
+            bottom_bits: bounds.min_position().y.to_bits(),
+            eye_y_bits: self.eye_y().to_bits(),
+            world_revision: w.world.revision,
+            chunks_revision: w.world.chunks.membership_revision(),
+            mod_effect_ticks: self.mod_effect_ticks,
+        }
+    }
+    /// Clears the cached dry own-box fluid measure: a remote fluid state is
+    /// not a local measurement of this world.
+    pub fn clear_fluid_measure(&mut self) {
+        self.fluid_measure = None;
     }
     /// Entity.updateFluidInteraction: the fluid state, then touching water
     /// resets the fall and entering it (after the first tick) splashes.
@@ -1115,11 +1399,20 @@ impl Mob {
             .fluids
             .boat
             .filter(|(id, _)| self.extra.mount == Some(*id));
-        self.fluids = self.fluid_interaction(w, boat.map(|(_, b)| b));
+        let (fluids, own_box, currents) = self.fluid_interaction(w, boat.map(|(_, b)| b));
+        self.fluids = fluids;
         self.fluids.boat = boat;
+        let stamp = (own_box && self.extra.mount.is_none() && self.fluids.is_dry())
+            .then(|| self.fluid_measure_stamp(w));
+        self.fluid_measure = stamp;
         // EntityFluidInteraction.applyCurrentTo: the flow pushes the mob.
+        // A boat passenger's currents are read over its whole box, as
+        // `pushed_by_currents` reads them; the scan's own box is the mob's.
         if (self.fluids.in_water || self.fluids.in_lava) && self.pushed_by_fluid() {
-            self.velocity = w.pushed_by_currents(self.bounds(), self.velocity);
+            self.velocity = match currents {
+                Some((water, lava)) => w.apply_fluid_currents(&water, &lava, self.velocity),
+                None => w.pushed_by_currents(self.bounds(), self.velocity),
+            };
         }
         if self.fluids.in_water {
             self.fall_distance = 0.0;
@@ -1129,6 +1422,7 @@ impl Mob {
                 let _ = horizon_world::water_splash::water_splash(
                     &mut Splash { mob: self, events },
                     1_000_000,
+                    None,
                 );
             }
         }
@@ -1143,6 +1437,26 @@ impl Mob {
     ) {
         if !super::ai::emits_movement(self) || self.extra.mount.is_some() {
             return;
+        }
+        // A move that resolved to nothing adds no walking distance, and with
+        // no step due it reaches none of the sounds below: the block under
+        // the mob is not read for it. Bees flap and chickens and parrots
+        // flap at a standstill in the air, so they keep the full walk; on
+        // the ground (a supporting block found by this move, never air) the
+        // flap branches below are not reached either.
+        if moved.x == 0.0
+            && moved.y == 0.0
+            && moved.z == 0.0
+            && (!matches!(
+                self.species(),
+                super::Species::Bee | super::Species::Chicken | super::Species::Parrot
+            ) || (self.on_ground && self.supporting.is_some()))
+        {
+            self.ai.steps.move_dist += 0.0;
+            self.ai.steps.fly_dist += 0.0;
+            if self.ai.steps.move_dist <= self.ai.steps.next_step {
+                return;
+            }
         }
         let full = (moved.length() * f64::from(0.6_f32)) as f32;
         let horizontal =
@@ -1301,10 +1615,9 @@ impl Mob {
     fn fluids_swimming(&self) -> bool {
         false
     }
-    /// `Entity.checkSupportingBlock` after a move: on the ground, the block
-    /// under the feet (`mainSupportingBlockPos`), looked for again where
-    /// the mob came from if none is under it now.
-    fn supporting_block(&self, w: &MobWorld, moved: Vec3) -> Option<[i32; 3]> {
+    /// `Entity.checkSupportingBlock`'s foot test area and reference point
+    /// (`mainSupportingBlockPos`'s search), while on the ground.
+    pub fn supporting_query(&self) -> Option<(Aabb, Vec3)> {
         if !self.on_ground {
             return None;
         }
@@ -1314,22 +1627,29 @@ impl Mob {
             Vec3::new(b.min(Axis::X), b.min(Axis::Y) - 1.0e-6, b.min(Axis::Z)),
             Vec3::new(b.max(Axis::X), b.min(Axis::Y), b.max(Axis::Z)),
         );
-        w.supporting_block(area, self.position).or_else(|| {
-            let back = Vec3::new(-moved.x, 0.0, -moved.z);
-            let shifted = Aabb::new(
-                Vec3::new(
-                    area.min(Axis::X) + back.x,
-                    area.min(Axis::Y),
-                    area.min(Axis::Z) + back.z,
-                ),
-                Vec3::new(
-                    area.max(Axis::X) + back.x,
-                    area.max(Axis::Y),
-                    area.max(Axis::Z) + back.z,
-                ),
-            );
-            w.supporting_block(shifted, self.position)
-        })
+        Some((area, self.position))
+    }
+    /// `Entity.checkSupportingBlock`: on the ground, the block under the
+    /// feet (`mainSupportingBlockPos`) becomes the found one when one is
+    /// found or `onGroundNoBlocks` was already set, else it is looked for
+    /// again where the mob came from (the movement retry, skipped for
+    /// `setOnGround`'s null argument, which keeps the old block on a miss).
+    /// Off the ground both fields clear.
+    fn check_supporting_block(&mut self, w: &MobWorld, movement: Option<Vec3>) {
+        let Some((area, from)) = self.supporting_query() else {
+            self.on_ground_no_blocks = false;
+            self.supporting = None;
+            return;
+        };
+        let mut found = w.supporting_block(area, from);
+        if found.is_some() || self.on_ground_no_blocks {
+            self.supporting = found;
+        } else if let Some(movement) = movement {
+            let back = Vec3::new(-movement.x, 0.0, -movement.z);
+            found = w.supporting_block(area.move_by(back), from);
+            self.supporting = found;
+        }
+        self.on_ground_no_blocks = found.is_none();
     }
     /// `Entity.getBlockStateOnLegacy`'s position: 0.2 below the feet, or the
     /// supporting block.
@@ -1361,7 +1681,7 @@ impl Mob {
         } else {
             [
                 p[0],
-                (self.position.y - f64::from(offset)).floor() as i32,
+                (self.position.y - f64::from(offset)).floor_i32(),
                 p[2],
             ]
         }
@@ -1369,9 +1689,9 @@ impl Mob {
     /// Entity.getOnPos(offset) without a supporting block record.
     pub fn on_pos(&self, offset: f32) -> [i32; 3] {
         [
-            self.position.x.floor() as i32,
-            (self.position.y - f64::from(offset)).floor() as i32,
-            self.position.z.floor() as i32,
+            self.position.x.floor_i32(),
+            (self.position.y - f64::from(offset)).floor_i32(),
+            self.position.z.floor_i32(),
         ]
     }
     /// `Block.fallOn` of the block under the mob (`Entity.checkFallDamage`):
@@ -1505,9 +1825,24 @@ impl Mob {
         // AbstractHorse.causeFallDamage hurts the horse first and passes the fall
         // on to its riders only when it was hurt.
         let horse = super::equine::is_equine(self.species());
+        // The impulse context caps the fall: only the part below the impact
+        // point counts, a landing at or below it ends the context at once,
+        // and past the grace the context is dropped before the fall counts
+        // whole (`LivingEntity.causeFallDamage`).
+        let mut distance = distance;
+        if let Some(impact) = self.impulse_impact_pos {
+            let below = impact.y - self.position.y;
+            if distance > below {
+                distance = below;
+            }
+            if distance <= 0.0 {
+                self.reset_impulse();
+            } else {
+                self.try_reset_impulse();
+            }
+        }
         // `Block.fallOn` is told the fall as it was before the mods' changes.
         let landed = distance;
-        let mut distance = distance;
         let mut modifier = modifier;
         if !horse {
             let mut cancel = false;
@@ -1545,6 +1880,9 @@ impl Mob {
             self.fall_to_passengers(distance, modifier, events);
         }
         if damage > 0.0 {
+            // A fall that hurt ends the impulse context, as a landing at or
+            // below the impact point does above.
+            self.reset_impulse();
             // Llama.causeFallDamage: shorter damaging falls play the block
             // sound but do not hurt the llama or its riders.
             if super::llama::is_llama(self.species()) && distance < 6.0 {
@@ -1561,7 +1899,7 @@ impl Mob {
             };
             // Horses thud and llamas make no generic fall sound; a client's
             // copy leaves every fall sound to the server's broadcast.
-            if !horse && !self.extra.client_side {
+            if !horse && !self.extra.client_side && !self.silent {
                 // LivingEntity.causeFallDamage's playSound: a hoglin's
                 // generic fall on Hostile.
                 events.push(self.played_sound(sound, 1.0, 1.0));
@@ -1626,7 +1964,14 @@ impl Mob {
     /// `LivingEntity.getSpeed`, through the `living_speed` hook.
     fn speed(&self, w: &MobWorld) -> f32 {
         let mut speed = self.ai.speed;
-        crate::motion::native_living_speed(w.loop_context, self.id, &self.kind.id, &mut speed);
+        let view = crate::health::LiveEntityView::mob(self, Some(w.attributes));
+        crate::motion::native_living_speed(
+            w.loop_context,
+            self.id,
+            &self.kind.id,
+            &view,
+            &mut speed,
+        );
         speed
     }
     /// `LivingEntity.getFlyingSpeed`, through the `living_flying_speed` hook.
@@ -1636,7 +1981,14 @@ impl Mob {
         } else {
             0.02
         };
-        crate::motion::native_living_flying_speed(context, self.id, &self.kind.id, &mut speed);
+        let view = crate::health::LiveEntityView::mob(self, context.attributes());
+        crate::motion::native_living_flying_speed(
+            context,
+            self.id,
+            &self.kind.id,
+            &view,
+            &mut speed,
+        );
         speed
     }
     /// `LivingEntity.getEffectiveGravity`: the gravity, floored to 0.01 while a
@@ -1684,9 +2036,9 @@ impl Mob {
         }
         // shouldTravelInFluid: not where the fluid at its feet holds it up.
         let (x, y, z) = (
-            self.position.x.floor() as i32,
-            self.position.y.floor() as i32,
-            self.position.z.floor() as i32,
+            self.position.x.floor_i32(),
+            self.position.y.floor_i32(),
+            self.position.z.floor_i32(),
         );
         let stands_on_fluid = self.kind.flags.lava_walker && w.fluid(x, y, z) == Fluid::Lava;
         if self.is_in_liquid() && self.affected_by_fluids() && !stands_on_fluid {
@@ -1919,9 +2271,17 @@ impl Mob {
         self.move_relative(speed, input);
         // LivingEntity.handleRelativeFrictionAndCalculateMovement:
         // handleOnClimbable, the move, then the climb up a wall.
-        if self.on_climbable(w) {
+        // When the velocity is already inside the climb limits (bit for bit)
+        // and no fall is accumulated, `handleOnClimbable` would only rewrite
+        // the same values, so the block at the feet is not read at all.
+        let clamped = Self::climbable_velocity(self.velocity);
+        if (self.fall_distance.to_bits() != 0
+            || clamped.components().map(f64::to_bits)
+                != self.velocity.components().map(f64::to_bits))
+            && self.on_climbable(w)
+        {
             self.fall_distance = 0.0;
-            self.velocity = Self::climbable_velocity(self.velocity);
+            self.velocity = clamped;
         }
         self.do_move(w, level, events, &mut MoveGate::new());
         let mut movement = self.velocity;
@@ -2011,7 +2371,11 @@ impl Mob {
         } else {
             self.move_relative(0.02, input);
             self.do_move(w, level, events, &mut MoveGate::new());
-            if self.fluids.lava <= self.fluid_jump_threshold() {
+            // `isFluidDeepEnoughToSwim`: shallow unless lava exceeds the threshold.
+            // NaN lava height counts as shallow, so this is not `<=`.
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            let shallow = !(self.fluids.lava > self.fluid_jump_threshold());
+            if shallow {
                 self.velocity = Vec3::new(
                     self.velocity.x * 0.5,
                     self.velocity.y * f64::from(0.8_f32),
@@ -2026,11 +2390,13 @@ impl Mob {
                     self.velocity.z * 0.5,
                 );
             }
-            if gravity != 0.0 {
+            // `addDeltaMovement(0, -gravity / 4, 0)`: dropped when non-finite (26.4).
+            if gravity != 0.0 && (gravity / 4.0).is_finite() {
                 self.velocity.y -= gravity / 4.0;
             }
         }
-        // jumpOutOfFluid: Entity.isFree wants the box dry and clear of the
+        // jumpOutOfFluid (26.4 gates it on jumping, swimming or a controlling
+        // passenger): Entity.isFree wants the box dry and clear of the
         // entities a mob collides with (canBeCollidedWith: living shulkers).
         let m = self.velocity;
         let ahead = self.bounds().move_by(Vec3::new(
@@ -2039,7 +2405,11 @@ impl Mob {
             m.z,
         ));
         let wide = ahead.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        if self.horizontal_collision
+        if (self.ai.jumping
+            || self.fluids_swimming()
+            || self.rider.is_some()
+            || self.extra.rider.is_some())
+            && self.horizontal_collision
             && w.no_collision(ahead)
             && !w.contains_any_liquid(ahead)
             && !w.others_near(wide).any(|s| {
@@ -2057,8 +2427,7 @@ impl Mob {
         // in the water than its jump threshold rises 0.04 a tick, which is
         // what keeps a ridden horse and its rider afloat.
         if (self.rider.is_some() || self.extra.rider.is_some())
-            && w.data
-                .entity_has("minecraft:can_float_while_ridden", &self.kind.id)
+            && w.entity_type_is("minecraft:can_float_while_ridden", &self.kind.id)
             && self.fluids.water > self.fluid_jump_threshold()
         {
             self.velocity.y += f64::from(0.04_f32);
@@ -2155,10 +2524,21 @@ impl Mob {
     }
     /// `LivingEntity.getJumpPower(float multiplier)`
     pub fn jump_power_with(&self, w: &MobWorld, multiplier: f32) -> f32 {
-        let mut power = self.attrs.jump_strength as f32 * multiplier * self.block_jump_factor(w)
-            + self.jump_boost_power();
-        crate::motion::native_living_jump_power(w.loop_context, self.id, &self.kind.id, &mut power);
+        let mut power = self.jump_power_with_factor(multiplier, self.block_jump_factor(w));
+        let view = crate::health::LiveEntityView::mob(self, Some(w.attributes));
+        crate::motion::native_living_jump_power(
+            w.loop_context,
+            self.id,
+            &self.kind.id,
+            &view,
+            &mut power,
+        );
         power
+    }
+    /// `getJumpPower(multiplier)` with `Entity.getBlockJumpFactor` already read:
+    /// a caller that has no world around the mob reads 1.0, the factor of air.
+    pub fn jump_power_with_factor(&self, multiplier: f32, block_jump_factor: f32) -> f32 {
+        self.attrs.jump_strength as f32 * multiplier * block_jump_factor + self.jump_boost_power()
     }
     /// `LivingEntity.getJumpBoostPower`: amplifier + 1 times 0.1, or 0.0 without the effect.
     pub fn jump_boost_power(&self) -> f32 {
@@ -2244,15 +2624,37 @@ fn free_position(
     let (lo, hi) = (area.min_position(), area.max_position());
     let mut collisions = VoxelShape::empty();
     // getBlockCollisions: the block shapes that reach into the area.
-    for x in (lo.x - 1.0e-7).floor() as i32 - 1..=(hi.x + 1.0e-7).floor() as i32 + 1 {
-        for y in (lo.y - 1.0e-7).floor() as i32 - 1..=(hi.y + 1.0e-7).floor() as i32 + 1 {
-            for z in (lo.z - 1.0e-7).floor() as i32 - 1..=(hi.z + 1.0e-7).floor() as i32 + 1 {
+    for x in (lo.x - 1.0e-7).floor_i32() - 1..=(hi.x + 1.0e-7).floor_i32() + 1 {
+        for y in (lo.y - 1.0e-7).floor_i32() - 1..=(hi.y + 1.0e-7).floor_i32() + 1 {
+            for z in (lo.z - 1.0e-7).floor_i32() - 1..=(hi.z + 1.0e-7).floor_i32() + 1 {
                 let boxes = w.block_collision_boxes(x, y, z);
                 let touches = boxes.iter().any(|b| {
                     let (a, c) = (b.min_position(), b.max_position());
                     a.x < hi.x && c.x > lo.x && a.y < hi.y && c.y > lo.y && a.z < hi.z && c.z > lo.z
                 });
-                if !touches {
+                // CollisionGetter.findFreePosition: a block shape whose bounds
+                // lie outside the world border is dropped before it is
+                // inflated, so it cannot push the mob to another spot.
+                let shape_bounds = boxes.iter().fold(None::<(Vec3, Vec3)>, |acc, b| {
+                    let (a, c) = (b.min_position(), b.max_position());
+                    Some(match acc {
+                        None => (a, c),
+                        Some((lo, hi)) => (
+                            Vec3::new(lo.x.min(a.x), lo.y.min(a.y), lo.z.min(a.z)),
+                            Vec3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z)),
+                        ),
+                    })
+                });
+                let within_border = match (w.border, shape_bounds) {
+                    (None, _) => true,
+                    (Some(_), None) => true,
+                    (Some(border), Some((lo, hi))) => {
+                        let inset = f64::from(1.0e-5_f32);
+                        border.is_within_bounds(lo.x, lo.z, 0.0)
+                            && border.is_within_bounds(hi.x - inset, hi.z - inset, 0.0)
+                    }
+                };
+                if !touches || !within_border {
                     continue;
                 }
                 for b in boxes {
@@ -2365,9 +2767,9 @@ impl horizon_world::water_splash::WaterSplashWorld for Splash<'_> {
 pub fn eye_probe_cell(previous: Vec3, position: Vec3, eye_height: f64, partial: f64) -> [i32; 3] {
     let at = previous.lerp(position, partial);
     [
-        at.x.floor() as i32,
-        (at.y + eye_height).floor() as i32,
-        at.z.floor() as i32,
+        at.x.floor_i32(),
+        (at.y + eye_height).floor_i32(),
+        at.z.floor_i32(),
     ]
 }
 
@@ -2383,6 +2785,7 @@ pub fn client_water_splash(mob: &mut Mob, out: &mut Vec<MobEvent>) {
             events: &mut events,
         },
         1_000_000,
+        None,
     );
     out.extend(
         events
@@ -2466,9 +2869,9 @@ impl RestitutionWorld for MobRestitution<'_, '_, '_> {
         let offset = f64::from(horizon_world::movement_support::MOVEMENT_SUPPORT_OFFSET);
         let Some(support) = self.mob.supporting else {
             return Ok(BlockPos::new(
-                position.x.floor() as i32,
-                (position.y - offset).floor() as i32,
-                position.z.floor() as i32,
+                position.x.floor_i32(),
+                (position.y - offset).floor_i32(),
+                position.z.floor_i32(),
             ));
         };
         let state = self.world.world.block(support[0], support[1], support[2]);
@@ -2478,7 +2881,7 @@ impl RestitutionWorld for MobRestitution<'_, '_, '_> {
         Ok(if keeps_column {
             BlockPos::new(support[0], support[1], support[2])
         } else {
-            BlockPos::new(support[0], (position.y - offset).floor() as i32, support[2])
+            BlockPos::new(support[0], (position.y - offset).floor_i32(), support[2])
         })
     }
     /// `BlockLandingRegistry.bounce_on`'s only case is the shelf mushroom's
@@ -2517,21 +2920,23 @@ impl RestitutionWorld for MobRestitution<'_, '_, '_> {
     }
 }
 
-/// `LivingEntity.randomTeleport(x, y, z, true, avoid)` for a mob (arismoko/horizon#944), the
-/// path an enderman's own teleport takes: the target is clamped into the
-/// world border, then drops to the first block in
+/// `LivingEntity.randomTeleport(x, y, z, show_particles, avoid)` for a mob
+/// (arismoko/horizon#944), the path an enderman's own teleport takes: the
+/// target is clamped into the world border, then drops to the first block in
 /// `minecraft:entities_can_teleport_to` below it, losing a block of height per
 /// step down. The mob lands there (`checkPositionAndTeleport`) unless that
 /// ground or a block in its new box is in the `avoid` tag, the box collides or
 /// holds a liquid, or the species refuses the spot (`canRandomlyTeleportTo`:
 /// an enderman never lands on ground holding water). On landing the old
 /// position moves along (`snapTo`), the motion stays, the navigation stops
-/// (`PathfinderMob`), and entity event 46 draws the portal particles.
+/// (`PathfinderMob`), and entity event 46 draws the portal particles when
+/// `show_particles` (a cat's morning-gift hop passes false).
 pub fn random_teleport(
     m: &mut Mob,
     w: &MobWorld,
     target: Vec3,
     avoid: Option<&str>,
+    show_particles: bool,
     events: &mut Vec<MobEvent>,
 ) -> bool {
     // WorldBorder.clampVec3ToBound keeps the target inside the border
@@ -2547,12 +2952,12 @@ pub fn random_teleport(
         }
         None => (target.x, target.z),
     };
-    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    let (bx, bz) = (x.floor_i32(), z.floor_i32());
     if !w.world.loaded(bx, bz) {
         return false;
     }
     let refused = |name: &str| avoid.is_some_and(|tag| w.has_tag(tag, name));
-    let mut by = target.y.floor() as i32;
+    let mut by = target.y.floor_i32();
     let mut ny = target.y;
     let ground = loop {
         if by <= w.world.bottom_y() {
@@ -2579,9 +2984,9 @@ pub fn random_teleport(
     // LevelReader.containsAnyLiquid and findBlocksIn: the same closed range of
     // cells, from BlockPos.containing(min) to BlockPos.containing(max).
     let (lo, hi) = (b.min_position(), b.max_position());
-    for cx in lo.x.floor() as i32..=hi.x.floor() as i32 {
-        for cy in lo.y.floor() as i32..=hi.y.floor() as i32 {
-            for cz in lo.z.floor() as i32..=hi.z.floor() as i32 {
+    for cx in lo.x.floor_i32()..=hi.x.floor_i32() {
+        for cy in lo.y.floor_i32()..=hi.y.floor_i32() {
+            for cz in lo.z.floor_i32()..=hi.z.floor_i32() {
                 if w.fluid(cx, cy, cz) != Fluid::None || refused(w.block_name(cx, cy, cz)) {
                     return false;
                 }
@@ -2596,18 +3001,21 @@ pub fn random_teleport(
     // Entity.teleportTo -> snapTo: the old position moves too, the motion stays.
     teleports::snap_to_with(m, Vec3::new(x, ny, z), w.section_writer.clone());
     m.ai.nav.stop();
-    // `randomTeleport(..., true)` broadcasts entity event 46.
-    events.push(MobEvent::EntityEvent {
-        mob: m.id,
-        event: 46,
-        at: [m.position.x, m.position.y, m.position.z],
-    });
+    // `randomTeleport(..., showParticles, ...)` broadcasts entity event 46.
+    if show_particles {
+        events.push(MobEvent::EntityEvent {
+            mob: m.id,
+            event: 46,
+            at: [m.position.x, m.position.y, m.position.z],
+        });
+    }
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::world::TestResources;
     /// `AgeableMob.isBaby` is `canBeABaby() && getAge() < 0`, and `Age` alone
     /// says nothing: the six ageable classes that override `canBeABaby` to
     /// false — `Frog`, `Parrot`, `ZombieNautilus`, `CamelHusk`, `Slime` and
@@ -2734,7 +3142,7 @@ mod tests {
         assert_eq!(eye_probe_cell(previous, position, eye, 0.5), [1, 65, 0]);
         assert_eq!(eye_probe_cell(previous, position, eye, 1.0), [1, 65, 0]);
         // The old probe was the tick's own position on every frame.
-        assert_eq!(position.x.floor() as i32, 1);
+        assert_eq!(position.x.floor_i32(), 1);
         // Falling a block: the eye is at 71.62 at the start of the frame and
         // 70.62 at its end.
         let (previous, position) = (Vec3::new(0.5, 70.0, 0.5), Vec3::new(0.5, 69.0, 0.5));
@@ -2754,36 +3162,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists()
-            || !root.join("movement-properties.nbt").exists()
-        {
+        let Some(resources) = TestResources::load(&root) else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        };
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         for (ground, bounces, health) in [
             ("minecraft:slime_block", true, 10.0),
@@ -2805,71 +3188,7 @@ mod tests {
                     world.set(x, 0, z, floor).unwrap();
                 }
             }
-            let w = MobWorld {
-                mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-                goal_host: None,
-                live_mobs: None,
-                teams: Default::default(),
-                professions: crate::mobs::villager::profession_table(),
-                loop_context: crate::test_resources::server_loop_context(),
-                world: &world,
-                registry,
-                facts: &facts,
-                fluid_tables: &motion.fluids,
-                attributes: &motion.attributes,
-                movement: &motion.blocks,
-                climbing: &motion.climbing,
-                collision: &collision,
-                suffocation: &suffocation,
-                data: &data,
-                player: None,
-                player_identity: None,
-                player_selection: None,
-                controlling_player_movement: None,
-                nearest_player: None,
-                others: &[],
-                dragon: None,
-                armor_stands: &[],
-                leash_boats: &[],
-                who_lookup: None,
-                foreign: None,
-                others_grid: None,
-                others_index: None,
-                passenger_objects: &[],
-                others_villagers: None,
-                village: None,
-                species_slots: None,
-                others_solid: None,
-                daylight: true,
-                monsters_burn: false,
-                entity_tags: None,
-                game_time: 1000,
-                day_time: 18000,
-                raining: false,
-                thundering: false,
-                level: horizon_core::LevelKey::OVERWORLD,
-                block_tags: &items.block_tags,
-                landing: &motion.landing,
-                biomes: &biomes,
-                universal_anger: false,
-                mob_griefing: true,
-                mob_drops: true,
-                max_entity_cramming: 24,
-                difficulty: super::super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
-                dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-                world_seed: 0,
-                sea_level: 63,
-                items: Some(&items),
-                lid_openers: &lid_openers,
-                mod_effects: None,
-                mob_hooks: None,
-                asks_animal_tame: false,
-                asks_living_destroy_block: false,
-                asks_baby_spawn: false,
-                asks_is_ladder: false,
-                border: None,
-                section_writer: None,
-            };
+            let w = resources.world(&world, &[], &lid_openers);
             let kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
             // Falling faster than gravity, so the landing is hard enough.
@@ -2905,31 +3224,9 @@ mod tests {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources"),
         );
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        let resources = TestResources::load(&root).expect("prepared resources");
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         for (ground, expected) in [("minecraft:slime_block", 1.0), ("minecraft:stone", 0.0)] {
             let air = registry.default_state("minecraft:air").unwrap();
@@ -2943,71 +3240,7 @@ mod tests {
             world
                 .set(1, 0, 0, registry.default_state("minecraft:stone").unwrap())
                 .unwrap();
-            let w = MobWorld {
-                mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-                goal_host: None,
-                live_mobs: None,
-                teams: Default::default(),
-                professions: crate::mobs::villager::profession_table(),
-                loop_context: crate::test_resources::server_loop_context(),
-                world: &world,
-                registry,
-                facts: &facts,
-                fluid_tables: &motion.fluids,
-                attributes: &motion.attributes,
-                movement: &motion.blocks,
-                climbing: &motion.climbing,
-                collision: &collision,
-                suffocation: &suffocation,
-                data: &data,
-                player: None,
-                player_identity: None,
-                player_selection: None,
-                controlling_player_movement: None,
-                nearest_player: None,
-                others: &[],
-                dragon: None,
-                armor_stands: &[],
-                leash_boats: &[],
-                who_lookup: None,
-                foreign: None,
-                others_grid: None,
-                others_index: None,
-                passenger_objects: &[],
-                others_villagers: None,
-                village: None,
-                species_slots: None,
-                others_solid: None,
-                daylight: true,
-                monsters_burn: false,
-                entity_tags: None,
-                game_time: 1000,
-                day_time: 18000,
-                raining: false,
-                thundering: false,
-                level: horizon_core::LevelKey::OVERWORLD,
-                block_tags: &items.block_tags,
-                landing: &motion.landing,
-                biomes: &biomes,
-                universal_anger: false,
-                mob_griefing: true,
-                mob_drops: true,
-                max_entity_cramming: 24,
-                difficulty: super::super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
-                dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-                world_seed: 0,
-                sea_level: 63,
-                items: Some(&items),
-                lid_openers: &lid_openers,
-                mod_effects: None,
-                mob_hooks: None,
-                asks_animal_tame: false,
-                asks_living_destroy_block: false,
-                asks_baby_spawn: false,
-                asks_is_ladder: false,
-                border: None,
-                section_writer: None,
-            };
+            let w = resources.world(&world, &[], &lid_openers);
             let kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 1.0, 0.5), 0.0);
             m.position = Vec3::new(1.1, 1.0, 0.5);
@@ -3037,36 +3270,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists()
-            || !root.join("movement-properties.nbt").exists()
-        {
+        let Some(resources) = TestResources::load(&root) else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        };
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         let air = registry.default_state("minecraft:air").unwrap();
         let water = registry.default_state("minecraft:water").unwrap();
@@ -3082,71 +3290,7 @@ mod tests {
                 }
             }
         }
-        let w = MobWorld {
-            mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-            goal_host: None,
-            live_mobs: None,
-            teams: Default::default(),
-            professions: crate::mobs::villager::profession_table(),
-            loop_context: crate::test_resources::server_loop_context(),
-            world: &world,
-            registry,
-            facts: &facts,
-            fluid_tables: &motion.fluids,
-            attributes: &motion.attributes,
-            movement: &motion.blocks,
-            climbing: &motion.climbing,
-            collision: &collision,
-            suffocation: &suffocation,
-            data: &data,
-            player: None,
-            player_identity: None,
-            player_selection: None,
-            controlling_player_movement: None,
-            nearest_player: None,
-            others: &[],
-            dragon: None,
-            armor_stands: &[],
-            leash_boats: &[],
-            who_lookup: None,
-            foreign: None,
-            others_grid: None,
-            others_index: None,
-            passenger_objects: &[],
-            others_villagers: None,
-            village: None,
-            species_slots: None,
-            others_solid: None,
-            daylight: true,
-            monsters_burn: false,
-            entity_tags: None,
-            game_time: 1000,
-            day_time: 18000,
-            raining: false,
-            thundering: false,
-            level: horizon_core::LevelKey::OVERWORLD,
-            block_tags: &items.block_tags,
-            landing: &motion.landing,
-            biomes: &biomes,
-            universal_anger: false,
-            mob_griefing: true,
-            mob_drops: true,
-            max_entity_cramming: 24,
-            difficulty: super::super::spawning::LocalDifficulty::new(2, 18000, 0, 0.0),
-            dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-            world_seed: 0,
-            sea_level: 63,
-            items: Some(&items),
-            lid_openers: &lid_openers,
-            mod_effects: None,
-            mob_hooks: None,
-            asks_animal_tame: false,
-            asks_living_destroy_block: false,
-            asks_baby_spawn: false,
-            asks_is_ladder: false,
-            border: None,
-            section_writer: None,
-        };
+        let w = resources.world(&world, &[], &lid_openers);
         let kind = std::sync::Arc::new(types.types["minecraft:horse"].clone());
         let mut sank = 0.0;
         let mut floated = 0.0;
@@ -3170,6 +3314,33 @@ mod tests {
             (lift - f64::from(0.04_f32)).abs() < 1.0e-9,
             "a ridden horse gains 0.04 a tick, got {lift}"
         );
+        let packed_tags = std::collections::HashMap::from([(
+            "minecraft:can_float_while_ridden".to_owned(),
+            std::collections::HashSet::from(["minecraft:pig".to_owned()]),
+        )]);
+        let packed = MobWorld {
+            entity_tags: Some(&packed_tags),
+            ..w.clone()
+        };
+        let pig_kind = std::sync::Arc::new(types.types["minecraft:pig"].clone());
+        let mut pig_float = |w: &MobWorld| {
+            let mut pig = Mob::new(2, pig_kind.clone(), Vec3::new(8.5, 64.0, 8.5), 0.0);
+            pig.rider = Some(super::super::equine::Rider::default());
+            pig.fluids.in_water = true;
+            pig.fluids.water = 1.0;
+            pig.travel(w, level, Vec3::ZERO, &mut Vec::new());
+            pig.velocity.y
+        };
+        let pig_sank = pig_float(&w);
+        let pig_floated = pig_float(&packed);
+        assert!(
+            pig_sank < 0.0,
+            "a ridden pig sinks with the game's own tag, got {pig_sank}"
+        );
+        assert!(
+            (pig_floated - pig_sank - f64::from(0.04_f32)).abs() < 1.0e-9,
+            "the pack's can_float_while_ridden lifts a ridden pig by 0.04"
+        );
     }
 
     /// `Entity.collide` takes `getEntityCollisions` too: a zombie dropping
@@ -3181,36 +3352,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists()
-            || !root.join("movement-properties.nbt").exists()
-        {
+        let Some(resources) = TestResources::load(&root) else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
-        let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
-        let data = super::super::MobData::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            &facts,
-        );
-        let types = super::super::MobTypes::load(&root).unwrap();
-        let biomes = crate::biome::Biomes::load(
-            &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        )
-        .unwrap();
-        let defaults = horizon_world::item_defaults::read(&root).unwrap();
-        let items = crate::items::Items::load(
-            &root,
-            registry,
-            &facts,
-            &horizon_world::loot::PackOverlay::NONE,
-            &defaults,
-        )
-        .unwrap();
-        let collision = std::sync::Arc::new(crate::collisions::load(&root, registry).unwrap());
-        let suffocation =
-            crate::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation).unwrap();
+        };
+        let registry = resources.assets.registry;
+        let types = &resources.types;
         let lid_openers = std::collections::HashMap::new();
         let air = registry.default_state("minecraft:air").unwrap();
         let mut world = crate::world::World::new(air, 0);
@@ -3227,69 +3373,9 @@ mod tests {
         let mut landing = |below: &Mob| -> f64 {
             let others = [below.seen(None, &crate::items::Items::empty())];
             let w = MobWorld {
-                mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
-                professions: crate::mobs::villager::profession_table(),
-                loop_context: crate::test_resources::server_loop_context(),
-                attributes: &motion.attributes,
-                player_identity: None,
-                player_selection: None,
-                mob_hooks: None,
-                goal_host: None,
-                live_mobs: None,
-                asks_animal_tame: false,
-                asks_living_destroy_block: false,
-                asks_baby_spawn: false,
-                asks_is_ladder: false,
-                teams: Default::default(),
-                world: &world,
-                registry,
-                facts: &facts,
-                fluid_tables: &motion.fluids,
-                movement: &motion.blocks,
-                climbing: &motion.climbing,
-                collision: &collision,
-                suffocation: &suffocation,
-                data: &data,
-                player: None,
-                controlling_player_movement: None,
-                nearest_player: None,
-                others: &others,
-                who_lookup: None,
-                foreign: None,
-                dragon: None,
-                armor_stands: &[],
-                leash_boats: &[],
-                others_grid: None,
-                others_index: None,
-                passenger_objects: &[],
-                others_villagers: None,
-                village: None,
-                species_slots: None,
-                others_solid: None,
-                daylight: true,
-                monsters_burn: false,
-                entity_tags: None,
-                game_time: 1000,
                 day_time: 6000,
-                raining: false,
-                thundering: false,
-                level: horizon_core::LevelKey::OVERWORLD,
-                block_tags: &items.block_tags,
-                landing: &motion.landing,
-                biomes: &biomes,
-                universal_anger: false,
-                mob_griefing: true,
-                mob_drops: true,
-                max_entity_cramming: 24,
                 difficulty: super::super::spawning::LocalDifficulty::new(2, 6000, 0, 0.0),
-                dimension_type: horizon_world::dimension_type::DimensionFacts::overworld(),
-                world_seed: 0,
-                sea_level: 63,
-                items: Some(&items),
-                lid_openers: &lid_openers,
-                mod_effects: None,
-                border: None,
-                section_writer: None,
+                ..resources.world(&world, &others, &lid_openers)
             };
             let top = below.bounds().max_position().y;
             let mut zombie = mob(1, "minecraft:zombie", Vec3::new(8.5, top + 3.0, 8.5));
@@ -3301,7 +3387,7 @@ mod tests {
                         &world,
                         registry,
                         &mut lent,
-                        Some(&items),
+                        w.items,
                         None,
                         &crate::health::DamageHooks::NONE,
                     ),
@@ -4131,11 +4217,94 @@ mod tests {
         ));
         assert_eq!(custom.health, 10.0);
     }
+    /// The impulse waiver (`setIgnoreFallDamageFromCurrentImpulse`): a fall
+    /// counts only below the impact point while the grace runs, the whole
+    /// fall counts again once the grace has run out, and a landing at or
+    /// below the impact point ends the context. Safe fall distance 3.
+    #[test]
+    fn an_impulse_waiver_credits_only_the_fall_below_its_impact() {
+        use std::sync::Arc;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        Arc::make_mut(&mut kind).id = "minecraft:pig".into();
+        let context = crate::test_resources::server_loop_context();
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let mut events = Vec::new();
+        let mut fall = |m: &mut Mob, distance: f64, health: f32, events: &mut Vec<MobEvent>| {
+            m.health = health;
+            // Each fall is a fresh landing, not a hit inside the last one's
+            // hurt cooldown (which would eat the overlapping damage).
+            m.invulnerable = 0;
+            m.last_hurt = 0.0;
+            assert!(m.cause_fall_damage_at(
+                context,
+                level,
+                distance,
+                1.0,
+                events,
+                None,
+                super::super::DamageKind::Fall,
+            ));
+        };
+        // Within grace: a 15-block fall struck at y=10 credits 10 below it:
+        // floor(10 - 3) = 7 damage, and the hurt ends the context.
+        let mut waived = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+        waived.attrs.max_health = 30.0;
+        waived.set_ignore_fall_damage(true, Some(Vec3::new(0.0, 10.0, 0.0)));
+        assert_eq!(waived.impulse_grace_time, 40);
+        fall(&mut waived, 15.0, 30.0, &mut events);
+        assert_eq!(
+            waived.health, 23.0,
+            "only the credited 10 below the impact hurt"
+        );
+        assert_eq!(waived.impulse_impact_pos, None, "a hurting landing ends it");
+        // Past grace (the tick counted it down): vanilla still caps this
+        // fall at the impact point and drops the context in the same call,
+        // so the next fall counts whole: floor(15 - 3) = 12.
+        let mut expired = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+        expired.attrs.max_health = 30.0;
+        expired.set_ignore_fall_damage(true, Some(Vec3::new(0.0, 10.0, 0.0)));
+        expired.impulse_grace_time = 0;
+        fall(&mut expired, 15.0, 30.0, &mut events);
+        assert_eq!(
+            expired.health, 23.0,
+            "this fall is still capped at the impact"
+        );
+        assert_eq!(
+            expired.impulse_impact_pos, None,
+            "the expired context is dropped"
+        );
+        fall(&mut expired, 15.0, 23.0, &mut events);
+        assert_eq!(
+            expired.health, 11.0,
+            "the next fall counts whole past the grace"
+        );
+        // Landing at the impact point: nothing below it to credit, no hurt,
+        // and the context ends.
+        let mut landed = Mob::new(3, kind, Vec3::ZERO, 0.0);
+        landed.attrs.max_health = 30.0;
+        landed.health = 30.0;
+        landed.set_ignore_fall_damage(true, Some(Vec3::new(0.0, 0.0, 0.0)));
+        assert!(!landed.cause_fall_damage_at(
+            context,
+            level,
+            15.0,
+            1.0,
+            &mut events,
+            None,
+            super::super::DamageKind::Fall,
+        ));
+        assert_eq!(landed.health, 30.0);
+        assert_eq!(
+            landed.impulse_impact_pos, None,
+            "landing clears the context"
+        );
+        assert_eq!(landed.impulse_grace_time, 0);
+    }
 }
 
 #[path = "living/fluid_heights.rs"]
 mod fluid_heights;
-#[allow(dead_code)]
 pub mod section_writes;
 #[cfg(test)]
 #[path = "living/size_answer_tests.rs"]
@@ -4143,7 +4312,11 @@ mod size_answer_tests;
 pub mod teleports;
 
 #[cfg(test)]
+mod fall_break_tests;
+#[cfg(test)]
 mod farmland_event_tests;
+#[cfg(test)]
+mod fluid_measure_tests;
 
 #[cfg(test)]
 #[path = "living_amethyst_tests.rs"]
@@ -4164,25 +4337,90 @@ mod horse_fall_sound_tests;
 #[path = "ice_friction_tests.rs"]
 mod ice_friction_tests;
 #[cfg(test)]
-#[path = "splash_sound_tests.rs"]
-mod splash_sound_tests;
-/// `Entity.move`'s fall-reset ray for a mob, with the world's
-/// `minecraft:fall_damage_resetting` blocks.
-fn fall_reset_hit(w: &MobWorld, from: Vec3, moved: Vec3) -> bool {
-    let reset = w.block_tags.get("minecraft:fall_damage_resetting");
-    crate::entities::fall_reset_hit(
-        w.loop_context,
-        w.world,
-        w.fluid_tables,
-        |p| {
-            let name = &w.facts.get(w.world.block(p.x, p.y, p.z)).name;
-            reset.is_some_and(|t| t.contains(&**name))
-        },
-        from,
-        moved,
-    )
-}
-
+#[path = "movement_scan_tests.rs"]
+mod movement_scan_tests;
 #[cfg(test)]
 #[path = "name_tag_nbt_tests.rs"]
 mod name_tag_nbt_tests;
+#[cfg(test)]
+#[path = "splash_sound_tests.rs"]
+mod splash_sound_tests;
+
+#[cfg(test)]
+mod solid_entity_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn mob_collides_with_solid_general_entity_and_skips_own_nested_passenger() {
+        let mut ran = false;
+        let mut blocked_x = 0.0;
+        let mut free_x = 0.0;
+        let mut carrier_x = 0.0;
+        crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                for cx in -1..1 {
+                    for cz in -1..1 {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
+                }
+                for x in -4..4 {
+                    for z in -4..4 {
+                        world.set(x, 1, z, stone).unwrap();
+                    }
+                }
+            },
+            |w, types| {
+                ran = true;
+                let kind = Arc::new(types.types["minecraft:pig"].clone());
+                let box_ahead =
+                    Aabb::new(Vec3::new(1.375, 2.0, 0.375), Vec3::new(1.625, 2.375, 0.625));
+                let solid = [(42u32, None, box_ahead)];
+                let mut blocked_world = w.clone();
+                blocked_world.solid_entities = &solid;
+
+                let mut mob = Mob::new(1, Arc::clone(&kind), Vec3::new(0.5, 2.0, 0.5), 0.0);
+                mob.velocity = Vec3::new(1.5, 0.0, 0.0);
+                let mut events = Vec::new();
+                let mut test_level = crate::health::TestLevel::new(0);
+                let mut level = test_level.level();
+                let mut gate = MoveGate::default();
+                mob.do_move(&blocked_world, &mut level, &mut events, &mut gate);
+                blocked_x = mob.position.x;
+
+                let mut free_mob = Mob::new(2, Arc::clone(&kind), Vec3::new(0.5, 2.0, 0.5), 0.0);
+                free_mob.velocity = Vec3::new(1.5, 0.0, 0.0);
+                let mut gate = MoveGate::default();
+                free_mob.do_move(w, &mut level, &mut events, &mut gate);
+                free_x = free_mob.position.x;
+
+                // A collidable general entity riding this mob (directly or via an
+                // intermediate passenger, so its root vehicle is this mob's id)
+                // must not stop its own vehicle.
+                let nested_passenger = [(43u32, Some(3u32), box_ahead)];
+                let mut carrier_world = w.clone();
+                carrier_world.solid_entities = &nested_passenger;
+                let mut carrier = Mob::new(3, kind, Vec3::new(0.5, 2.0, 0.5), 0.0);
+                carrier.velocity = Vec3::new(1.5, 0.0, 0.0);
+                let mut gate = MoveGate::default();
+                carrier.do_move(&carrier_world, &mut level, &mut events, &mut gate);
+                carrier_x = carrier.position.x;
+            },
+        );
+        if !ran {
+            return;
+        }
+        assert!(
+            blocked_x < free_x - 0.5,
+            "collidable general entity should stop a moving mob (blocked_x={blocked_x}, free_x={free_x})"
+        );
+        assert!(
+            (carrier_x - free_x).abs() < 1.0e-6,
+            "a mob must not collide with its own indirect collidable passenger (carrier_x={carrier_x}, free_x={free_x})"
+        );
+    }
+}

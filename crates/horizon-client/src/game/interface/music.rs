@@ -10,18 +10,43 @@ use horizon_client::{
 };
 
 impl Game<'_> {
-    /// `Minecraft.tick` -> `MusicManager.tick`, once per client tick.
+    /// `Minecraft.tick` -> `MusicManager.tick`, once per client tick. This
+    /// is the pass that asks the native music hooks, which are documented
+    /// once a client tick; `WinScreen.tick`'s own earlier pass
+    /// (`tick_music_from_win_screen`) ticks only the vanilla manager, so
+    /// on the credits the manager runs twice but the hooks and the layers
+    /// they feed run once.
     pub(super) fn tick_music(&mut self) {
+        self.tick_music_inner(true);
+    }
+    /// `WinScreen.tick` -> `MusicManager.tick`: the vanilla manager only,
+    /// using the last global choice on this screen but never re-running its hooks or layers.
+    pub(super) fn tick_music_from_win_screen(&mut self) {
+        self.tick_music_inner(false);
+    }
+    fn tick_music_inner(&mut self, native: bool) {
         // Splitscreen: one music, P1's.
         if self.options.split_guest {
             return;
         }
-        let (mut music, mut volume) = self.situational_music();
-        // A native mod's own choice of track and volume, then its layers.
-        self.native_music(&mut music, &mut volume);
-        let mut layers = Vec::new();
-        self.native_music_layers(&mut layers);
-        self.music_layers.tick(&layers, &mut self.audio);
+        let (mut music, mut volume) = if native {
+            self.situational_music()
+        } else {
+            self.win
+                .as_ref()
+                .and_then(|win| win.resolved_music.clone())
+                .unwrap_or_else(|| self.situational_music())
+        };
+        if native {
+            // A native mod's own choice of track and volume, then its layers.
+            self.native_music(&mut music, &mut volume);
+            if let Some(win) = self.win.as_mut() {
+                win.resolved_music = Some((music.clone(), volume));
+            }
+            let mut layers = Vec::new();
+            self.native_music_layers(&mut layers);
+            self.music_layers.tick(&layers, &mut self.audio);
+        }
         // Options.musicFrequency's listener: MusicManager.setMinutesBetweenSongs.
         let frequency = MusicFrequency::parse(&self.settings.file.name("musicFrequency"));
         if frequency != self.music.frequency {
@@ -165,20 +190,41 @@ impl Game<'_> {
         }
     }
     /// `Minecraft.tick` -> `SoundManager.tick(pause)`, after the music, with
-    /// `pauseAllExcept(MUSIC, UI)` when the game pauses and `resume` when it
-    /// carries on.
+    /// `pauseAllExcept(MUSIC, UI)` when the game pauses. `resume` is not
+    /// here: vanilla calls it from `Gui.setScreen` when the screen becomes
+    /// null (`Game::apply_screen` to `Screen::Playing`, and the overlay
+    /// closes that return to play), so swapping a pausing screen for a
+    /// non-pausing one leaves the paused channels paused.
     pub(super) fn tick_sound_engine(&mut self) {
+        self.tick_sound_engine_inner(self.pause, true);
+    }
+    /// `WinScreen.tick` -> `SoundManager.tick(false)`: the credits tick
+    /// the sound manager unpaused even when the credits without the poem
+    /// pause the game; the global pass right after ticks it with the
+    /// client's pause again (`client_tick_steps`). Only the
+    /// `audio.tick(false, ..)` argument differs from that pass: this one
+    /// must not run the pause edge or mutate `sound_paused`, or the
+    /// global pass would see a fresh mismatch and re-fire
+    /// `pauseAllExcept(MUSIC, UI)` every client tick, pausing sounds
+    /// started in this pass — vanilla fires it only on the pause
+    /// transition. The bundled starts in the shared body are
+    /// guarded/drained, so this second pass in a tick starts nothing new.
+    pub(super) fn tick_sound_engine_from_win_screen(&mut self) {
+        self.tick_sound_engine_inner(false, false);
+    }
+    fn tick_sound_engine_inner(&mut self, paused: bool, pause_edge: bool) {
         update_bound_entities(self.audio.engine.bound_entities(), |id| {
             self.sound_entity_state(id)
         });
 
-        if self.pause != self.sound_paused {
-            if self.pause {
+        if pause_edge && paused != self.sound_paused {
+            if paused {
                 self.audio.pause();
-            } else {
-                self.audio.resume();
             }
-            self.sound_paused = self.pause;
+            self.sound_paused = paused;
+        }
+        if self.mod_sounds_paused != self.audio.engine.all_paused() {
+            self.audio.set_all_paused(self.mod_sounds_paused);
         }
         let (vehicle, carts) = self.start_cart_sounds();
         let mobs = self.start_mob_sounds();
@@ -217,7 +263,7 @@ impl Game<'_> {
         // Client mods' sounds asked for since the last update start with it, then their stops
         // and fades apply.
         self.apply_mod_sounds();
-        self.audio.tick(self.pause, &ctx);
+        self.audio.tick(paused, &ctx);
     }
     /// `Minecraft.setLevel` -> `updateLevelInEngines`: `SoundManager.stop()`.
     /// The music manager keeps its stopped track and, on its next tick, waits
@@ -225,6 +271,7 @@ impl Game<'_> {
     pub(super) fn stop_sounds_for_new_level(&mut self) {
         self.ambience.clear(&mut self.audio);
         self.audio.stop_all();
+        self.audio.unplace_mod_audio_streams();
         // Mod plays still queued for the next audio update go too.
         self.mod_sounds.clear();
     }
@@ -266,7 +313,8 @@ impl Game<'_> {
             boss_music: self.boss_music(),
             background: &background,
             probe_volume,
-            creative: self.creative,
+            // `getAbilities().instabuild && getAbilities().mayfly`.
+            creative: self.creative && self.may_fly(),
             underwater: self.ambience.was_underwater(),
         };
         (situation.music(), situation.volume())
@@ -311,10 +359,36 @@ impl Game<'_> {
         let feet = [p.position.x, p.position.y, p.position.z];
         let eye_y = feet[1] + f64::from(p.dimensions.eye_height);
         let biome = self.biome_at(feet);
-        let sounds =
+        let mut sounds =
             self.res
                 .ambient()
                 .at(self.dim.id(), biome, world_biomes!(self).pack_file(biome));
+        // `EnvironmentAttributeSystem.addDynamicLayers`: the dimension's timeline tracks
+        // evaluate after the dimension and biome layers, so one keyframing
+        // `audio/ambient_sounds` replaces the loop sound. Sampled positionally, as
+        // `getValue(attribute, pos)` does: the packs' weather and biome post-process
+        // layers install after the timelines, so they still override the track, and
+        // the current weather levels decide whether a weather entry applies at all.
+        let environment = self.dim_environment();
+        if environment.has_timeline_layer("audio/ambient_sounds") {
+            let (rain, thunder) = self.weather_levels(1.0);
+            let clock = |name: &str| self.named_clock_time(name);
+            let sampled = environment.value(
+                "audio/ambient_sounds",
+                &horizon_client::environment::Sample {
+                    day_time: self.world.day_time,
+                    clock: Some(&clock),
+                    rain,
+                    thunder,
+                    biome: environment.biome(biome),
+                    post_biome: environment.biome_post(biome),
+                    ..Default::default()
+                },
+            );
+            if let Some(horizon_world::environment_attributes::Value::Other(json)) = sampled {
+                sounds = horizon_client::ambience::AmbientSounds::parse(&json);
+            }
+        }
         let underwater = self.eye_in_water(feet[0], eye_y, feet[2]);
         let world = &self.world;
         let light = |b: [i32; 3]| {
@@ -432,5 +506,85 @@ mod bound_lookup_tests {
         assert_eq!(a.state().position, [1.0; 3]);
         assert_eq!(replacement.state().position, [4.0; 3]);
         assert!(!replacement.state().removed);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    /// `SoundManager.resume` rides `Gui.setScreen(null)`, not the pause
+    /// flag: pausing all but music/UI on pause, a swap to a non-pausing
+    /// screen resumes nothing, and closing to no screen resumes.
+    #[test]
+    #[ignore = "daily"]
+    fn resume_waits_for_no_screen_not_for_the_pause_flag() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            assert!(!game.audio.engine.game_paused());
+            game.pause = true;
+            game.tick_sound_engine();
+            assert!(
+                game.audio.engine.game_paused(),
+                "pauseAllExcept(MUSIC, UI) on pause"
+            );
+            game.set_screen(super::super::Screen::Inventory);
+            game.pause = false;
+            game.tick_sound_engine();
+            assert!(
+                game.audio.engine.game_paused(),
+                "a non-pausing screen resumes nothing"
+            );
+            game.set_screen(super::super::Screen::Playing);
+            assert!(!game.audio.engine.game_paused(), "setScreen(null) resumes");
+            // Closing the pause screen before its first paused sound tick:
+            // the pending rising edge must not pause again afterwards.
+            game.set_screen(super::super::Screen::Paused);
+            game.pause = true;
+            game.set_screen(super::super::Screen::Playing);
+            game.tick_sound_engine();
+            assert!(
+                !game.audio.engine.game_paused(),
+                "no pending pause after returning to play"
+            );
+            game.pause = false;
+            game.tick_sound_engine();
+            assert!(
+                !game.audio.engine.game_paused(),
+                "still resumed once the pause flag falls"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod situational_music_tests {
+    use super::*;
+
+    /// `Minecraft.getSituationalMusic`: the creative pool needs
+    /// `instabuild && mayfly` — a creative player whose mayfly a server
+    /// cleared keeps the default music.
+    #[test]
+    #[ignore = "daily"]
+    fn creative_music_waits_for_mayfly() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let mut player = horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+            )
+            .unwrap();
+            player.ground.on_ground = true;
+            game.player = Some(player);
+            game.set_mode(horizon_client::command::args::GameMode::Creative);
+            let sound = |game: &Game<'_>| game.situational_music().0.map(|m| m.sound);
+            assert_eq!(
+                sound(game).as_deref(),
+                Some("minecraft:music.creative"),
+                "instabuild and mayfly: the creative pool"
+            );
+            game.player.as_mut().unwrap().may_fly = false;
+            assert_ne!(
+                sound(game).as_deref(),
+                Some("minecraft:music.creative"),
+                "instabuild without mayfly: the default pool"
+            );
+        });
     }
 }

@@ -1,0 +1,2 @@
+# Mod API night vision strength (the lightmap and the fog read the same answer).
+horizon-client game::native_hooks::night_vision_scale::tests::night_vision_scale_reaches_the_lightmap_and_the_fog lib daily resources

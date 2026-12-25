@@ -2,9 +2,21 @@
 
 Use the registry to distribute content, WebAssembly and native mods (`.hmod`), modpacks (`.hpack`),
 resource packs, data packs, shaders-folder packs and Horizon shader packs (`.hshader`).
-Submit your project page and version file in a merge request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
+Submit your project page and version file in a pull request on horizon-mods ([Publishing your mod](../how-to/publish.md)).
 Versions are pinned by SHA-256. The launcher and website read schema 1 of `index.json`.
 The format is defined by `horizon_mod_package::index` and `horizon_mod_package::modpack`.
+
+## Using 26.4 and 26.3 packages on 26.4.1
+
+Keep the original `game`, file and hash together. The 26.4.1 launcher can offer a release built for 26.4 (the release just before it, with the same registries) or for 26.3 (26.4 never shipped as a nightly, so 26.3 players move straight to 26.4.1) under these rules.
+
+- Content and WebAssembly mods need API 0.2. WebAssembly versions whose `mod.wasm` imports removed host calls or uses the pre-named-calls transport are skipped by "Works with my build" and the version picker. The launcher also checks the downloaded manifest for game internals and `mod.wasm` imports before installation.
+- Native source needs a uses table for its pin and matching API fingerprints in the selected SDK. Mods that touch game code, including mixins, loops and internals, need a new pin. Native binaries still require the exact build and target.
+- Horizon shaders need a shader API line served by the installed game. Shaders-folder packs have no API line.
+- Resource and data packs display an older-version warning. The game checks the pack's declared format range when enabling it.
+- Modpacks keep their exact game requirement.
+
+The launcher still checks revocations, capabilities, hashes and signatures. This exception covers exactly two pairs, 26.4 → 26.4.1 and 26.3 → 26.4.1 (`PREVIOUS_GAMES`). Packages built for any other game, 26.2 included, are not offered across versions.
 
 ## Repository page fields
 
@@ -26,8 +38,8 @@ entry leaves out.
     "categories": ["utility"], "tags": ["hud"], "screenshots": ["https://...png"],
     "versions": [{
       "version": "0.1.0", "published": "2026-10-24", "changelog": "",
-      "api": "0.2", "side": "client", "capabilities": ["registries"], "game": "26.3",
-      "file": { "name": "coords_hud-0.1.0.hmod", "url": "https://gitlab.com/horizon-rust/horizon-mods/-/releases/<tag>/downloads/<file>",
+      "api": "0.2", "side": "client", "capabilities": ["registries"], "game": "26.4.1",
+      "file": { "name": "coords_hud-0.1.0.hmod", "url": "https://github.com/horizon-rust/horizon-mods/releases/download/...",
                 "size": 438, "sha256": "e113...", "signature": "untrusted comment: ...\n...\ntrusted comment: ...\n...\n" }
     }]
   }],
@@ -47,6 +59,7 @@ entry leaves out.
 | `categories` | 1–3 from the kind’s category list for a listed project. |
 | `tags` | Up to 10 lowercase tags. |
 | `screenshots` | Optional, up to 8 HTTPS PNG or JPEG URLs in the generated index, from files kept in the registry under `screenshots/<id>/`. |
+| `companion_of` | The id of the primary project this package is grouped under (one card lists its companion packages), or absent for a primary project. The primary must itself have no `companion_of`, and the two projects must share an owner; the registry refuses the index otherwise, and a reader drops a link that no longer holds instead of the package. Each package keeps its id, versions, signature and installs, so existing links and modpack references keep working by id. |
 | `key` | The author's [minisign](https://jedisct1.github.io/minisign/) public key. When set, every version must be signed with it; an update signed with another key is refused. Absent: the project is unsigned and the launcher says so. |
 | `versions` | Newest first, at least one. |
 | `downloads` | How many times its files were downloaded, every version together: GitHub's count of each release asset, summed across release assets. Absent when no file has been downloaded. Read-only: never in an entry. |
@@ -56,8 +69,11 @@ entry leaves out.
 | `side`, `capabilities` | A mod's, read from its manifest during validation. |
 | `game` | The Minecraft version it is for. |
 | `requires` | A modpack's mods: `{ id, version, sha256 }`, each a version in this index with that hash. |
-| `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://gitlab.com/horizon-rust/horizon-mods/-/releases/<id>-<version>/downloads/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
+| `wasm` | Optional object recorded for WebAssembly mods (`.hmod` with `[wasm]`): `denied_calls` (host `Owner::method` imports refused by this Horizon, omitted when empty), `unused_denied_calls` (those of them the mod's `uses.json` doesn't list, which a game that loads mods by what they use tolerates, omitted when empty), `legacy_transport` (true for pre-named-calls binaries importing `horizon::host` without named `Owner::method#<sig>` calls, omitted when false), and `sdk` (`made_for` build id from `uses.json`, when present). Absent for content mods and older index entries. |
+| `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://github.com/horizon-rust/horizon-mods/releases/download/<id>-<version>/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
 | `revoked` | Files taken down: one file by `sha256`, or every version of `id` without it. The launcher refuses to install them and turns installed copies off with the reason. |
+
+Companion packages are declared the same way in a registry entry (`mods/<id>.toml` in horizon-mods): set `companion_of = "<primary id>"` there, and the generated index carries it. Changing a project's group is pointed out to reviewers like an owners or key change.
 
 Readers ignore fields they don't know, so an optional field can be added to schema 1. Renaming or removing a field, or
 changing what one means, makes schema 2.
@@ -103,7 +119,7 @@ name = "Cozy"
 version = "1.0.0"
 description = "Coordinates and a calm render distance."
 authors = ["Horizon"]
-game = "26.3"
+game = "26.4.1"
 
 [[mods]]
 id = "coords_hud"
@@ -119,7 +135,7 @@ them into the profile's game folder.
 
 ## Submitting a project
 
-Submit a merge request on [horizon-rust/horizon-mods](https://gitlab.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
+Submit a pull request on [horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods) ([Publishing your mod](../how-to/publish.md)); the
 submission form can't take `.hmod` files made with this SDK yet. Your page needs:
 
 - A description of 50–10,000 characters after trimming.
@@ -129,7 +145,7 @@ submission form can't take `.hmod` files made with this SDK yet. Your page needs
 
 The generated index supplies HTTPS URLs for images. Unknown entry keys are refused.
 A project’s kind cannot change. If you set a minisign key, sign every version with it.
-For a repository-linked project, the submission service directs you to publish a GitLab
+For a repository-linked project, the submission service directs you to publish a GitHub
 release in that repository instead of accepting a file update.
 
 Check your package before submitting it:

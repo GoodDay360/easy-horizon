@@ -67,6 +67,7 @@ pub(super) fn clientbound(
     use packet_ids::play::clientbound as cb;
     Ok(match id {
         cb::LEVEL_CHUNK_WITH_LIGHT => Some(chunk(payload)?),
+        cb::CHUNKS_BIOMES => Some(chunks_biomes(payload)?),
         cb::UPDATE_ADVANCEMENTS => {
             let mut body = payload.to_vec();
             body.push(1);
@@ -112,6 +113,27 @@ fn chunk(payload: &[u8]) -> Result<Vec<u8>> {
         }
     }
     w.byte_array(&out.data);
+    w.bytes(r.rest());
+    Ok(w.data)
+}
+
+/// Chunk biomes in 1.21.5's layout from 1.21.4's (the mirror of the session step's
+/// `chunks_biomes_down`): each column's biome containers lose their data-array length.
+fn chunks_biomes(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    let n = r.count(r.remaining())?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.i64(r.i64()?);
+        let data = r.byte_array(2_097_152)?;
+        let mut sections = Reader::new(&data);
+        let mut out = Writer::new();
+        while sections.remaining() > 0 {
+            Paletted::read_prefixed(&mut sections, Strategy::Biomes, 0)?.write(&mut out);
+        }
+        w.byte_array(&out.data);
+    }
     w.bytes(r.rest());
     Ok(w.data)
 }
@@ -202,8 +224,15 @@ pub(super) fn entity_data(session: &Session, data: &mut play::SetEntityData) {
     };
     let mut saddle = None;
     let mut display_changed = false;
-    data.values.retain_mut(|(index, _ser, value)| {
+    data.values.retain_mut(|(index, ser, value)| {
         match (kind, *index) {
+            // A mooshroom's variant was its name until 1.21.5 made it an int.
+            (entity::MOOSHROOM, 17) => {
+                if let Value::String(name) = value {
+                    *ser = serializer::INT;
+                    *value = Value::Int(i32::from(name.as_str() == "brown"));
+                }
+            }
             (entity::PIG, 17) | (entity::STRIDER, 19) => {
                 if let Value::Bool(saddled) = value {
                     saddle = Some(*saddled);
@@ -289,6 +318,31 @@ mod tests {
     use horizon_core::nbt::Tag;
 
     #[test]
+    fn chunks_biomes_lose_their_data_array_lengths() {
+        let session = Session::new(ServerVersion::V1_21_4);
+        let mut w = Writer::new();
+        w.varint(1);
+        w.i64(0x1234);
+        // One biome container, single-valued (biome id 3), length-prefixed as <=1.21.4 sends it.
+        w.byte_array(&[0, 3, 0]);
+        let (id, body) = super::super::clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::CHUNKS_BIOMES,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, packet_ids::play::clientbound::CHUNKS_BIOMES);
+        let body = body.unwrap();
+        let mut r = Reader::new(&body);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.i64().unwrap(), 0x1234);
+        assert_eq!(r.byte_array(2_097_152).unwrap(), &[0, 3]);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
     fn chat_keeps_the_message_and_ack_bits_without_the_new_checksum() {
         let session = Session::new(ServerVersion::V1_21_4);
         let p = play::Serverbound::Chat(play::Chat {
@@ -331,7 +385,7 @@ mod tests {
         old.varint(0);
         play::ChatTypeBound::write(
             &play::ChatTypeBound {
-                chat_type: 0,
+                chat_type: play::ChatTypeHolder::Registry(0),
                 name: Tag::String("Player".into()),
                 target: None,
             },
@@ -465,19 +519,19 @@ mod tests {
         };
         assert_eq!((p.x, p.z), (2, -3));
         assert_eq!(p.chunk.heightmaps, vec![(1, vec![42]), (4, vec![99])]);
-        let sections = p.chunk.sections(2, 16, 6).unwrap();
+        let sections = p.chunk.noise_sections(2, 16, 6).unwrap();
         assert_eq!(
             (sections[0].states.get(0), sections[0].biomes.get(0)),
             (1, 7)
         );
-        assert_eq!(sections[1].states.palette, [0, 9980]);
+        assert_eq!(sections[1].states.palette, [0, 10393]);
         assert_eq!(
             (
                 sections[1].states.get(1),
                 sections[1].biomes.get(63),
                 sections[1].fluids
             ),
-            (9980, 0, 0)
+            (10393, 0, 0)
         );
     }
 
@@ -547,7 +601,7 @@ mod tests {
     #[test]
     fn a_saddle_moves_to_equipment_and_boost_stays_in_the_pig_field() {
         let session = Session::new(ServerVersion::V1_21_4);
-        session.kinds.lock().unwrap().insert(42, 101);
+        session.kinds.lock().unwrap().insert(42, entity::PIG);
         let (id, body) = super::super::clientbound(
             &session,
             State::Play,
@@ -569,7 +623,7 @@ mod tests {
         };
         assert_eq!(
             (p.id, p.slots[0].0, p.slots[0].1.as_ref().unwrap().item),
-            (42, 7, 949)
+            (42, 7, item::SADDLE)
         );
     }
 
@@ -578,9 +632,9 @@ mod tests {
         let session = Session::new(ServerVersion::V1_21_4);
         // Field ids independently obtained from vanilla SynchedEntityData accessors.
         for (kind, old, expected) in [
-            (36, vec![17, 18, 19], vec![17, 18]),
-            (141, vec![17, 18, 19, 20, 21, 22], vec![17, 18]),
-            (87, vec![17], vec![17]),
+            (entity::DOLPHIN, vec![17, 18, 19], vec![17, 18]),
+            (entity::TURTLE, vec![17, 18, 19, 20, 21, 22], vec![17, 18]),
+            (entity::MOOSHROOM, vec![17], vec![17]),
         ] {
             session.kinds.lock().unwrap().insert(42, kind);
             let mut p = play::SetEntityData {
@@ -593,10 +647,10 @@ mod tests {
             entity_data(&session, &mut p);
             assert_eq!(p.values.iter().map(|v| v.0).collect::<Vec<_>>(), expected);
         }
-        session.kinds.lock().unwrap().insert(42, 86);
+        session.kinds.lock().unwrap().insert(42, entity::MINECART);
         for (values, expected) in [
             (vec![(11, serializer::INT, Value::Int(7006))], 0),
-            (vec![(13, serializer::BOOLEAN, Value::Bool(true))], 9980),
+            (vec![(13, serializer::BOOLEAN, Value::Bool(true))], 10393),
             (vec![(13, serializer::BOOLEAN, Value::Bool(false))], 0),
         ] {
             let mut p = play::SetEntityData { id: 42, values };
@@ -604,6 +658,24 @@ mod tests {
             assert_eq!(
                 p.values,
                 [(11, serializer::OPTIONAL_BLOCK_STATE, Value::Id(expected))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_mooshrooms_string_variant_becomes_its_int() {
+        let session = Session::new(ServerVersion::V1_21_4);
+        session.kinds.lock().unwrap().insert(42, entity::MOOSHROOM);
+        for (name, expected) in [("red", 0), ("brown", 1)] {
+            let mut p = play::SetEntityData {
+                id: 42,
+                values: vec![(17, serializer::STRING, Value::String(name.into()))],
+            };
+            entity_data(&session, &mut p);
+            assert_eq!(
+                p.values,
+                [(17, serializer::INT, Value::Int(expected))],
+                "{name}"
             );
         }
     }

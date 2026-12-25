@@ -96,6 +96,12 @@ fn reg() -> Registries {
             "minecraft:stone",
         ],
     );
+    registry("minecraft:recipe", &["minecraft:stick"]);
+    registry("minecraft:advancement", &["minecraft:story/root"]);
+    registry(
+        "minecraft:worldgen/structure",
+        &["minecraft:village_plains"],
+    );
     r
 }
 fn run(input: &str) -> CmdResult<(String, Vec<String>)> {
@@ -746,6 +752,10 @@ fn local_coordinates_follow_view() {
         },
     ]);
     assert_eq!(w.position([10.0, 64.0, 3.0], [0.0, 0.0]), [11.0, 5.0, 3.0]);
+    // `Coordinates.parseXZ` (26.4): '^' pairs are local XZ, turned by yaw alone.
+    assert_eq!(run("forceload add ^ ^").unwrap().0, "forceload.add");
+    let p = Coordinates::LocalXZ([0.0, 2.0]).position([0.0, 64.0, 0.0], [0.0, 45.0]);
+    assert!((p[2] - 2.0).abs() < 1e-6 && p[1] == 64.0, "{p:?}");
 }
 
 #[test]
@@ -922,6 +932,27 @@ fn world_command_trees() {
         ("rotate @s facing 0 64 0", "rotate"),
         ("swing", "swing"),
         ("swing @e offhand whack 10", "swing"),
+        (
+            "serverpack push \"https://example.test/pack.zip\"",
+            "serverpack.push",
+        ),
+        (
+            "serverpack push \"https://example.test/pack.zip\" 00112233-4455-6677-8899-aabbccddeeff",
+            "serverpack.push",
+        ),
+        (
+            "serverpack push \"https://example.test/pack.zip\" 00112233-4455-6677-8899-aabbccddeeff abc123",
+            "serverpack.push",
+        ),
+        (
+            "serverpack pop 00112233-4455-6677-8899-aabbccddeeff",
+            "serverpack.pop",
+        ),
+        ("spawn_armor_trims *_lag_my_game", "spawn_armor_trims.all"),
+        (
+            "spawn_armor_trims minecraft:coast",
+            "spawn_armor_trims.pattern",
+        ),
         ("playsound minecraft:entity.cow.ambient", "playsound"),
         (
             "playsound minecraft:block.stone.break block @s ~ ~ ~ 1 1 0.5",
@@ -1176,6 +1207,13 @@ fn restart_is_only_on_a_supervised_dedicated_server_and_asks_for_stop_permission
                 d.parse("restart", &reg()).executable().unwrap().1,
                 "restart"
             );
+            assert_eq!(
+                d.parse("restart to fix mob targeting", &reg())
+                    .executable()
+                    .unwrap()
+                    .1,
+                "restart"
+            );
         }
     }
 }
@@ -1183,7 +1221,7 @@ fn restart_is_only_on_a_supervised_dedicated_server_and_asks_for_stop_permission
 fn only_a_dedicated_server_has_the_dedicated_commands() {
     // Commands.CommandSelection: an integrated server (single player, a LAN
     // world) registers no /op, /ban, /ban-ip, /banlist, /pardon, /pardon-ip,
-    // /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
+    // /perf, /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
     // so /help and Tab don't offer them.
     let dedicated = [
         "ban",
@@ -1193,6 +1231,7 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
         "op",
         "pardon",
         "pardon-ip",
+        "perf",
         "save-all",
         "save-off",
         "save-on",
@@ -1215,9 +1254,14 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
                 assert!(integrated.find(name).is_some(), "{name}");
                 assert!(server.find(name).is_none(), "{name}");
             }
+            // Horizon's own `/tps` and `/mspt` are every dedicated server's, with or without Horizon's commands, never the integrated server's.
+            for name in ["tps", "mspt"] {
+                assert!(integrated.find(name).is_none(), "{name}");
+                assert!(server.find(name).is_some(), "{name}");
+            }
             assert_eq!(
                 server.nodes[0].children.len(),
-                integrated.nodes[0].children.len() + dedicated.len() - 2
+                integrated.nodes[0].children.len() + dedicated.len() - 2 + 2
             );
         }
     }
@@ -1275,6 +1319,34 @@ fn a_dedicated_servers_admins_send_players_to_another_server() {
         .executable()
         .unwrap_err();
     assert_eq!(e.message.plain(), "argument.integer.big");
+}
+#[test]
+fn perf_is_dedicated_only_and_needs_owners() {
+    // PerfCommand.register: LEVEL_OWNERS on the literal, `start` and
+    // `stop` argument-free, both registered only for a dedicated server.
+    let server = vanilla::game_tree(false, false, true);
+    let at = |level: u8| Registries {
+        permission: level,
+        ..reg()
+    };
+    for (line, id) in [("perf start", "perf.start"), ("perf stop", "perf.stop")] {
+        assert_eq!(
+            server.parse(line, &at(4)).executable().unwrap().1,
+            id,
+            "{line}"
+        );
+        // Below LEVEL_OWNERS the node is not there at all.
+        for level in [0, 2, 3] {
+            let e = server.parse(line, &at(level)).executable().unwrap_err();
+            assert_eq!(
+                e.message.plain(),
+                "command.unknown.command",
+                "{line} at level {level}"
+            );
+        }
+    }
+    assert!(server.parse("perf", &at(4)).executable().is_err());
+    assert!(server.parse("perf start now", &at(4)).executable().is_err());
 }
 /// The root literals a player at `level` is offered (the chat's, client tree).
 fn root_commands(d: &Dispatcher, level: u8) -> Vec<String> {
@@ -1381,7 +1453,7 @@ fn a_dedicated_servers_admins_set_the_idle_timeout() {
 }
 
 #[test]
-fn time_argument_rounds_like_math_round_float() {
+fn time_argument_rounds_like_math_round_double() {
     let ticks = |input: &str| {
         let reg = reg();
         let parse = vanilla::dispatcher().parse(input, &reg);
@@ -1391,10 +1463,67 @@ fn time_argument_rounds_like_math_round_float() {
             ref other => panic!("{other:?}"),
         }
     };
-    // 0.49999997 + 0.5 rounds up to 1.0 in f32, but Java's float rounding is exact.
+    // 26.4 reads a double and rounds with Math.round(double): 0.49999997 + 0.5 stays below 1.
     assert_eq!(ticks("time set 0.49999997t"), 0);
     assert_eq!(ticks("time set 0.5t"), 1);
     assert_eq!(ticks("time add -2.5t"), -2);
+}
+
+#[test]
+fn time_argument_errors_are_the_double_ones() {
+    // No number at all: Brigadier's readDouble, not readFloat.
+    let e = vanilla::dispatcher()
+        .parse("weather clear abc", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "parsing.double.expected");
+    // The tick count is a long: 2147483648 is past the i32 bound, not clamped to it.
+    let e = vanilla::dispatcher()
+        .parse("weather clear 2147483648", &reg())
+        .executable()
+        .unwrap_err();
+    assert_eq!(e.message.plain(), "argument.time.tick_count_too_high");
+}
+
+#[test]
+fn recipe_advancement_and_structure_arguments_check_the_registry_at_parse() {
+    // 26.4 removed resource_key and resource_or_tag_key: these arguments are
+    // ResourceArgument / ResourceOrTagArgument, so an unknown id (or tag, for
+    // locate structure) fails while parsing, not when the command runs.
+    for (line, key) in [
+        (
+            "recipe give @s minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "advancement grant @s only minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "locate structure minecraft:nope",
+            "argument.resource.not_found",
+        ),
+        (
+            "locate structure #minecraft:nope",
+            "argument.resource_tag.not_found",
+        ),
+    ] {
+        let e = vanilla::dispatcher()
+            .parse(line, &reg())
+            .executable()
+            .unwrap_err();
+        assert_eq!(e.message.plain(), key, "{line}");
+    }
+    assert_eq!(
+        run("locate structure minecraft:village_plains").unwrap().0,
+        "locate.structure"
+    );
+    assert_eq!(
+        run("advancement grant @s only minecraft:story/root")
+            .unwrap()
+            .0,
+        "advancement"
+    );
 }
 
 #[test]
@@ -1540,10 +1669,12 @@ fn h149_oblique_local_offsets_are_grouped_before_the_origin() {
     let got = Coordinates::Local([0.1, 0.1, 0.1])
         .position([8.5, 202.25, 8.5], [37.5f32, -22.25f32])
         .map(f64::to_bits);
+    // 26.4's `Mth` rounds to the nearest sine-table entry; bits computed on
+    // the 26.4 client jar with vanilla's angles and grouping.
     let want = [
-        0x402117934a6314b9u64,
-        0x40694c2c5ee98f58u64,
-        0x40213562572e889au64,
+        0x40211791fae2d883u64,
+        0x40694c2c5eea1f71u64,
+        0x40213562eb1740c6u64,
     ];
     if got != want {
         failures.push(("oblique", got, want));
@@ -1552,9 +1683,9 @@ fn h149_oblique_local_offsets_are_grouped_before_the_origin() {
         .position([8.5, 202.25, 8.5], [123.75f32, 47.125f32])
         .map(f64::to_bits);
     let want = [
-        0x4020a7648c7aa86bu64,
-        0x406947d514129374u64,
-        0x4021025e8b180036u64,
+        0x4020a764335037f9u64,
+        0x406947d506629374u64,
+        0x4021025f108a2dfbu64,
     ];
     if got != want {
         failures.push(("positioned_oblique", got, want));
@@ -1692,12 +1823,278 @@ fn a_token_custom_argument_takes_one_space_free_token_and_the_arguments_after_it
         );
         assert_eq!(context.get("amount"), Some(&Arg::Int(5)), "{line}");
     }
+}
+
+#[test]
+fn a_quotable_custom_argument_reads_a_word_or_a_quoted_phrase_before_the_next_argument() {
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:quest",
+        CustomArgumentKind::Quotable,
+        |input| Ok(input.to_owned()),
+        |_, _| Vec::new(),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let quests = dispatcher.literal(0, "quests");
+    let open = dispatcher.literal(quests, "open");
+    let object = dispatcher.argument(open, "object", argument);
+    let count = dispatcher.argument(
+        object,
+        "count",
+        ArgType::Integer {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(count, "test");
+
+    let registries = reg();
+    for (line, expected) in [
+        ("quests open 0A1B2C 7", "0A1B2C"),
+        ("quests open a_b-c.d+1 7", "a_b-c.d+1"),
+        (r##"quests open "#chapter_one" 7"##, "#chapter_one"),
+        (r#"quests open "Some Title" 7"#, "Some Title"),
+        (r#"quests open 'say "hi"' 7"#, r#"say "hi""#),
+        (r#"quests open "it's" 7"#, "it's"),
+        (r#"quests open "a \"b\" \\ c" 7"#, r#"a "b" \ c"#),
+        (r#"quests open 'it\'s' 7"#, "it's"),
+        (r#"quests open "" 7"#, ""),
+        ("quests open '' 7", ""),
+        (r#"quests open "Глава один" 7"#, "Глава один"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed
+            .executable()
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert_eq!(
+            context.get("object"),
+            Some(&Arg::Custom {
+                kind: "example:quest".into(),
+                value: expected.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("count"), Some(&Arg::Int(7)), "{line}");
+    }
+}
+
+#[test]
+fn a_quotable_custom_argument_refuses_a_bad_quote_with_brigadiers_cursor_errors() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:quest",
+        CustomArgumentKind::Quotable,
+        move |input| {
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(input.to_owned())
+        },
+        |_, _| Vec::new(),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let quests = dispatcher.literal(0, "quests");
+    let object = dispatcher.argument(quests, "object", argument);
+    let count = dispatcher.argument(
+        object,
+        "count",
+        ArgType::Integer {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(count, "test");
+
+    let registries = reg();
+    let unclosed = dispatcher
+        .parse(r#"quests "unclosed"#, &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(
+        unclosed.message.translation_key(),
+        Some("parsing.quote.expected.end")
+    );
+    assert_eq!(unclosed.cursor, r#"quests "unclosed"#.len());
+
+    for bad in [r#"quests "\q" 1"#, r#"quests '\"' 1"#, r#"quests "\'" 1"#] {
+        let err = dispatcher.parse(bad, &registries).executable().unwrap_err();
+        assert_eq!(
+            err.message.translation_key(),
+            Some("parsing.quote.escape"),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "mod parser must not run when quote lexing fails"
+    );
+
+    assert!(
+        dispatcher
+            .parse(r#"quests "a"b 1"#, &registries)
+            .executable()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_quotable_custom_completion_replaces_the_partly_quoted_prefix() {
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:quest",
+        CustomArgumentKind::Quotable,
+        |input| Ok(input.to_owned()),
+        |_, prefix| {
+            let typed = prefix.trim_start_matches(['"', '\'']);
+            if "Getting Started".starts_with(typed) {
+                vec![CustomSuggestion {
+                    text: "\"Getting Started\"".into(),
+                    tooltip: None,
+                    replace_start: None,
+                }]
+            } else {
+                Vec::new()
+            }
+        },
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let quests = dispatcher.literal(0, "quests");
+    let open = dispatcher.literal(quests, "open");
+    let object = dispatcher.argument(open, "object", argument);
+    dispatcher.executes(object, "test");
+
+    let registries = reg();
+    let typed = r#"quests open "Getting St"#;
+    let parse = dispatcher.parse(typed, &registries);
+    let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+    assert_eq!(range, (12, typed.len()));
+    assert_eq!(suggestions.len(), 1);
+    let completed = suggestions[0].apply(typed);
+    assert_eq!(completed, r#"quests open "Getting Started""#);
+    let parsed = dispatcher.parse(&completed, &registries);
+    let (context, _) = parsed.executable().unwrap();
+    assert_eq!(
+        context.get("object"),
+        Some(&Arg::Custom {
+            kind: "example:quest".into(),
+            value: "Getting Started".into(),
+        })
+    );
     // A missing token is not a command.
     assert!(
         dispatcher
             .parse("eco give ", &registries)
             .executable()
             .is_err()
+    );
+}
+
+#[test]
+fn an_id_custom_argument_reads_vanilla_identifier_preserves_spelling_and_suggests() {
+    let parse_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let argument_parse_calls = parse_calls.clone();
+    let argument = ArgType::Custom(CustomArgument::new(
+        "tconstruct:modifier",
+        CustomArgumentKind::Id,
+        move |input| {
+            argument_parse_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match input {
+                "tconstruct:haste" | "haste" | ":haste" | "a:b:c" => Ok(format!("parsed:{input}")),
+                _ => Err(Text::literal(format!("unknown modifier: {input}"))),
+            }
+        },
+        |_, prefix| {
+            ["tconstruct:haste", "tconstruct:luck"]
+                .into_iter()
+                .filter(|id| id.starts_with(prefix))
+                .map(|id| CustomSuggestion {
+                    text: id.to_owned(),
+                    tooltip: None,
+                    replace_start: None,
+                })
+                .collect()
+        },
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let root = dispatcher.literal(0, "modifier");
+    let id = dispatcher.argument(root, "modifier", argument);
+    let level = dispatcher.argument(
+        id,
+        "level",
+        ArgType::Integer {
+            min: 1,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(level, "test");
+
+    let registries = reg();
+    // Original spelling is passed to mod code (no default `minecraft:` added before `parse`)
+    // and following arguments still parse.
+    for (line, expected) in [
+        ("modifier tconstruct:haste 2", "parsed:tconstruct:haste"),
+        ("modifier haste 2", "parsed:haste"),
+        ("modifier :haste 2", "parsed::haste"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed
+            .executable()
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert_eq!(
+            context.get("modifier"),
+            Some(&Arg::Custom {
+                kind: "tconstruct:modifier".into(),
+                value: expected.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("level"), Some(&Arg::Int(2)), "{line}");
+    }
+
+    // Stops at the first invalid character (`!`), so the trailing `!` fails parsing.
+    assert!(
+        dispatcher
+            .parse("modifier tconstruct:haste!2", &registries)
+            .executable()
+            .is_err()
+    );
+
+    // Invalid vanilla identifier syntax fails with `argument.id.invalid` at the argument start,
+    // before the mod's parser runs: the callback would accept `a:b:c`, so only identifier
+    // validation can refuse it here.
+    let calls_before = parse_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let invalid = dispatcher
+        .parse("modifier a:b:c 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(invalid.message.plain(), "argument.id.invalid");
+    assert_eq!(invalid.cursor, "modifier ".len());
+    assert_eq!(
+        parse_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before,
+        "the mod parser must not run for an invalid identifier"
+    );
+
+    // Mod refusal resets the cursor to the start of the argument.
+    let refused = dispatcher
+        .parse("modifier tconstruct:unknown 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(refused.cursor, "modifier ".len());
+    assert_eq!(
+        refused.message.plain(),
+        "unknown modifier: tconstruct:unknown"
+    );
+
+    // Suggestions still reach the custom provider.
+    let typed = "modifier tconstruct:h";
+    let parse = dispatcher.parse(typed, &registries);
+    let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+    assert_eq!(range, ("modifier ".len(), typed.len()));
+    assert_eq!(
+        suggestions
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["tconstruct:haste"]
     );
 }
 
@@ -1889,6 +2286,65 @@ fn a_free_identifier_keeps_vanillas_empty_paths_and_rejects_invalid_namespaces()
     }
 }
 
+/// A loot table entry's `#tag` value is read with `Identifier.read` on the
+/// substring (`TagKey.hashedCodec`): an invalid name fails the holder-set
+/// either (a list or one inline table second), and a readable name the
+/// registry does not hold as a loot-table tag fails as missing, measured
+/// on vanilla 26.3 by tools/test_inline_loot_reference_parity.py.
+#[test]
+fn a_loot_table_tag_name_is_read_as_an_identifier() {
+    let decode = |registries: &Registries, value: &str| {
+        let text = format!(
+            "{{pools:[{{rolls:1,entries:[{{type:\"minecraft:loot_table\",value:\"{value}\"}}]}}]}}"
+        );
+        let tag = crate::snbt::parse_fully(&text).unwrap();
+        crate::codec::decode("minecraft:loot_table", &tag, registries)
+    };
+    let registries = reg();
+    assert_eq!(
+        decode(&registries, "#bad id!").unwrap_err(),
+        "Failed to parse either. First: Not a valid resource location: bad id! \
+         Non [a-z0-9/._-] character in path of location: minecraft:bad id!; \
+         Second: Failed to parse either. First: Not a list: \"#bad id!\"; \
+         Second: Not a map: \"#bad id!\""
+    );
+    assert_eq!(
+        decode(&registries, "#..:x").unwrap_err(),
+        "Failed to parse either. First: Not a valid resource location: ..:x \
+         Non [a-z0-9_.-] character in namespace of identifier: ..:x; \
+         Second: Failed to parse either. First: Not a list: \"#..:x\"; \
+         Second: Not a map: \"#..:x\""
+    );
+    for (value, id) in [
+        ("#", "minecraft:"),
+        ("#:planks", "minecraft:planks"),
+        ("#planks", "minecraft:planks"),
+        ("#minecraft:", "minecraft:"),
+        ("#a:b/c", "a:b/c"),
+        ("#..", "minecraft:.."),
+    ] {
+        assert_eq!(
+            decode(&registries, value).unwrap_err(),
+            format!("Missing tag: '{id}' in 'minecraft:loot_table'"),
+            "{value}"
+        );
+    }
+    let mut tagged = reg();
+    tagged
+        .by_registry
+        .entry("minecraft:loot_table".into())
+        .or_default()
+        .tags = vec![
+        "minecraft:".into(),
+        "minecraft:planks".into(),
+        "a:b/c".into(),
+        "minecraft:..".into(),
+    ];
+    for value in ["#", "#:planks", "#planks", "#minecraft:", "#a:b/c", "#.."] {
+        assert!(decode(&tagged, value).is_ok(), "{value}");
+    }
+}
+
 #[test]
 fn profiler_commands_parse_and_complete_for_a_player_without_operator_permission() {
     let reg = Registries {
@@ -1923,11 +2379,14 @@ fn profiler_commands_parse_and_complete_for_a_player_without_operator_permission
         .into_iter()
         .map(|s| s.text)
         .collect();
-    assert_eq!(sides, ["client", "gpu", "gpu_detail", "server"]);
+    assert_eq!(sides, ["client", "detailed", "gpu", "gpu_detail", "server"]);
     for line in [
         "profiler start --gpu",
         "profiler stop gpu",
         "profiler start gpu client",
+        "profiler start detailed 0",
+        "profiler start detailed 61",
+        "profiler compare server",
     ] {
         assert!(tree.parse(line, &reg).executable().is_err(), "{line}");
     }
@@ -1954,4 +2413,74 @@ fn a_servers_own_profiler_keeps_its_node_and_is_not_horizons() {
         .collect();
     assert_eq!(offered, ["open"]);
     assert!(!vanilla::game_dispatcher().has_horizon_profiler());
+}
+
+/// `warp` (runs), `warp set <amount>` (runs) and `pay <target>` (runs), all open to everyone.
+fn paths_tree() -> Dispatcher {
+    let mut d = Dispatcher::new();
+    let warp = d.literal(0, "warp");
+    d.executes(warp, "warp");
+    let set = d.literal(warp, "set");
+    let amount = d.argument(set, "amount", ArgType::Word);
+    d.executes(amount, "warp_set");
+    let pay = d.literal(0, "pay");
+    let target = d.argument(pay, "target", ArgType::Word);
+    d.executes(target, "pay");
+    d
+}
+
+fn offered_at(tree: &Dispatcher, input: &str) -> Vec<String> {
+    let reg = reg();
+    let parse = tree.parse(input, &reg);
+    tree.client_suggestions(&parse, input.len(), &reg)
+        .1
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
+}
+
+fn child_named(tree: &Dispatcher, parent: usize, name: &str) -> usize {
+    *tree.nodes[parent]
+        .children
+        .iter()
+        .find(|&&child| tree.nodes[child].name() == name)
+        .unwrap()
+}
+
+fn words(path: &[&str]) -> Vec<String> {
+    path.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[test]
+fn a_refused_path_is_not_suggested_and_a_branch_left_empty_goes_with_it() {
+    let tree = paths_tree();
+    assert_eq!(offered_at(&tree, ""), ["pay", "warp"]);
+    // `pay <target>` is refused: the literal has nothing left below it, so it is not offered.
+    let pruned = tree.without_paths(&[words(&["pay", "target"])]);
+    assert_eq!(offered_at(&pruned, ""), ["warp"]);
+    // The shared tree is not changed.
+    assert_eq!(offered_at(&tree, ""), ["pay", "warp"]);
+}
+
+#[test]
+fn a_refused_end_of_a_prefix_keeps_the_arguments_below_it_and_a_shared_prefix_stays() {
+    let tree = paths_tree();
+    // `warp set <amount>` is refused: `set` has nothing below it, `warp` still runs.
+    let pruned = tree.without_paths(&[words(&["warp", "set", "amount"])]);
+    assert_eq!(offered_at(&pruned, "warp "), Vec::<String>::new());
+    let warp = child_named(&pruned, 0, "warp");
+    assert!(pruned.nodes[warp].command.is_some());
+    // `warp` itself is refused: it stops running but `set <amount>` is still reached through it.
+    let pruned = tree.without_paths(&[words(&["warp"])]);
+    let warp = child_named(&pruned, 0, "warp");
+    assert!(pruned.nodes[warp].command.is_none());
+    assert_eq!(offered_at(&pruned, "warp "), ["set"]);
+}
+
+#[test]
+fn a_missing_path_changes_no_suggestion() {
+    let tree = paths_tree();
+    let pruned = tree.without_paths(&[words(&["nothing"]), words(&["warp", "nothing"])]);
+    assert_eq!(offered_at(&pruned, ""), ["pay", "warp"]);
+    assert_eq!(offered_at(&pruned, "warp "), ["set"]);
 }

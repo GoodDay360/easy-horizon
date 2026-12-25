@@ -109,7 +109,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for tick in ticks
                     .blocks
                     .chunk(chunk)
-                    .map(|c| c.queued())
+                    .map(|c| c.queued().into_owned())
                     .unwrap_or_default()
                 {
                     let name = &behaviours
@@ -124,10 +124,14 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for tick in ticks
                     .fluids
                     .chunk(chunk)
-                    .map(|c| c.queued())
+                    .map(|c| c.queued().into_owned())
                     .unwrap_or_default()
                 {
-                    let name = horizon_world::fluid::FluidKind::ALL[tick.kind.0 as usize].name();
+                    // 26.4 registers one water and one lava fluid; a tick's kind prints its registry name.
+                    let kind = horizon_world::fluid::FluidKind::ALL[tick.kind.0 as usize];
+                    let name = horizon_world::fluid::FluidKind::REGISTRY
+                        [kind.registry_id().expect("a vanilla fluid") as usize]
+                        .name();
                     scheduled.insert(format!(
                         "{name}@{},{},{}+{}p{}",
                         tick.pos.x, tick.pos.y, tick.pos.z, tick.trigger_tick, tick.priority as i32

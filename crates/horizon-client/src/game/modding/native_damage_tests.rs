@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 
 /// What the probe heard: Pre's entity, original damage, new damage and armor's reduction, and
 /// Post's health damage, then its entity, health damage, absorption reduction and blocked damage.
+/// `hit_entities` is each incoming hit's entity and the id, health and maximum health its level
+/// host's `hit_entity()` read.
 #[derive(Debug, Default, PartialEq)]
 struct Heard {
     pre: Vec<(i32, f32, f32, f32)>,
@@ -23,6 +25,7 @@ struct Heard {
     post_values: Vec<(i32, f32, f32, f32)>,
     sources: Vec<HitSource>,
     side_effects: Vec<(i32, bool)>,
+    hit_entities: Vec<(i32, Option<(i32, f32, f32)>)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -52,15 +55,32 @@ struct Probe(Arc<Mutex<Heard>>);
 impl Hooks for Probe {
     fn living_incoming_damage(
         &self,
-        _: &mut dyn LevelRandomHost,
+        level: &mut dyn LevelRandomHost,
         event: &mut LivingIncomingDamageEvent<'_>,
     ) -> mod_api::Flow {
         self.0
             .lock()
             .unwrap()
             .source("incoming", event.entity, event.source);
+        let hit = level
+            .hit_entity()
+            .map(|hit| (hit.id, hit.health, hit.max_health));
+        self.0
+            .lock()
+            .unwrap()
+            .hit_entities
+            .push((event.entity, hit));
         if event.entity == 225001 {
             event.container.set_new_damage(4.0);
+        }
+        if event.entity == 225020 {
+            // Scale the hit by the hurt entity's own health fraction, read from the hit's
+            // level host in the same tick.
+            if let Some(hit) = level.hit_entity() {
+                let fraction = hit.health / hit.max_health;
+                let scaled = event.container.new_damage() * fraction;
+                event.container.set_new_damage(scaled);
+            }
         }
         mod_api::Flow::Continue
     }
@@ -189,6 +209,10 @@ capabilities = ['registries']
             game.health_resources.damage.id(shock).is_some(),
             "the world loaded the packaged type"
         );
+        assert!(
+            game.bypasses_invulnerability(shock),
+            "the reloaded catalog's bypass tag is the one the checks read"
+        );
 
         game.mobs.push(mob(game, 225015, "minecraft:pig"));
         let victim = game.entity(225015).unwrap();
@@ -243,6 +267,93 @@ fn the_original_damage_is_the_hit_before_the_incoming_hook() {
     });
     assert_eq!(heard.pre, [(225001, 10.0, 4.0, 0.0)]);
     assert_eq!(heard.post, [(225001, 4.0)]);
+}
+
+#[test]
+#[ignore = "daily"]
+fn incoming_reads_the_hurt_entity_health_fraction_in_the_same_tick() {
+    heard(|game| {
+        let mut pig = mob(game, 225020, "minecraft:pig");
+        // A pig's maximum health is 10; half of it scales the 4.0 hit to 2.0.
+        pig.health = 5.0;
+        assert!(pig.damage(damage_level_of!(game), 4.0, Damage::of(DamageKind::Generic)));
+        assert_eq!(pig.health, 3.0);
+    });
+}
+
+/// One level held across two mobs' hits, as the mob tick holds one for its whole loop: each
+/// incoming listener reads its own mob, and the level keeps no snapshot for what comes after.
+#[test]
+#[ignore = "daily"]
+fn incoming_reads_each_mobs_own_snapshot_through_one_held_level() {
+    let heard = heard(|game| {
+        let mut pig = mob(game, 225021, "minecraft:pig");
+        pig.health = 7.0;
+        let mut chicken = mob(game, 225022, "minecraft:chicken");
+        chicken.health = 3.0;
+        let level = damage_level_of!(game);
+        let source = Damage::of(DamageKind::Generic);
+        assert!(pig.damage(level, 1.0, source));
+        assert!(chicken.damage(level, 1.0, source));
+        // No hit leaves its snapshot on the held level for a later hook or block callback.
+        assert_eq!(level.hit_entity(), None);
+    });
+    // A pig's maximum health is 10 and a chicken's 4.
+    assert_eq!(
+        heard.hit_entities,
+        [
+            (225021, Some((225021, 7.0, 10.0))),
+            (225022, Some((225022, 3.0, 4.0)))
+        ]
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn incoming_reads_a_dirty_max_health_without_withholding_the_snapshot() {
+    let heard = heard(|game| {
+        survival_player(game, 227010);
+        let player = game.player.as_mut().unwrap();
+        // A modifier that leaves the instance dirty, as an equipment or effect change does
+        // before its first vanilla read recomputes it.
+        player
+            .set_modifier_unclamped("minecraft:max_health", "test:boost", 4.0, "add_value", true)
+            .unwrap();
+        assert_eq!(
+            player.attributes.clean_value_of("minecraft:max_health"),
+            None
+        );
+        assert!(game.hurt_player_from(1.0, None, "minecraft:generic", Some(None), false));
+        assert_eq!(game.player.as_ref().unwrap().health.health(), 19.0);
+    });
+    assert_eq!(heard.hit_entities, [(227010, Some((227010, 20.0, 24.0)))]);
+}
+
+#[test]
+#[ignore = "daily"]
+fn incoming_reads_a_starving_players_snapshot() {
+    let heard = heard(|game| {
+        survival_player(game, 227011);
+        let rules = game.world.health_rules;
+        let player = game.player.as_mut().unwrap();
+        player.set_health(10.0, false).unwrap();
+        player.health.food.food = 0;
+        player.health.food.saturation = 0.0;
+        player.health.food.exhaustion = 0.0;
+        // The empty bar's next tick is the 80th, which starves.
+        player.health.food.timer = 79;
+        player.health.hurt.cooldown = 0;
+        player
+            .food_tick(
+                &game.loop_context,
+                damage_level_of!(game),
+                &game.health_resources,
+                rules,
+            )
+            .unwrap();
+        assert_eq!(player.health.health(), 9.0);
+    });
+    assert_eq!(heard.hit_entities, [(227011, Some((227011, 10.0, 20.0)))]);
 }
 
 #[test]
@@ -639,4 +750,197 @@ fn unsubscribed_damage_does_not_convert() {
             super::api_values::damage::CONVERSIONS.with(|count| assert_eq!(count.get(), 0));
         })
     });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_damage_listener_reads_vanilla_and_datapack_damage_type_tags_across_reload() {
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        damage_type: String,
+        is_projectile: Option<bool>,
+        is_fire: Option<bool>,
+        custom_hot: Option<bool>,
+        undefined_tag: Option<bool>,
+        unknown_type: Option<bool>,
+    }
+    struct TagListener(Arc<Mutex<Vec<Seen>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for TagListener {
+        fn living_incoming_damage(
+            &self,
+            level: &mut dyn LevelRandomHost,
+            event: &mut LivingIncomingDamageEvent<'_>,
+        ) -> mod_api::Flow {
+            let tags = level.tags();
+            let key = |id| tags.key(&mod_api::Identifier::parse(id).unwrap()).unwrap();
+            let projectile = key("minecraft:is_projectile");
+            let fire = key("minecraft:is_fire");
+            let hot = key("demo:hot");
+            let missing = key("demo:missing");
+            self.0.lock().unwrap().push(Seen {
+                damage_type: event.source.damage_type.to_owned(),
+                is_projectile: tags.damage_type_in_tag(event.source.damage_type, projectile),
+                is_fire: tags.damage_type_in_tag(event.source.damage_type, fire),
+                custom_hot: tags.damage_type_in_tag(event.source.damage_type, hot),
+                undefined_tag: tags.damage_type_in_tag(event.source.damage_type, missing),
+                unknown_type: tags.damage_type_in_tag("demo:no_such_type", projectile),
+            });
+            mod_api::Flow::Continue
+        }
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let save_root = scratch.path().join("world");
+    let pack = save_root.join("datapacks/damage_tags");
+    std::fs::create_dir_all(pack.join("data/demo/damage_type")).unwrap();
+    std::fs::create_dir_all(pack.join("data/demo/tags/damage_type")).unwrap();
+    std::fs::write(
+        pack.join("pack.mcmeta"),
+        br#"{"pack":{"description":"damage tags","min_format":101,"max_format":101}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pack.join("data/demo/damage_type/shock.json"),
+        br#"{"message_id":"demo.shock","scaling":"never","exhaustion":0.0}"#,
+    )
+    .unwrap();
+    let hot_tag_file = pack.join("data/demo/tags/damage_type/hot.json");
+    std::fs::write(&hot_tag_file, br#"{"values":["demo:shock"]}"#).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    mod_platform::testing::with_mods(
+        vec![mod_api::ModEntry::new(
+            "damage_tag_listener",
+            Box::new(TagListener(seen.clone())),
+        )]
+        .into(),
+        || {
+            with_game(|game| {
+                // Before authoritative tags are supplied to a HitLevel, damage_type_in_tag is None.
+                {
+                    use mod_api::LevelHost;
+                    let empty_hit = super::native_hooks::HitLevel::new(
+                        horizon_client::health::DamageLevel::of(
+                            &mut game.world,
+                            game.pack.assets.registry,
+                            None,
+                            None,
+                            &game.damage_hooks,
+                        ),
+                    );
+                    let projectile = empty_hit
+                        .tags()
+                        .key(&mod_api::Identifier::parse("minecraft:is_projectile").unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        empty_hit
+                            .tags()
+                            .damage_type_in_tag("minecraft:arrow", projectile),
+                        None
+                    );
+                }
+
+                let mut request = super::world_loading::WorldRequest::new(
+                    "damage tag reload",
+                    Some("damage tag reload"),
+                    Some(1),
+                    false,
+                    None,
+                    Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
+                )
+                .unwrap();
+                request.save_root = save_root.clone();
+                game.load_world(request).unwrap();
+                game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+                bind_local_player(game, 20, 123);
+                game.set_allow_commands(true);
+
+                game.mobs.push(mob(game, 225020, "minecraft:pig"));
+                let victim = game.entity(225020).unwrap();
+                for damage_type in [
+                    "minecraft:arrow",
+                    "minecraft:in_fire",
+                    "minecraft:mob_attack",
+                    "demo:shock",
+                ] {
+                    game.mobs[0].hurt_time = 0;
+                    game.mobs[0].invulnerable_time = 0;
+                    game.mobs[0].health = 20.0;
+                    // The damage cooldown a 1-damage hit inside would be refused by.
+                    game.mobs[0].invulnerable = 0;
+                    assert_eq!(
+                        victim.hurt(game, damage_type, 1.0, None, None),
+                        Some(true),
+                        "{damage_type}"
+                    );
+                }
+
+                std::fs::write(&hot_tag_file, br#"{"values":["minecraft:mob_attack"]}"#).unwrap();
+                assert!(game.run_command("reload"));
+
+                for damage_type in ["demo:shock", "minecraft:mob_attack"] {
+                    game.mobs[0].hurt_time = 0;
+                    game.mobs[0].invulnerable_time = 0;
+                    game.mobs[0].invulnerable = 0;
+                    game.mobs[0].health = 20.0;
+                    assert_eq!(victim.hurt(game, damage_type, 1.0, None, None), Some(true));
+                }
+            });
+        },
+    );
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            Seen {
+                damage_type: "minecraft:arrow".into(),
+                is_projectile: Some(true),
+                is_fire: Some(false),
+                custom_hot: Some(false),
+                undefined_tag: Some(false),
+                unknown_type: None,
+            },
+            Seen {
+                damage_type: "minecraft:in_fire".into(),
+                is_projectile: Some(false),
+                is_fire: Some(true),
+                custom_hot: Some(false),
+                undefined_tag: Some(false),
+                unknown_type: None,
+            },
+            Seen {
+                damage_type: "minecraft:mob_attack".into(),
+                is_projectile: Some(false),
+                is_fire: Some(false),
+                custom_hot: Some(false),
+                undefined_tag: Some(false),
+                unknown_type: None,
+            },
+            Seen {
+                damage_type: "demo:shock".into(),
+                is_projectile: Some(false),
+                is_fire: Some(false),
+                custom_hot: Some(true),
+                undefined_tag: Some(false),
+                unknown_type: None,
+            },
+            Seen {
+                damage_type: "demo:shock".into(),
+                is_projectile: Some(false),
+                is_fire: Some(false),
+                custom_hot: Some(false),
+                undefined_tag: Some(false),
+                unknown_type: None,
+            },
+            Seen {
+                damage_type: "minecraft:mob_attack".into(),
+                is_projectile: Some(false),
+                is_fire: Some(false),
+                custom_hot: Some(true),
+                undefined_tag: Some(false),
+                unknown_type: None,
+            },
+        ]
+    );
 }

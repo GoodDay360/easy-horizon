@@ -4,7 +4,10 @@ the item modifiers of LivingEntity.collectEquipmentChanges with vanilla.
 
 Each case loads an entity from NBT, equips it, runs the equipment pass (twice for a swap) and prints the
 attribute values and bases asked for plus the saved `attributes` list as exact double bits. The item
-modifiers are transient, so they show in the values and never in the saved list."""
+modifiers are transient, so they show in the values and never in the saved list. The bee cases instead
+print the saved bee and anger numbers (HasNectar, HasStung, the tick counters and anger_end_time) after
+loading crafted numeric tags at a case's game time. The effect cases give, reload and remove status effects
+after the equipment pass: an effect's modifiers are permanent ones, so the saved list keeps them."""
 import argparse
 import json
 import os
@@ -19,16 +22,39 @@ POS = 'Pos:[0.0d,64.0d,0.0d],Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f]'
 BONUS = '{id:"test:bonus",amount:0.5d,operation:"add_multiplied_base"}'
 
 
-def case(name, entity, attributes, equip=None, then=None, read=()):
+def case(name, entity, attributes, equip=None, then=None, read=(), extra='', game_time=0, effects=(), walk=False):
     snbt = f'{{id:"{entity}",{POS},Health:20.0f'
     if attributes:
         snbt += f',attributes:[{",".join(attributes)}]'
-    return dict(name=name, entity=entity, snbt=snbt + '}', equip=equip or {}, then=then or {}, read=list(read))
+    if extra:
+        snbt += f',{extra}'
+    return dict(name=name, entity=entity, snbt=snbt + '}', equip=equip or {}, then=then or {}, read=list(read),
+                game_time=game_time, effects=list(effects), walk=walk)
 
 
+def give(effect, amplifier=0, duration=600):
+    return dict(op='add', id='minecraft:' + effect, amplifier=amplifier, duration=duration)
+
+
+def take(effect):
+    return dict(op='remove', id='minecraft:' + effect)
+
+
+RELOAD = dict(op='reload')
 ZOMBIE, STAND = 'minecraft:zombie', 'minecraft:armor_stand'
+SPEED = 'minecraft:movement_speed'
 CASES = [
     case('zombie_defaults', ZOMBIE, [], read=['minecraft:max_health', 'minecraft:attack_damage', 'minecraft:armor']),
+    # Every modelled attribute's saved base, and armor's permanent modifier, survive a load and a save.
+    case('zombie_saved_bases', ZOMBIE, [
+        '{id:"minecraft:follow_range",base:99.0d}',
+        '{id:"minecraft:knockback_resistance",base:0.5d}',
+        '{id:"minecraft:spawn_reinforcements",base:0.75d}',
+        '{id:"minecraft:jump_strength",base:0.9d}',
+        '{id:"minecraft:burning_time",base:3.0d}',
+        '{id:"minecraft:armor",base:5.0d,modifiers:[{id:"test:plate",amount:2.0d,operation:"add_value"}]}',
+    ], read=['minecraft:follow_range', 'minecraft:knockback_resistance', 'minecraft:spawn_reinforcements',
+             'minecraft:jump_strength', 'minecraft:burning_time', 'minecraft:armor']),
     # A base override and a non-transient modifier with an id on a modelled attribute, a base and a
     # modifier on one the game does not model (step_height), and an attribute the type lacks (luck).
     case('zombie_saved', ZOMBIE, [
@@ -48,12 +74,59 @@ CASES = [
         'offhand': 'minecraft:diamond_sword',
     }, read=['minecraft:armor', 'minecraft:armor_toughness', 'minecraft:knockback_resistance', 'minecraft:attack_damage']),
     case('zombie_sword_on_head', ZOMBIE, [], equip={'head': 'minecraft:diamond_sword'}, read=['minecraft:attack_damage']),
+    # Broken stacks (`damage` at the item's max) give no modifiers, and a stack mended
+    # unbroken between passes gives them on the next pass.
+    case('zombie_broken_sword', ZOMBIE, [], equip={'mainhand': {'item': 'minecraft:diamond_sword', 'damage': 'max'}}, read=['minecraft:attack_damage']),
+    case('zombie_broken_chestplate', ZOMBIE, [], equip={'chest': {'item': 'minecraft:diamond_chestplate', 'damage': 'max'}, 'feet': 'minecraft:iron_boots'}, read=['minecraft:armor', 'minecraft:armor_toughness']),
+    case('zombie_broken_boots_then_mended', ZOMBIE, [], equip={'feet': {'item': 'minecraft:iron_boots', 'damage': 'max'}}, then={'feet': 'minecraft:iron_boots'}, read=['minecraft:armor']),
     # A ticked stand has the movement_speed instance LivingEntity.removeFrost makes on its first tick.
     case('stand_ticked', STAND, ['{id:"minecraft:movement_speed",base:0.7d}'], read=['minecraft:max_health', 'minecraft:armor', 'minecraft:attack_damage']),
     case('stand_saved', STAND, [
         f'{{id:"minecraft:max_health",base:30.0d,modifiers:[{BONUS}]}}',
         '{id:"minecraft:movement_speed",base:0.25d}',
     ], equip={'head': 'minecraft:diamond_helmet'}, read=['minecraft:max_health', 'minecraft:armor', 'minecraft:movement_speed']),
+    # Bee saved numbers, read back through the saved tags (see the `bee` tokens in the oracle and
+    # probe): Bee.readAdditionalSaveData and NeutralMob.readPersistentAngerSaveData read every
+    # number through TagValueInput's any-numeric getters, so a short, long, float or double tag
+    # converts by byteValue/intValue/longValue (floor or narrowing), and a legacy AngerTime
+    # (remaining ticks) anchors at the level's game time only when anger_end_time is absent.
+    case('bee_numeric_any_tag', 'minecraft:bee', [],
+         extra='HasNectar:1s,HasStung:2L,TicksSincePollination:5b,CannotEnterHiveTicks:7L,'
+               'CropsGrownSincePollination:9.9d,anger_end_time:123', game_time=1000),
+    case('bee_byte_value_narrowing', 'minecraft:bee', [],
+         extra='HasNectar:256,HasStung:1.9f,TicksSincePollination:4294967297L,'
+               'CannotEnterHiveTicks:-1.5d,CropsGrownSincePollination:7s,anger_end_time:300.9f', game_time=1000),
+    case('bee_long_value_floor', 'minecraft:bee', [],
+         extra='HasNectar:256.0d,HasStung:0.9f,TicksSincePollination:600.9f,'
+               'CannotEnterHiveTicks:3,anger_end_time:-1.5d', game_time=1000),
+    case('bee_anger_end_byte', 'minecraft:bee', [], extra='anger_end_time:-5b', game_time=1000),
+    case('bee_anger_end_short', 'minecraft:bee', [], extra='anger_end_time:12345s', game_time=1000),
+    case('bee_anger_time_int', 'minecraft:bee', [], extra='AngerTime:600', game_time=1000),
+    case('bee_anger_time_long', 'minecraft:bee', [], extra='AngerTime:600L', game_time=1000),
+    case('bee_anger_time_double', 'minecraft:bee', [], extra='AngerTime:600.9d', game_time=1000),
+    case('bee_anger_end_wins', 'minecraft:bee', [],
+         extra='anger_end_time:42L,AngerTime:600', game_time=1000),
+    case('bee_no_anger_tags', 'minecraft:bee', [], game_time=1000),
+    # LivingEntity.onEffectAdded, onEffectUpdated and onEffectsRemoved (#13783): the modifier is saved, a load
+    # takes it from `attributes` and never from `active_effects`, and removal leaves the instance and its base.
+    case('effect_given', ZOMBIE, [], read=[SPEED], effects=[give('speed', 1)]),
+    case('effect_reloaded', ZOMBIE, [], read=[SPEED], effects=[give('speed', 1), RELOAD]),
+    case('effect_removed', ZOMBIE, [], read=[SPEED], effects=[give('speed', 1), take('speed')]),
+    case('effect_reloaded_then_removed', ZOMBIE, [], read=[SPEED],
+         effects=[give('speed', 1), RELOAD, take('speed'), RELOAD]),
+    case('effect_upgraded', ZOMBIE, [], read=[SPEED], effects=[give('speed'), give('speed', 2, 20)]),
+    case('effect_weaker_refused', ZOMBIE, [], read=[SPEED], effects=[give('speed', 2), give('speed', 0, 20)]),
+    case('effects_on_three_attributes', ZOMBIE, [f'{{id:"minecraft:max_health",base:40.0d,modifiers:[{BONUS}]}}'],
+         read=[SPEED, 'minecraft:max_health', 'minecraft:attack_damage'],
+         effects=[give('slowness'), give('health_boost', 1), give('strength'), give('weakness'), RELOAD]),
+    case('effect_loaded_alone', ZOMBIE, [], read=[SPEED],
+         extra='active_effects:[{id:"minecraft:speed",amplifier:1b,duration:600}]'),
+    case('effect_over_the_maximum', ZOMBIE, [f'{{id:"{SPEED}",base:1024.0d}}'], read=[SPEED],
+         effects=[give('speed', 1)], walk=True),
+    # The bounds apply after every multiplier: 2048 slowed is still over the maximum.
+    case('effect_under_a_total_over_the_maximum', ZOMBIE, [
+        f'{{id:"{SPEED}",base:1024.0d,modifiers:[{{id:"test:total",amount:1.0d,operation:"add_multiplied_total"}}]}}',
+    ], read=[SPEED], effects=[give('slowness')], walk=True),
 ]
 
 

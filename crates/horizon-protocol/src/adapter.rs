@@ -1,18 +1,23 @@
 //! Speaking to servers of an older release: the first layer of the native protocol adapter (roadmap
-//! `older-servers`). Horizon's packets are 26.3's; a server on another protocol numbers them differently.
+//! `older-servers`). Horizon's packets are 26.4's; a server on another protocol numbers them differently.
 //! This maps packet ids per connection state, both ways; a [`Session`] follows one connection's states
 //! and renumbers what goes through it. [`ids`] renumbers the registry ids inside packets as the shared
 //! readers decode them, and `translate` rewrites the packets whose layout changed. An older version is
-//! translated a release at a time (26.1 to 26.2, then 26.2 to 26.3), with its ids mapped straight to the
+//! translated a release at a time (26.2 to 26.3, then 26.3 to 26.4), with its ids mapped straight to the
 //! pinned ones. A Horizon server runs the ids the other way for a client of an older release
 //! ([`ClientSession`], roadmap `older-clients`), when its owner lets such clients join.
 pub mod client_session;
 pub mod ids;
+pub mod layout_1_20_1;
 pub mod layout_26_2;
 mod legacy;
-pub(crate) mod pinned_ids;
+#[cfg(test)]
+mod particle_tests;
+#[doc(hidden)]
+pub mod pinned_ids;
 pub mod session;
 pub mod splash_sound;
+pub(crate) mod stand_in;
 mod translate;
 pub(crate) use translate::v1_20_2::read_component as read_legacy_component;
 pub mod v1_20_2;
@@ -41,6 +46,10 @@ pub mod v26_1_2;
 mod v26_1_2_ids;
 pub mod v26_2;
 mod v26_2_ids;
+pub mod v26_3;
+mod v26_3_ids;
+pub mod v26_4;
+mod v26_4_ids;
 
 pub use client_session::ClientSession;
 pub use session::Session;
@@ -56,6 +65,9 @@ pub enum ServerVersion {
     /// The pinned version ([`crate::PROTOCOL_VERSION`]): nothing to translate.
     #[default]
     Current,
+    /// 26.4: protocol 778, the release before the pinned 26.4.1.
+    V26_4,
+    V26_3,
     V26_2,
     /// 26.1, 26.1.1 and 26.1.2: one protocol.
     V26_1,
@@ -86,8 +98,10 @@ impl ServerVersion {
     }
 
     /// Newest first.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Current,
+        Self::V26_4,
+        Self::V26_3,
         Self::V26_2,
         Self::V26_1,
         Self::V1_21_11,
@@ -103,6 +117,12 @@ impl ServerVersion {
         Self::V1_20_2,
     ];
 
+    /// Whether this server or client lays its packets out as the pinned version does (26.4 and 26.4.1 differ
+    /// only in the game-rule packet): nothing above the id table and `translate::v26_4` applies to it.
+    pub fn is_pinned_layout(self) -> bool {
+        matches!(self, Self::Current | Self::V26_4)
+    }
+
     /// Whether this is `other` or an older release: the translation steps from `other` up apply.
     pub fn at_most(self, other: Self) -> bool {
         let age = |v: Self| Self::ALL.iter().position(|&a| a == v).unwrap_or(0);
@@ -113,6 +133,8 @@ impl ServerVersion {
     pub fn protocol(self) -> i32 {
         match self {
             Self::Current => crate::PROTOCOL_VERSION,
+            Self::V26_4 => v26_4::PROTOCOL,
+            Self::V26_3 => v26_3::PROTOCOL,
             Self::V26_2 => v26_2::PROTOCOL,
             Self::V26_1 => v26_1_2::PROTOCOL,
             Self::V1_21_11 => v1_21_11::PROTOCOL,
@@ -133,6 +155,8 @@ impl ServerVersion {
     pub fn name(self) -> &'static str {
         match self {
             Self::Current => crate::GAME_VERSION,
+            Self::V26_4 => v26_4::NAME,
+            Self::V26_3 => v26_3::NAME,
             Self::V26_2 => v26_2::NAME,
             Self::V26_1 => "26.1",
             Self::V1_21_11 => v1_21_11::NAME,
@@ -169,29 +193,58 @@ impl ServerVersion {
     /// How this version numbers block states and registries, against the pinned one. `None` for the pinned
     /// version itself.
     pub fn ids(self) -> Option<&'static ids::Ids> {
-        // Before 26.3 a tag slot display was a bare tag id, and pot decorations were item ids.
+        // Before 26.3 a tag slot display was a bare tag id, pot decorations were item ids, and a direct
+        // trim material was an asset group.
         const BEFORE_26_3: ids::Quirks = ids::Quirks {
             tag_slot_display_is_id: true,
             pot_decorations_are_items: true,
+            trim_material_asset_group: true,
+            simple_water_particles: true,
+            potions_end_at_infested: true,
             ..ids::Quirks::NONE
         };
         // Before 26.1 registry entries in components were EitherHolders, damage resistance a tag,
-        // and components held ItemStacks rather than templates.
+        // and components held ItemStacks rather than templates. Every nested stack (bundle_contents,
+        // charged_projectiles, container) is ItemStack.STREAM_CODEC: the count before the item.
         const BEFORE_26_1: ids::Quirks = ids::Quirks {
             either_holders_and_tag_resistance: true,
             stacks_in_components: true,
+            count_first_templates: true,
             ..BEFORE_26_3
         };
+        static V26_4: ids::Ids = ids::Ids {
+            quirks: ids::Quirks::NONE,
+            ..v26_4_ids::IDS
+        };
+        static V26_3: ids::Ids = ids::Ids {
+            quirks: ids::Quirks {
+                simple_water_particles: true,
+                potions_end_at_infested: true,
+                ..ids::Quirks::NONE
+            },
+            ..v26_3_ids::IDS
+        };
         static V26_2: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_3,
+            quirks: ids::Quirks {
+                trim_copper_darker: true,
+                ..BEFORE_26_3
+            },
             ..v26_2_ids::IDS
         };
         static V26_1: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_3,
+            quirks: ids::Quirks {
+                attribute_ids_renumbered: true,
+                trim_copper_darker: true,
+                ..BEFORE_26_3
+            },
             ..v26_1_2_ids::IDS
         };
         static V1_21_11: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_1,
+            quirks: ids::Quirks {
+                trim_copper_darker: true,
+                blocks_attacks_bypass_is_tag: true,
+                ..BEFORE_26_1
+            },
             // 26.1 registered the cat, cow, pig and chicken sound variants among the others.
             entity_data_serializer: ids::Remap::Runs {
                 up: &[
@@ -212,7 +265,11 @@ impl ServerVersion {
             ..v1_21_11_ids::IDS
         };
         static V1_21_10: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_1,
+            quirks: ids::Quirks {
+                trim_copper_darker: true,
+                blocks_attacks_bypass_is_tag: true,
+                ..BEFORE_26_1
+            },
             // As 1.21.11's, without the zombie nautilus variant 1.21.11 added after the chicken's.
             entity_data_serializer: ids::Remap::Runs {
                 up: &[
@@ -238,6 +295,8 @@ impl ServerVersion {
                 count_first_templates: true,
                 optional_profile_fields: true,
                 simple_spell_particles: true,
+                bees_without_entity_type: true,
+                blocks_attacks_bypass_is_tag: true,
                 ..BEFORE_26_1
             },
             // EntityDataSerializers in 1.21.8's registration order: compound tags (16) went away;
@@ -283,6 +342,8 @@ impl ServerVersion {
             quirks: ids::Quirks {
                 wolf_variant_holder: true,
                 components_before_1_21_5: true,
+                // 1.21.4's direct trim material still has its own fields (assetName, ingredient, ...).
+                trim_material_asset_group: false,
                 ..V1_21_5.quirks
             },
             // Vanilla EntityDataSerializers' registration order (not their declaration order).
@@ -371,6 +432,8 @@ impl ServerVersion {
         };
         match self {
             Self::Current => None,
+            Self::V26_4 => Some(&V26_4),
+            Self::V26_3 => Some(&V26_3),
             Self::V26_2 => Some(&V26_2),
             Self::V26_1 => Some(&V26_1),
             Self::V1_21_11 => Some(&V1_21_11),
@@ -399,6 +462,22 @@ impl ServerVersion {
         self.inverse(state, Direction::Serverbound, id)
     }
 
+    /// A body a Horizon server sends (VarInt id, then the payload) under the id a client of this version knows
+    /// the packet by: [`Self::clientbound_id_down`] for a body that has not passed the client's session (a mod's
+    /// plugin message, framed ahead). `None` when that client has no such packet or the body has no id.
+    pub fn clientbound_body_down(self, state: State, body: Vec<u8>) -> Option<Vec<u8>> {
+        let mut r = Reader::new(&body);
+        let id = r.varint().ok()?;
+        let mapped = self.clientbound_id_down(state, id)?;
+        if mapped == id {
+            return Some(body);
+        }
+        let mut out = Vec::with_capacity(body.len() + 1);
+        write_varint(&mut out, mapped);
+        out.extend_from_slice(&body[r.position()..]);
+        Some(out)
+    }
+
     fn inverse(self, state: State, direction: Direction, id: i32) -> Option<i32> {
         if self == Self::Current {
             return Some(id);
@@ -423,6 +502,10 @@ impl ServerVersion {
     fn table(self, state: State, direction: Direction) -> &'static [Option<u8>] {
         match (self, direction) {
             (Self::Current, _) => &[],
+            (Self::V26_4, Direction::Clientbound) => v26_4::clientbound(state),
+            (Self::V26_4, Direction::Serverbound) => v26_4::serverbound(state),
+            (Self::V26_3, Direction::Clientbound) => v26_3::clientbound(state),
+            (Self::V26_3, Direction::Serverbound) => v26_3::serverbound(state),
             (Self::V26_2, Direction::Clientbound) => v26_2::clientbound(state),
             (Self::V26_2, Direction::Serverbound) => v26_2::serverbound(state),
             (Self::V26_1, Direction::Clientbound) => v26_1_2::clientbound(state),
@@ -478,6 +561,80 @@ mod tests {
 
     // Expected ids below are read off the 26.2 and 26.3 packets reports by hand
     // (`version_port.py diff 26.2 26.3`), not from the generated tables.
+
+    /// `code_of_conduct` (configuration, clientbound) is new in 1.21.9: 1.21.8 and older have no id for it, so
+    /// a server that waits for the answer must not send it there (`ClientboundCodeOfConductPacket`).
+    #[test]
+    fn only_a_client_from_1_21_9_has_the_code_of_conduct_packet() {
+        use crate::ids::configuration::clientbound::CODE_OF_CONDUCT;
+        for version in [
+            ServerVersion::V1_21_8,
+            ServerVersion::V1_21_6,
+            ServerVersion::V1_21_5,
+            ServerVersion::V1_21_4,
+            ServerVersion::V1_21_3,
+            ServerVersion::V1_21_1,
+            ServerVersion::V1_20_6,
+        ] {
+            assert_eq!(
+                version.clientbound_id_down(State::Configuration, CODE_OF_CONDUCT),
+                None,
+                "{version:?}"
+            );
+        }
+        for version in [
+            ServerVersion::V1_21_10,
+            ServerVersion::V1_21_11,
+            ServerVersion::V26_1,
+            ServerVersion::V26_2,
+            ServerVersion::Current,
+        ] {
+            assert!(
+                version
+                    .clientbound_id_down(State::Configuration, CODE_OF_CONDUCT)
+                    .is_some(),
+                "{version:?}"
+            );
+        }
+    }
+
+    /// 1.21.4 and older still have add_experience_orb at id 2, so their custom_payload is one id up from 26.3's
+    /// (25, not 24): a plugin message under 26.3's id reads there as custom_chat_completions and drops the client.
+    #[test]
+    fn a_plugin_message_body_takes_the_older_clients_id() {
+        let mut body = Vec::new();
+        write_varint(&mut body, ids::play::clientbound::CUSTOM_PAYLOAD);
+        body.extend_from_slice(b"\x0bhorizon:abc\x07");
+        let payload = &body[1..];
+        for (version, id) in [
+            (ServerVersion::V1_21_4, 25),
+            (ServerVersion::V1_20_6, 25),
+            (ServerVersion::V1_21_5, 24),
+            (ServerVersion::V26_2, 24),
+        ] {
+            let down = version
+                .clientbound_body_down(State::Play, body.clone())
+                .unwrap();
+            let mut r = Reader::new(&down);
+            assert_eq!(r.varint().unwrap(), id, "{version:?}");
+            assert_eq!(r.rest(), payload, "{version:?}");
+        }
+        assert_eq!(
+            ServerVersion::Current.clientbound_body_down(State::Play, body.clone()),
+            Some(body)
+        );
+        // A packet the client has no id for, and a body with no id, are not sent.
+        let mut swing = Vec::new();
+        write_varint(&mut swing, ids::play::clientbound::SWING_ANIMATION);
+        assert_eq!(
+            ServerVersion::V26_2.clientbound_body_down(State::Play, swing),
+            None
+        );
+        assert_eq!(
+            ServerVersion::V1_21_4.clientbound_body_down(State::Play, Vec::new()),
+            None
+        );
+    }
 
     #[test]
     fn a_26_2_server_is_known_by_its_protocol() {

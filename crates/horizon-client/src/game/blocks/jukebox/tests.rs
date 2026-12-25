@@ -6,8 +6,9 @@ use horizon_client::{
     chunk::Chunk,
     containers::{BlockEntity, Jukebox},
     items::ItemStack,
-    mobs::Who,
+    mobs::{Mob, Who},
 };
+use horizon_core::geometry::Vec3;
 use horizon_world::registry::BlockStateId;
 use std::sync::Arc;
 
@@ -47,6 +48,179 @@ fn click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
 }
 
 const AT: [f64; 3] = [0.5, 64.5, 0.5];
+
+fn with_sounding_client(test: impl FnOnce(&mut Game<'_>)) {
+    use crate::game::native_client_session::tests::logged_client;
+    use crate::game::native_entity_refs::tests::with_client_game;
+    with_client_game(|game| {
+        let _server = logged_client(game);
+        // No output device or installed sounds.json needed. Let the real
+        // engine resolve these three sound events and allocate their channels.
+        game.audio.engine.loaded = true;
+        game.audio.engine.registry.add_file(
+            "minecraft",
+            br#"{"music_disc.cat":{"sounds":["cat"]},"music_disc.13":{"sounds":["13"]}}"#,
+            &|_, _| true,
+        );
+        game.audio.engine.registry.add_file(
+            "pack",
+            br#"{"sunset":{"sounds":["sunset"]}}"#,
+            &|_, _| true,
+        );
+        test(game);
+    });
+}
+
+fn send(game: &mut Game<'_>, kind: i32, data: i32) {
+    use horizon_protocol::packets::play::{Clientbound, LevelEvent};
+    game.handle_packet(Clientbound::LevelEvent(LevelEvent {
+        kind,
+        pos: [0, 64, 0],
+        data,
+        global: false,
+    }))
+    .unwrap();
+}
+
+/// Replace slot zero, just as a new configuration replaces its registry.
+fn replace_song(game: &mut Game<'_>, name: &str, snbt: Option<&str>) {
+    use horizon_protocol::packets::configuration::{RegistryData, RegistryEntry};
+
+    let data = snbt.map(|s| {
+        let (tag, used) = horizon_core::nbt::parse_snbt(s).unwrap();
+        assert_eq!(used, s.len());
+        tag
+    });
+    let mut registries = game.remote.as_ref().unwrap().registries.clone();
+    Arc::make_mut(&mut registries)
+        .try_add(RegistryData {
+            registry: "minecraft:jukebox_song".into(),
+            entries: vec![RegistryEntry {
+                id: name.into(),
+                data,
+            }],
+        })
+        .unwrap();
+    game.set_registries(registries).unwrap();
+}
+
+/// Replacing a registry changes the next 1010 but not the playing instance.
+/// `tools/test_synced_jukebox_parity.py` also checks the codec, overlay and
+/// first finished tick against the pinned client.
+#[test]
+#[ignore = "daily"]
+fn a_client_plays_the_current_synced_song() {
+    with_sounding_client(|game| {
+        let pos = (0, 64, 0);
+        replace_song(
+            game,
+            "pack:custom",
+            Some(
+                "{sound_event:'pack:sunset',description:'Dusk',length_in_seconds:1,comparator_output:5}",
+            ),
+        );
+        send(game, 1010, 0);
+        let id = game.jukebox_sounds[&pos].id;
+        assert_eq!(
+            game.audio.engine.instance(id).unwrap().identifier,
+            "pack:sunset"
+        );
+        let overlay = game.titles.overlay.as_ref().unwrap().plain();
+        assert!(overlay.contains("Dusk"));
+        replace_song(game, "minecraft:cat", Some("{}"));
+        send(game, 1010, 0);
+        assert_eq!(game.jukebox_sounds[&pos].id, id, "no local substitution");
+        replace_song(game, "minecraft:cat", None);
+        for _ in 0..40 {
+            game.tick_remote_songs();
+        }
+        assert!(!game.jukebox_sounds.contains_key(&pos));
+        send(game, 1010, 0);
+        let id = game.jukebox_sounds[&pos].id;
+        assert_eq!(
+            game.audio.engine.instance(id).unwrap().identifier,
+            "minecraft:music_disc.cat"
+        );
+        send(game, 1011, 0);
+        assert!(!game.jukebox_sounds.contains_key(&pos));
+
+        // A server can define a song without providing the client sound.
+        // No audio channel starts, but the start and stop notifications still
+        // bracket the whole padded duration even without a 1011 packet.
+        let parrot = game
+            .res
+            .mob_types()
+            .get("minecraft:parrot")
+            .unwrap()
+            .clone();
+        game.mobs
+            .push(Mob::new(41, parrot, Vec3::new(0.5, 64.0, 1.5), 0.0));
+        replace_song(
+            game,
+            "pack:quiet",
+            Some(
+                "{sound_event:{sound_id:'pack:unavailable'},description:'Quiet',length_in_seconds:1,comparator_output:2}",
+            ),
+        );
+        send(game, 1010, 0);
+        let id = game.jukebox_sounds[&pos].id;
+        assert!(!game.audio.engine.is_active(id));
+        assert_eq!(game.mobs[0].extra.party_jukebox, Some([0, 64, 0]));
+        for _ in 0..39 {
+            game.tick_remote_songs();
+        }
+        assert_eq!(game.mobs[0].extra.party_jukebox, Some([0, 64, 0]));
+        game.tick_remote_songs();
+        assert_eq!(game.mobs[0].extra.party_jukebox, None);
+        assert!(!game.jukebox_sounds.contains_key(&pos));
+        assert!(game.audio.engine.instance(id).is_none());
+
+        let Some(reference) = std::env::var_os("HORIZON_JUKEBOX_REFERENCE") else {
+            return;
+        };
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
+        for row in &rows {
+            replace_song(game, row["name"].as_str().unwrap(), row["data"].as_str());
+            game.titles.overlay = None;
+            send(game, 1010, 0);
+            let Some(sound) = row["sound"].as_str() else {
+                assert!(!game.jukebox_sounds.contains_key(&pos), "{row}");
+                assert!(game.titles.overlay.is_none(), "{row}");
+                continue;
+            };
+            let id = game.jukebox_sounds[&pos].id;
+            let instance = game.audio.engine.instance(id).unwrap();
+            assert_eq!(instance.identifier, sound);
+            assert_eq!(game.mobs[0].extra.party_jukebox, Some([0, 64, 0]));
+            assert_eq!(instance.position, AT);
+            assert_eq!(
+                game.titles.overlay.as_ref().unwrap().plain(),
+                row["overlay"]
+            );
+            let registries = &game.remote.as_ref().unwrap().registries;
+            let song = super::synced::resolve(registries, &game.items().songs, 0).unwrap();
+            assert_eq!(song.comparator, row["comparator"]);
+            // Invalid ids must not silence an already playing song.
+            send(game, 1010, -1);
+            assert_eq!(game.jukebox_sounds[&pos].id, id);
+            for _ in 1..row["end"].as_i64().unwrap() {
+                game.tick_remote_songs();
+            }
+            assert_eq!(game.jukebox_sounds[&pos].id, id);
+            game.tick_remote_songs();
+            assert!(!game.jukebox_sounds.contains_key(&pos));
+            assert_eq!(game.mobs[0].extra.party_jukebox, None);
+            send(game, 1010, 0);
+            assert!(game.jukebox_sounds.contains_key(&pos));
+            assert_eq!(game.mobs[0].extra.party_jukebox, Some([0, 64, 0]));
+            send(game, 1011, 0);
+            assert!(!game.jukebox_sounds.contains_key(&pos));
+            assert_eq!(game.mobs[0].extra.party_jukebox, None);
+        }
+        println!("Matched {} synced jukebox reference cases", rows.len());
+    });
+}
 
 /// The jukebox at (0, 64, 0) in the state `record` names; its state id.
 fn place_jukebox(game: &mut Game<'_>, record: bool) -> BlockStateId {
@@ -275,20 +449,20 @@ fn only_a_saved_clock_brings_a_song_back() {
 #[test]
 #[ignore = "daily"]
 fn a_client_stops_a_jukebox_song_when_its_column_unloads() {
-    let Some((started, playing_after)) = with_game(|game| {
+    with_sounding_client(|game| {
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         place_jukebox(game, true);
         game.world
             .block_entities
             .insert((0, 64, 0), BlockEntity::Jukebox(Jukebox::default()));
-        game.start_song([0, 64, 0], "minecraft:cat");
-        let started = game.jukebox_sounds.contains_key(&(0, 64, 0));
+        replace_song(game, "minecraft:cat", None);
+        send(game, 1010, 0);
+        assert!(game.jukebox_sounds.contains_key(&(0, 64, 0)));
         game.client_chunk_unload(0, 0, true);
-        (started, game.jukebox_sounds.contains_key(&(0, 64, 0)))
-    }) else {
-        return;
-    };
-    assert!(started, "the song plays before the column goes");
-    assert!(!playing_after, "the song stops with its column");
+        assert!(!game.jukebox_sounds.contains_key(&(0, 64, 0)));
+    });
 }
 
 /// `ServerLevel.unload` -> `clearAllBlockEntities` -> `JukeboxBlockEntity.setRemoved`
@@ -329,4 +503,254 @@ fn a_server_chunk_unload_stops_its_jukeboxes_for_the_players_around() {
             },
         ]
     );
+}
+
+fn playlist_items() -> horizon_client::items::Items {
+    let mut items = horizon_client::items::Items::empty();
+    for song in ["minecraft:13", "minecraft:cat", "minecraft:pigstep"] {
+        items.songs.insert(
+            song.to_owned(),
+            horizon_client::items::Song {
+                sound: song.to_owned(),
+                length_ticks: 10,
+                comparator: 1,
+                description: Default::default(),
+            },
+        );
+    }
+    items
+}
+
+fn disc(song: &str) -> ItemStack {
+    let mut stack = ItemStack::new("minecraft:stick", 1);
+    stack.data_mut().set_other(
+        "minecraft:jukebox_playable",
+        Some(horizon_core::nbt::Tag::String(song.into())),
+    );
+    stack
+}
+
+#[test]
+fn a_playlist_plays_chest_discs_in_slot_order_and_loops() {
+    let items = playlist_items();
+    let gold = ItemStack::new("minecraft:gold_ingot", 1);
+    let mut chest = [
+        Some(disc("13")),
+        Some(disc("cat")),
+        Some(gold.clone()),
+        Some(disc("pigstep")),
+        None,
+    ];
+    let mut record = None;
+    let mut cursor = None;
+    for (expected_slot, expected_song) in [
+        (0, "minecraft:13"),
+        (1, "minecraft:cat"),
+        (3, "minecraft:pigstep"),
+        (1, "minecraft:13"),
+    ] {
+        let (slot, song) =
+            super::next_playlist_disc(&chest, record.as_ref(), cursor, &items, |_| false).unwrap();
+        assert_eq!((slot, song.as_str()), (expected_slot, expected_song));
+        std::mem::swap(&mut chest[slot], &mut record);
+        cursor = Some(slot);
+    }
+    assert_eq!(chest[2], Some(gold));
+    assert!(
+        super::next_playlist_disc(&chest[2..3], record.as_ref(), cursor, &items, |_| false)
+            .is_none()
+    );
+}
+
+#[test]
+fn playlist_skips_missing_and_held_songs_and_never_moves_a_held_record() {
+    let items = playlist_items();
+    let held = disc("13");
+    let chest = [Some(disc("missing")), Some(held.clone()), Some(disc("cat"))];
+    let pick = |current: Option<&ItemStack>| {
+        super::next_playlist_disc(&chest, current, None, &items, |s| s == &held)
+    };
+    assert_eq!(pick(None), Some((2, "minecraft:cat".to_owned())));
+    assert_eq!(
+        pick(Some(&disc("pigstep"))),
+        Some((2, "minecraft:cat".to_owned()))
+    );
+    assert_eq!(pick(Some(&held)), None);
+}
+
+#[test]
+fn playlist_start_requires_the_same_playing_disc_after_notifications() {
+    let cat = disc("cat");
+    let mut j = Jukebox {
+        items: [Some(cat.clone())],
+        playing: true,
+        playlist_slot: Some(2),
+        ..Jukebox::default()
+    };
+    assert!(super::playlist_still_playing(Some(&j), 2, &cat));
+    assert!(!super::playlist_still_playing(None, 2, &cat));
+    j.playing = false;
+    assert!(!super::playlist_still_playing(Some(&j), 2, &cat));
+    j.playing = true;
+    j.items[0] = Some(disc("13"));
+    assert!(!super::playlist_still_playing(Some(&j), 2, &cat));
+}
+
+/// `findNextPlaylistPosition` clamps the saved position to the container's
+/// size, so one far past the end goes on at the second slot.
+#[test]
+fn a_playlist_position_past_the_container_is_clamped() {
+    let items = playlist_items();
+    let chest = [Some(disc("13")), Some(disc("cat")), Some(disc("pigstep"))];
+    let next = |after| super::next_playlist_disc(&chest, None, after, &items, |_| false);
+    assert_eq!(next(Some(2)), Some((0, "minecraft:13".to_owned())));
+    assert_eq!(next(Some(99)), Some((1, "minecraft:cat".to_owned())));
+}
+
+/// The jukebox at (0, 64, 0) holding a silent cat disc, its state's
+/// `has_record`, and a single chest of `discs` (slot, item) above it.
+fn place_playlist(game: &mut Game<'_>, has_record: bool, discs: &[(usize, &str)]) {
+    place_jukebox(game, has_record);
+    game.world.block_entities.insert(
+        (0, 64, 0),
+        BlockEntity::Jukebox(Jukebox {
+            items: [Some(ItemStack::new("minecraft:music_disc_cat", 1))],
+            ..Default::default()
+        }),
+    );
+    let chest = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:chest")
+        .unwrap();
+    game.world.set(0, 65, 0, chest).unwrap();
+    let mut slots = vec![None; 27];
+    for &(slot, item) in discs {
+        slots[slot] = Some(ItemStack::new(item, 1));
+    }
+    game.world
+        .block_entities
+        .insert((0, 65, 0), BlockEntity::Chest(slots));
+}
+
+/// `JukeboxBlockEntity.tickWithRecord`: a disc that is not playing goes to
+/// the container above for the next one, or plays again when there is none
+/// (`replayCurrentSong`); `tickWithoutRecord` replays nothing. Without a
+/// container it stays silent (`shouldLoop`). Only `tryToAdvancePlaylist`
+/// moves the playlist position: taking the disc out keeps it.
+#[test]
+#[ignore = "daily"]
+fn a_silent_disc_joins_the_playlist_above_it() {
+    fn tick(game: &mut Game<'_>) -> (Option<String>, bool, Option<i32>) {
+        game.tick_jukebox((0, 64, 0));
+        let j = game.jukebox([0, 64, 0]).unwrap();
+        let record = j.record().map(|r| r.item.to_string());
+        (record, j.playing, j.playlist_slot)
+    }
+    let cat = || Some("minecraft:music_disc_cat".to_owned());
+    with_game(|game| {
+        place_playlist(
+            game,
+            true,
+            &[
+                (0, "minecraft:music_disc_13"),
+                (2, "minecraft:music_disc_blocks"),
+            ],
+        );
+        assert_eq!(
+            tick(game),
+            (Some("minecraft:music_disc_13".to_owned()), true, Some(0)),
+            "the chest's first disc takes over"
+        );
+        let Some(BlockEntity::Chest(chest)) = game.world.block_entities.get(&(0, 65, 0)) else {
+            panic!("the chest is gone");
+        };
+        assert_eq!(chest[0].as_ref().map(|s| s.item.to_string()), cat());
+
+        game.jukebox_set_item([0, 64, 0], None);
+        assert_eq!(
+            tick(game),
+            (
+                Some("minecraft:music_disc_blocks".to_owned()),
+                true,
+                Some(2)
+            ),
+            "the playlist goes on after the disc taken out, not from its start"
+        );
+
+        // The last cursor was saved, then the remaining discs were removed.
+        game.jukebox_set_item([0, 64, 0], None);
+        let Some(BlockEntity::Chest(slots)) = game.world.block_entities.get_mut(&(0, 65, 0)) else {
+            panic!("the chest is gone");
+        };
+        slots.fill(None);
+        game.world.modified.clear();
+        assert_eq!(tick(game), (None, false, None));
+        assert!(
+            game.world.modified.contains(&(0, 0)),
+            "save the cleared cursor"
+        );
+
+        place_playlist(game, true, &[]);
+        assert_eq!(tick(game), (cat(), true, None), "it plays again");
+        place_playlist(game, false, &[]);
+        assert_eq!(tick(game), (cat(), false, None), "no record in the state");
+
+        place_playlist(game, true, &[]);
+        let air = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:air")
+            .unwrap();
+        game.world.set(0, 65, 0, air).unwrap();
+        game.world.block_entities.remove(&(0, 65, 0));
+        assert_eq!(tick(game), (cat(), false, None), "no container, no loop");
+    });
+}
+
+/// `JukeboxBlockEntity.popOutTheItem` in playlist mode: the disc comes out
+/// above the chest, not inside it, by hand and when the jukebox breaks.
+#[test]
+#[ignore = "daily"]
+fn a_disc_pops_out_over_the_playlist_chest() {
+    use horizon_core::position::BlockPos;
+    let over = Vec3::new(0.5, 66.200_000_047_683_72, 0.5);
+    with_game(|game| {
+        place_playlist(game, true, &[]);
+        assert!(click(game, [0, 64, 0], None), "the empty hand pops it out");
+        assert_eq!(game.dropped.len(), 1);
+        assert_eq!(game.dropped[0].position, over, "by hand");
+        game.dropped.clear();
+
+        place_playlist(game, true, &[]);
+        let air = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:air")
+            .unwrap();
+        game.with_level(|b, level, ticks| {
+            b.set_block(
+                level,
+                ticks,
+                BlockPos::new(0, 64, 0),
+                air,
+                horizon_world::level::flags::UPDATE_ALL,
+            )
+        });
+        assert_eq!(game.dropped.len(), 1);
+        assert_eq!(game.dropped[0].position, over, "broken");
+        game.dropped.clear();
+
+        // A tagged block can have a container other than a chest. Its slots
+        // need not support playlist transfers to put the drop above it.
+        place_playlist(game, true, &[]);
+        game.world
+            .block_entities
+            .insert((0, 65, 0), BlockEntity::Jukebox(Jukebox::default()));
+        assert!(click(game, [0, 64, 0], None));
+        assert_eq!(game.dropped[0].position, over, "other container");
+    });
 }

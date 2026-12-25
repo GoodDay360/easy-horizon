@@ -62,7 +62,13 @@ pub fn open(mode: Mode, cx: &mut App) {
             app_id: Some("horizon-launcher".into()),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Setup::new(mode, window, cx)),
+        |window, cx| {
+            let settings = Settings::load();
+            // Set here and not in `Setup::new`: the language is the whole process's, so a test
+            // that builds a `Setup` would change it for every test running beside it.
+            i18n::set(settings.language());
+            cx.new(|cx| Setup::new(mode, &settings, window, cx))
+        },
     )
     .expect("window");
     cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -90,9 +96,8 @@ fn setup_data_roots() -> Roots {
 }
 
 impl Setup {
-    fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load();
-        i18n::set(settings.language());
+    fn new(mode: Mode, settings: &Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::startup::after_first_frame(window, crate::startup::cleanup_updates);
         titlebar::apply_appearance(window, settings.appearance);
         Self {
             mode,
@@ -208,7 +213,7 @@ impl Setup {
             if let Ok(Ok(Some(mut paths))) = paths.await {
                 if let Some(path) = paths.pop() {
                     let _ = this.update(cx, |this, cx| {
-                        this.options.dir = installer::folder_for(&path);
+                        this.options.dir = path;
                         cx.notify();
                     });
                 }
@@ -455,10 +460,13 @@ impl Render for Setup {
         glass_ui::set_on(t.glass);
         glass_ui::set_light(!t.dark);
         glass_ui::set_look(t.look);
-        crate::glass::begin_build(window);
+        // Defer atlas frees until a frame actually painted content, not a cached-layer replay.
+        let painted = crate::glass::begin_build(window);
         crate::glass::set_look(t.look);
         crate::glass::set_light(!t.dark);
-        self.sky.free_replaced(window);
+        if painted {
+            self.sky.free_replaced(window);
+        }
         // The launcher's own backdrop: the redesign's scene in the dark look, tinted by the
         // player's accent as the launcher tints it, and the dawn sky in the light one (the
         // redesign has no light scene yet). The setup therefore looks like the client it
@@ -494,6 +502,8 @@ impl Render for Setup {
             .size_full()
             .bg(t.side)
             .child(sky)
+            // Acknowledge content paints (including non-glass themes) so atlas frees are gated.
+            .child(crate::glass::content_paint_ack())
             .children(titlebar::render(&t, window))
             .child(
                 div()
@@ -569,5 +579,23 @@ mod data_folder_tests {
             .status()
             .unwrap();
         assert!(result.success());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn setup_keeps_the_exact_folder_chosen_in_the_picker(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        let settings = Settings::default();
+        let setup = window
+            .update(|window, cx| cx.new(|cx| Setup::new(Mode::Install, &settings, window, cx)));
+        setup.update(window, |setup, cx| setup.choose_folder(cx));
+        let folder = std::path::PathBuf::from(r"C:\games\horizon_launcher");
+        window.simulate_path_prompt_response(|_| Some(vec![folder.clone()]));
+        window.run_until_parked();
+        setup.read_with(window, |setup, _| assert_eq!(setup.options.dir, folder));
     }
 }

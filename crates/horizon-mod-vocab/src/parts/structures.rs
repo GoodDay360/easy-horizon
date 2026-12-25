@@ -6,6 +6,18 @@ pub(crate) fn installed_structure_type_list()
     installed().map_or(&[], |installed| installed.structure_types.as_slice())
 }
 
+pub(crate) fn installed_structure_candidate_list()
+-> &'static [crate::world::structure_candidate::StructureCandidateInfo] {
+    installed().map_or(&[], |installed| installed.structure_candidates.as_slice())
+}
+
+pub(crate) fn installed_structure_placement_type_list()
+-> &'static [crate::world::structure_placement_type::StructurePlacementTypeDeclaration] {
+    installed().map_or(&[], |installed| {
+        installed.structure_placement_types.as_slice()
+    })
+}
+
 impl dyn Registrar + '_ {
     /// Register structure type `name` (`tower` or `mymod:tower`), the way
     /// NeoForge's registries `STRUCTURE_TYPE` and `STRUCTURE_PIECE` register
@@ -19,6 +31,38 @@ impl dyn Registrar + '_ {
     pub fn register_structure_type<T: crate::StructureType>(&mut self, name: &str, ty: T) {
         self.add_structure_type(name, Arc::new(ty));
     }
+
+    /// Register a native random-spread candidate selector, named by a level stem's
+    /// `generator["horizon:structure_candidates"]` map from structure set id to selector id.
+    ///
+    /// A bare name uses this mod's namespace. Invalid or unowned ids and duplicate
+    /// registrations refuse startup. Registration alone changes no world's placement.
+    pub fn register_structure_candidate_selector<T: crate::StructureCandidateSelector>(
+        &mut self,
+        name: &str,
+        selector: T,
+    ) {
+        self.add_structure_candidate_selector(name, Arc::new(selector));
+    }
+
+    /// Register structure placement type `name` (`once` or `mymod:once`) once at startup
+    /// (`Registries.STRUCTURE_PLACEMENT`). A structure set whose `placement` has
+    /// `"type": "mymod:once"` then starts in the chunks `ty` names; its other keys are decoded
+    /// by the game against `config`, less the ones every placement has (`salt`, `frequency`,
+    /// `frequency_reduction_method`, `exclusion_zone`, `locate_offset`), which keep working.
+    ///
+    /// A key the schema doesn't declare, a missing required field or a value out of its bounds
+    /// refuses the world's structure sets, as vanilla refuses a placement it can't read. An
+    /// unowned namespace, an empty name, an id registered twice, a schema that isn't valid and
+    /// one with a field of those shared names refuse the mods at startup, naming the mod.
+    pub fn register_structure_placement_type<T: crate::StructurePlacementType>(
+        &mut self,
+        name: &str,
+        config: Vec<crate::DatapackField>,
+        ty: T,
+    ) {
+        self.add_structure_placement_type(name, config, Arc::new(ty));
+    }
 }
 
 /// Registrar operations for structures.
@@ -28,4 +72,34 @@ pub trait StructuresRegistrar {
     ///
     /// On WebAssembly, worker calls run under the linked group's store lock and call budget.
     fn add_structure_type(&mut self, name: &str, ty: Arc<dyn crate::StructureType>);
+
+    /// Register a native selector; mods reach it through `register_structure_candidate_selector`.
+    ///
+    /// Not on wasm: the candidate selector is not bound by the generated worker interface.
+    fn add_structure_candidate_selector(
+        &mut self,
+        name: &str,
+        selector: Arc<dyn crate::StructureCandidateSelector>,
+    ) {
+        let _ = selector;
+        panic!("structure candidate selector {name:?}: a wasm mod cannot register a selector");
+    }
+
+    /// Register structure placement type `name`, its config schema and its rule; mods reach it
+    /// through `register_structure_placement_type`.
+    ///
+    /// Not on wasm: StructurePlacementType is not bound by the generated worker interface. A
+    /// wasm mod's data pack can name a type a native mod registered.
+    fn add_structure_placement_type(
+        &mut self,
+        name: &str,
+        config: Vec<crate::DatapackField>,
+        ty: Arc<dyn crate::StructurePlacementType>,
+    ) {
+        let _ = (config, ty);
+        panic!(
+            "structure placement type {name:?}: a wasm mod cannot register a placement type, only \
+             name one a native mod registered in its data pack's structure sets"
+        );
+    }
 }

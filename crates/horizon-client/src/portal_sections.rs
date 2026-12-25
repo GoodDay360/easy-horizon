@@ -9,6 +9,7 @@ use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     section_mask::SectionMask,
 };
+use horizon_core::position::BlockPos;
 use std::sync::{Arc, Weak};
 
 struct Cached {
@@ -36,6 +37,17 @@ impl PortalSections {
         self.holding.clear();
         self.synced = None;
     }
+    /// Gives back the room the tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.chunks.shrink_to_fit();
+        self.holding.shrink_to_fit();
+    }
+    /// Gives back room far above what the chunks read now call for.
+    pub fn trim(&mut self) {
+        horizon_core::room::map(&mut self.chunks);
+        let need = self.holding.len();
+        horizon_core::room::set(&mut self.holding, need);
+    }
     /// Whether any resident chunk of `chunks` has a portal state in a section's palette
     /// (what scanning every chunk with [`Self::get`] answers), read again only for the
     /// chunks touched since the last ask: none, in a level where nothing was written.
@@ -56,6 +68,7 @@ impl PortalSections {
             }
             None => {
                 self.holding.clear();
+                self.chunks.retain(|key, _| chunks.contains_key(key));
                 for (&key, chunk) in chunks.iter() {
                     if !self.get(key, chunk, &mut portal).is_empty() {
                         self.holding.insert(key);
@@ -67,17 +80,55 @@ impl PortalSections {
         !self.holding.is_empty()
     }
     fn read(&mut self, chunks: &ChunkMap, key: (i32, i32), portal: &mut impl FnMut(u32) -> bool) {
-        match chunks.get(&key) {
-            Some(chunk) if !self.get(key, chunk, &mut *portal).is_empty() => {
-                self.holding.insert(key);
-            }
-            _ => {
-                self.holding.remove(&key);
-            }
+        let Some(chunk) = chunks.get(&key) else {
+            // Its weak handle would keep the unloaded chunk's allocation for good.
+            self.remove(&key);
+            return;
+        };
+        if self.get(key, chunk, &mut *portal).is_empty() {
+            self.holding.remove(&key);
+        } else {
+            self.holding.insert(key);
         }
     }
     pub fn remove(&mut self, key: &(i32, i32)) {
         self.chunks.remove(key);
+        self.holding.remove(key);
+    }
+    /// Whether a section the block box `min..=max` touches may hold a state
+    /// `pred` matches (in its palette, unused entries included): without one,
+    /// no block in the box matches. A box over more than 64 sections is not
+    /// checked (the caller then reads the blocks themselves).
+    pub fn may_hold(
+        &mut self,
+        chunks: &ChunkMap,
+        bottom_y: i32,
+        top_section: i32,
+        min: BlockPos,
+        max: BlockPos,
+        mut pred: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let (x0, x1) = (min.x >> 4, max.x >> 4);
+        let (z0, z1) = (min.z >> 4, max.z >> 4);
+        let (y0, y1) = (
+            ((min.y - bottom_y) >> 4).clamp(0, top_section),
+            ((max.y - bottom_y) >> 4).clamp(0, top_section),
+        );
+        let count = (i64::from(x1) - i64::from(x0) + 1)
+            * (i64::from(y1) - i64::from(y0) + 1)
+            * (i64::from(z1) - i64::from(z0) + 1);
+        if count > 64 {
+            return true;
+        }
+        let y_mask = SectionMask::below(y1 as usize + 1).from(y0 as usize);
+        (x0..=x1).any(|cx| {
+            (z0..=z1).any(|cz| {
+                chunks.get(&(cx, cz)).is_some_and(|chunk| {
+                    let held = self.get((cx, cz), chunk, &mut pred);
+                    !(held & y_mask).is_empty()
+                })
+            })
+        })
     }
     /// The sections of `chunk` whose palette may hold a portal, by index
     /// (`MIN_Y`'s section is 0). `portal` is only called while
@@ -239,6 +290,10 @@ mod tests {
                 let expected = scan(&chunks, &mut reference);
                 positives += usize::from(expected);
                 assert_eq!(cache.any(&chunks, portal), expected, "step {step}");
+                assert!(
+                    cache.chunks.keys().all(|key| chunks.contains_key(key)),
+                    "step {step}: an unloaded chunk is still cached"
+                );
             }
         }
         assert!(
@@ -254,6 +309,117 @@ mod tests {
             }
         }
         assert_eq!(cache.any(&chunks, portal), scan(&chunks, &mut reference));
+    }
+
+    #[test]
+    fn may_hold_reads_only_the_touched_sections() {
+        let pred = |id: u32| id == 7;
+        let mut chunks = ChunkMap::default();
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(0, MIN_Y + 32, 0, 7);
+        chunks.insert((0, 0), Arc::new(chunk));
+        chunks.insert((1, 0), Arc::new(Chunk::empty(1, 0)));
+        let mut cache = PortalSections::default();
+        let at = |x: i32, y: i32, z: i32| BlockPos::new(x, y, z);
+        // The section holding the 7 (index 2 from MIN_Y), and a box reaching it.
+        assert!(cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(0, MIN_Y + 32, 0),
+            at(15, MIN_Y + 47, 15),
+            pred
+        ));
+        assert!(cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(15, MIN_Y + 47, 15),
+            at(16, MIN_Y + 47, 15),
+            pred
+        ));
+        // Neighbouring sections and the empty chunk hold nothing.
+        assert!(!cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(0, MIN_Y, 0),
+            at(15, MIN_Y + 31, 15),
+            pred
+        ));
+        assert!(!cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(16, MIN_Y + 32, 0),
+            at(31, MIN_Y + 47, 15),
+            pred
+        ));
+        // An unloaded chunk holds nothing, a box over many sections is not checked.
+        assert!(!cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(80, MIN_Y + 32, 0),
+            at(95, MIN_Y + 47, 15),
+            pred
+        ));
+        assert!(cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(160, MIN_Y, 160),
+            at(240, MIN_Y + 2000, 160),
+            pred
+        ));
+        // Removing the block (the palette still lists it, as `maybe_has` counts
+        // it) keeps the answer; compacting drops it again.
+        let chunk = chunks.get_mut(&(0, 0)).unwrap();
+        Arc::make_mut(chunk).set(0, MIN_Y + 32, 0, 0);
+        assert!(cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(0, MIN_Y + 32, 0),
+            at(15, MIN_Y + 47, 15),
+            pred
+        ));
+        Arc::make_mut(&mut Arc::make_mut(chunks.get_mut(&(0, 0)).unwrap()).sections[2]).compact();
+        assert!(!cache.may_hold(
+            &chunks,
+            MIN_Y,
+            SECTIONS as i32 - 1,
+            at(0, MIN_Y + 32, 0),
+            at(15, MIN_Y + 47, 15),
+            pred
+        ));
+    }
+
+    /// A weak handle keeps the chunk's whole allocation, so a cache that kept one for each chunk
+    /// that was ever loaded grew with the area a server had generated.
+    #[test]
+    fn any_lets_go_of_unloaded_chunks() {
+        let portal = |id: u32| id == 7;
+        // Few unloads between two asks, then more than the map lists.
+        for count in [10, 20_000] {
+            let mut chunks = ChunkMap::default();
+            let mut cache = PortalSections::default();
+            let first = Arc::new(Chunk::empty(0, 0));
+            chunks.insert((0, 0), first.clone());
+            assert!(!cache.any(&chunks, portal));
+            assert_eq!(Arc::weak_count(&first), 1);
+            let shared = Arc::new(Chunk::empty(1, 0));
+            for x in 1..count {
+                chunks.insert((x, 0), shared.clone());
+            }
+            assert!(!cache.any(&chunks, portal));
+            for x in 0..count {
+                chunks.remove(&(x, 0));
+            }
+            assert!(!cache.any(&chunks, portal));
+            assert_eq!(Arc::weak_count(&first), 0);
+            assert!(cache.chunks.is_empty());
+        }
     }
 
     /// A write through `values_mut` or a `clear` right after an ask that had read every touch

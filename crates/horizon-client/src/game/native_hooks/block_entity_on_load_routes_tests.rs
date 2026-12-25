@@ -253,11 +253,12 @@ mod tests {
                 )
                 .unwrap();
             assert!(left.is_none());
-            assert!(matches!(
-                game.world.block_entities.get(&(1, 64, 1)),
-                Some(BlockEntity::Mod(_))
-            ));
-            assert_first_two_ticks(game, &log, 7);
+            // Only vanilla's shulker boxes have `ShulkerBoxDispenseBehavior`: another item is thrown.
+            assert!(game.world.block_entities.get(&(1, 64, 1)).is_none());
+            assert_eq!(game.world.block_entities.pending_on_load_len(), 0);
+            assert!(log.lock().unwrap().is_empty());
+            let thrown: Vec<_> = game.dropped.iter().map(|d| &*d.stack.item).collect();
+            assert_eq!(thrown, ["test:box_shulker_box"]);
         });
     }
     #[test]
@@ -335,10 +336,8 @@ mod tests {
                     &SpawnInfo {
                         dimension_type: 0,
                         dimension: "minecraft:overworld".into(),
-                        seed: 0,
                         game_type: 1,
                         previous_game_type: None,
-                        debug: false,
                         flat: true,
                         last_death: None,
                         portal_cooldown: 0,

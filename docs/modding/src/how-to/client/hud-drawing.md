@@ -76,6 +76,43 @@ item-decoration path, with absolute GUI coordinates. `Game::draw_recipe_book` ro
 open stock book through its own painter, while native screens keep their own book draw
 path. None of these draw stages changes the menu or sends a click.
 
+## Transforming or replacing an item icon
+
+`item_icon_draw` fires before the GUI draws an item's icon: the hotbar, container slots, the carried
+stack on the cursor and the other screens' item icons. Its event carries the `stack`, the icon's top-left
+`at`, the container screen `slot` it is drawn for (`-1` for none) and `carried` (the stack on the
+cursor). Set `cancelled` to skip the stock icon and draw your own with the event's `draw`:
+`draw.item_stack(stack, [at[0] - 2.0, at[1] - 2.0], 20.0)` draws it 25 % larger around its centre. The count, bar,
+cooldown shade and `item_decorations` still follow at the normal place. The hook runs each frame a stack is
+drawn, so keep it cheap; a mod that animates keeps its own state per container `slot` (scoped to the open screen), per `carried`
+stack, and, for the hotbar and other icons that arrive with `slot = -1`, per `at`; it reads
+`draw.game_time_delta_ticks()` for the frame time. `item_stack` called from this hook draws the item model only, so the
+bar and count are not drawn twice. NeoForge has no counterpart.
+
+## Changing or hiding an item's count
+
+`item_count_text` is asked just before the count in an item's corner is drawn, wherever the shared decorations path
+draws one. `event.text` arrives as the game would draw it (`"64"`, or a caller's own text: a quick craft drag's yellow
+capped count, or a mod's `gui_draw_item_with` text) and `event.color` as white (`0xFFFFFFFF`, ARGB). Write a shorter
+text, clear it to hide the count, or change the colour; the text stays right-aligned to the slot's corner. A caller's
+own text is yours to keep or change, so leave text you don't recognise as it is. A stack of one shows no count and is
+not asked about, unless its caller gives text of its own. The hook runs each frame a count is drawn, so keep it cheap.
+
+```rust,ignore
+fn item_count_text(&self, _: &dyn ClientHost, event: &mut ItemCountTextEvent<'_>) {
+    let count = event.stack.count();
+    if count >= 1000 {
+        *event.text = format!("{:.1}k", count as f32 / 1000.0);
+    }
+}
+```
+
+## Slot highlight
+
+`slot_highlight_draw(menu, slot, bounds, front, draw, canceled)` runs for the hovered slot of a container screen,
+once for the part behind the item and once for the part over it. Draw your own with `draw` and return
+`Flow::Cancel` to hide vanilla's sprite for that part.
+
 ## Replace the ping bars in the player list
 
 Use the client hooks `tab_list_latency_width` and `tab_list_latency_draw` together. The first runs
@@ -107,6 +144,16 @@ fn tab_list_latency_draw(
     Flow::Cancel
 }
 ```
+
+## Scaled text
+
+`DrawContext::text_scaled(text, at, argb, shadow, scale)` draws a line as `text` does, scaled by
+`scale` about `at`: the glyphs and their shadow grow from the line's top left, as vanilla's pose
+scale draws them. A text-size setting of 1.5 draws the line half again as wide and tall. Scale 1.0
+is the unscaled draw; a scale that is not finite, zero or negative draws nothing. The drawn width
+is `text_width(text) * scale`, which is what centring or right-aligning the line needs. It follows
+the hook call's translation and clip as `text` does. In a `gui_paint` buffer, a `Push` with
+`PoseOp::Scale` around a `GuiDraw::Text` op does the same.
 
 ## Gradient fills
 
@@ -140,12 +187,110 @@ vanilla's corner arguments: `top` stays on the `y0` edge and `bottom` on the `y1
 - **Cost.** One quad on the GUI batch, as `fill`; nothing is drawn or kept when a mod doesn't call it.
 - **Wire layout.** `GuiDraw` gained the `FillGradient` variant: rebuild wasm mods against the new SDK.
 
+## Frosted panels
+
+`DrawContext::blur_region(rect, corner_radius, strength)` blurs what the frame drew before the call inside a
+rounded rectangle, the world included, and leaves the rest of the screen sharp. It works in HUD overlays and in
+screens. Draw the panel's tint and text after it:
+
+```rust
+let card = [8.0, 8.0, 120.0, 48.0];
+event.batch.blur_region(card, 6.0, Some(8.0));
+event.batch.fill(card, 0x4000_0000);
+```
+
+- **Strength.** The blur's reach in framebuffer pixels, up to 64, as `menuBackgroundBlurriness` counts it.
+  `None` takes the player's setting, so nothing blurs with their menu blur off; a number is used as given.
+  The call returns `true` when the request is accepted; rendering can still be skipped if resources are unavailable.
+- **Limit.** A frame blurs four regions at most, over all mods and including ones off the screen. Further calls
+  draw nothing and return `false`, with one log line per mod. Draw a more opaque tint when the call returns `false`.
+- **Order.** Each call blurs what is under it at that point, so a later panel frosts an earlier one where they
+  overlap. A tint drawn with square corners over rounded ones shows past them: keep the radius small, or draw
+  the tint in the same shape.
+- **Pose and clip.** As `fill`: it follows the current translation and the hook call's clip (`push_clip`).
+  It is not an op of a `gui_paint` buffer.
+- **Cost.** A copy and six passes over the rectangle and three strengths around it, per panel, each frame.
+  Layered HDR also composites and copies the full frame for each panel. Frame generation stays off while a request is queued, as under the menu blur.
+
+## Player faces
+
+In a `gui_paint` buffer, `GuiDraw::PlayerFace { uuid, x, y, size, hat, flip, color }` draws a player's skin face
+by UUID (vanilla's `PlayerFaceExtractor.extractRenderState`).
+
+- **Layers and transform.** The face is drawn first, then the hat layer when `hat` is `true`, both `size`×`size`
+  in GUI pixels with ARGB tint `color`, following the buffer's `Push` pose and the hook call's clip (`push_clip`).
+  Setting `flip` draws the face upside down.
+- **Skin lookup.** A UUID with a `PlayerInfo` on the current connection uses the skin drawn in the player list.
+  Any other UUID resolves non-blockingly through the player-head skin cache, drawing that UUID's default skin
+  until the texture is uploaded to the atlas. Nothing is inferred from a player name.
+## Coloured triangles
+
+`DrawContext::triangles(&[[GuiVertex; 3]])` draws untextured triangles for custom shapes that rectangles
+cannot make: discs, rings, rounded panels, line icons and arrows. Each corner is a `GuiVertex { pos, argb }`
+with a position `[x, y]` in GUI pixels and a straight-alpha ARGB colour (`0xAARRGGBB`) that blends across the
+triangle. Either winding draws.
+
+```rust,ignore
+fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let arrow = [[
+        GuiVertex { pos: [20.0, 10.0], argb: 0xFFFF_CC00 },
+        GuiVertex { pos: [32.0, 26.0], argb: 0xFFFF_4400 },
+        GuiVertex { pos: [8.0, 26.0], argb: 0xFFFF_4400 },
+    ]];
+    event.batch.triangles(&arrow);
+}
+```
+
+In a `gui_paint` buffer the same call is `GuiDraw::Triangles(Vec<[GuiVertex; 3]>)`.
+
+- **Pose and clip.** Triangles follow the current translation / `gui_paint` pose stack (`Push`) and the hook
+  call's clip (`push_clip`), keeping their per-corner colour ramp across clipped edges.
+- **Non-finite corners.** If any corner in a call is NaN or infinite (before or after the active pose or
+  translation), the whole call is refused and draws nothing.
+- **Wire layout.** `GuiDraw` gained the `Triangles` variant: rebuild wasm mods against the new SDK.
+
+## Rotated and cropped sprites
+
+`DrawContext::sprite_quad(name, corners, uv, tint)` draws a sprite or a live dynamic texture as one
+textured quad. `corners` are its four corners in GUI pixels in order round it, and `uv` gives each
+corner's texture coordinate in sprite units: `[0.0, 0.0]` is the sprite's top left and `[1.0, 1.0]`
+its bottom right. For a GUI sprite every UV must stay in `0.0..=1.0`; a live dynamic texture
+samples UVs with its own sampler (repeat by default). A rotated map tile, a tilted inventory
+preview or a skewed panel is one call.
+
+```rust,ignore
+fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let centre = [40.0, 40.0];
+    let (sin, cos) = 45.0f32.to_radians().sin_cos();
+    let corners = [[-16.0, -16.0], [16.0, -16.0], [16.0, 16.0], [-16.0, 16.0]]
+        .map(|[x, y]| [centre[0] + x * cos - y * sin, centre[1] + x * sin + y * cos]);
+    event.batch.sprite_quad(
+        "mymod:map_tile",
+        corners,
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        None,
+    );
+}
+```
+
+- **Sprites and textures.** The names are those `sprite` takes: GUI sprites, registered atlas sprites
+  and live dynamic textures. A live dynamic texture binds its own texture, so rotating cached tiles
+  needs no pixel copy.
+- **Pose and clip.** The quad follows the current translation / pose and the hook call's clip
+  (`push_clip`) as `triangles` does.
+- **Tint.** `tint` is straight-alpha ARGB (`0xAARRGGBB`) that multiplies every texel; `None` leaves
+  the colours unchanged.
+- **Refusals.** An unknown or freed sprite, a GUI sprite UV outside `0.0..=1.0`, or a corner, UV
+  or translation that is NaN or infinite (before or after translation), returns `false` and
+  draws nothing.
+
 ## Branded loading overlay (native client)
 
 Implement `ModHooks::loading_overlay_style` to change the branded startup,
 resource-pack reload, or settings preview. `LoadingOverlayStyleEvent` carries the
 phase, normalized progress, and the mutable style for that frame. The hook is
-not called for the unbranded bootstrap or world-joining screens.
+not called for the unbranded bootstrap or world-joining screens; use
+`level_loading_style` for world-joining screens.
 
 ```rust,ignore
 fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
@@ -160,9 +305,11 @@ fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
 }
 ```
 
-Colors are straight-alpha ARGB. The two logo sprites keep their original
-positions and UVs. `ChannelDeltas` subtracts RGB first, then adds RGB; each pass
-is scaled by the texel and the supplied alpha. `Tint` uses ordinary alpha
+Colors are straight-alpha ARGB. In Horizon builds the logo is Horizon's mark: two
+stems, their reflection, and a line across the screen, drawn as solid fills in
+fixed places. Builds without `horizon-extras` draw no logo on a black background.
+`ChannelDeltas` subtracts RGB first, then adds RGB; each pass is scaled by the
+logo's own color and alpha and by the supplied alpha. `Tint` uses ordinary alpha
 blending, `Hidden` omits the logo, and `Original` leaves it unchanged.
 
 From an in-game settings callback, call `host.preview_loading_overlay(ms)` to
@@ -170,6 +317,110 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## World loading screen (native client)
+
+Implement `ModHooks::level_loading_style` to change the vanilla loading screen
+shown while a world opens, a dimension transition runs, or a respawn loads.
+`LevelLoadingStyleEvent` carries the `reason`, the normalized `progress` when one
+is shown, and the mutable `LevelLoadingStyle` for that frame. The default is
+`LevelLoadingStyle::new()`: the reason's stock background (panorama, portal
+overlay or dark end fill), a black progress-bar track and a green fill. Colors
+are straight-alpha ARGB; `background = Some(color)` covers the stock background
+before the map, text and bar paint. A custom screen from
+`dimension_transition_screen_draw` draws itself and does not call this hook; the
+saving-world progress screen is not styled here either. Client only, not Wasm.
+
+Read `host.dark_mojang_studios_background()` for `Options.darkMojangStudiosBackground`
+at render time:
+
+```rust,ignore
+fn level_loading_style(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut LevelLoadingStyleEvent<'_>,
+) {
+    if host.dark_mojang_studios_background() {
+        event.style.background = Some(0xFF10_1420);
+        event.style.bar_background = 0xFF1A_2234;
+        event.style.bar_fill = 0xFF85_D7FF;
+    }
+}
+```
+
+## Showing something only with a HUD layer
+
+To draw a badge on the hotbar that goes away whenever the hotbar does, register a `HudElement` with
+the hotbar as its `parent`:
+
+```rust,ignore
+fn register_hud_elements(
+    &self,
+    _: &RegistrationContext,
+    event: &mut RegisterHudElementsEvent<'_>,
+) {
+    event.elements.push(HudElement::new(
+        "mymod:badge",
+        GuiLayerPlacement::Below("minecraft:hotbar".into()),
+        "minecraft:hotbar",
+    ));
+}
+```
+
+Draw it in `gui_layer_draw`, like a layer from `register_gui_layers`. It shows exactly when its
+parent draws something: not when another mod cancels the parent, and not when the parent has nothing
+to draw, such as `minecraft:vehicle_health` off a mount. The parent may be a vanilla layer, a
+`GuiLayer` or another element, and the element may be placed below or above it.
+
+The `gui_layer` hooks fire for the element every frame, even if it turns out not to show, because
+the parent may draw after it. What they drew is then taken back.
+
+## Drawing over the crosshair
+
+Use `gui_layer_post` with `event.layer == "minecraft:crosshair"` to draw above vanilla's crosshair
+sprite and attack indicator. The event's `DrawContext` uses GUI pixels. The hook runs whenever the
+crosshair layer is dispatched, including when a mod cancels `gui_layer_pre` and the vanilla layer is
+skipped. Keep the same first-person, spectator and debug-crosshair gates as the indicator you are
+adding. `ClientHost::crosshair_living()` is `true` when vanilla sees an alive
+living target inside the current main-hand attack reach. `ClientHost::local_attack_strength_scale(0.0)`
+reads the predicted main-hand charge used by the HUD.
+
+```rust,ignore
+fn gui_layer_post(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut GuiLayerPostEvent<'_>,
+) {
+    if event.layer != "minecraft:crosshair" || !host.crosshair_living() {
+        return;
+    }
+    let [w, h] = event.draw.size();
+    let [cx, cy] = [((w - 15.0) / 2.0).floor() + 7.0, ((h - 15.0) / 2.0).floor() + 7.0];
+    event.draw.fill([cx - 3.0, cy - 3.0, 2.0, 1.0], 0xFFFFFFFF);
+}
+```
+
+Use `gui_layer_pre` when the vanilla crosshair itself must be hidden or replaced. The existing
+`gui_layer_post` surface also fires for a mod layer placed around the vanilla crosshair, so another
+mod can wrap that layer in the same way.
+
+## Which contextual bar is up
+
+The bar above the hotbar is one of the jump bar, the locator bar, the experience bar, or none
+(`Hud.nextContextualInfoState`). `host.current_contextual_bar()` reads that choice as a
+`ContextualBar` (`Empty`, `Experience`, `Locator`, `JumpableVehicle`), the same value the
+`minecraft:contextual_info_bar` layer body branches on. A mod painting in `gui_layer_post` gates
+on it instead of re-deriving the choice from the waypoint, mount and experience reads, which
+cannot see the jump recharge or the experience window's exceptions. It reports the choice, not
+whether the HUD is drawn: F1 still hides the drawing. Outside a client world it is `Empty`.
+
+`host.set_experience_bar_pinned(true)` pins vanilla's own experience bar as the contextual bar for
+your mod, so it stays up over the locator bar with your layer painted over it; `false` releases
+your mod's pin. Each mod holds its own pin, and the bar stays pinned while any enabled mod holds
+one. The pin never beats the jump bar: while the player controls a jumpable mount it is
+suppressed, the vanilla choice stands, and it takes effect again on dismount. In creative and
+spectator there is no experience bar to pin. Set it from a tick or setup when a setting changes,
+not from a draw hook; it returns `false`, recording nothing, when the call is not a mod's.
 
 ## Where vanilla's layers drew
 
@@ -208,3 +459,48 @@ fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_
   frame late.
 - **Cost.** The HUD keeps one box per layer, measured as it draws; the call is a lookup. Native
   and wasm mods make the same call.
+
+## Showing a title
+
+`set_title`, `set_subtitle`, `set_title_times` and `clear_titles` on the client
+host mirror `Hud.setTitle`, `setSubtitle`, `setTimes` and `clearTitles`, next to
+`show_action_bar`. A mod title shares the one slot with the server: a server
+title packet replaces a mod's title and vice versa, and nothing is sent to the
+server. The subtitle shows only under a title, and setting it does not restart
+the timer. Fade times default to 10, 70 and 20 ticks; a negative value in
+`set_title_times` keeps the current time for that part, and
+`set_title_times(10, 70, 20)` restores the defaults. Read what is showing with
+`client_titles()`.
+
+## Replacing text in the Tab list, sidebar and text displays
+
+`drawn_text(kind, text)` is asked for each text just before it is drawn: Tab list names, `list` objective numbers,
+header and footer; the sidebar's title, lines and the number or text beside them; and text display entities. `kind` is
+a `DrawnTextKind`; match it with a `_` arm, more may be added. `text` is a component tree (a name is often a team
+prefix, the name and a suffix), so look in `children` too, and in a translation's `arguments`. A call does not mean the
+text ends up on screen: a spectator's Tab score, or a text display culled at its glyphs, can still be asked about.
+
+```rust
+fn drawn_text(&self, _: &dyn ClientHost, event: &mut DrawnTextEvent<'_>) {
+    fn hide(text: &mut mod_api::Text) {
+        use mod_api::text::TextContent;
+        match &mut text.content {
+            TextContent::Literal(s) => *s = s.replace("Steve", "Alex"),
+            TextContent::Translatable { arguments, .. } => arguments.iter_mut().for_each(hide),
+            _ => {}
+        }
+        text.children.iter_mut().for_each(hide);
+    }
+    hide(event.text);
+}
+```
+
+Column widths, the sidebar's width, a text display's wrapping and its background follow your text. Only the drawing
+changes: `client_tab_list`, `client_sidebar` and `client_display_text` still read what the server sent, and the list
+keeps its order. It is asked every frame, so a changed answer shows at once. Chat, name tags and tooltips have hooks of
+their own (`client_chat_received`, `render_name_tag`).
+
+## Who the Tab list shows
+
+`tab_list_players(entries)` runs while the player list is held up, with every listed player in vanilla's order. Reorder
+`entries` or remove some, and the rows, faces and narration follow. The list still stops at 80 rows.

@@ -4,7 +4,7 @@
 //! each file's removal. A late Cargo either blocks deletion or starts after it has completed.
 //! Only snapshotted files are selected. Same-user swaps inside caches are not a security boundary.
 pub use crate::native_cache::Error;
-use crate::native_cache::{locked, LockMode, Locked};
+use crate::native_cache::{locked, open_or_create, LockMode, Locked};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,13 @@ impl Access {
             }
             Err(error) => return Err(error.into()),
         };
-        if !path.starts_with(&data) {
+        // Per-instance caches live in the game home, outside the data folder
+        // in every supported layout: they take the shared scan below instead
+        // of an outright refusal. Anything outside both roots stays closed.
+        let in_game_home = crate::backend::game_home()
+            .canonicalize()
+            .is_ok_and(|home| path.starts_with(&home));
+        if !path.starts_with(&data) && !in_game_home {
             return Ok(Self::UninstrumentedGame);
         }
         let build = match crate::backend::build_dir().canonicalize() {
@@ -241,7 +247,7 @@ fn guard(directory: &Dir, relative: &Path) -> Result<Vec<Locked>, Error> {
     ] {
         if needed {
             locks.push(locked(
-                directory.open_with(name, &options)?.into_std(),
+                open_or_create(directory, name, &options)?.into_std(),
                 LockMode::Exclusive,
             )?);
         }
@@ -409,8 +415,17 @@ pub(crate) fn delete_game_unit_in(
 
 /// An exclusive claim on the instance folder `home`, refused as busy while a launch holds it.
 fn claim_instance(home: &Path) -> Result<crate::run_leases::Claim, Error> {
+    claim_instance_in(home, &crate::backend::data_dir())
+}
+
+/// [`claim_instance`] by the leases kept in the launcher's data folder `data`.
+pub(crate) fn claim_instance_in(
+    home: &Path,
+    data: &Path,
+) -> Result<crate::run_leases::Claim, Error> {
+    use horizon_platform::mod_package::locks::Release;
     let directory = Dir::open_ambient_dir(home, cap_std::ambient_authority())?;
-    crate::run_leases::Registry::open()?
+    crate::run_leases::Registry::with_release(data, Release::Unlock)?
         .lock(&directory, LockMode::Exclusive)
         .map_err(|error| error.on(home))
 }
@@ -457,11 +472,11 @@ fn delete_unit(
     let real_data = data.canonicalize()?;
     // The configured root may have an aliased ancestor (macOS /var or /tmp).
     // Resolve only that root, leaving the managed suffix for remove_unit's no-follow walk.
-    let rebased = path
-        .strip_prefix(&data)
-        .ok()
-        .filter(|_| data != real_data)
-        .map(|relative| real_data.join(relative));
+    let rebased = rebase_managed_root(path, &data, &real_data).or_else(|| {
+        let game_home = crate::backend::game_home();
+        let real_game_home = game_home.canonicalize().ok()?;
+        rebase_managed_root(path, &game_home, &real_game_home)
+    });
     let path = rebased.as_deref().unwrap_or(path);
     let registry = Registry::with_release(&real_data, Release::Close)
         .map_err(|error| Error::from(error).on(&data))?;
@@ -474,6 +489,13 @@ fn delete_unit(
         }
         Ok(())
     })
+}
+
+fn rebase_managed_root(path: &Path, root: &Path, real_root: &Path) -> Option<PathBuf> {
+    (root != real_root)
+        .then(|| path.strip_prefix(root).ok())
+        .flatten()
+        .map(|relative| real_root.join(relative))
 }
 
 fn contains_operational_locks(directory: &Dir, links: Links) -> Result<bool, Error> {

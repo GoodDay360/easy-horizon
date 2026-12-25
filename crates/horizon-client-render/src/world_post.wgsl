@@ -87,6 +87,13 @@ struct Taa {
     reproject: mat4x4<f32>,
     // xy: this frame's jitter in clip space; z: 1 when the history is unusable.
     jitter: vec4<f32>,
+    // The camera motion through a world warp (gfx/world_warp.rs `WarpedMotion`), when either
+    // frame is bent: `reproject` is a flat world's.
+    unproject: mat4x4<f32>,
+    previous: mat4x4<f32>,
+    offset: vec4<f32>,
+    warp: array<vec4<f32>, 2>,
+    previous_warp: array<vec4<f32>, 2>,
 };
 @group(0) @binding(2) var history: texture_2d<f32>;
 // The world's depth as an unfilterable float texture: naga's GLSL backend
@@ -95,6 +102,14 @@ struct Taa {
 // every backend.
 @group(0) @binding(3) var depth: texture_2d<f32>;
 @group(0) @binding(4) var<uniform> taa: Taa;
+
+// Where last frame drew the point this frame draws at `ndc` and `depth` (`WarpedMotion::
+// reproject`): unbent from this frame, moved to the previous camera, bent as it drew it.
+fn taa_warped_reproject(ndc: vec2<f32>, depth: f32) -> vec4<f32> {
+    let q = taa.unproject * vec4(ndc, depth, 1.0);
+    let flat = horizon_unwarp(q.xyz / q.w, taa.warp) + taa.offset.xyz;
+    return taa.previous * vec4(horizon_warp(flat, taa.previous_warp), 1.0);
+}
 
 // Catmull-Rom over the history in 5 bilinear taps: sharper than one under motion.
 fn sample_history(uv: vec2<f32>) -> vec3<f32> {
@@ -127,6 +142,30 @@ fn from_ycocg(c: vec3<f32>) -> vec3<f32> {
     return max(vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z), vec3(0.0));
 }
 
+// The picture is a pack's linear light (`Post::set_taa_source`), not the 2.2-encoded world: a
+// pipeline of its own, so the world's TAA does none of its work.
+override linear_light: bool = false;
+
+// Linear light is blended by its tone-mapped weight, or one very bright sample would outweigh
+// every other in the mean, the box and the blend. The 2.2-encoded world is left as it is.
+fn weigh(c: vec3<f32>) -> vec3<f32> {
+    if !linear_light {
+        return c;
+    }
+    // A pack's floats may be negative, NaN (no comparison holds) or infinite, which the
+    // history would keep: black, as the tonemap takes the first, and a half float's largest.
+    let light = select(vec3(0.0), min(c, vec3(65504.0)), c > vec3(0.0));
+    return light / (1.0 + max(light.r, max(light.g, light.b)));
+}
+
+// `weigh`'s inverse; a half float's largest value bounds it.
+fn unweigh(c: vec3<f32>) -> vec3<f32> {
+    if !linear_light {
+        return c;
+    }
+    return c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 65505.0);
+}
+
 // Moves `c` toward the box's centre until it lies inside (clipping keeps the
 // colour's hue where a per-channel clamp would shift it).
 fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
@@ -152,7 +191,9 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let last = vec2<i32>(size) - 1;
     let p = clamp(vec2<i32>(floor(drawn)), vec2(0), last);
     let centre = textureLoad(world, p, 0);
-    var lo = to_ycocg(centre.rgb);
+    let now = weigh(centre.rgb);
+    var lo = to_ycocg(now);
+    var brightest = 0.0;
     var hi = lo;
     // Mean and spread of the 3x3 (YCoCg): the history is clipped to a box around
     // the mean a few deviations wide, tighter than min..max, so that what changed
@@ -165,7 +206,11 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let q = clamp(p + vec2(x, y), vec2(0), last);
-            let c = to_ycocg(textureLoad(world, q, 0).rgb);
+            let light = weigh(textureLoad(world, q, 0).rgb);
+            if linear_light {
+                brightest = max(brightest, max(light.r, max(light.g, light.b)));
+            }
+            let c = to_ycocg(light);
             lo = min(lo, c);
             hi = max(hi, c);
             m1 += c;
@@ -174,10 +219,13 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
         }
     }
     let ndc = vec2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-    let previous = taa.reproject * vec4(ndc, near, 1.0);
+    var previous = taa.reproject * vec4(ndc, near, 1.0);
+    if taa.warp[0].x != 0.0 || taa.previous_warp[0].x != 0.0 {
+        previous = taa_warped_reproject(ndc, near);
+    }
     let uv = vec2(0.5, -0.5) * previous.xy / previous.w + 0.5;
     if taa.jitter.z > 0.0 || any(uv != clamp(uv, vec2(0.0), vec2(1.0))) {
-        return vec4(centre.rgb, centre.a);
+        return vec4(unweigh(now), centre.a);
     }
     // How far this pixel moved since the last frame, in output pixels.
     let speed = length((uv - in.uv) * vec2<f32>(textureDimensions(history)));
@@ -185,12 +233,16 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
     let wide = mix(1.25, 0.75, moving) * sigma;
-    let past = from_ycocg(clip_box(to_ycocg(sample_history(uv)), max(lo, mean - wide), min(hi, mean + wide)));
+    var past = from_ycocg(clip_box(to_ycocg(weigh(sample_history(uv))), max(lo, mean - wide), min(hi, mean + wide)));
+    if linear_light {
+        // A corner of the YCoCg box can be brighter than any of its colours, which `unweigh` blows up.
+        past = min(past, vec3(brightest));
+    }
     // How far the sample landed from this pixel's centre, in output pixels: a
     // Gaussian of it scales the new frame's share, so that frames whose sample
     // fell far away (most of them when upscaling) barely move the pixel. Under
     // motion the history is resampled every frame and blurs, so new frames weigh more.
     let off = (drawn - (vec2<f32>(p) + 0.5)) * vec2<f32>(textureDimensions(history)) / size;
     let share = mix(0.1, 0.3, moving) * exp(-2.0 * dot(off, off));
-    return vec4(mix(past, centre.rgb, share), centre.a);
+    return vec4(unweigh(mix(past, now, share)), centre.a);
 }

@@ -10,6 +10,7 @@ use mod_api::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
 
 /// The mod whose screen is open.
 const PROBE: &str = "pad_probe";
@@ -106,7 +107,7 @@ struct Draws<'a, 'g>(&'a Game<'g>, HudBatch);
 impl mod_api::DrawContext for Draws<'_, '_> {
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         self.0
-            .native_widget_text_field(&mut self.1, field, field.rect)
+            .native_widget_text_field(&mut self.1, field, field.rect, true)
     }
 }
 
@@ -132,29 +133,8 @@ fn a_controller_reaches_a_mod_screens_hooks_as_the_mouse_and_keyboard_do() {
     ) {
         return;
     }
-    let mut builder = winit::event_loop::EventLoop::builder();
-    #[cfg(target_os = "linux")]
-    {
-        use winit::platform::x11::EventLoopBuilderExtX11;
-        builder.with_x11().with_any_thread(true);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        builder.with_any_thread(true);
-    }
-    let event_loop = builder.build().unwrap();
-    #[allow(deprecated)]
-    let window = Arc::new(
-        event_loop
-            .create_window(
-                winit::window::Window::default_attributes()
-                    .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
-            )
-            .unwrap(),
-    );
-    let rows: [Row; 12] = [
+    let (_event_loop, window) = crate::game::set_pointer_tests::hidden_window([320, 240]);
+    let rows: [Row; 14] = [
         (
             "the mouse's click",
             |game, _, _| {
@@ -188,6 +168,27 @@ fn a_controller_reaches_a_mod_screens_hooks_as_the_mouse_and_keyboard_do() {
                 game.pad_pointer_button(&NoEventLoop, false, false);
             },
             &["raw 0 down", "press 0", "drag 0", "raw 0 up", "release 0"],
+        ),
+        (
+            "the pad's held press, the pointer moved by the mod",
+            |game, _, row| {
+                // The pad is in use: a bumped mouse would take the menu from it.
+                game.pad.in_use = true;
+                game.pad_pointer_button(&NoEventLoop, false, true);
+                assert!(
+                    (&*game as &dyn ClientHost).set_pointer([70.0, 45.0]),
+                    "{row}"
+                );
+                // The game's own move: no bumped mouse taking the menu from the pad, which
+                // keeps its press (the pad's own moves drag it, `pad_pointer_to`).
+                game.apply_pointer_request(&NoEventLoop);
+                assert_eq!(game.screen_mouse(), [70.0, 45.0], "{row}: moved");
+                assert!(game.pad.in_use, "{row}: still the pad's menu");
+                assert!(game.pad.menu.held[0], "{row}: still the pad's press");
+                game.pad_pointer_button(&NoEventLoop, false, false);
+                game.pad.in_use = false;
+            },
+            &["raw 0 down", "press 0", "raw 0 up", "release 0"],
         ),
         (
             "the pad's wheel",
@@ -273,6 +274,41 @@ fn a_controller_reaches_a_mod_screens_hooks_as_the_mouse_and_keyboard_do() {
                 "key key.keyboard.backspace",
                 "key key.keyboard.enter",
             ],
+        ),
+        (
+            "a GUI scale change is not a mouse takeover",
+            |game, _, row| {
+                game.renderer.as_mut().unwrap().resize(1282, 721);
+                game.settings.force_unicode = false;
+                game.settings.gui_scale = 2;
+                game.notify_window_resize();
+                game.settings.controller.enabled = true;
+                game.pad.in_use = true;
+                game.pad_pointer_to(&NoEventLoop, (214.0, 120.5));
+                game.pad_follow_resize(&NoEventLoop);
+                game.settings.gui_scale = 3;
+                game.notify_window_resize();
+                game.pad_menu_frame(&NoEventLoop);
+                assert!(game.pad.in_use, "{row}");
+                assert_eq!(game.cursor.input(), (214.0, 120.5), "{row}");
+                assert_eq!(game.pad.menu.pos, Some(game.cursor.input()), "{row}");
+
+                // A real move to that same GUI point hands the pointer back
+                // even if the scale changes again before the next poll.
+                let id = game.window.as_ref().unwrap().id();
+                let moved = WindowEvent::CursorMoved {
+                    device_id: DeviceId::dummy(),
+                    position: PhysicalPosition::new(160.0, 120.0),
+                };
+                game.handle_window_event(&NoEventLoop, id, moved, InputOrigin::User);
+                game.settings.gui_scale = 2;
+                game.notify_window_resize();
+                game.pad_menu_frame(&NoEventLoop);
+                assert!(!game.pad.in_use, "{row}");
+                assert_eq!(game.pad.menu.pos, None, "{row}");
+                assert_eq!(game.cursor.input(), (320.5, 180.5), "{row}");
+            },
+            &[],
         ),
         (
             "B, Escape kept by the screen",

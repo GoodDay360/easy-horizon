@@ -1,10 +1,15 @@
 # Drawing resolved models
 
 Register standalone models during `standalone_models`, then resolve their `ModelRef`
-through `RenderAssets::model` after resources are published. World render hooks receive
+through `RenderAssets::model` after resources are published, or resolve any block state
+directly with `RenderAssets::block_state_model(BlockStateId)` (weighted alternatives at seed
+42, with default block tints baked into the faces). World render hooks receive
 `WorldDrawContext`: submit transient copies with `draw_model_instances`, or retain
-copies in a group. GUI scenes, mobs and kept/spinning renderers use their
-CPU routes; groups are a world-drawing facility, not another renderer.
+copies in a group. Each `ModelInstance` supports an `0xAARRGGBB` `color` multiplier across
+every face (`with_color`, alpha below `0xFF` draws translucent) and a `hidden_faces` bitmask
+(`with_hidden_faces`, bits `0..=5` in down, up, north, south, west, east order). GUI scenes,
+mobs and kept/spinning renderers use their CPU routes; groups are a world-drawing facility,
+not another renderer.
 
 ## Bake-time standalone forms
 
@@ -105,11 +110,12 @@ let options = TerrainModelOptions::default()
 draw.terrain_model(self.belt, options)?;
 ```
 
-- Faces sample the animated block sprites, cull back faces and write colour and depth like
-  opaque terrain. Light is the draw's own, raised by each quad's emission.
-- `material`: `Model` keeps each quad's `render_type` (solid, `cutout`, `cutout_mipped`), and
-  a translucent quad refuses the draw. `Solid`, `Cutout` (alpha under 0.1 discarded, no
-  mipmaps) and `CutoutMipped` (under 0.5, mipmapped) choose one material for all quads.
+- Faces sample the animated block sprites, cull back faces and write colour and depth (opaque
+  or sorted translucent). Light is the draw's own, raised by each quad's emission.
+- `material`: `Model` keeps each quad's `render_type` (solid, `cutout`, `cutout_mipped` or
+  `translucent`, plus `force_translucent` quads in the translucent moving-block material).
+  `Solid`, `Cutout` (alpha under 0.1 discarded) and `CutoutMipped` (under 0.5)
+  choose one material for all quads. All use the mipmapped moving-block sampler.
 - `shade`: `Model` follows each quad's `shade` flag, `Off` turns directional shading off, and
   `Entity` shades every quad by the level's entity light directions. Full-bright light never
   turns shading off.
@@ -117,15 +123,45 @@ draw.terrain_model(self.belt, options)?;
   `uv_shrink_ratio` (`0.0..=1.0`, default `0.0`) pulls UVs towards each face's centre first,
   for a model baked with an older `FaceBakery`'s atlas shrink. The engine never guesses it.
 - `tint` (`0xRRGGBB`) multiplies only quads with a tint index.
+- `draw.terrain_model_colored(model, options, color)` multiplies every quad by
+  `color` (`0xAARRGGBB`) after baked colour and `tint`,
+  alpha included. An alpha below `0xFF` draws the model in the sorted translucent moving-block
+  material (alpha cutout 0.1, alpha blending, depth writes, min LINEAR / mag NEAREST mipmapped).
 - A stale handle returns `TerrainModelError::Model(ModelError)`. If any quad can't be drawn, the result is
-  `TerrainModelError::Refused` and nothing is drawn. That covers a translucent quad under
+  `TerrainModelError::Refused` and nothing is drawn. That covers an unknown render type under
   `Model`, a missing sprite, a pose that flattens the model, a ratio out of range, and a shift
   whose numbers aren't finite, whose sprites are unknown or whose source sprite no face uses.
 
+## Faces lit as text is
+
+What a block entity, mob or player submit hook draws is shaded by the way each face points, as
+an entity's model is (`Lighting`'s two level lights): a face towards north or south keeps about
+0.74 of its colour, east or west about 0.5, down 0.4, up all of it. An icon drawn in the world,
+such as a value box's frame, is drawn instead as vanilla draws text (`RenderTypes.text`): lit by
+its light and tint alone, the same from every side. `draw.set_shade(false)` draws so until
+`draw.set_shade(true)`:
+
+```rust,ignore
+draw.set_shade(false);
+draw.quad("mymod:icon/frame", corners, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
+draw.set_shade(true);
+```
+
+- It covers `quad`, `cube`, `block`, `model` and `model_part`. `text` and `fluid_box` are never
+  shaded by direction, `terrain_model` has its own `shade` option, and items keep their own lighting.
+- `unlit(true)` overrides both shading and light. You can still change either setting while
+  unlit. For example, after `set_shade(false)` and `unlit(false)`, faces use the current light
+  without directional shading.
+- Each call of the hook starts shaded. Kept geometry (`keep`) stays as it was drawn.
+- An unshaded `model` is drawn on the CPU, never as a prepared GPU copy, which the shader shades
+  by its normals.
+- Under a shader pack the faces reach the pack with their unshaded colour and their normal, and
+  the pack lights them as it lights the rest of the block entity or mob they are drawn on.
+
 ## Persistent groups
 
-- `host.create_group(model, capacity)` reserves up to 16,384 copies of a solid model.
-  Initial drawn length is zero. Translucent models are refused.
+- `host.create_group(model, capacity)` reserves up to 16,384 copies of a resolved standalone
+  or block-state model (opaque or translucent). Initial drawn length is zero.
 - `group.write(host, first, copies)` atomically overwrites a range and extends drawn
   length if needed. Unwritten slots start as white, full-bright identity copies at
   world origin. Invalid coordinates or light, or a range beyond capacity, change nothing.
@@ -172,21 +208,77 @@ let options = FluidBoxOptions::new(false, 4.0 / 1024.0);
 draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options)?;
 ```
 
-- The stack is `minecraft:water` or `minecraft:lava` with no components. Any other fluid,
-  an unresolved one or a component patch is `FluidBoxError::UnsupportedFluid`.
-- Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines.
-  Each tile keeps its place in the sprite. The box is not inset. `uv_shrink_ratio` is the
-  sprite's `TextureAtlasSprite.uvShrinkRatio` (`0.0..=1.0`), and `render_bottom` adds the bottom face.
-- The colour is the stack's tint (plain water `0xFF3F76E4`, lava white), never the biome's
-  water colour. `with_argb` replaces it, alpha included. Faces have no directional shading.
-  Sky light is the draw's own, and block light rises to the fluid's (lava 15).
+- The stack can be `minecraft:water`, `minecraft:lava`, or any fluid with a declared look
+  (`data/<mod>/horizon/fluid/<name>.json`). Data components on the stack are ignored.
+  `minecraft:empty` and unresolved fluids return `FluidBoxError::UnsupportedFluid`.
+- Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines; a
+  look with no sprite draws its tint flat. Each tile keeps its place in the sprite. The box is not
+  inset. `uv_shrink_ratio` is the sprite's `TextureAtlasSprite.uvShrinkRatio` (`0.0..=1.0`), and
+  `render_bottom` adds the bottom face.
+- The colour is the fluid's own tint (plain water `0xFF3F76E4`, lava white, or the look's tint
+  defaulting to grey `0xFF9A9A9A`), never the biome's water colour. `with_argb` replaces it, alpha
+  included. Faces have no directional shading. Sky light is the draw's own, and block light rises
+  to the fluid type's `light_level` (lava 15).
 - The faces use a material of their own: sorted far to near, alpha blended, culled from behind,
   and depth-writing. They draw with the block entities, before the level's translucent terrain,
   under shader packs too.
 - A stack of 0 draws nothing and returns `Ok` without checking `bounds`. Non-finite or reversed
   bounds, bounds beyond 1,048,576 blocks, a box of more than 65,536 tiled quads and a ratio out of range are
-  `FluidBoxError::InvalidBox`. Missing fluid sprites return
-  `FluidBoxError::MissingSprite`. A refusal draws nothing.
+  `FluidBoxError::InvalidBox`. Fluids with no declared look or whose sprite is missing from the
+  loaded resources return `FluidBoxError::MissingSprite`. A refusal draws nothing.
+
+To reuse the engine's resolved still sprite, tint, and block light level in custom blocks-atlas
+fluid geometry (or to scale the fluid's tint alpha for `FluidBoxOptions::with_argb`), query
+`host.fluid_look(&stack) -> Option<FluidLook>` on `ClientRenderClientHost`:
+
+```rust,ignore
+if let Some(look) = host.fluid_look(&tank.stack) {
+    let argb = (look.tint & 0x00FF_FFFF) | (alpha << 24);
+    let options = FluidBoxOptions::new(false, 4.0 / 1024.0).with_argb(argb);
+    draw.fluid_box(&tank.stack, bounds, options)?;
+}
+```
+
+`look.sprite` is the stitched blocks-atlas key (`minecraft:` stripped, e.g. `block/water_still`,
+`block/lava_still`, `missingno`; mod namespaces kept), ready to pass directly to
+`host.texture_sprites(&[&look.sprite])`. Flowing fluid IDs resolve to their source fluid's still
+appearance, and stack components do not affect the answer. Cache the result per frame and
+invalidate when `host.block_sprites_version()` changes.
+
+For a mod fluid the answer is its declared look alone (`data/<mod>/horizon/fluid/<name>.json`
+sprite and tint, light 0): a registered fluid model does not override the sprite here as it does
+in the world and item fluid rendering, and a look naming no sprite — or one the atlas lacks —
+answers `missingno` at the look's tint. A fluid with no declared look answers `None`.
+
+## A block entity away from its block
+
+A block entity, mob or player submit hook (or `render_hand`) draws a mod's block entity that is not
+in the world with `draw.block_entity(state, &entity)`: a block that a player carries, a block in a
+mob's hands, a block that moves. `entity` is a `SceneBlockEntity`, its type and saved fields, as a
+scene takes it; `state` is the block's state.
+
+```rust,ignore
+let state = host.block_state_id("mymod:crate[facing=north]")?;
+// the type the mod declared for the block, as placing it makes it
+let kind = host.block_states().block_entity_type(state)?;
+let mut fields = ModBlockEntityFields::default();
+fields.nbt = saved; // the block entity's saved data, as the block was taken up with it
+let entity = SceneBlockEntity::new(Identifier::parse(&kind)?, fields);
+draw.translate([-0.5; 3]); // the block's corner at the origin: the block is centred
+if draw.block_entity(state, &entity) {
+    draw.block(state.block(), &[("facing", "north")]); // the block's own model, if it has one
+}
+```
+
+- The block's part draws a copy of the entity with `block_entity_submit`, as it draws it in the
+  world, from the block's lower north-west corner under the current pose. The copy gets this
+  frame's partial tick, clocks and light, and this frame's block position. It has no world
+  around it, as a scene's block has none.
+- `keep` does nothing in the copy, and its `spin` parts are turned to this frame.
+- Only the block entity is drawn. Draw the block's model with `draw.block`.
+- It answers false, with nothing drawn, for an unknown state, for a block entity that no part
+  drew (a vanilla block entity among them), and for a call from inside such a draw: a block
+  entity that draws itself stops there.
 
 ## Before and after a living entity draws
 
@@ -196,8 +288,9 @@ Each mob and player in view gets the render hook pair once a frame, NeoForge's
 1. `render_player_pre(player, who, draw, hidden, canceled)`, for a player only (`who` is its
    profile name and whether it is this window's own);
 2. `render_living_pre(entity, draw, hidden, canceled)`, before the entity's model;
-3. `render_worn_equipment(entity, equipment)`, when neither pre hook canceled
-   ([below](#a-living-entitys-armour-and-held-items));
+3. `render_worn_equipment(entity, equipment)` and `render_living_tint(entity, tint)`, when neither
+   pre hook canceled ([below](#a-living-entitys-armour-and-held-items),
+   [tint](#tinting-a-mobs-or-players-own-model));
 4. the model and its vanilla layers, or in their place the renderer a mod registered for its type
    ([entity renderers](entity-renderers.md)), then the layers mods added to its type
    ([entity layers](entity-layers.md));
@@ -210,14 +303,85 @@ before the post (and queues the flames and the shadow after it): tracked in aris
 renderer has the same order, the renderer in the model's place, so it changes with arismoko/horizon#3915 too.
 
 `draw` starts at the entity's feet, turned with its body (+z the way it faces, +x its left, +y up,
-in blocks), and keeps what each hook draws. Setting `canceled` in a pre hook skips everything else
-of that entity this frame: its model (or its type's registered renderer), its layers, its name tag,
-shadow, flames, leash and glowing outline, and the post hooks. A mod that draws one entity's model of
+in blocks), and keeps what each hook draws. Setting `canceled` in a pre hook skips the entity's own
+drawing this frame: its model (or its type's registered renderer), its layers, its name tag, leash and
+glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge. A mod that draws one entity's model of
 its own draws it in `render_living_pre` and cancels; one that draws every entity of a type registers
-a renderer for the type instead; one that wants the name tag or the shadow then draws them itself, or doesn't cancel.
+a renderer for the type instead; one that wants the name tag then draws it itself, or doesn't cancel.
 Canceling only `render_living_pre` of a player still asks its `render_player_post`. An entity the
 frame culls gets neither hook. The game asks once a frame whether any mod listens to the four (and
 to `render_worn_equipment`), and with none builds nothing for them.
+
+## Models the game keeps
+
+`draw.model_part(&tree, sprite, tint)` sends the whole tree with each call. A native mod pays
+little for it, but a wasm mod sends the tree as JSON each time: a humanoid's tree is about
+15 KB, and a mob drawn in three texture passes sends it three times a frame. Hand the tree to
+the game once instead, and draw it by its handle with the poses of this frame:
+
+```rust,ignore
+static BODY_TREE: OnceLock<ModelPart> = OnceLock::new();
+static BODY: OnceLock<KeptModel> = OnceLock::new();
+
+fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+    if BODY_TREE.get().is_none() {
+        let tree = build_body(); // a MeshDefinition baked, or host.bake_layer(..)
+        let id = Identifier::parse("mymod:guard_body").unwrap();
+        // Keep the source tree whatever keep_model answers, so a refusal (say a tree past
+        // the part limit) still leaves something to draw with model_part below.
+        let _ = BODY_TREE.set(tree.clone());
+        match host.keep_model(&id, &tree) {
+            Ok(model) => { let _ = BODY.set(model); }
+            Err(e) => log::warn!("keep_model refused: {e}"), // draw with model_part then
+        }
+    }
+}
+
+// In the mob's draw:
+if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
+    let parts = [
+        PartOverride::new(tree.part_index("head").unwrap(), head_pose, true),
+        PartOverride::new(tree.part_index("body/quiver").unwrap(), PartPose::ZERO, has_bow),
+    ];
+    draw.kept_model(*model, &parts, "entity/villager/villager", 0xFFFFFF);
+    draw.kept_model(*model, &parts, "mymod:entity/guard/clothing", 0xFFFFFF);
+} else if let Some(tree) = BODY_TREE.get() {
+    // Apply the same frame to a copy so the next draw starts from the original pose.
+    let mut posed = tree.clone();
+    let head = posed.get_child_mut("head").unwrap();
+    head.load_pose(head_pose);
+    head.visible = true;
+    let quiver = posed.get_child_mut("body").unwrap().get_child_mut("quiver").unwrap();
+    quiver.load_pose(PartPose::ZERO);
+    quiver.visible = has_bow;
+    draw.model_part(&posed, "entity/villager/villager", 0xFFFFFF);
+    draw.model_part(&posed, "mymod:entity/guard/clothing", 0xFFFFFF);
+}
+```
+
+- `host.keep_model(id, &tree)` keeps a copy of the tree under `id`, in a namespace of the mod
+  (not `minecraft`). It keeps each part's pose at that moment, `visible`, `skip_draw`, the faces
+  and the children. The same id again replaces the tree and answers the same handle;
+  `host.free_model(id)` frees it, and its handle draws nothing from then on. A handle is never
+  given to another tree. Keep from a hook with a client host, such as `client_tick_post`.
+- `draw.kept_model(model, parts, sprite, tint)` draws exactly what `model_part` draws for the
+  same tree: the same faces, sprite, tint, glint, light and pose. Each `PartOverride`
+  gives one part a pose (as `load_pose` sets it) and whether it shows, for this draw only; a part
+  that does not show hides the parts under it. Parts not listed draw as kept. A part's index is
+  `tree.part_index("body/arm")`: the root is 0, then each part depth first in the order of
+  `children()`, so read it from the same tree you kept.
+- Limits: `KEPT_MODEL_MAX_PARTS` (256) parts and `KEPT_MODEL_MAX_POLYGONS` (8192) faces a tree;
+  `KEPT_MODEL_MOD_MODELS` (256) trees and `KEPT_MODEL_MOD_POLYGONS` (65 536) faces a mod.
+  `keep_model` refuses with `KeptModelError` (`NotOwned`, `TooManyParts`, `TooManyPolygons`,
+  `NotFinite`, `OverBudget`) and keeps nothing; `free_model` with `NotOwned` or `Unknown`. A draw
+  answers false and draws nothing for an unknown handle or sprite, an index not below
+  `model.parts`, more than 256 overrides, or a pose that is not finite. Keeping the same id
+  again replaces the tree under the same handle, so an earlier `KeptModel` can carry a stale
+  part count: draw with the handle the latest `keep_model` answered.
+- Lifetime: until `free_model` or the game's end. A resource reload, a new renderer, and leaving
+  or joining a world keep the model: it holds no texture, and the sprite is looked up by name
+  at each draw.
+- An engine without these calls refuses a wasm mod that imports them, whole, when it loads.
 
 ## A player's or humanoid's parts
 
@@ -243,6 +407,29 @@ Typed humanoid parts have separate storage, so all twelve fit alongside the eigh
   armour, held items and other layers keep every part, and the cape, a layer of its own, stays.
 - In `render_player_pre`, `hidden.hide_named("cape")` leaves out the player's cape instead (vanilla's
   `showCape`): what a mod's armour over the back needs, as Mekanism's MekaSuit hides it.
+
+## Tinting a mob's or player's own model
+
+`render_living_tint(entity, tint)` colours the model vanilla draws, or makes it see-through, without
+replacing it. It is asked once a frame for each mob and player in view, this window's own included,
+right after `render_living_pre` when neither pre hook canceled. `event.tint` starts white
+(`0xFFFFFFFF`, ARGB) and multiplies the model's own tint (`LivingEntityRenderer.getModelTint`: a
+tropical fish's base colour, a wet or angry wolf's), as vanilla's `ARGB.multiply` does. An alpha
+below 255 draws the model translucent, as vanilla draws an invisible teammate's; on a body the game
+already draws see-through it multiplies that body's alpha.
+
+```rust,ignore
+fn render_living_tint(&self, _: &dyn ClientHost, event: &mut RenderLivingTintEvent<'_>) {
+    if event.entity.custom_name == Some("ghost") {
+        event.tint = 0x80FF_FFFF; // half see-through
+    }
+}
+```
+
+Only the entity's own model takes the tint, with its emissive overlay and the parts a `.jem`
+textures itself. Its armour, held items and other layers, and the mods' layers, keep their colours:
+colour what it wears and holds with `render_worn_equipment` ([below](#a-living-entitys-armour-and-held-items)).
+A type drawn by a mod's registered renderer draws its own colours. With no listener nothing is asked.
 
 ## A player's skin for your own model
 
@@ -306,14 +493,109 @@ fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipm
 It is a hook of its own rather than a field of `RenderLivingPreEvent` so that wasm mods built
 before it keep loading.
 
+## Unlit drawing
+
+`BlockEntityDrawContext::unlit(true)` makes what is drawn next full bright with no directional
+shading, until `unlit(false)` or the end of the draw (each draw starts with it off). It is vanilla's
+`eyes` render type (`RenderTypes.eyes`: a spider's or an enderman's eyes) and NeoForge's unlit render
+types: every face shows its texture times its tint, whichever way it faces and however dark it is
+around it. It covers `quad`, `cube`, `block`, `model`, `model_part` and `item`, lit at full light
+(15 block, 15 sky, through the lightmap) whatever `set_light` says. Text keeps its own `glowing`;
+terrain models and fluids are unchanged. A model drawn unlit is drawn on the CPU, not as a prepared
+copy. It works alike in block entities, entity renderers and entity layers, which all draw through
+this context:
+
+```rust,ignore
+draw.unlit(true);
+draw.model_part(&self.eyes, "mymod:entity/golem_eyes", 0xFFFFFF);
+draw.unlit(false);
+```
+
+### Posing a player's body
+
+`set_player_pose(player, who, player_ref, pose)` lets a mod pose a player's head, body, arms and legs, as an emote
+or a body tracker does. It is asked once a frame for each other player in the level and for this
+window's own player, before the frame draws any of them, and only while a mod listens: with none,
+nothing is posed or built. `player` is the render state at the frame's partial tick (`partial`,
+`age`), so a mod times its animation between ticks itself; `who` is the profile name and whether it
+is this window's own player, and `player_ref` its handle, whose `uuid()` is the one the server knows the player
+by, so a pose a mod's payload names by UUID finds its model. A player whose name or UUID the client
+doesn't know yet is not asked, as for `render_player_pre`.
+
+`pose` is a `PlayerBodyPose` holding the six `POSABLE_PARTS` (`Head`, `Body`, `RightArm`,
+`LeftArm`, `RightLeg`, `LeftLeg`): `at_rest(part)` before any animation, `vanilla(part)` as vanilla
+posed it this frame (walking, swinging, sneaking, a Horizon emote laid over it) and `get(part)` as
+it draws. Each is a `PartPose` relative to the part's parent, in model pixels (y down) and radians.
+`set(part, part_pose)` draws the part with that pose this frame; it says `PoseError::NotPosable` for
+an outer layer and `PoseError::NotFinite` for a pose with a NaN or infinite number. `reset(part)`
+gives the part back to vanilla, straight. A part no listener set draws as vanilla posed it. A mod's own
+tests build the body with `PlayerBodyPose::new(at_rest, vanilla)`, two functions from a part to its pose.
+
+The arms, legs and body (`BENDABLE_PARTS`) also bend half way down, at the elbow, knee or waist,
+as bendy-lib bends them: `set_bend(part, axis, angle)` turns the limb's lower half (the body's
+upper half) by `angle` radians about the horizontal axis through the joint that is the model's x
+axis turned by `axis` radians about y. At `axis` 0 it bends as `x_rot` turns the part: a negative
+angle swings a forearm forwards (raised to the chest), a positive one bows the chest forwards; at
+`axis` π/2 it bends sideways. It says `PoseError::NotBendable` for any other part
+and `bend(part)` gives back `(axis, angle)`. The bend is relative to the limb's own pose, vanilla's
+or the one a mod set, and the sleeve or trouser leg, armour and a held item follow the lower half;
+the jacket, chestplate, cape and elytra follow the body's upper half. The head and arms are parts
+of their own, not the body's: to carry them with a bowing chest, turn their poses about the waist
+(6 pixels down the body, the joint) as well, as PlayerAnimationLibrary does for its `torso` bend.
+
+The whole model also moves, turns and scales as one: `set_root(part_pose)` takes a `PartPose`
+whose `x`, `y`, `z` move it in model pixels (y down: a negative `y` lifts it), whose rotations
+(radians, turned z, then y, then x) turn it about the middle of the body, 12 model pixels above
+the feet, and whose scales scale it about that point, as PlayerAnimationLibrary's `body` bone
+does. A whole turn or more is drawn as asked, not clamped, so a back flip goes round. Everything
+the model draws turns with it: its outer layers, armour, held items, cape, elytra and the layers
+mods added. The name tag and the shadow stay where vanilla puts them. `root()` gives it back,
+`reset_root()` draws the model where vanilla puts it again, and like the parts it lasts this
+frame only. It says `PoseError::NotFinite` for a NaN or infinite number.
+
+```rust,ignore
+fn set_player_pose(&self, _: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
+    // Wave: the right arm up, swinging at the frame's partial tick.
+    let t = event.player.age;
+    let mut arm = event.pose.vanilla(HumanoidPart::RightArm).unwrap();
+    arm.x_rot = -2.8;
+    arm.z_rot = 0.4 * (t * 0.5).sin();
+    let _ = event.pose.set(HumanoidPart::RightArm, arm);
+    // And the forearm bent forward, as far as it waves sideways.
+    let _ = event.pose.set_bend(HumanoidPart::RightArm, 0.0, -1.0 - arm.z_rot);
+}
+```
+
+- What a mod sets lasts this frame only: to hold a pose, set it every frame.
+- The outer layers follow the part they cover (the hat its head, a sleeve its arm), and so do
+  the armour, held items, cape, the layers mods added and the `parts` the post hooks get.
+- It is drawn the same on the GPU-posed path as on the CPU one. A bend turns a half whole (the
+  part is two boxes, not a bent mesh): a band between the halves fills the outer side, and at a
+  sharp bend its corners show a little past the part. A pack's custom player model (`.jem`) and
+  the first-person arms do not bend, and the `parts` the post hooks get give the arm, not the
+  forearm.
+- It is visual only, on this client: the server and other players see nothing of it.
+
 ## Text and animation in block entities
+
+`BlockEntityDrawContext::item_tinted` draws an item stack under the current pose like
+`BlockEntityDrawContext::item`, multiplying every vertex colour by a straight-alpha `0xAARRGGBB`
+tint (including tinted model layers). Below full alpha (`argb >> 24 < 255`), plain and foil item
+quads move to the translucent item sheet so they draw alpha-blended (in submission order, like
+the other translucent items); foil quads take a faded-glint sheet whose alpha follows the tint
+rather than stopping at the glint strength. `0xFFFFFFFF` matches `item` with no extra pass, and
+alpha `0` draws nothing and returns `false`.
 
 `BlockEntityDrawContext::text` draws a component under the current pose in font pixels,
 with its styles and the frame's light. Its RGB colour is opaque. Glowing text uses full
 light; `Some(0)` is a black outline, not an absent outline. `text` and `text_width`
 return the styled advance rounded up, as vanilla `Font.width` does. Use half that width
 to centre a line. Kept text retains its glyphs, including obfuscated glyph choices,
-until it is drawn again. Resource reload invalidates kept geometry.
+until it is drawn again. Kept block-entity geometry (`draw.keep()`) is invalidated
+when the dimension, block state, block entity, light, or font glyph cache changes;
+when resource packs reload, the renderer resets its atlas, or the world is left; or
+when the block entity goes undrawn for 100 game ticks (or game time jumps backwards)
+and is swept.
 
 Spinning parts use the client's animation clock: level-running texture ticks plus the
 level's partial tick, not the camera's partial tick or the server's day time. Pausing
@@ -340,8 +622,9 @@ water colour, including resource-pack water colormaps; other water indices retur
 A mod that colours things by the player's own textures without drawing them on the GPU
 (a map averaging each block's top, a software renderer) reads them with
 `sprite_pixels(&sprites)`. Find the sprites with `block_sprites` or `texture_sprites`;
-each answer is RGBA8, rows top to bottom, a square the arrays' edge on each side, so
-`rgba.len()` is edge × edge × 4. Resource packs are included. An animated sprite gives
+each answer is RGBA8, rows top to bottom, square (`rgba.len()` is edge × edge × 4):
+at the sprite's own native edge when it exceeded the arrays' chosen edge, and at the
+arrays' edge otherwise. Resource packs are included. An animated sprite gives
 the frame it starts on. A sprite past the arrays' layers gives `None`, and so does every
 sprite on a client that loaded no pixels.
 
@@ -349,3 +632,21 @@ The game keeps the pixels compressed once the GPU has them, and each call uncomp
 the whole store once: ask for every sprite you need in one call, and again only when
 `block_sprites_version` changes. One call returns at most 256 MiB, the default texture
 budget, and returns `Err` without reading anything past that; ask in parts then.
+
+## Item sprites
+
+Ask `item_sprites(&items)` for the sprites each item's default GUI model draws (resource
+packs included), resolved for a default stack with no components at seed 0. It is a
+published asset read, available in Setup, Reloading and World alongside `block_sprites`.
+
+Each `ItemSprites` entry lists:
+
+- `layers`: every distinct sprite (its `texture` and `tint_index`) drawn by the resolved
+  layers' baked quads, in draw order. Generated items report `layer0`, `layer1`, and so on
+  with their layer number as `tint_index`; block items report their faces' textures and
+  `tintindex` (`-1` for untinted). Layers drawn by a special model renderer (such as a
+  shield) have no quads and add nothing.
+- `particle`: the first layer's particle sprite, if it has one.
+
+Unknown item keys return `None`. Ask again after a resource pack reload: the answer is
+resolved against the packs loaded at call time.

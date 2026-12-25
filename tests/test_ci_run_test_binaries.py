@@ -8,8 +8,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import unittest.mock
+from tests.environment import patched_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci"))
@@ -41,7 +43,9 @@ class RunTestBinariesTests(unittest.TestCase):
         ])
         binaries = runner.test_binaries(messages)
         self.assertEqual([b["executable"] for b in binaries], ["/t/a"])
-        self.assertEqual(binaries[0]["cwd"], "/repo/crates/horizon-world")
+        expected_cwd = str(Path("/repo/crates/horizon-world"))
+        self.assertEqual(binaries[0]["cwd"], expected_cwd)
+        self.assertEqual(binaries[0]["env"]["CARGO_MANIFEST_DIR"], expected_cwd)
         self.assertEqual(binaries[0]["env"]["CARGO_PKG_NAME"], "horizon-world")
         self.assertEqual(binaries[0]["env"]["CARGO_CRATE_NAME"], "horizon_world")
 
@@ -99,6 +103,17 @@ class RunTestBinariesTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.report(result), ["a::bad", "a::plain"])
 
+    def test_test_binaries_run_without_wait4(self):
+        binary = {"label": "child", "executable": sys.executable, "cwd": str(ROOT), "env": {}}
+        for code, expected in ((0, "ok"), (17, "exit 17")):
+            with self.subTest(code=code), unittest.mock.patch.object(runner, "os", SimpleNamespace(environ=os.environ)):
+                result = runner.run_one(binary, {}, ["-c", f"print('child output'); raise SystemExit({code})"])
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    runner.report(result)
+                self.assertEqual(result["status"], expected)
+                self.assertIn("child output", output.getvalue())
+                self.assertIn("max RSS unavailable", output.getvalue())
+
     def test_the_log_gives_each_tests_status_and_time(self):
         # The records libtest writes (an ignored test's message follows `ignored:` and may hold spaces and colons).
         self.assertEqual(runner.read_log(
@@ -116,20 +131,48 @@ class RunTestBinariesTests(unittest.TestCase):
         self.assertEqual(runner.untimed({**result, "status": "exit 101"}), [])
         self.assertEqual(runner.untimed({**result, "listed": None}), ["(its tests could not be listed)"])
 
-    def test_a_harness_false_target_is_run_untimed(self):
+    def test_custom_harnesses_are_classified_from_the_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "Cargo.toml"
-            manifest.write_text('[package]\nname = "p"\n[[test]]\nname = "probe"\nharness = false\n[[test]]\nname = "plain"\n')
+            manifest.write_text('[package]\nname = "p"\n[lib]\nharness = false\n'
+                                '[[test]]\nname = "probe"\nharness = false\n[[test]]\nname = "plain"\n')
             self.assertFalse(runner.uses_libtest(str(manifest), {"name": "probe", "kind": ["test"]}))
             self.assertTrue(runner.uses_libtest(str(manifest), {"name": "plain", "kind": ["test"]}))
+            for kind in ("lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"):
+                with self.subTest(kind=kind):
+                    self.assertFalse(runner.uses_libtest(str(manifest), {"name": "p", "kind": [kind]}))
+            # A library with no `harness = false` is libtest's, so it is timed.
+            manifest.write_text('[package]\nname = "p"\n')
             self.assertTrue(runner.uses_libtest(str(manifest), {"name": "p", "kind": ["lib"]}))
-            binary = Path(directory) / "probe"
-            binary.write_text("#!/bin/sh\necho \"args=$*\"\n")
+
+    def test_an_untimed_binary_gets_only_the_callers_arguments(self):
+        # Python stands in for the custom harness, so this runs on every system: a libtest flag before `-c` would stop it.
+        binary = {"executable": sys.executable, "cwd": str(ROOT), "env": {}, "libtest": False}
+        result = runner.run_one(binary, {}, ["-c", "import sys; print(sys.argv[1:])", "--report-time"], timed=True)
+        with result["output"] as output:
+            output.seek(0)
+            self.assertEqual(output.read().strip(), "['--report-time']")
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("listed", result)
+        self.assertEqual(runner.untimed(result), [])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_a_custom_library_harness_keeps_only_caller_arguments_with_timing_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "crates/horizon-world"
+            package.mkdir(parents=True)
+            (package / "Cargo.toml").write_text('[lib]\nharness = false\n')
+            binary = root / "custom"
+            binary.write_text('#!/bin/sh\necho "args=$*"\n[ "$#" = 1 ] && [ "$1" = "--report-time" ]\n')
             binary.chmod(0o755)
-            result = runner.run_one({"executable": str(binary), "cwd": directory, "env": {}, "libtest": False},
-                                    {}, ["-Z", "unstable-options", "--report-time"], timed=True)
-            self.assertNotIn("listed", result)
-            self.assertEqual(runner.untimed(result), [])
+            cargo = self.fake_toolchain(root, [binary])
+
+            code, output = self.run_main("--jobs", "1", "--time-limits", "2,5", "--",
+                                         str(cargo), "test", "--", "--report-time")
+            self.assertEqual(code, 0, output)
+            self.assertIn("args=--report-time\n", output)
+            self.assertIn("0 tests timed", output)
 
     def test_a_listing_counts_only_when_it_is_the_plain_form_with_its_own_total(self):
         binary = {"executable": "x", "cwd": "."}
@@ -186,7 +229,7 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
             self.assertIn("::error::horizon-world lib.rs (timed): a::slow took 7.50s", output)
             self.assertIn("3 tests timed, 7.5 test-seconds in total; slowest: a::slow 7.50s", output)
             self.assertNotIn("no timed record", output)
-            with unittest.mock.patch.dict(os.environ, {"LOSE": "1"}):
+            with patched_environment({"LOSE": "1"}):
                 code, output = self.run_main("--jobs", "1", "--time-limits", "2,9", "--", str(cargo), "test")
             self.assertEqual(code, 1)
             self.assertIn("::error::horizon-world lib.rs (timed): 1 listed tests have no timed record in libtest's "
@@ -211,7 +254,7 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
                 ({"RETRY_SECONDS": "0.125", "RETRY_EXIT": "101"}, 1, "0.12s"),
                 ({"NO_RETRY_RECORD": "1"}, 1, "unavailable"),
             ]:
-                with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env):
+                with self.subTest(env=env), patched_environment(env):
                     code, output = self.run_main("--jobs", "2", "--time-limits", "2,5", "--", str(cargo), "test")
                     self.assertEqual(code, expected, output)
                     self.assertIn("--exact a::slow --test-threads=1 --logfile", output)
@@ -284,6 +327,110 @@ printf 'ok a::slow <7.500s>\\nok a::fast <0.001s>\\n' > "$log"
             cargo = self.fake_toolchain(root, [clean])
             code, _ = self.run_main("--jobs", "1", "--no-data-skips", "--", str(cargo), "test")
             self.assertEqual(code, 0)
+
+    def test_auto_jobs_is_capped_by_the_cpus_and_by_the_memory(self):
+        gib = 1 << 30
+        self.assertEqual(runner.auto_jobs(8, 8 * gib), 8)
+        self.assertEqual(runner.auto_jobs(16, 8 * gib), 8)  # 8 GiB holds 8 binaries of 1 GiB, not 16
+        self.assertEqual(runner.auto_jobs(16, 32 * gib), 16)
+        self.assertEqual(runner.auto_jobs(16, 32 * gib, 4096), 8)
+        self.assertEqual(runner.auto_jobs(4, 256 << 20), 1)  # never fewer than one
+        with self.assertRaises(ValueError):
+            runner.auto_jobs(4, 8 * gib, 0)
+
+    def test_runner_limits_are_positive_on_any_host(self):
+        cpus, memory = runner.runner_limits()
+        self.assertGreaterEqual(cpus, 1)
+        self.assertGreater(memory, 0)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_jobs_zero_is_auto_from_the_runner_limits_and_an_explicit_count_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "crates/horizon-world").mkdir(parents=True)
+            binary = root / "passing"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            cargo = self.fake_toolchain(root, [binary])
+            with unittest.mock.patch.object(runner, "runner_limits", return_value=(16, 8 << 30)):
+                code, output = self.run_main("--jobs", "0", "--", str(cargo), "test")
+            self.assertEqual(code, 0)
+            self.assertIn("--jobs 0: 16 CPUs, 8192 MiB memory, 1024 MiB per test binary -> 8 at once", output)
+            self.assertIn("running 1 test binaries, 8 at a time", output)
+            code, output = self.run_main("--jobs", "3", "--", str(cargo), "test")
+            self.assertEqual(code, 0)
+            self.assertNotIn("--jobs 0:", output)
+            self.assertIn("running 1 test binaries, 3 at a time", output)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_prebuilt_messages_feed_the_runner_without_relisting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "crates/horizon-world").mkdir(parents=True)
+            passing = root / "passing"
+            passing.write_text('#!/bin/sh\necho "cwd=$PWD pkg=$CARGO_PKG_NAME args=$*"\n')
+            passing.chmod(0o755)
+            cargo = self.fake_toolchain(root, [passing])
+            messages = root / "messages.json"
+            messages.write_text("\n".join([
+                "incidental output before Cargo JSON",
+                artifact(str(passing)).replace("/repo", str(root)),
+                json.dumps({"reason": "build-finished", "success": True}),
+                "incidental output after Cargo JSON", "",
+            ]))
+            code, output = self.run_main(
+                "--jobs", "1", "--from-messages", str(messages), "--", str(cargo), "test", "--workspace")
+            self.assertEqual(code, 0, output)
+            self.assertIn("cwd=", output)
+            self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_incomplete_or_failed_prebuilt_builds_do_not_run_any_test_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "crates/horizon-world").mkdir(parents=True)
+            passing = root / "passing"
+            passing.write_text('#!/bin/sh\necho "TEST EXECUTED"\n')
+            passing.chmod(0o755)
+            cargo = self.fake_toolchain(root, [passing])
+            messages = root / "messages.json"
+            record = artifact(str(passing)).replace("/repo", str(root))
+            succeeded = json.dumps({"reason": "build-finished", "success": True})
+            failed = json.dumps({"reason": "build-finished", "success": False})
+            cases = {
+                "failed": [record, failed],
+                "truncated": [record],
+                "missing success": [record, '{"reason":"build-finished"}'],
+                "non-boolean success": [record, '{"reason":"build-finished","success":1}'],
+                "duplicate footer": [record, succeeded, succeeded],
+                "failed then succeeded": [record, failed, succeeded],
+                "record after footer": [record, succeeded, record],
+                "malformed JSON": [record, '{"reason":"build-finished","success":'],
+                "malformed JSON after footer": [record, succeeded, '{"reason":'],
+            }
+            for case, lines in cases.items():
+                with self.subTest(case=case):
+                    messages.write_text("\n".join(lines) + "\n")
+                    result = subprocess.run(
+                        [sys.executable, runner.__file__, "--jobs", "1", "--from-messages", str(messages),
+                         "--", str(cargo), "test", "--workspace"],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("prebuilt cargo messages", result.stdout)
+                    self.assertNotIn("TEST EXECUTED", result.stdout)
+                    self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_missing_prebuilt_messages_fails_closed_without_listing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cargo = self.fake_toolchain(root, [])
+            code, output = self.run_main(
+                "--jobs", "1", "--from-messages", str(root / "absent.json"), "--", str(cargo), "test")
+            self.assertEqual(code, 1)
+            self.assertIn("reading the prebuilt cargo messages", output)
+            self.assertFalse((root / "cargo-args").exists(), "the listing pass must not run")
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
     def test_a_listing_without_test_binaries_fails(self):

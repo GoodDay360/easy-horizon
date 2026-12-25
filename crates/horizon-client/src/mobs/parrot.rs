@@ -10,7 +10,7 @@ use horizon_core::{
 };
 
 /// `Parrot.MOB_SOUND_MAP` (the happy ghast's is `SoundEvents.EMPTY`: "").
-const IMITATIONS: [(Species, &str); 41] = [
+const IMITATIONS: [(Species, &str); 42] = [
     (Species::Blaze, "entity.parrot.imitate.blaze"),
     (Species::Bogged, "entity.parrot.imitate.bogged"),
     (Species::Breeze, "entity.parrot.imitate.breeze"),
@@ -19,6 +19,7 @@ const IMITATIONS: [(Species, &str); 41] = [
     (Species::Creaking, "entity.parrot.imitate.creaking"),
     (Species::Creeper, "entity.parrot.imitate.creeper"),
     (Species::Drowned, "entity.parrot.imitate.drowned"),
+    (Species::Frostbite, "entity.parrot.imitate.frostbite"),
     (
         Species::ElderGuardian,
         "entity.parrot.imitate.elder_guardian",
@@ -445,6 +446,23 @@ mod tests {
         assert_eq!((sound, volume), ("entity.parrot.imitate.zombie", 0.7));
         assert_eq!(pitch.to_bits(), 0x3f8b_df3a);
         assert_eq!(random.next_int_bound(1_000_000), Ok(475_581));
+        // A silent owner: `imitateNearbyMobs` returns before its coin, so
+        // neither the coin nor the candidate pick is drawn — the pitch
+        // comes from the first two floats and the tail follows directly
+        // (the same Java Random checkpoint arithmetic as above).
+        let mut random = LegacyRandom::new(4096);
+        let (sound, volume, pitch) = shoulder_sound(
+            crate::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
+            &mut random,
+            true,
+            true,
+            true,
+            &[("minecraft:zombie", false)],
+        )
+        .unwrap();
+        assert_eq!((sound, volume), ("entity.parrot.ambient", 1.0));
+        assert_eq!(pitch.to_bits(), 0x3f58_300a);
+        assert_eq!(random.next_int_bound(1_000_000), Ok(402_339));
     }
 
     /// `ServerPlayer.playShoulderEntityAmbientSound`: with a mob to imitate

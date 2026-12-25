@@ -245,6 +245,8 @@ fn a_mannequins_glide_reaches_its_clients() {
                 spectator: false,
                 permission: 0,
                 horizon: true,
+                head_sync: false,
+                general_entity: false,
                 moved: true,
                 position: [0.0; 3],
                 view_distance: 10,
@@ -256,7 +258,7 @@ fn a_mannequins_glide_reaches_its_clients() {
             }],
             |_| Some(100),
         );
-        for body in packets {
+        for body in horizon_client::lan::Body::flatten(&packets) {
             let mut reader = Reader::new(&body);
             let id = reader.varint().unwrap();
             if let Ok(Clientbound::SetEntityData(data)) = Clientbound::decode(id, reader.rest()) {

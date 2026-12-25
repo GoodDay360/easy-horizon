@@ -41,7 +41,11 @@ impl HiveHost for GameHive<'_, '_> {
         if let Some(stay) = self.stay.get() {
             return stay;
         }
-        let stay = bee::bees_stay_in_hive(&self.game.mob_world_base(&[]));
+        // The values `mob_world_base` would hold, without building one (its
+        // teams pass over every entity of the level).
+        let game = &*self.game;
+        let raining = game.can_have_weather() && game.weather_levels(1.0).0 > 0.2;
+        let stay = bee::bees_stay_in(game.dimension_type(), game.world.day_time, raining);
         self.stay.set(Some(stay));
         stay
     }
@@ -62,9 +66,7 @@ impl HiveHost for GameHive<'_, '_> {
         let kind = horizon_client::entity_nbt::kind(tag)?;
         if !self
             .game
-            .res
-            .mob_data()
-            .entity_has("minecraft:beehive_inhabitors", &kind)
+            .entity_type_is("minecraft:beehive_inhabitors", &kind)
         {
             return None;
         }
@@ -92,7 +94,7 @@ impl HiveHost for GameHive<'_, '_> {
             .play(&format!("minecraft:{name}"), Some(at), 1.0, 1.0);
     }
     fn set_changed(&mut self, at: [i32; 3]) {
-        self.game.world.modified.insert((at[0] >> 4, at[2] >> 4));
+        self.game.world.mark_dirty((at[0] >> 4, at[2] >> 4));
     }
 }
 
@@ -395,6 +397,10 @@ impl Game<'_> {
                 1.0,
                 1.0,
             );
+            // `level.playSound(player, BOTTLE_FILL)`: the actor's own client
+            // played it from its prediction, so a guest actor is left out
+            // of the resend (see `keep_guest_actor_sound`).
+            self.keep_guest_actor_sound("minecraft:item.bottle.fill");
             self.edit_block_use_stack(|cell| {
                 if let Some(s) = cell.as_mut() {
                     s.count -= 1;

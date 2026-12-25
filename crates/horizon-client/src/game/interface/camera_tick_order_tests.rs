@@ -50,7 +50,11 @@ fn the_camera_eases_toward_a_new_glide_pose_from_the_next_tick() {
     .unwrap();
     let (client, _server) = horizon_protocol::connection::Pipe::pair();
     game.connect_local(client, "CameraTickTest").unwrap();
-    game.remote.as_mut().unwrap().entity_id = 7;
+    let remote = game.remote.as_mut().unwrap();
+    remote.entity_id = 7;
+    // `hasClientLoaded`: LocalPlayer.tick waits for it.
+    remote.loaded_sent = true;
+    remote.level_load.finish();
     // Lit, empty columns around the player: LocalPlayer.tick runs, in the air.
     for x in -1..=1 {
         for z in -1..=1 {

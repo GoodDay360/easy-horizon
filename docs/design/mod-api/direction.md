@@ -5,23 +5,51 @@ explains the shape and why it is the one. The [trait mods page](../../modding/sr
 today; the [project board](https://github.com/users/arismoko/projects/1) and the pinned roadmap issue
 [arismoko/horizon#771](https://github.com/arismoko/horizon/issues/771) hold the work that is still open.
 
-## One clean break
+## One API
 
 A mod is written against one API, `mod_api` (the crate `horizon-mod-api`), and the API keeps one hook per
 moment. A hook whose NeoForge 26.3 counterpart exists takes its name, side and full contract. Two hooks at the
-same vanilla call site, `_v1` and `_v2` pairs included, are one hook, and the old one is deleted, not kept
-beside it. A veto before an action and a notice after it stay separate when vanilla runs code between them. A
-hook whose vanilla call site is gone leaves the catalog.
+same vanilla call site are one hook, and the old one is deleted, unless
+[an SDK has published it](#what-is-published-stays). A veto before an action and a notice after it stay separate
+when vanilla runs code between them. A hook whose vanilla call site is gone leaves the catalog.
 
-There are no shims: no aliases, deprecated names, fallback paths, version gates or "kept for old mods"
-branches. An old mod rebuilds, and the compiler says what moved. Removing a path updates every caller, the
-catalog, these docs, the tests and the sample mod in the same change. A hook with no NeoForge counterpart is
-judged on its merits like any other.
+What no published SDK has may still change freely: no aliases, deprecated names or fallback paths for it.
+Removing a path updates every caller, the catalog, these docs, the tests and the sample mod in the same change.
+A hook with no NeoForge counterpart is judged on its merits like any other.
 
 Every hook is declared once, in the catalog (`crates/horizon-mod-vocab/src/hooks/`): its name, side, contract,
 scope and `doc`. The generator writes everything repeated from it: the `Hooks` trait, the part traits, the
 `Host` traits, the dispatch and the [reference](../../modding/src/reference/api.md). A hook is added by declaring it, not by
 editing match arms.
+
+## What is published stays
+
+Once an SDK is published, its functions, hooks and types keep their shape. Something new gets a name of its own:
+
+- **A function or hook** keeps its arguments and its answer. One that needs more is a second one beside it.
+  `neighbor_changed_v2` and `use_animation_v2` replace the hooks they are named after: one part of a mod that has both
+  forms, to support older games too, is asked at the newer one only. The other pairs do what their docs say: both run,
+  or, as with `can_eat`, the older one is asked when no `can_eat_v2` answers.
+- **A closure or trait method the mod writes** keeps its arguments, as the mod's source names them.
+- **A struct mods write as a literal** gets no new field, not even one with a default: a literal that lists every field
+  stops compiling. A new call or a type of its own carries the value. A new type is
+  `#[non_exhaustive]` from its first SDK on, with a constructor if mods build it, and can then grow
+  ([struct kinds](struct-kinds.md)).
+- **What crosses to a wasm mod** stays readable for the mods built before. The marks and tables for that are in
+  [what a change is](../../modding/src/reference/sdk/02-surface.md#wasm-mods-on-a-later-build).
+
+A published part goes only when keeping it would be wrong or unsafe, or when the vanilla code it stood for is gone. The
+change note then says what breaks and how a mod moves.
+
+## What new API looks like
+
+These keep the next published mistakes away. The surface gate (`tools/ci/surface_report.py`) reminds you of them for what
+a pull request adds. It goes by names, so it can miss one; an exception needs a reason under `[allowed_new]` in
+`tools/ci/surface.toml`.
+
+- **A new struct** is `#[non_exhaustive]` with a constructor ([struct kinds](struct-kinds.md)).
+- **A new hook** carries `EntityRef`, `LivingRef` or `PlayerRef`, never a raw entity id or UUID.
+- **A new call** refuses with an error type of its own, never with a `String`.
 
 ## The `Host` is split by side
 
@@ -86,6 +114,7 @@ and [Parts](../../modding/src/concepts/parts.md).
 | New attribute types | `declare_attribute` | Startup declarations on the sides that load the mod | When the attribute catalog grows, before entity attribute rows resolve. The mod attributes append after the vanilla ones, sorted by mod id then attribute id — the network id order on every side running the same mods. |
 | Game rules and categories | `game_rule_bool`, `game_rule_category` | Startup, before the game validates and installs the rule schema | When the game uses the installed schema to load rule values and build the rule UI. |
 | Dimension, chunk generation, biome source and density function code, structure types, ticket controllers | `register_dimension`, `register_chunk_generator`, `register_biome_source`, `register_density_function_type`, `register_structure_type`, `register_ticket_controller` | Startup declarations, consumed by world setup and generation | When the world resolves its dimension, structure or ticket registrations; a density function type when density JSON naming it loads. |
+| Random-spread structure candidates | `register_structure_candidate_selector` | Native startup, logical server generation and locate | When a level stem opts a particular structure set into the selector. |
 | Controls bindings | `Registrar::register_key_mapping` | Startup registration, client consumer | When the client installs the bindings in Controls and restores saved bindings. |
 | Component tooltips | `Registrar::register_tooltip_appender` | Startup registration, client consumer | The item tooltip builder uses the callback for the registered component and placement. |
 | Server commands | `Hooks::register_commands` collects `Command` usages | Server, when opening a world and on explicit command refresh | After the server rebuilds the command tree. The server owns permission checks and sends the tree to players. |
@@ -248,4 +277,4 @@ says what stays local.
 The open work is not listed here, because a list in a page goes stale. It is on the
 [project board](https://github.com/users/arismoko/projects/1), grouped by phase, and the pinned roadmap issue
 [arismoko/horizon#771](https://github.com/arismoko/horizon/issues/771) gives the direction. A change to the mod API updates its
-catalog `doc` and the pages it affects in the same merge request, so this page and the reference follow the code.
+catalog `doc` and the pages it affects in the same pull request, so this page and the reference follow the code.

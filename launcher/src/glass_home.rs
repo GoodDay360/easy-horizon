@@ -10,15 +10,39 @@ use horizon_theme::glass::{fill, ink, radius};
 const TALL: f32 = 56.;
 
 const MOD_SCAN_BUSY_LABEL: &str = "Reading the mods";
-/// The window width from which Home's head is laid out as the mockup's `xl` (1280 px); under it
-/// Play and the version are narrower and the invite code takes what is left of their row. The
-/// account page and the theme editor also put their two columns side by side from it.
+/// The window width from which Home's head is laid out as the mockup's `xl` (1280 px): Play is
+/// wider from it (where the invite code goes is decided by measured widths, [`invite_slot`]).
+/// The account page and the theme editor also put their two columns side by side from it.
 pub(super) const WIDE: f32 = 1280.;
+/// The space between the action bar's buttons, and between its rows when the invite code wraps.
+const ACTION_GAP: f32 = 10.;
+/// How much wider the folder button grows when its ⋯ shows (36 px and an 8 px margin). The
+/// action bar always keeps this room after the folder, so the ⋯ never moves a neighbour or
+/// wraps the row under the pointer.
+const FOLDER_MORE: f32 = 44.;
+/// The widths [`invite_slot`] and the invite placeholder read, recorded by [`live_room`].
+const ACTIONS_ROOM: &str = "home-actions";
+const ACTION_BUTTONS_ROOM: &str = "home-action-buttons";
+const FRIEND_TEXT_ROOM: &str = "friend-code-text";
+/// The invite code field's widest, before the Join button's room (the mockup's 340 px with
+/// English "Join", whose room is 84 px).
+const FRIEND_TEXT_W: f32 = 340. - 84.;
+/// The field's narrowest beside the buttons, before the Join button's room: the short
+/// placeholder ("Paste an invite code") after the icon. Narrower, it goes under them.
+const FRIEND_MIN_TEXT_W: f32 = 196.;
 /// The window width from which pages put their head and cards side by side (Overview, Mods,
 /// Versions, Settings' About); under it they stack, and Home's tabs drop their icons.
 pub(super) const SIDE_BY_SIDE: f32 = 1200.;
 /// Under this window width the top bar's tabs tighten and Settings' sections go above the page.
 pub(super) const COMPACT: f32 = 1180.;
+
+/// Why Home's version chip carries the Outdated warning treatment.
+enum OutdatedChip {
+    /// Known earlier Minecraft version (e.g. `"26.3"`).
+    Minecraft(String),
+    /// Retained listed legacy release without Minecraft metadata in a grouped catalog.
+    Legacy,
+}
 
 /// The Version menu's state (Home's picker).
 #[derive(Default)]
@@ -46,17 +70,6 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let java = self.selected_instance().and_then(|i| i.java.clone());
-        // The invite code stays on the actions' row at every width (unlike the mockup's
-        // `xl:flex-row`, which moves it under them): on the right, 340 wide from 1280 px; under
-        // that it takes what is left, and the puzzle (the Mods tab below does the same) gives
-        // way to it.
-        let wide = self.window_width >= WIDE;
-        let mods = ui::big_icon("home-mods", "puzzle", &self.theme)
-            .tooltip(ui::tip(tr("Mods in this instance")))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.home_tab = home_tabs::HomeTab::Mods;
-                cx.notify();
-            }));
         // Instance settings: the sheet down the right side.
         let settings = |this: &mut Self, cx: &mut Context<Self>| {
             let instance = this.selected_instance().cloned()?;
@@ -66,45 +79,59 @@ impl Launcher {
                 None => "Edit this instance: its name, icon, version and more",
             };
             Some(
-                ui::big_icon("home-settings", "pencil-edit-02", &this.theme)
-                    .tooltip(ui::tip(tr(tip)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::General);
-                        cx.notify();
-                    })),
+                ui::big_icon(
+                    "home-settings",
+                    tr("Instance settings"),
+                    "pencil-edit-02",
+                    &this.theme,
+                )
+                .tooltip(ui::tip(tr(tip)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::General);
+                    cx.notify();
+                })),
             )
         };
-        let actions = if wide {
-            div()
-                .mt(px(32.))
-                .flex()
-                // One line, unlike the mockup's `flex-wrap`: at 1280 px the folder's ⋯ would wrap the
-                // row away from under the pointer, which hides it again.
-                .items_center()
-                .gap(px(10.))
-                .child(self.play_group(tag, prepared || java.is_some(), cx))
-                .children(Some(mods))
-                .children(self.folder_group(java.is_none(), cx))
-                .children(settings(self, cx))
-                .child(div().flex_1().min_w(px(22.)))
-                .child(self.glass_join_friend(tag, true, cx))
-        } else {
-            div()
-                .mt(px(32.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(self.play_group(tag, prepared || java.is_some(), cx))
-                        .children(self.folder_group(java.is_none(), cx))
-                        .children(settings(self, cx)),
-                )
-                .child(self.glass_join_friend(tag, false, cx))
+        // Play, the version, instance settings and the folder (no Mods button: the Installed
+        // mods tab right below is open by default). The folder goes last and its row keeps room
+        // for its ⋯, so the row is as wide hovered as not, and the room merges into the space
+        // before the invite code.
+        let folder = self.folder_group(java.is_none(), cx);
+        let reserved = if folder.is_some() { FOLDER_MORE } else { 0. };
+        let buttons = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(ACTION_GAP))
+            .child(self.play_group(tag, prepared || java.is_some(), cx))
+            .children(self.version_chip(cx))
+            .children(settings(self, cx))
+            .children(folder)
+            .child(live_room(&self.rooms, ACTION_BUTTONS_ROOM));
+        // The invite code stays on the buttons' row while it fits there at its narrowest, and
+        // only then goes under them, as wide as the buttons.
+        let pad = friend_code_padding_right(tr("Join"));
+        let slot = {
+            let rooms = self.rooms.borrow();
+            invite_slot(
+                rooms.get(ACTIONS_ROOM).copied(),
+                rooms.get(ACTION_BUTTONS_ROOM).copied(),
+                reserved,
+                (FRIEND_MIN_TEXT_W + pad, FRIEND_TEXT_W + pad),
+                self.window_width >= WIDE,
+            )
         };
+        let actions = match slot {
+            InviteSlot::Beside { .. } => div().flex().items_center().justify_between(),
+            InviteSlot::Below { .. } => div().flex().flex_col().items_start(),
+        }
+        .relative()
+        .mt(px(32.))
+        .gap(px(ACTION_GAP))
+        .child(buttons)
+        .child(self.glass_join_friend(tag, slot, cx))
+        .child(live_room(&self.rooms, ACTIONS_ROOM));
         div()
             .flex()
             .flex_col()
@@ -126,10 +153,11 @@ impl Launcher {
                 actions,
             ))
             .children(self.prepare_notice(cx).map(|notice| notice.mt(px(12.))))
+            .children(self.held_notice(cx).map(|notice| notice.mt(px(12.))))
             .children(
                 self.client_error
                     .clone()
-                    .map(|error| play_notice(error).mt(px(12.))),
+                    .map(|error| play_notice(tr(&error).into(), &self.theme).mt(px(12.))),
             )
     }
 
@@ -159,8 +187,6 @@ impl Launcher {
             .p(px(3.))
             .rounded(px(radius::LARGE))
             .bg(white(0.04))
-            .border_1()
-            .border_color(white(ui::edge::REST))
             .child(ui::pill_origin(&origin));
         for (i, (label, mark)) in [
             ("Horizon: your Horizon instances", horizon),
@@ -206,8 +232,6 @@ impl Launcher {
                 .top(px(3.))
                 .bottom(px(3.))
                 .rounded(px(radius::CONTROL - 1.))
-                .border_1()
-                .border_color(ui::color(ui::look().accent).opacity(0.6))
                 .bg(ui::color(ui::look().accent).opacity(0.2))
         });
         // The pill first, so the marks are drawn over it.
@@ -248,7 +272,6 @@ impl Launcher {
             44.,
             FontWeight::SEMIBOLD,
         );
-        let version = self.version_chip(cx);
         let whats_new = self.whats_new_link(cx);
         div()
             .mt(px(16.))
@@ -256,7 +279,7 @@ impl Launcher {
             .items_center()
             .gap(px(16.))
             .min_w_0()
-            .child(
+            .child(keyboard(
                 div()
                     .id("home-instance-icon")
                     .cursor_pointer()
@@ -266,7 +289,8 @@ impl Launcher {
                         cx.notify();
                     }))
                     .child(self.glass_instance_icon(&instance, 56.)),
-            )
+                &self.theme,
+            ))
             .child(
                 div()
                     .id("home-title")
@@ -290,13 +314,27 @@ impl Launcher {
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
-                    .children(version)
                     .children(whats_new),
             )
     }
 
+    /// "· 120 hours across all instances", beside the play time of the one Play starts.
+    pub(super) fn total_played_text(&self) -> Option<String> {
+        if matches!(
+            self.selected_game_state(),
+            SelectedGameState::SelectedRunning { .. }
+        ) {
+            return None;
+        }
+        let instance = self.selected_instance()?;
+        instance.last_played?;
+        let time = total_for(instance.played, self.instances.total_played)?;
+        let total = trf("{time} across all instances", &[("time", &time)]);
+        Some(format!("· {total}"))
+    }
+
     /// "You've played for 41 h 06 min! Last played today.", or how long it has run now; then
-    /// the players counts the launcher knows (not in the mockup).
+    /// the time in all instances and the players counts the launcher knows (not in the mockup).
     fn played_text(&self, cx: &mut Context<Self>) -> Div {
         let running_since = match self.selected_game_state() {
             SelectedGameState::SelectedRunning { since } => Some(since),
@@ -325,6 +363,7 @@ impl Launcher {
             },
             (None, None) => String::new(),
         };
+        let total = self.total_played_text();
         let link = |id: &'static str, label: String| {
             div()
                 .id(id)
@@ -344,22 +383,28 @@ impl Launcher {
                 }
             })
         });
-        let official = self.official_players.map(|count| {
-            link(
-                "official-players",
-                format!(
-                    "· {}",
-                    trf(
-                        "{count} on the official SMP",
-                        &[("count", &thousands(count))]
-                    )
-                ),
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.go(Page::Servers);
-                cx.notify();
-            }))
-        });
+        // The top-bar SMP pill already shows the live count when an official server is configured.
+        let official = self
+            .official_smp_address()
+            .is_none()
+            .then_some(self.official_players)
+            .flatten()
+            .map(|count| {
+                link(
+                    "official-players",
+                    format!(
+                        "· {}",
+                        trf(
+                            "{count} on the official SMP",
+                            &[("count", &thousands(count))]
+                        )
+                    ),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.go(Page::Servers);
+                    cx.notify();
+                }))
+            });
         // A local unsigned developer base is said as such, with its trust warning.
         let developer = self
             .selected_instance()
@@ -368,7 +413,7 @@ impl Launcher {
                 horizon_launcher::developer_install::instance_status(tag, backend::is_prepared(tag))
             });
         // A soft dark scrim keeps the line readable over the brightest sky (a low sun, snow).
-        ui::text(15., FontWeight::NORMAL, ink::STRONG)
+        ui::tabular(ui::text(15., FontWeight::NORMAL, ink::STRONG))
             .mt(px(10.))
             .ml(px(-10.))
             .px(px(10.))
@@ -380,6 +425,7 @@ impl Launcher {
             .flex_wrap()
             .gap(px(4.))
             .child(line)
+            .children(total)
             .children(playing)
             .children(official)
             .children(developer.map(|status| div().w_full().text_color(ui::warn()).child(status)))
@@ -458,22 +504,22 @@ impl Launcher {
         let mods = self
             .selected_instance()
             .filter(|i| i.java.is_none() && !building);
-        let mod_state = mods.and_then(|i| self.native_state_of(i, cx));
+        // While a switched mod is read again, the button keeps its look; a press waits for it.
+        let mod_state = mods.and_then(|i| self.native_state_shown(i, cx));
         let needs_build = matches!(
             mod_state,
             Some(native_status::State::NotBuilt | native_status::State::Outdated)
         );
+        let waiting_for_update = stable && update.is_some() && self.stable_update_waits();
         let busy: Option<(SharedString, Option<f32>)> =
             match (installing, self.preparing, is_selected_starting) {
                 (Some(p), _, _) => Some((tr("Updating").into(), Some(p))),
                 (_, _, _) if own.is_some() => Some((tr("Installing").into(), own.flatten())),
                 // A Stable update never replaces another download: it waits, and says so.
-                _ if stable && update.is_some() && self.stable_update_waits() => {
-                    Some((tr("Waiting for another download").into(), None))
-                }
+                _ if waiting_for_update => Some((tr("Waiting for another download").into(), None)),
                 (_, true, _) => Some((
                     tr("Preparing").into(),
-                    horizon_launcher::mojang::progress().map(|(d, n)| d as f32 / n.max(1) as f32),
+                    home::download_progress().map(|(d, n)| d as f32 / n.max(1) as f32),
                 )),
                 (_, _, true) => Some((
                     self.play_step
@@ -558,7 +604,14 @@ impl Launcher {
         let stop_pre_launch = (is_selected_starting || (other_is_starting && other_without_home))
             && self.pre_launch_stoppable();
         let stop_other = other_is_running && other_without_home && busy.is_none();
-        let more = if building || stop_pre_launch || stop_other {
+        let prepare_stop = prepare_stop(
+            self.prepare_job.is_some(),
+            installing,
+            own,
+            waiting_for_update || building || stop_pre_launch,
+        );
+        let stop_prepare = prepare_stop == Some(PrepareStop::Inline);
+        let more = if building || stop_pre_launch || stop_other || stop_prepare {
             div()
                 .id("play-cancel")
                 .occlude()
@@ -574,6 +627,8 @@ impl Launcher {
                 .child(ui::icon("stop", 18., glyph))
                 .tooltip(ui::tip(if building {
                     tr("Stop the build")
+                } else if stop_prepare {
+                    tr("Cancel preparation")
                 } else {
                     tr("Stop")
                 }))
@@ -584,10 +639,12 @@ impl Launcher {
                         if !this.native_stopping {
                             this.stop_native_build();
                         }
+                    } else if stop_prepare {
+                        this.cancel_preparation();
                     } else if stop_pre_launch {
                         this.stop_pre_launch();
-                    } else if let Some(client) = &this.client {
-                        client.kill();
+                    } else {
+                        this.stop_client();
                     }
                     cx.notify();
                 }))
@@ -607,8 +664,7 @@ impl Launcher {
                 160.
             }))
             .h(px(TALL))
-            .overflow_hidden()
-            .border_1()
+            .cut_straight()
             .rounded(px(radius::LARGE));
         let body = |label: SharedString, icon: &'static str| {
             div()
@@ -624,30 +680,26 @@ impl Launcher {
                 .font_family(horizon_theme::glass::FONT)
                 .text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
-                // The glyph leans into the press while the pointer is on Play.
-                .child(
-                    ui::icon(icon, 20., glyph)
-                        .group_hover("play-glyph", |s| s.ml(px(3.)).mr(px(-3.))),
-                )
+                // The glyph leans into the press while the pointer is on Play, and eases back
+                // when it leaves.
+                .child(crate::hover_move(
+                    &SharedString::from("play"),
+                    div()
+                        .id("play-glyph")
+                        .flex()
+                        .flex_none()
+                        .child(ui::icon(icon, 20., glyph)),
+                    |d, t| d.left(px(3. * t)),
+                ))
                 .child(label)
         };
         let busy_none = busy.is_none();
-        let passive_other = busy_none && other_game.is_some();
         let group = match busy {
             Some((label, progress)) => base
                 .bg(accent.opacity(0.35))
-                .border_color(accent.opacity(0.5))
+                .child(ui::filled(radius::LARGE, progress.unwrap_or(0.), accent))
                 .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h_full()
-                        .w(gpui::relative(progress.unwrap_or(0.).clamp(0., 1.)))
-                        .bg(accent),
-                )
-                .child(
-                    div()
+                    ui::tabular(div())
                         .relative()
                         .flex()
                         .flex_1()
@@ -661,20 +713,17 @@ impl Launcher {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(play_busy_caption(&label, progress)),
                 ),
-            None if is_selected_running => base
-                .bg(white(0.14))
-                .border_color(white(ui::edge::HOVER))
-                .child(
-                    body(tr("Stop").into(), "stop")
-                        .id("play")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if let Some(client) = &this.client {
-                                client.kill();
-                            }
-                            cx.notify();
-                        })),
-                ),
+            None if is_selected_running => base.bg(white(0.14)).child(keyboard_home_inside(
+                body(tr("Stop").into(), "stop")
+                    .id("play")
+                    .rounded(px(radius::LARGE))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.stop_client();
+                        cx.notify();
+                    })),
+                glyph,
+            )),
             None if other_game.is_some() => {
                 let (phase, label, _) = other_game.unwrap();
                 let dot_tone = match phase {
@@ -687,7 +736,6 @@ impl Launcher {
                     260.
                 }))
                 .bg(white(0.14))
-                .border_color(white(ui::edge::HOVER))
                 .text_color(white(ink::FULL))
                 .child(
                     div()
@@ -725,7 +773,7 @@ impl Launcher {
                 } else {
                     (ready, owner)
                 };
-                let press = play_press(ready, owner, false);
+                let press = play_press(ready, owner, self.pending_build_import.is_some());
                 let build_first =
                     needs_build && update.is_none() && matches!(press, PlayPress::Play);
                 let (label, icon) = match &update {
@@ -740,6 +788,9 @@ impl Launcher {
                 let main = match (&update, press) {
                     (None, PlayPress::Play) if build_first => {
                         main.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if this.native_state_pending(cx) {
+                                return;
+                            }
                             if this.play_blocked_by_migration() {
                                 cx.notify();
                                 return;
@@ -754,9 +805,8 @@ impl Launcher {
                         }))
                     }
                     (Some(_), _) if stable => {
-                        let release = stable_update.clone();
                         main.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(release) = release.clone() {
+                            if let Some(release) = stable_update.clone() {
                                 this.install_stable_update(release);
                             }
                             cx.notify();
@@ -768,6 +818,9 @@ impl Launcher {
                     })),
                     (None, PlayPress::Play) => {
                         main.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if this.native_state_pending(cx) {
+                                return;
+                            }
                             this.picker.open = false;
                             this.play();
                             cx.notify();
@@ -803,71 +856,67 @@ impl Launcher {
                     ui::accent2()
                 };
                 base.bg(ui::grad(135., accent, ui::color(far)))
-                    .border_color(white(0.16))
-                    .shadow(ui::glows(vec![
-                        // The site's primary: a light line along the top edge, a glow under it.
-                        gpui::BoxShadow {
-                            color: white(0.22),
-                            offset: gpui::point(px(0.), px(1.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.),
-                            inset: true,
-                        },
-                        gpui::BoxShadow {
-                            color: accent.opacity(0.7),
-                            offset: gpui::point(px(0.), px(6.)),
-                            blur_radius: px(22.),
-                            spread_radius: px(-8.),
-                            inset: false,
-                        },
-                    ]))
+                    .shadow(ui::glows(vec![gpui::BoxShadow {
+                        color: accent.opacity(0.7),
+                        offset: gpui::point(px(0.), px(6.)),
+                        blur_radius: px(22.),
+                        spread_radius: px(-8.),
+                        inset: false,
+                    }]))
                     .text_color(on_accent)
-                    .child(main)
-                    .child(ui::sheen(&SharedString::from("play")))
+                    .child(keyboard_home_inside(
+                        main.rounded(px(radius::LARGE)),
+                        on_accent,
+                    ))
+                    .child(ui::sheen(&SharedString::from("play"), radius::LARGE))
             }
         };
         // Ready to play: the accent's glow comes up under the pointer, a press dims it.
         let primary = !any_game_active && busy_none;
         let soft = ui::color(self.look.accent_soft);
-        let group = group
-            .id("play-group")
-            .group("play-glyph")
-            .when(primary, |d| {
-                d.hover(move |s| {
-                    s.border_color(white(0.34)).shadow(ui::glows(vec![
-                        gpui::BoxShadow {
-                            color: white(0.28),
-                            offset: gpui::point(px(0.), px(1.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.),
-                            inset: true,
-                        },
-                        gpui::BoxShadow {
-                            color: accent.opacity(0.95),
-                            offset: gpui::point(px(0.), px(12.)),
-                            blur_radius: px(34.),
-                            spread_radius: px(-8.),
-                            inset: false,
-                        },
-                        gpui::BoxShadow {
-                            color: soft.opacity(0.5),
-                            offset: gpui::point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(1.),
-                            inset: false,
-                        },
-                    ]))
-                })
-                .active(|s| s.opacity(0.92).shadow(Vec::new()))
-            });
-        let (group, more) = if passive_other {
-            (group, keyboard(more, &t))
-        } else {
-            (keyboard(group, &t), more)
-        };
+        let group = group.id("play-group").when(primary, |d| {
+            d.hover(move |s| {
+                s.shadow(ui::glows(vec![
+                    gpui::BoxShadow {
+                        color: accent.opacity(0.95),
+                        offset: gpui::point(px(0.), px(12.)),
+                        blur_radius: px(34.),
+                        spread_radius: px(-8.),
+                        inset: false,
+                    },
+                    gpui::BoxShadow {
+                        color: soft.opacity(0.5),
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(1.),
+                        inset: false,
+                    },
+                ]))
+            })
+            .active(|s| s.opacity(0.92).shadow(Vec::new()))
+        });
+        // Play and its menu are each pressed on their own, so each takes the focus; the group,
+        // which presses nothing, doesn't.
+        let more = keyboard(more, &t);
         let mut wrap = div().relative().child(group.child(more));
-        if open {
-            let locked = any_game_active || !busy_none;
+        // Don't attach the preparation's Stop to an unrelated download's
+        // progress, or replace a build's own Stop.
+        if prepare_stop == Some(PrepareStop::Separate) {
+            let cancel = hero_button("cancel-prepare", "stop", tr("Cancel preparation").into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_preparation();
+                    cx.notify();
+                }));
+            wrap = wrap
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(keyboard(cancel, &t));
+        }
+        // The menu eases in as it opens and back out as it closes ([`motion::toward`]).
+        let menu_in = motion::toward("play-menu", open, motion::POP);
+        if open || menu_in > 0. {
+            let locked = any_game_active || !busy_none || self.pending_build_import.is_some();
             let mut items: Vec<(&'static str, SharedString, String, bool, PlayItem)> = Vec::new();
             if !tag.is_empty() {
                 let version = backend::game_version(tag);
@@ -939,6 +988,11 @@ impl Launcher {
                     item
                 } else {
                     item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // Easing out, the menu is already closed: a key that reaches an item
+                        // (Enter again on the focused one) does nothing.
+                        if this.home_menu != HomeMenu::Play {
+                            return;
+                        }
                         this.home_menu = HomeMenu::None;
                         match what {
                             PlayItem::Prepare => this.prepare(backend::MinecraftFrom::Install),
@@ -961,8 +1015,21 @@ impl Launcher {
                     }))
                 });
             }
+            let p = menu_in;
             wrap = wrap.child(
-                deferred(div().absolute().top(px(TALL + 8.)).left_0().child(menu)).with_priority(1),
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(TALL + 8. - motion::POP_RISE * (1. - p)))
+                        .left_0()
+                        .opacity(p.clamp(0., 1.))
+                        .child(menu)
+                        // Easing out, it is already closed: a cover takes its presses.
+                        .when(!open, |d| {
+                            d.child(div().absolute().top_0().left_0().size_full().occlude())
+                        }),
+                )
+                .with_priority(1),
             );
         }
         wrap
@@ -983,19 +1050,158 @@ impl Launcher {
         )
     }
 
-    /// What the instance plays, at the title's right: "Latest version", "Nov 11 update",
-    /// "26.3 · Fabric 0.17". Its versions are in instance settings, which a click opens on
-    /// Installation.
+    /// A Horizon instance's Minecraft version label (`"26.4 · Latest"` or `"26.3 · Dec 13"`) and,
+    /// when it plays an outdated build (an earlier Minecraft version or a listed legacy untagged
+    /// release in a grouped catalog), the warning reason.
+    fn minecraft_chip(
+        &self,
+        instance: &horizon_launcher::instances::Instance,
+    ) -> Option<(String, Option<OutdatedChip>)> {
+        if instance.java.is_some() {
+            return None;
+        }
+        let Load::Ready(releases) = &self.releases else {
+            return None;
+        };
+        let newest = releases
+            .iter()
+            .find(|r| r.nightly.is_some() && !r.prerelease);
+        let tag = instance
+            .version
+            .as_deref()
+            .or_else(|| self.version_of(instance).map(String::as_str))
+            .or_else(|| newest.map(|r| r.tag.as_str()))?;
+        let grouped = horizon_launcher::version_groups::groups(releases);
+        let build = releases.iter().find(|r| r.tag == tag);
+        if let Some(minecraft) = self.minecraft_of_tag(tag) {
+            let when = match build {
+                Some(build) if newest.is_some_and(|n| n.tag == build.tag) => {
+                    tr("Latest").to_string()
+                }
+                Some(build) => glass_versions::published(&build.date, ""),
+                None => horizon_launcher::nightly::published(tag)
+                    .map(|(date, _)| glass_versions::published(&date, ""))
+                    .unwrap_or_else(|| self.version_label(tag)),
+            };
+            let outdated = grouped
+                .as_ref()
+                .filter(|g| g.current.minecraft != minecraft)
+                .map(|_| OutdatedChip::Minecraft(minecraft.to_owned()));
+            return Some((format!("{minecraft} · {when}"), outdated));
+        }
+        if grouped.is_some() && build.is_some() {
+            return Some((self.sheet_version(instance), Some(OutdatedChip::Legacy)));
+        }
+        None
+    }
+
+    /// What the instance plays, beside Play: "26.4 · Latest", "26.3 · Dec 6" (the Minecraft version
+    /// and, unless it is the newest build, the day its build came out), else "Latest version",
+    /// "Nov 11 update" or "26.3 · Fabric 0.17". When pinned to an outdated Minecraft version, styles
+    /// the button with a clear warning accent and an `Outdated` badge so players never forget.
     fn version_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let instance = self.selected_instance()?.clone();
-        let label = self.sheet_version(&instance);
-        Some(
+        let (label, outdated_chip) = match self.minecraft_chip(&instance) {
+            Some((label, outdated)) => (label, outdated),
+            None => (self.sheet_version(&instance), None),
+        };
+        let button = if let Some(outdated_reason) = outdated_chip {
+            let tip = match outdated_reason {
+                OutdatedChip::Minecraft(mc_ver) => trf(
+                    "Minecraft {version} is outdated and no longer supported. Change the version in instance settings.",
+                    &[("version", &mc_ver)],
+                ),
+                OutdatedChip::Legacy => format!(
+                    "{} — {}",
+                    tr("Outdated · Unsupported"),
+                    tr("Change the version in instance settings"),
+                ),
+            };
+            let id = SharedString::from("home-version");
+            let warn = ui::warn();
+            let danger = ui::danger();
+            track_hover(
+                div()
+                    .id(id.clone())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(TALL))
+                    .pl(px(14.))
+                    .pr(px(14.))
+                    .rounded(px(radius::CONTROL))
+                    .cut_straight()
+                    .bg(danger.opacity(0.20))
+                    .border_1()
+                    .border_color(warn.opacity(0.85))
+                    .cursor_pointer()
+                    .font_family(horizon_theme::glass::FONT)
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(white(ink::FULL))
+                    .active(|s| s.bg(danger.opacity(0.30)))
+                    .shadow(ui::glows(vec![
+                        gpui::BoxShadow {
+                            color: warn.opacity(0.22),
+                            offset: gpui::point(px(0.), px(1.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(0.),
+                            inset: true,
+                        },
+                        gpui::BoxShadow {
+                            color: warn.opacity(0.42),
+                            offset: gpui::point(px(0.), px(4.)),
+                            blur_radius: px(18.),
+                            spread_radius: px(-6.),
+                            inset: false,
+                        },
+                    ]))
+                    .child(ui::hover_edge(&id, radius::CONTROL, 0.06))
+                    .child(ui::sheen(&id, radius::CONTROL))
+                    .child(ui::icon("information-circle", 18., warn).relative())
+                    .child(div().relative().child(label))
+                    .child(div().relative().child(glass_versions::outdated_tag()))
+                    .tooltip(ui::tip(tip)),
+                id,
+            )
+        } else {
+            // Picking the Minecraft version matters now (#23669): an accent edge with a soft glow,
+            // and Play's sheen under the pointer, so it reads as the next thing to look at after Play.
+            let accent = ui::color(self.look.accent);
             hero_button("home-version", "package-01", label.into())
+                .h(px(TALL))
+                .cut_straight()
+                .border_color(accent.opacity(0.8))
+                .shadow(ui::glows(vec![
+                    gpui::BoxShadow {
+                        color: white(0.14),
+                        offset: gpui::point(px(0.), px(1.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    gpui::BoxShadow {
+                        color: accent.opacity(0.35),
+                        offset: gpui::point(px(0.), px(4.)),
+                        blur_radius: px(18.),
+                        spread_radius: px(-6.),
+                        inset: false,
+                    },
+                ]))
+                .child(ui::sheen(
+                    &SharedString::from("home-version"),
+                    radius::CONTROL,
+                ))
                 .tooltip(ui::tip(tr("Change the version in instance settings")))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
-                    cx.notify();
-                })),
+        };
+        Some(
+            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
+                cx.notify();
+            })),
         )
     }
 
@@ -1007,6 +1213,13 @@ impl Launcher {
         let home = instance.home.clone();
         let open = self.home_menu == HomeMenu::Folder;
         let opener = home.clone();
+        // The ⋯ slides open and fades in under the pointer, and back out when it leaves; a quick
+        // pass turns back from however far it got ([`motion::toward`]).
+        let shown = motion::toward(
+            "folder-more",
+            open || self.folder_hovered,
+            horizon_theme::MOVE,
+        );
         let more = div()
             .id("folder-more")
             .relative()
@@ -1014,18 +1227,14 @@ impl Launcher {
             .flex_none()
             .items_center()
             .justify_center()
+            .cut_straight()
             .h(px(40.))
-            .w(px(36.))
-            .mr(px(8.))
+            .w(px(36. * shown))
+            .mr(px(8. * shown))
+            .opacity(shown)
             .rounded(px(radius::CONTROL))
             .cursor_pointer()
-            .when(open, |d| {
-                d.w(px(36.))
-                    .mr(px(8.))
-                    .opacity(1.)
-                    .bg(white(fill::SELECTED))
-            })
-            .group_hover("folder-group", |s| s.w(px(36.)).mr(px(8.)).opacity(1.))
+            .when(open, |d| d.bg(white(fill::SELECTED)))
             .when(!open, |d| {
                 d.child(ui::back_tint(radius::CONTROL, white(fill::SELECTED)))
             })
@@ -1047,14 +1256,8 @@ impl Launcher {
             .h(px(TALL))
             .rounded(px(radius::LARGE))
             .bg(white(fill::BUTTON))
-            .border_1()
-            .border_color(white(if open {
-                ui::edge::STRONG
-            } else {
-                ui::edge::REST
-            }))
-            .child(ui::back_edge(radius::LARGE, 0.05, true))
-            .child(
+            .child(ui::back_edge(radius::LARGE, 0.05))
+            .child(keyboard(
                 div()
                     .id("home-folder")
                     .relative()
@@ -1070,14 +1273,24 @@ impl Launcher {
                         let _ = std::fs::create_dir_all(&opener);
                         crate::glass_toast::open(cx, &opener);
                     }),
-            )
-            .when(open || self.folder_hovered, |d| d.child(more))
+                &t,
+            ))
+            .when(shown > 0., |d| d.child(more))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.folder_hovered = *hovered;
                 cx.notify();
             }));
-        let mut wrap = div().relative().child(keyboard(group, &t));
-        if open {
+        // As wide with the ⋯ as without (the button and [`FOLDER_MORE`]), so it never moves a
+        // neighbour; the group itself takes only what it shows.
+        let mut wrap = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .w(px(TALL - 2. + FOLDER_MORE))
+            .child(keyboard(group, &t));
+        // The menu eases in as it opens and back out as it closes ([`motion::toward`]).
+        let menu_in = motion::toward("folder-menu", open, motion::POP);
+        if open || menu_in > 0. {
             let shots = home.join("screenshots");
             let count = std::fs::read_dir(&shots).map_or(0, |d| d.count());
             let mut items = vec![
@@ -1120,6 +1333,11 @@ impl Launcher {
             for (key, label, note, path) in items {
                 menu = menu.child(ui::menu_item(key, label.into(), note, false, &t).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // Easing out, the menu is already closed: a key that reaches an item
+                        // (Enter again on the focused one) does nothing.
+                        if this.home_menu != HomeMenu::Folder {
+                            return;
+                        }
                         this.home_menu = HomeMenu::None;
                         match &path {
                             Some(p) => {
@@ -1143,28 +1361,56 @@ impl Launcher {
                     &t,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.home_menu != HomeMenu::Folder {
+                        return;
+                    }
                     this.home_menu = HomeMenu::None;
                     this.open_instance_sheet(edit.clone(), glass_sheet::SheetTab::General);
                     cx.notify();
                 })),
             );
+            let p = menu_in;
             wrap = wrap.child(
-                deferred(div().absolute().top(px(TALL + 8.)).left_0().child(menu)).with_priority(1),
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(TALL + 8. - motion::POP_RISE * (1. - p)))
+                        .left_0()
+                        .opacity(p.clamp(0., 1.))
+                        .child(menu)
+                        // Easing out, it is already closed: a cover takes its presses.
+                        .when(!open, |d| {
+                            d.child(div().absolute().top_0().left_0().size_full().occlude())
+                        }),
+                )
+                .with_priority(1),
             );
         }
         Some(wrap)
     }
 
-    /// The invite code field (`JoinFriend`): 340 wide (`wide`), else what its row leaves, with a
-    /// shorter placeholder; the icon inside on the left, Join inside on the right.
-    fn glass_join_friend(&self, tag: &str, wide: bool, cx: &mut Context<Self>) -> Div {
+    /// The invite code field (`JoinFriend`), sized by `slot`: beside the buttons it takes what
+    /// their row leaves up to the mockup's 340 px, under them it is as wide as they are. The
+    /// placeholder is the full one whenever it fits, else the shorter one. The icon inside on
+    /// the left, Join inside on the right.
+    fn glass_join_friend(&self, tag: &str, slot: InviteSlot, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let focused = self.friend_focused;
         let join_label = tr("Join");
         let pr = friend_code_padding_right(join_label);
+        let short = ui::cut(
+            cx,
+            &self.rooms,
+            FRIEND_TEXT_ROOM,
+            tr("Paste a friend's invite code"),
+            horizon_theme::glass::FONT,
+            14.,
+            FontWeight::NORMAL,
+        );
         let field = div()
             .id("friend-code")
             .track_focus(&self.friend_focus)
+            .child(crate::pad_nav::field(&self.friend_focus))
             .flex()
             .items_center()
             .size_full()
@@ -1172,36 +1418,33 @@ impl Launcher {
             .pr(px(pr))
             .rounded(px(radius::LARGE))
             .bg(white(if focused { 0.09 } else { 0.06 }))
-            .border_1()
-            .border_color(if focused {
-                ui::color(ui::look().accent_soft).opacity(0.7)
-            } else {
-                white(ui::edge::REST)
-            })
             .relative()
-            .child(ui::back_edge(radius::LARGE, 0., true))
+            .child(ui::back_edge(radius::LARGE, 0.))
             .font_family(horizon_theme::glass::FONT)
             .text_size(px(14.))
             .text_color(white(ink::FULL))
             .cursor_text()
-            .overflow_hidden()
+            .cut_straight()
             .child(
                 div()
+                    .relative()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
                     .overflow_hidden()
+                    .child(live_room(&self.rooms, FRIEND_TEXT_ROOM))
                     .child(line_edit::content(
                         &self.friend_code,
                         &t,
                         focused,
                         false,
                         false,
-                        if wide {
-                            "Paste a friend's invite code"
-                        } else {
+                        if short {
                             "Paste an invite code"
+                        } else {
+                            "Paste a friend's invite code"
                         },
                     )),
             )
@@ -1219,6 +1462,12 @@ impl Launcher {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        let field = crate::a11y::text_input(
+            "friend-code",
+            field,
+            tr("Paste an invite code"),
+            self.friend_code.text().to_string(),
+        );
         let field = line_edit::mouse(field, cx, |this| &mut this.friend_code);
         let valid = horizon_friends::invite::parse(self.friend_code.text()).is_some();
         let can = valid && (tag.is_empty() || self.can_start(tag));
@@ -1231,11 +1480,12 @@ impl Launcher {
         } else {
             join.opacity(0.4).cursor_default()
         };
-        let wide_w = 340. + (pr - 84.);
         div()
             .relative()
-            .when(wide, |d| d.flex_none().w(px(wide_w)))
-            .when(!wide, |d| d.w(px(wide_w)).max_w_full())
+            .map(|d| match slot {
+                InviteSlot::Beside { min, max } => d.flex_1().min_w(px(min)).max_w(px(max)),
+                InviteSlot::Below { width } => d.flex_none().w(px(width)).max_w_full(),
+            })
             .h(px(TALL))
             .child(field)
             .child(
@@ -1249,7 +1499,8 @@ impl Launcher {
     }
 }
 
-pub(super) fn play_notice(message: String) -> Div {
+pub(super) fn play_notice(message: String, t: &Theme) -> Div {
+    let copied = message.clone();
     crate::glass::plate(radius::PANEL)
         .flex()
         .flex_col()
@@ -1269,6 +1520,20 @@ pub(super) fn play_notice(message: String) -> Div {
                         .child(message),
                 ),
         )
+        .child(
+            div().flex().child(
+                ui::button(
+                    notice_copy_id(&copied).into(),
+                    tr("Copy error").to_string().into(),
+                    crate::Kind::Ghost,
+                    t,
+                )
+                .debug_selector(|| "home-play-notice-copy".into())
+                .on_click(move |_, _, cx| {
+                    copy_to_clipboard(cx, gpui::ClipboardItem::new_string(copied.clone()));
+                }),
+            ),
+        )
 }
 
 /// Right padding for the invite code text field. In English ("Join"), the button is ~58 px wide,
@@ -1278,6 +1543,61 @@ pub(super) fn play_notice(message: String) -> Div {
 fn friend_code_padding_right(join_label: &str) -> f32 {
     let btn_width = 28. + (join_label.chars().count() as f32 * 8.5).max(30.);
     (8. + btn_width + 12.).max(84.)
+}
+
+/// Where Home's invite code field goes on the action bar, and how wide it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InviteSlot {
+    /// On the buttons' row, at the right: what the row leaves, from `min` up to `max`.
+    Beside { min: f32, max: f32 },
+    /// Under the buttons, `width` wide.
+    Below { width: f32 },
+}
+
+/// Where the invite code field goes. `room`: the action bar's width; `buttons`: its buttons'
+/// row, with `reserved` of it kept for the folder's ⋯ (both as laid out on the last frame, none
+/// before the first); `field`: the field's narrowest and widest. Beside the buttons whenever it
+/// fits there at its narrowest, else under them, as wide as the buttons show (at least its
+/// narrowest, at most the bar). Before the first frame, `wide` (the window is at least
+/// [`WIDE`]) guesses.
+fn invite_slot(
+    room: Option<f32>,
+    buttons: Option<f32>,
+    reserved: f32,
+    (min, max): (f32, f32),
+    wide: bool,
+) -> InviteSlot {
+    match (room, buttons) {
+        (Some(room), Some(buttons)) if buttons + ACTION_GAP + min <= room + 0.5 => {
+            InviteSlot::Beside { min, max }
+        }
+        (Some(room), Some(buttons)) => InviteSlot::Below {
+            width: (buttons - reserved).max(min).min(room),
+        },
+        _ if wide => InviteSlot::Beside { min, max },
+        _ => InviteSlot::Below { width: max },
+    }
+}
+
+/// Fills its (relative) parent and records the parent's laid-out width in `rooms` under `key`,
+/// as [`ui::room`] does, and asks for one more frame when that width changed: what reads it lays
+/// out by it, so a resize settles on the next frame rather than whenever something else redraws.
+fn live_room(rooms: &ui::Rooms, key: &'static str) -> impl IntoElement {
+    let rooms = rooms.clone();
+    gpui::canvas(
+        move |bounds, window, _| {
+            let width = f32::from(bounds.size.width);
+            let before = rooms.borrow_mut().insert(key.into(), width);
+            if before.is_none_or(|before| (before - width).abs() > 0.5) {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// The instance of one edition (`java`) an edition tab goes to: of those the player can select,
@@ -1301,8 +1621,6 @@ fn hero_button(id: &'static str, icon: &'static str, label: SharedString) -> Sta
             .pr(px(16.))
             .rounded(px(radius::CONTROL))
             .bg(white(fill::BUTTON))
-            .border_1()
-            .border_color(white(ui::edge::REST))
             .cursor_pointer()
             .font_family(horizon_theme::glass::FONT)
             .text_size(px(14.))
@@ -1311,7 +1629,7 @@ fn hero_button(id: &'static str, icon: &'static str, label: SharedString) -> Sta
             .text_color(white(ink::BODY))
             .hover(|s| s.text_color(white(ink::FULL)))
             .active(|s| s.bg(white(0.18)))
-            .child(ui::hover_edge(&id, radius::CONTROL, 0.06, true))
+            .child(ui::hover_edge(&id, radius::CONTROL, 0.06))
             .child(
                 ui::icon(icon, 18., white(ink::STRONG))
                     .group_hover(group, |s| s.text_color(white(ink::FULL)))
@@ -1341,6 +1659,12 @@ fn played_for(played: Duration) -> String {
         60..=119 => tr("1 hour").into(),
         m => trf("{count} hours", &[("count", &(m / 60).to_string())]),
     }
+}
+
+/// How long all instances were played together, when that reads as more than this one's time.
+fn total_for(played: Duration, total: Duration) -> Option<String> {
+    let time = played_for(total);
+    (total > played && time != played_for(played)).then_some(time)
 }
 
 /// When something was last played, as the mockup writes it: "just now", "25 min ago", "2 hours
@@ -1382,6 +1706,25 @@ fn launch_command(id: &str) -> String {
     format!("horizon-launcher play --instance {id}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareStop {
+    Inline,
+    Separate,
+}
+
+fn prepare_stop(
+    active: bool,
+    updating: Option<f32>,
+    installing: Option<Option<f32>>,
+    occupied: bool,
+) -> Option<PrepareStop> {
+    active.then_some(if updating.is_some() || installing.is_some() || occupied {
+        PrepareStop::Separate
+    } else {
+        PrepareStop::Inline
+    })
+}
+
 fn play_busy_caption(label: &str, progress: Option<f32>) -> String {
     match progress {
         Some(p) => format!("{label} {:.0}%", p * 100.),
@@ -1406,6 +1749,11 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div().w(px(300.)).child(play_notice(
                     "Could not read the instance settings. Check the file permissions and retry saving your settings.".into(),
+                    &Theme::for_appearance(
+                        backend::Appearance::Dark,
+                        horizon_launcher::themes::Accent::VIOLET,
+                        gpui::WindowAppearance::Dark,
+                    ),
                 ))
             }
         }
@@ -1414,6 +1762,44 @@ mod tests {
         let message = window.debug_bounds("home-play-notice-message").unwrap();
         assert!(message.right() <= px(300.));
         assert!(message.size.height > px(20.), "the error wraps");
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn play_notice_offers_a_copy_error_button(cx: &mut gpui::TestAppContext) {
+        struct ErrorNotice;
+
+        impl Render for ErrorNotice {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).child(play_notice(
+                    "Could not read the instance settings.".into(),
+                    &Theme::for_appearance(
+                        backend::Appearance::Dark,
+                        horizon_launcher::themes::Accent::VIOLET,
+                        gpui::WindowAppearance::Dark,
+                    ),
+                ))
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| ErrorNotice);
+        let copy = window.debug_bounds("home-play-notice-copy").unwrap();
+        assert!(copy.size.width > px(0.) && copy.size.height > px(0.));
+    }
+
+    #[test]
+    fn an_unrelated_install_keeps_its_progress_and_prepare_gets_its_own_stop() {
+        use PrepareStop::{Inline, Separate};
+        for (update, install) in [
+            (Some(0.5), None),
+            (None, Some(None)),
+            (None, Some(Some(0.2))),
+        ] {
+            assert_eq!(prepare_stop(true, update, install, false), Some(Separate));
+            assert_eq!(prepare_stop(false, update, install, false), None);
+        }
+        assert_eq!(prepare_stop(true, None, None, true), Some(Separate));
+        assert_eq!(prepare_stop(true, None, None, false), Some(Inline));
     }
 
     #[test]
@@ -1451,6 +1837,7 @@ mod tests {
             group: None,
             version: None,
             channel: Default::default(),
+            held: Default::default(),
             played: Duration::ZERO,
             last_played: last,
             launch: Default::default(),
@@ -1486,6 +1873,18 @@ mod tests {
     }
 
     #[test]
+    fn the_total_shows_only_when_it_says_more_than_the_instance() {
+        let total = |played: u64, all: u64| {
+            total_for(Duration::from_secs(played), Duration::from_secs(all))
+        };
+        assert_eq!(total(148_000, 432_000).as_deref(), Some("120 hours"));
+        // The only one played, minutes more elsewhere, and a total that could not be read.
+        assert_eq!(total(148_000, 148_000), None);
+        assert_eq!(total(148_000, 148_600), None);
+        assert_eq!(total(148_000, 0), None);
+    }
+
+    #[test]
     fn last_played_counts_hours_within_a_day_then_days() {
         let m = |min: u64| Duration::from_secs(min * 60);
         assert_eq!(since(m(0), 0, "2026-11-03"), "just now");
@@ -1495,6 +1894,53 @@ mod tests {
         assert_eq!(since(m(20 * 60), 1, "2026-11-02"), "20 hours ago");
         assert_eq!(since(m(30 * 60), 1, "2026-11-02"), "yesterday");
         assert_eq!(since(m(3 * 24 * 60), 3, "2026-10-31"), "Oct 31");
+    }
+
+    #[test]
+    fn the_invite_code_stays_beside_the_buttons_while_it_fits_at_its_narrowest() {
+        let field = (280., 340.);
+        // Room for the buttons, the gap and the narrowest field: one row, under 1280 px too.
+        assert_eq!(
+            invite_slot(Some(810.), Some(520.), FOLDER_MORE, field, false),
+            InviteSlot::Beside {
+                min: 280.,
+                max: 340.
+            }
+        );
+        // A pixel short: it goes under the buttons, as wide as they show (without the ⋯'s room).
+        assert_eq!(
+            invite_slot(Some(809.), Some(520.), FOLDER_MORE, field, true),
+            InviteSlot::Below { width: 476. }
+        );
+    }
+
+    #[test]
+    fn the_wrapped_invite_code_is_never_narrower_than_its_narrowest_nor_wider_than_the_bar() {
+        let field = (280., 340.);
+        assert_eq!(
+            invite_slot(Some(400.), Some(250.), FOLDER_MORE, field, false),
+            InviteSlot::Below { width: 280. }
+        );
+        assert_eq!(
+            invite_slot(Some(260.), Some(250.), 0., field, false),
+            InviteSlot::Below { width: 260. }
+        );
+    }
+
+    #[test]
+    fn before_the_first_frame_the_window_width_guesses_the_invite_codes_place() {
+        let field = (280., 340.);
+        assert_eq!(
+            invite_slot(None, None, FOLDER_MORE, field, true),
+            InviteSlot::Beside {
+                min: 280.,
+                max: 340.
+            }
+        );
+        assert_eq!(
+            invite_slot(Some(900.), None, FOLDER_MORE, field, false),
+            InviteSlot::Below { width: 340. }
+        );
     }
 
     #[test]

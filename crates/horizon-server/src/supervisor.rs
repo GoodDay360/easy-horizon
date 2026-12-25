@@ -35,6 +35,12 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long `stop` may take before the game is killed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the post-`Done` readiness probe retries while the game finishes its initial save and
+/// hands its control endpoint from the startup stub to the tick loop. Short, so `Running` (and with
+/// it `notification/server/started`) follows the game's first real answer within milliseconds.
+const READY_PROBE_INTERVAL: Duration = Duration::from_millis(15);
+/// How long the supervise loop waits between looks when nothing wakes it ([`Shared::wake`]).
+const SUPERVISE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A line from the supervisor, in the game's log format (`[HH:mm:ss] [thread/LEVEL]: message`, local time
 /// as the game's own lines), on stdout and in the log the API serves.
@@ -64,6 +70,15 @@ pub fn lock(dir: &Path) -> Result<File, String> {
         }
         Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
     }
+}
+
+/// [`lock`] for work on the world: a restore that a crash cut short is undone first.
+pub fn lock_world(dir: &Path) -> Result<File, String> {
+    let lock = lock(dir)?;
+    if let Some(done) = backup::recover(dir)? {
+        eprintln!("horizon-server: {done}");
+    }
+    Ok(lock)
 }
 
 /// `attempt` (one that takes the folder's lock) retried for up to a second. A process another test
@@ -135,6 +150,14 @@ fn prune_chunks(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<(),
         if let Some(e) = failure {
             return Err(e);
         }
+    } else if horizon_platform::world::world_storage::is_native(&world) {
+        note(
+            shared,
+            "INFO",
+            "Chunk prune: dry run before the game starts, nothing is deleted (server.toml [prune_chunks])",
+        );
+        let result = prune::run(&world, &settings, false, threads);
+        finish(shared, dir, result);
     } else {
         note(
             shared,
@@ -172,6 +195,13 @@ fn prepare_world(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<()
 /// `[proxy]` on: starts its listener on the public port and says which port the game listens on, behind it.
 /// With it off, a `forwarding.secret` the proxy left is removed (the game would refuse everyone else with it).
 fn start_proxy(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<Option<u16>, String> {
+    // Decided here once, like the listeners: a later `server.port`/`bind` edit
+    // waits for the restart that applies it, and the query keeps telling players
+    // the address they really use.
+    *shared.hosting.lock().unwrap() = Some(crate::api::Hosting {
+        ip: config.server.bind.clone(),
+        port: config.server.port,
+    });
     if !config.proxy.enabled {
         crate::proxy::remove_own_secret(dir);
         return Ok(None);
@@ -230,8 +260,31 @@ pub fn run(dir: &Path) -> Result<(), String> {
     engine::check_prepared(&resources)?;
     // A game the system can't load would only crash again at every restart: say why at once.
     engine::check_starts(&program)?;
-    let _lock = lock(dir)?;
+    let _lock = lock_world(dir)?;
     let shared = Shared::new(dir);
+    // This thread runs the supervise loop.
+    let _ = shared.supervisor.set(thread::current());
+    if config
+        .properties
+        .contains_key("disable_vanilla_chunk_loaders")
+        && let Err(error) = config::promote_loader_toggle(dir)
+    {
+        note(
+            &shared,
+            "WARN",
+            &format!("Keeping the loader property: {error}"),
+        );
+    }
+    for old in backup::left_over(dir) {
+        note(
+            &shared,
+            "WARN",
+            &format!(
+                "A replaced world is still in {}: move or delete it",
+                old.display()
+            ),
+        );
+    }
     let _endpoint = api::start(shared.clone())?;
     if let Some(address) = crate::management::start(shared.clone())? {
         note(
@@ -268,7 +321,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     // `[proxy]` is decided here, once: its listener lives as long as the supervisor.
     let game_port = start_proxy(&shared, dir, &config)?;
     let force_stop = Arc::new(AtomicBool::new(false));
-    let console = console_lines(force_stop.clone());
+    let console = console_lines(shared.clone(), force_stop.clone());
     // Announce only after the control channel is ready. Hosting panels use this
     // to distinguish this protocol from older supervisors.
     println!("[horizon] force-stop-v1");
@@ -276,6 +329,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let mut watch: Option<Watch> = None;
     let (mut program, mut resources) = (program, resources);
     loop {
+        let backup_gate = shared.backing_up.lock().unwrap();
         // Read again before every start: edits to server.toml apply on the next restart, and so does a
         // switch to another release.
         let mut config = Config::load(dir)?;
@@ -287,6 +341,11 @@ pub fn run(dir: &Path) -> Result<(), String> {
         // whatever ended the last game, not left for some later restart.
         if let Some(w) = apply_queued(&shared, dir, &config) {
             watch = Some(w);
+        }
+        // Only if a restore above failed and could not put the world back either.
+        if let Err(e) = backup::recover(dir) {
+            note(&shared, "ERROR", &format!("Not starting: {e}"));
+            return Err(e);
         }
         if let Ok(found) = launch::program_in(&config, dir, shared.install.as_ref())
             && let Ok(found_resources) = launch::resources(&config, dir, Some(&found))
@@ -307,6 +366,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             ),
         );
         shared.set_phase(Phase::Starting);
+        drop(backup_gate);
         if force_stop.load(Ordering::SeqCst) {
             handle_force_stop(&shared);
             return Ok(());
@@ -321,6 +381,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             config.engine.low_memory,
             config.engine.parallel_tick,
             &config.entities,
+            &config.regions,
             transfers.as_deref(),
         );
         let (mut child, _leases) = match spawned {
@@ -457,10 +518,15 @@ pub fn run(dir: &Path) -> Result<(), String> {
 /// replaced and `current` moved before the next game starts. The switch's [`Watch`], if any.
 fn apply_queued(shared: &Shared, dir: &Path, config: &Config) -> Option<Watch> {
     let restore = shared.restore.lock().unwrap().take();
-    if let Some((name, dimension)) = restore {
+    if let Some(crate::api::PendingRestore {
+        name,
+        dimension,
+        backups,
+    }) = restore
+    {
         let done = match &dimension {
-            Some(d) => backup::restore_dimension(dir, config, &name, d),
-            None => backup::restore(dir, config, &name),
+            Some(d) => backup::restore_dimension_in(dir, config, &backups, &name, d),
+            None => backup::restore_in(dir, config, &backups, &name),
         };
         let name = match &dimension {
             Some(d) => format!("{name} ({d})"),
@@ -518,8 +584,8 @@ fn switch(
         shared,
         "INFO",
         &format!(
-            "Backed up the world to {}/{backup}; switching from {from} to {to}",
-            backup::DIR
+            "Backed up the world to {}; switching from {from} to {to}",
+            backup::display_path(config, &backup)
         ),
     );
     let previous = install.previous();
@@ -564,7 +630,7 @@ fn came_up(shared: &Shared, w: &Watch) {
 }
 
 /// Undoes a switch whose game never came up: `current` back on the release before, and the world as it
-/// was just before the switch (the one the new game left is kept in backups/).
+/// was just before the switch (the one the new game left is kept in the backups folder).
 fn roll_back(shared: &Shared, dir: &Path, config: &Config, w: &Watch, reason: &str) {
     note(
         shared,
@@ -655,7 +721,7 @@ fn backoff(crashes: usize) -> Duration {
 }
 
 /// The supervisor's own stdin, line by line (nothing when it has none, as under a service manager).
-fn console_lines(force_stop: Arc<AtomicBool>) -> mpsc::Receiver<String> {
+fn console_lines(shared: Arc<Shared>, force_stop: Arc<AtomicBool>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("console".into())
@@ -668,6 +734,7 @@ fn console_lines(force_stop: Arc<AtomicBool>) -> mpsc::Receiver<String> {
                 if tx.send(line).is_err() {
                     break;
                 }
+                shared.wake();
             }
         });
     rx
@@ -683,16 +750,25 @@ fn is_done_message(message: &str) -> bool {
     message.starts_with("Done (")
 }
 
-/// Marks the process ready only if it is still the current process in its startup phase.
+/// Marks the process ready only if it is still the current process in its startup phase. Called by
+/// the readiness probe once the game's control endpoint answers for real — after its post-`Done`
+/// initial save and the startup-control handover, as vanilla sends `serverStarted` after
+/// `saveEverything` at the end of `initServer` — never at the `Done` line itself. The started
+/// notification goes out before waiters are woken, so no dispatch can answer ahead of it.
 fn mark_running(shared: &Shared, pid: u32) -> bool {
-    let mut state = shared.state.lock().unwrap();
-    if state.engine_pid != Some(pid) || state.phase != Phase::Starting {
-        return false;
+    {
+        let mut state = shared.state.lock().unwrap();
+        if state.engine_pid != Some(pid) || state.phase != Phase::Starting {
+            return false;
+        }
+        state.phase = Phase::Running;
+        state.done_seen = false;
     }
-    state.phase = Phase::Running;
-    drop(state);
     shared.emit("phase", json!({ "phase": "running" }));
     crate::management::started(shared);
+    shared.phase_changed.notify_all();
+    // The proxy lets its held players in from the supervise loop.
+    shared.wake();
     true
 }
 
@@ -732,18 +808,50 @@ fn wait_for_ready(shared: Arc<Shared>, pid: u32) {
             }
             Err(_) => {}
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(READY_PROBE_INTERVAL);
     }
 }
 
-fn pump(shared: &Arc<Shared>, pid: u32, from: impl Read + Send + 'static, to_stderr: bool) {
+/// The game's output, line by line until it ends, each without its `\n` or `\r\n` like
+/// [`BufRead::lines`]. Bytes that aren't UTF-8 (a Windows code page, a native library) become
+/// `U+FFFD` instead of ending the reading: that would close the pipe while the game still writes,
+/// and it then panics with "Broken pipe" on its next `println!`.
+fn output_lines(from: impl Read) -> impl Iterator<Item = String> {
+    let mut from = BufReader::new(from);
+    let mut bytes = Vec::new();
+    std::iter::from_fn(move || {
+        bytes.clear();
+        loop {
+            match from.read_until(b'\n', &mut bytes) {
+                Ok(0) => return None,
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
+}
+
+fn pump(
+    shared: &Arc<Shared>,
+    pid: u32,
+    from: impl Read + Send + 'static,
+    to_stderr: bool,
+    closed: Arc<AtomicBool>,
+) {
     let shared = shared.clone();
     let _ = thread::Builder::new()
         .name("engine-log".into())
         .spawn(move || {
             let mut readiness_started = false;
-            for line in BufReader::new(from).lines() {
-                let Ok(line) = line else { break };
+            for line in output_lines(from) {
                 if to_stderr {
                     eprintln!("{line}");
                 } else {
@@ -753,6 +861,9 @@ fn pump(shared: &Arc<Shared>, pid: u32, from: impl Read + Send + 'static, to_std
                     let message = info_message(&line);
                     if is_done_message(message) && !readiness_started {
                         readiness_started = true;
+                        // The post-`Done` window opens here: dispatch waits for readiness from now
+                        // on (management.rs), while the probe below still decides when that is.
+                        shared.note_done_seen(pid);
                         let ready = shared.clone();
                         let _ = thread::Builder::new()
                             .name("engine-readiness".into())
@@ -770,6 +881,9 @@ fn pump(shared: &Arc<Shared>, pid: u32, from: impl Read + Send + 'static, to_std
                 }
                 shared.log_line(line);
             }
+            // The game's output ends when it exits: the supervise loop looks at once.
+            closed.store(true, Ordering::SeqCst);
+            shared.wake();
         });
 }
 
@@ -842,6 +956,9 @@ fn schedule_backups(shared: Arc<Shared>) {
         .name("backups".into())
         .spawn(move || {
             let mut last = Instant::now();
+            // A restart refused the last try: the zip was not made, so the next
+            // tick tries again instead of waiting out another whole interval.
+            let mut retry = false;
             loop {
                 thread::sleep(Duration::from_secs(30));
                 let Ok(config) = Config::load(&shared.dir) else {
@@ -850,14 +967,27 @@ fn schedule_backups(shared: Arc<Shared>) {
                 let Ok(Some(every)) = config.backups.interval() else {
                     continue;
                 };
-                if last.elapsed() < every || shared.state.lock().unwrap().phase != Phase::Running {
+                if shared.state.lock().unwrap().phase != Phase::Running {
                     continue;
                 }
-                last = Instant::now();
-                match shared.back_up(&backup::auto_name(std::time::SystemTime::now())) {
-                    Ok(path) => {
-                        note(&shared, "INFO", &format!("Backed up to {}", path.display()));
-                        let pruned = backup::prune(&shared.dir, config.backups.keep as usize);
+                let now = Instant::now();
+                if !backup_due(last, every, retry, now) {
+                    continue;
+                }
+                retry = false;
+                last = now;
+                match shared.back_up_with_config(&backup::auto_name(std::time::SystemTime::now())) {
+                    Ok(made) => {
+                        note(
+                            &shared,
+                            "INFO",
+                            &format!("Backed up to {}", made.path.display()),
+                        );
+                        let pruned = backup::prune(
+                            &shared.dir,
+                            &made.config,
+                            made.config.backups.keep as usize,
+                        );
                         if !pruned.is_empty() {
                             note(
                                 &shared,
@@ -866,14 +996,89 @@ fn schedule_backups(shared: Arc<Shared>) {
                             );
                         }
                     }
-                    Err(e) => note(
-                        &shared,
-                        "WARN",
-                        &format!("The automatic backup failed: {e}"),
-                    ),
+                    Err(e) => {
+                        retry = e == crate::api::RESTARTING;
+                        note(
+                            &shared,
+                            "WARN",
+                            &format!("The automatic backup failed: {e}"),
+                        );
+                    }
                 }
             }
         });
+}
+
+/// Whether the automatic backup is due: the interval has passed since the last
+/// one, or that one was refused because a restart still had the old game saving.
+fn backup_due(last: Instant, every: Duration, retry: bool, now: Instant) -> bool {
+    retry || now.duration_since(last) >= every
+}
+
+/// How a finished game run is classified (the `supervise` loop's exit match):
+/// not-up first, then a requested restart — unless a shutdown was asked for
+/// since, which wins over both restart paths — then a clean stop, else crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    NotUp,
+    Restart,
+    /// `/restart` in game: the restart exit code, with its log/phase side effects.
+    RestartByCode,
+    Stopped,
+    Crashed,
+}
+
+fn classify_exit(
+    code: Option<i32>,
+    not_up: bool,
+    restart: bool,
+    shutdown: bool,
+    stopping: bool,
+) -> ExitKind {
+    if not_up {
+        return ExitKind::NotUp;
+    }
+    if restart && !shutdown {
+        return ExitKind::Restart;
+    }
+    if code == Some(engine::RESTART_EXIT_CODE) && !shutdown {
+        return ExitKind::RestartByCode;
+    }
+    if stopping || code == Some(0) {
+        return ExitKind::Stopped;
+    }
+    ExitKind::Crashed
+}
+
+/// Consume the request together with the work queued for that restart. A refused
+/// restore must never replace a world on an unrelated future start.
+fn take_restart(shared: &Shared) -> bool {
+    if !shared.restart.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut restore = shared.restore.lock().unwrap();
+    let mut update = shared.update.lock().unwrap();
+    shared.restart.store(false, Ordering::SeqCst);
+    let Err(reason) = shared.check_restart() else {
+        return true;
+    };
+    let restoring = restore.take().is_some();
+    let switching = update.pending.take().is_some();
+    drop(update);
+    drop(restore);
+    if switching {
+        shared.finish_update(false, reason);
+    } else {
+        note(shared, "ERROR", &reason);
+    }
+    if restoring {
+        note(
+            shared,
+            "WARN",
+            "Restore cancelled. Fix server.toml and request the restore again.",
+        );
+    }
+    false
 }
 
 /// Runs one engine process to its end: console lines in, the log out, and a clean `stop` when asked.
@@ -885,12 +1090,15 @@ fn supervise(
 ) -> Exit {
     let pid = child.id();
     shared.proxy(|proxy| proxy.game_starting(pid));
+    let output_closed = Arc::new(AtomicBool::new(false));
     if let Some(out) = child.stdout.take() {
-        pump(shared, pid, out, false);
+        pump(shared, pid, out, false, output_closed.clone());
     }
     if let Some(err) = child.stderr.take() {
-        pump(shared, pid, err, true);
+        pump(shared, pid, err, true, output_closed.clone());
     }
+    // Looks left at 1 ms once the output closed: the process is reapable a moment later.
+    let mut closing_looks = 200;
     let mut stdin = EngineWriter::new(child.stdin.take());
     let mut stopping: Option<Instant> = None;
     let mut restart = false;
@@ -928,6 +1136,12 @@ fn supervise(
         }
         while let Ok(line) = console.try_recv() {
             let command = line.trim().trim_start_matches('/');
+            if command.split_whitespace().next() == Some("restart")
+                && let Err(error) = shared.check_restart()
+            {
+                note(shared, "ERROR", &error);
+                continue;
+            }
             if command == "horizon:force-stop" {
                 handle_force_stop(shared);
                 restart = false;
@@ -947,6 +1161,9 @@ fn supervise(
             // another way (in game, RCON, `horizon-server cmd`) leaves the supervisor and its API up.
             if command == "stop" {
                 shared.shutdown.store(true, Ordering::SeqCst);
+                // A shutdown asked for since a restart request wins over it, as
+                // on the force-stop and signal/API-stop paths below.
+                restart = false;
                 shared.proxy(crate::proxy::Proxy::closing);
             }
             if command == "stop" && stopping.is_none() {
@@ -963,7 +1180,7 @@ fn supervise(
         if signal {
             shared.shutdown.store(true, Ordering::SeqCst);
         }
-        if shared.restart.swap(false, Ordering::SeqCst) && stopping.is_none() {
+        if take_restart(shared) && stopping.is_none() {
             restart = true;
             note(shared, "INFO", "Restarting the server");
             // Before the game stops, so that its kick is not what the players see.
@@ -1001,23 +1218,34 @@ fn supervise(
             let _ = child.kill();
             stopping = Some(Instant::now());
         }
-        match child_status {
-            Some(_) if not_up => return Exit::NotUp,
-            Some(_) if restart => return Exit::Restart,
-            // `/restart` in game, on the console or through RCON: the game saved, stopped and says so by its exit
-            // code. A shutdown asked for since wins: it is not started again.
-            Some(status)
-                if status.code() == Some(engine::RESTART_EXIT_CODE)
-                    && !shared.shutdown.load(Ordering::SeqCst) =>
-            {
-                note(shared, "INFO", "Restarting the server");
-                shared.set_phase(Phase::Restarting);
-                return Exit::Restart;
-            }
-            Some(status) if stopping.is_some() || status.success() => return Exit::Stopped,
-            Some(status) => return Exit::Crashed(status),
-            None => thread::sleep(Duration::from_millis(50)),
+        if let Some(status) = child_status {
+            return match classify_exit(
+                status.code(),
+                not_up,
+                restart,
+                shared.shutdown.load(Ordering::SeqCst),
+                stopping.is_some(),
+            ) {
+                ExitKind::NotUp => Exit::NotUp,
+                ExitKind::Restart => Exit::Restart,
+                ExitKind::RestartByCode => {
+                    note(shared, "INFO", "Restarting the server");
+                    shared.set_phase(Phase::Restarting);
+                    Exit::Restart
+                }
+                ExitKind::Stopped => Exit::Stopped,
+                ExitKind::Crashed => Exit::Crashed(status),
+            };
         }
+        let closing = closing_looks > 0 && output_closed.load(Ordering::SeqCst);
+        if closing {
+            closing_looks -= 1;
+        }
+        thread::park_timeout(if closing {
+            Duration::from_millis(1)
+        } else {
+            SUPERVISE_INTERVAL
+        });
     }
 }
 
@@ -1116,607 +1344,4 @@ impl EngineWriter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A restore asked for while the game is stopped is done before the next start (the loop's
-    /// head runs `apply_queued`), not left queued for some later restart.
-    #[test]
-    #[ignore = "daily"]
-    fn a_queued_restore_is_done_before_the_next_start() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-server-queued-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = Config::default();
-        let world = dir.join("world");
-        std::fs::create_dir_all(&world).unwrap();
-        std::fs::write(world.join("level.dat"), b"before").unwrap();
-        std::fs::write(dir.join("server.toml"), config::TEMPLATE).unwrap();
-        let name = backup::file_name(std::time::SystemTime::now(), None).unwrap();
-        backup::create(&dir, &config, &name).unwrap();
-        std::fs::write(world.join("level.dat"), b"after").unwrap();
-        let shared = Shared::new(&dir);
-        *shared.restore.lock().unwrap() = Some((name, None));
-        assert!(apply_queued(&shared, &dir, &config).is_none());
-        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), b"before");
-        assert!(shared.restore.lock().unwrap().is_none(), "no longer queued");
-        // Nothing queued: nothing done.
-        std::fs::write(world.join("level.dat"), b"again").unwrap();
-        assert!(apply_queued(&shared, &dir, &config).is_none());
-        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), b"again");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_cannot_pass_for_the_games_own_stopping_line() {
-        let stopping = |line: &str| {
-            let m = info_message(line);
-            m.starts_with("Stopping server") || m.starts_with("Stopping in ")
-        };
-        assert!(stopping("[12:00:00] [Server thread/INFO]: Stopping server"));
-        assert!(stopping(
-            "[12:00:00] [Server thread/INFO]: Stopping in 10 seconds"
-        ));
-        assert!(!stopping(
-            "[12:00:00] [Server thread/INFO]: <Kim> /INFO]: Stopping server"
-        ));
-        assert!(!stopping(
-            "[12:00:00] [Server thread/INFO]: [Kim: Stopping server]"
-        ));
-        assert!(is_done_message(info_message(
-            "[12:00:00] [Server thread/INFO]: Done (2.1s)!"
-        )));
-        assert!(!is_done_message(info_message(
-            "[12:00:00] [Server thread/INFO]: <Kim> Done (2.1s)!"
-        )));
-    }
-
-    #[test]
-    fn a_prune_that_rolled_back_still_lets_the_server_start() {
-        let (dir, ow) = prune::tests::world("supervisor-rolled-back");
-        // The kept entity record of r.2.0 can't be read: that region fails and rolls back.
-        let entity = ow.join("entities/r.2.0.mca");
-        let mut broken = std::fs::read(&entity).unwrap();
-        broken[8192..8196].copy_from_slice(&u32::MAX.to_be_bytes());
-        std::fs::write(&entity, &broken).unwrap();
-        let terrain = std::fs::read(ow.join("region/r.2.0.mca")).unwrap();
-        std::fs::write(dir.join("server.toml"), config::TEMPLATE).unwrap();
-        let mut config = Config::load(&dir).unwrap();
-        config.prune_chunks.mode = horizon_server_launch::prune::Mode::Delete;
-        config.prune_chunks.spawn_radius = 4;
-        let shared = Shared::with_install(&dir, None);
-        prepare_world(&shared, &dir, &config).unwrap();
-        assert_eq!(std::fs::read(ow.join("region/r.2.0.mca")).unwrap(), terrain);
-        assert_eq!(std::fs::read(&entity).unwrap(), broken);
-        assert!(!ow.join(".horizon-prune").exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_unrecoverable_prune_blocks_start_even_with_mode_off() {
-        let dir =
-            std::env::temp_dir().join(format!("horizon-server-prune-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("server.toml"), config::TEMPLATE).unwrap();
-        let config = Config::load(&dir).unwrap();
-        assert_eq!(
-            config.prune_chunks.mode,
-            horizon_server_launch::prune::Mode::Off
-        );
-        let dimension = dir.join(&config.world.name);
-        std::fs::create_dir_all(dimension.join("region")).unwrap();
-        let pending = dimension.join(".horizon-prune");
-        std::fs::create_dir_all(&pending).unwrap();
-        std::fs::write(
-            pending.join("journal.json"),
-            br#"{"name":"r.2.0.mca","kinds":["region"]}"#,
-        )
-        .unwrap();
-        let shared = Shared::with_install(&dir, None);
-        let error = prepare_world(&shared, &dir, &config).unwrap_err();
-        assert!(error.contains("world was not opened"), "{error}");
-        assert!(pending.join("journal.json").is_file());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn backoff_doubles_up_to_five_minutes() {
-        let waits: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
-        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
-    }
-
-    /// An install with releases whose game exits with `code` on `--help`, and a server folder with a world.
-    #[cfg(unix)]
-    fn installed(name: &str, releases: &[(&str, i32)]) -> (Arc<Shared>, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let root =
-            std::env::temp_dir().join(format!("horizon-server-sw-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let root = {
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::canonicalize(&root).unwrap()
-        };
-        for (tag, code) in releases {
-            let release = root.join("releases").join(tag);
-            std::fs::create_dir_all(&release).unwrap();
-            std::fs::write(release.join("horizon-server"), "").unwrap();
-            let engine = release.join("horizon-engine");
-            std::fs::write(&engine, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-            std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        std::os::unix::fs::symlink(
-            root.join("releases").join(releases[0].0),
-            root.join("current"),
-        )
-        .unwrap();
-        let dir = root.join("server");
-        std::fs::create_dir_all(dir.join("world")).unwrap();
-        std::fs::write(dir.join("world/level.dat"), "before").unwrap();
-        let install = launch::Install { root };
-        (Shared::with_install(&dir, Some(install)), dir)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn a_switch_backs_up_then_rolls_back_world_and_release() {
-        let (shared, dir) = installed("rollback", &[("v1", 0), ("v2", 0)]);
-        let install = shared.install.clone().unwrap();
-        let config = Config::default();
-        let watch = switch(&shared, &dir, &config, "v2", Duration::from_secs(60)).unwrap();
-        assert_eq!((watch.from.as_str(), watch.to.as_str()), ("v1", "v2"));
-        assert!(watch.backup.ends_with("-before-v2.zip"), "{}", watch.backup);
-        assert!(dir.join(backup::DIR).join(&watch.backup).is_file());
-        assert_eq!(install.current().as_deref(), Some("v2"));
-        assert_eq!(
-            shared.update.lock().unwrap().busy.as_deref(),
-            Some("Starting the game on v2")
-        );
-        // The new game wrote to the world, then never came up.
-        std::fs::write(dir.join("world/level.dat"), "after").unwrap();
-        roll_back(
-            &shared,
-            &dir,
-            &config,
-            &watch,
-            "the game stopped (exit status: 1)",
-        );
-        assert_eq!(install.current().as_deref(), Some("v1"));
-        // `rollback` won't go to the release that failed.
-        assert_eq!(install.previous(), None);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("world/level.dat")).unwrap(),
-            "before"
-        );
-        let update = shared.update.lock().unwrap();
-        assert!(!update.ok && update.busy.is_none() && update.finished == 1);
-        let last = update.last.as_deref().unwrap();
-        assert!(
-            last.starts_with("Rolled back to v1: v2 didn't come up (the game stopped (exit status: 1)); the world is back"),
-            "{last}"
-        );
-        // The world the new game left is kept.
-        let kept = last.rsplit_once("is in ").unwrap().1.trim_end_matches(')');
-        assert_eq!(
-            std::fs::read_to_string(Path::new(kept).join("level.dat")).unwrap(),
-            "after"
-        );
-        std::fs::remove_dir_all(&install.root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn a_game_that_comes_up_ends_the_update_and_prunes_old_releases() {
-        let (shared, dir) = installed("prune", &[("v1", 0), ("v2", 0), ("v3", 0)]);
-        let install = shared.install.clone().unwrap();
-        let mut config = Config::default();
-        config.updates.keep = 0;
-        let watch = switch(&shared, &dir, &config, "v3", Duration::from_secs(60)).unwrap();
-        came_up(&shared, &watch);
-        assert_eq!(install.current().as_deref(), Some("v3"));
-        // The release before stays for `rollback`; the other one goes.
-        assert_eq!(install.previous().as_deref(), Some("v1"));
-        assert!(!install.release("v2").exists());
-        let update = shared.update.lock().unwrap();
-        assert!(update.ok && update.busy.is_none() && update.finished == 1);
-        assert_eq!(
-            update.last.as_deref(),
-            Some("Now on v3 (was v1): the game is up. Deleted old releases: v2")
-        );
-        drop(update);
-        std::fs::remove_dir_all(&install.root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn a_game_that_cant_load_is_never_switched_to() {
-        let (shared, dir) = installed("unloadable", &[("v1", 0), ("v2", 127)]);
-        let install = shared.install.clone().unwrap();
-        assert!(
-            switch(
-                &shared,
-                &dir,
-                &Config::default(),
-                "v2",
-                Duration::from_secs(60)
-            )
-            .is_none()
-        );
-        assert_eq!(install.current().as_deref(), Some("v1"));
-        let update = shared.update.lock().unwrap();
-        assert!(!update.ok);
-        assert!(
-            update
-                .last
-                .as_deref()
-                .unwrap()
-                .starts_with("Stayed on v1: the game (")
-        );
-        std::fs::remove_dir_all(&install.root).unwrap();
-    }
-
-    #[test]
-    fn up_means_this_process_passed_its_readiness_check() {
-        let shared = Shared::with_install(Path::new("."), None);
-        let set = |phase, pid: Option<u32>, sample: serde_json::Value| {
-            let mut state = shared.state.lock().unwrap();
-            (state.phase, state.engine_pid, state.sample) = (phase, pid, sample);
-        };
-        set(
-            Phase::Starting,
-            Some(7),
-            json!({ "pid": 7, "game": { "tps": 20.0 } }),
-        );
-        assert!(!up(&shared));
-        set(Phase::Running, Some(7), json!({ "pid": 7, "game": null }));
-        // No AI has no status endpoint; Running is set only after Done for this process.
-        assert!(up(&shared));
-        // A running phase without a current process cannot satisfy an update check.
-        set(
-            Phase::Starting,
-            Some(8),
-            json!({ "pid": 7, "game": { "tps": 20.0 } }),
-        );
-        assert!(!up(&shared));
-        set(
-            Phase::Running,
-            None,
-            json!({ "pid": 8, "game": { "tps": 20.0 } }),
-        );
-        assert!(!up(&shared));
-    }
-
-    #[test]
-    fn pump_waits_for_a_non_error_status_after_done() {
-        use std::{
-            io::{BufRead, BufReader, Write},
-            net::TcpListener,
-            sync::mpsc,
-        };
-
-        let dir =
-            std::env::temp_dir().join(format!("horizon-server-readiness-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::fs::write(
-            launch::control_path(&dir),
-            json!({ "port": port, "token": "t" }).to_string(),
-        )
-        .unwrap();
-
-        let (error_tx, error_rx) = mpsc::channel();
-        let (continue_tx, continue_rx) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let mut first = listener.accept().unwrap().0;
-            let mut reader = BufReader::new(first.try_clone().unwrap());
-            let mut request = String::new();
-            reader.read_line(&mut request).unwrap();
-            first.write_all(b"{\"ok\":true}\n").unwrap();
-            request.clear();
-            reader.read_line(&mut request).unwrap();
-            assert_eq!(request.trim(), "server-status");
-            first
-                .write_all(b"{\"error\":\"the dedicated server is still starting\"}\n")
-                .unwrap();
-            error_tx.send(()).unwrap();
-            continue_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            drop(reader);
-            drop(first);
-
-            let mut second = listener.accept().unwrap().0;
-            let mut reader = BufReader::new(second.try_clone().unwrap());
-            request.clear();
-            reader.read_line(&mut request).unwrap();
-            second.write_all(b"{\"ok\":true}\n").unwrap();
-            request.clear();
-            reader.read_line(&mut request).unwrap();
-            assert_eq!(request.trim(), "server-status");
-            second.write_all(b"{\"tps\":20.0}\n").unwrap();
-        });
-
-        let shared = Shared::with_install(&dir, None);
-        let pid = std::process::id();
-        shared.state.lock().unwrap().engine_pid = Some(pid);
-        pump(
-            &shared,
-            pid,
-            std::io::Cursor::new(b"[12:00:00] [Server thread/INFO]: Done (2.1s)!\n".to_vec()),
-            false,
-        );
-        error_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(shared.phase(), Phase::Starting);
-        continue_tx.send(()).unwrap();
-
-        let state = shared.state.lock().unwrap();
-        let (state, timeout) = shared
-            .event_added
-            .wait_timeout_while(state, Duration::from_secs(3), |state| {
-                state.phase != Phase::Running
-            })
-            .unwrap();
-        assert!(
-            !timeout.timed_out(),
-            "the successful status reply marks ready"
-        );
-        assert_eq!(state.phase, Phase::Running);
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn pump_does_not_mark_ready_after_a_seen_endpoint_disappears() {
-        use std::{
-            io::{BufRead, BufReader, Write},
-            net::TcpListener,
-            sync::mpsc,
-        };
-
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-server-lost-readiness-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let control_path = launch::control_path(&dir);
-        std::fs::write(
-            &control_path,
-            json!({ "port": port, "token": "t" }).to_string(),
-        )
-        .unwrap();
-
-        let (error_tx, error_rx) = mpsc::channel();
-        let (close_tx, close_rx) = mpsc::channel();
-        let (closed_tx, closed_rx) = mpsc::channel();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request = String::new();
-            reader.read_line(&mut request).unwrap();
-            stream.write_all(b"{\"ok\":true}\n").unwrap();
-            request.clear();
-            reader.read_line(&mut request).unwrap();
-            assert_eq!(request.trim(), "server-status");
-            stream
-                .write_all(b"{\"error\":\"the dedicated server is still starting\"}\n")
-                .unwrap();
-            error_tx.send(()).unwrap();
-            close_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            drop(reader);
-            drop(stream);
-            drop(listener);
-            closed_tx.send(()).unwrap();
-        });
-
-        let shared = Shared::with_install(&dir, None);
-        let pid = std::process::id();
-        shared.state.lock().unwrap().engine_pid = Some(pid);
-        pump(
-            &shared,
-            pid,
-            std::io::Cursor::new(b"[12:00:00] [Server thread/INFO]: Done (2.1s)!\n".to_vec()),
-            false,
-        );
-        error_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(shared.phase(), Phase::Starting);
-
-        close_tx.send(()).unwrap();
-        closed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        std::fs::remove_file(control_path).unwrap();
-
-        let state = shared.state.lock().unwrap();
-        let (state, timeout) = shared
-            .event_added
-            .wait_timeout_while(state, Duration::from_millis(800), |state| {
-                state.phase == Phase::Starting
-            })
-            .unwrap();
-        assert!(
-            timeout.timed_out(),
-            "lost endpoint must not mark the game ready"
-        );
-        assert_eq!(state.phase, Phase::Starting);
-        drop(state);
-
-        shared.state.lock().unwrap().phase = Phase::Stopping;
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn pump_accepts_done_when_no_control_endpoint_exists() {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-server-no-control-readiness-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
-        let shared = Shared::with_install(&dir, None);
-        let pid = std::process::id();
-        shared.state.lock().unwrap().engine_pid = Some(pid);
-        pump(
-            &shared,
-            pid,
-            std::io::Cursor::new(b"[12:00:00] [Server thread/INFO]: Done (2.1s)!\n".to_vec()),
-            false,
-        );
-        let state = shared.state.lock().unwrap();
-        let (state, timeout) = shared
-            .event_added
-            .wait_timeout_while(state, Duration::from_secs(3), |state| {
-                state.phase != Phase::Running
-            })
-            .unwrap();
-        assert!(
-            !timeout.timed_out(),
-            "Done without a control endpoint is ready"
-        );
-        assert_eq!(state.phase, Phase::Running);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A stand-in for the game: a shell script, its stdin and output piped as the engine's are.
-    #[cfg(unix)]
-    fn game(script: &str) -> Child {
-        use std::process::{Command, Stdio};
-        Command::new("sh")
-            .args(["-c", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn panel_force_stop_reaps_an_unresponsive_engine() {
-        let shared = Shared::with_install(Path::new("."), None);
-        let mut child = game("exec sleep 30");
-        let (sender, console) = mpsc::channel();
-        sender.send("horizon:force-stop".to_string()).unwrap();
-        let start = Instant::now();
-        assert!(matches!(
-            supervise(&shared, &mut child, &console, &mut None),
-            Exit::Stopped
-        ));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(child.try_wait().unwrap().is_some());
-        assert!(shared.shutdown.load(Ordering::SeqCst));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn panel_force_stop_reaps_an_unresponsive_engine_with_a_full_stdin_pipe() {
-        let shared = Shared::with_install(Path::new("."), None);
-        let mut child = game("exec sleep 30");
-        let (sender, console) = mpsc::channel();
-        // `sleep` never reads stdin. Fill the pipe and the writer's queue before asking for a
-        // force-stop: the supervise loop must reach it without waiting on a full pipe.
-        for _ in 0..200 {
-            sender.send("x".repeat(4096)).unwrap();
-        }
-        sender.send("horizon:force-stop".to_string()).unwrap();
-        let start = Instant::now();
-        assert!(matches!(
-            supervise(&shared, &mut child, &console, &mut None),
-            Exit::Stopped
-        ));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(child.try_wait().unwrap().is_some());
-    }
-
-    #[cfg(unix)]
-    /// What the supervisor does once the game has stopped, on another thread: `false` when it ends, `true`
-    /// when it starts the game again; nothing comes while it waits.
-    fn after_stop(shared: &Arc<Shared>) -> mpsc::Receiver<bool> {
-        let (console, lines) = mpsc::channel::<String>();
-        let (done, ended) = mpsc::channel();
-        let shared = shared.clone();
-        thread::spawn(move || {
-            let _console = console;
-            let _ = done.send(wait_stopped(&shared, &lines));
-        });
-        ended
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn a_management_stop_ends_the_supervisor_and_a_stop_in_game_keeps_it() {
-        let dir = std::env::temp_dir().join(format!("horizon-server-stop-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (_console, console) = mpsc::channel();
-        let stop = |shared: &Shared| {
-            let answer =
-                crate::management_methods::call(shared, 1, "server/stop", &serde_json::Value::Null);
-            assert_eq!(answer.ok(), Some(json!(true)));
-        };
-
-        // vanilla's `server/stop`: the game saves and stops, then the process exits.
-        let shared = Shared::with_install(&dir, None);
-        let mut child = game("read line && [ \"$line\" = stop ]");
-        let asked = {
-            let shared = shared.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(100));
-                stop(&shared);
-            })
-        };
-        let exit = supervise(&shared, &mut child, &console, &mut None);
-        asked.join().unwrap();
-        assert!(matches!(exit, Exit::Stopped));
-        let ended = after_stop(&shared);
-        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(false));
-
-        // A game that stopped by itself (`stop` in game, through RCON) leaves the supervisor and its API up
-        // (#8245) until a stop or a start comes.
-        let shared = Shared::with_install(&dir, None);
-        let mut child = game("exit 0");
-        let exit = supervise(&shared, &mut child, &console, &mut None);
-        assert!(matches!(exit, Exit::Stopped));
-        let ended = after_stop(&shared);
-        assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
-        stop(&shared);
-        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(false));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "daily"]
-    fn the_restart_exit_code_starts_the_game_again_and_others_do_not() {
-        let dir = std::env::temp_dir().join(format!("horizon-server-exit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (_console, console) = mpsc::channel();
-        let run = |script: &str| {
-            let shared = Shared::with_install(&dir, None);
-            let mut child = game(script);
-            (supervise(&shared, &mut child, &console, &mut None), shared)
-        };
-        let (exit, shared) = run(&format!("exit {}", engine::RESTART_EXIT_CODE));
-        assert!(matches!(exit, Exit::Restart));
-        assert_eq!(shared.state.lock().unwrap().phase, Phase::Restarting);
-        assert!(matches!(run("exit 0").0, Exit::Stopped));
-        assert!(matches!(run("exit 1").0, Exit::Crashed(_)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn one_supervisor_per_folder() {
-        let dir = std::env::temp_dir().join(format!("horizon-server-lock-{}", std::process::id()));
-        let first = lock(&dir).unwrap();
-        assert!(lock(&dir).unwrap_err().contains("already running"));
-        drop(first);
-        retried(|| lock(&dir)).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod tests;

@@ -40,8 +40,8 @@ contract, as for any library.
 `cargo horizon-mod build` packs `uses.json` beside `horizon-mod.toml` in every code mod's package, except a mod with
 a `[native.*]` table or an `internals` list, or one whose source the scan cannot judge (the build says so and packs none). The list holds
 every surface item whose name occurs as an identifier in the mod's source or that its manifest names, then every
-item those items' signatures reference, transitively. A member counts only when its owner is reached. How the scan
-reads source, and what it counts as doubt, is in
+item those items' signatures reference, transitively. A member counts only when its owner is reached, and a hook's
+name after a `.` is a method's, not the hook. How the scan reads source, and what it counts as doubt, is in
 [Checking a mod against a build](../../how-to/native-mods/14-checking-a-mod-against-a-build.md).
 
 | Field | What it is |
@@ -60,6 +60,9 @@ reads source, and what it counts as doubt, is in
 A struct built with `..` (for example `..Default::default()`) keeps fitting when the struct gains a field; one built
 field by field does not. `cargo horizon-mod check --uses` says which of the mod's literals are which.
 
-A registry or a release page can tell which builds a published package fits from the package and each build's
-`surface.json` alone: `cargo horizon-mod fits <file.hmod> --build <name>`. Nothing from the build the mod was made for
-is needed, so pruning that build's compiled files never strands the mod.
+Run `cargo horizon-mod fits <file.hmod> --build <name>` to check a package. A folder check
+covers the source API. For a Wasm package the tool also reads the actual host imports from
+`mod.wasm` and compares the two signed SDKs’ `calls.json` files. A transport change can
+require a rebuild even if the source still compiles. A missing SDK boundary gives an unknown
+result (exit 2). The tool never runs the mod. Only the game checks the compiled layouts,
+links the shared libraries and runs the mod’s initialization code.

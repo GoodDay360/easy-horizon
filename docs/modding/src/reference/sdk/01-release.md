@@ -1,13 +1,13 @@
 # The release
 
 Every SDK is the release `sdk-<build id>` of this repository, at
-`https://gitlab.com/horizon-rust/horizon/-/releases/sdk-<build id>/downloads/<file>`. Its files:
+`https://github.com/horizon-rust/horizon/releases/download/sdk-<build id>/<file>`. Its files:
 
 {{#sdk-assets}}
 
 The compiled slices exist once per [host](06-hosts.md); a file named `…-server.tar.xz` is the dedicated server's.
 Everything else exists once per build. `.tar.xz` files are tar archives compressed with xz; `surface.json` is the
-file itself.
+file itself, as is `calls.json`, the wasm boundary used while comparing SDK builds during publication.
 
 A Nightly carries a copy of its build's `sdk.json` in its own signed sums. The launcher learns which build a game is
 from the copy in that game's release, and keeps the answer, so it is known offline afterwards.
@@ -19,7 +19,7 @@ This describes the restored publication contract, not a claim that every main co
 Publication follows code-owner review and green checks/parity on the exact main SHA. A build without its signed,
 complete `sdk-<build id>` release is unavailable for native builds; the launcher does not rebuild the game to fill
 the gap. Maintainers can exercise the complete route without publishing with
-`glab ci run --branch main --variables WORKFLOW:prebuilt-game` (dry run by default).
+`gh workflow run prebuilt-game.yml --ref main` (dry run by default).
 
 ## Which slices a build needs
 
@@ -40,7 +40,7 @@ number, removing or redefining one changes it.
 |---|---|
 | `schema` | The index's schema number (1). |
 | `build.commit` | The build id: the game's full commit sha. |
-| `build.game` | The vanilla version the build implements (`26.3`). |
+| `build.game` | The vanilla version the build implements (`26.4.1`). |
 | `build.date` | The commit's date, `YYYY-MM-DD`, UTC. |
 | `build.nightly` | The Nightly name that ships this build, when one does. |
 | `package_format` | The prebuilt package's layout number. A reader takes only the number it was made for. |

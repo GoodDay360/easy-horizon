@@ -1,6 +1,6 @@
 //! Evoker fangs (`EvokerFangs`): rising out of the floor after a delay,
 //! biting what stands on them for 6 damage, sinking back after 22 ticks.
-use super::Game;
+use super::{Game, commands::Target};
 use horizon_client::mobs::{Part, Species, anim::Poses};
 use horizon_client::particles::{ParticleOptions, ParticleType};
 use horizon_core::geometry::Vec3;
@@ -18,6 +18,11 @@ pub(super) struct Fangs {
     pub warmup: i32,
     pub life: i32,
     pub owner: u32,
+    /// `EvokerFangs.owner` as an `EntityReference`: the owner's UUID,
+    /// resolved against the loaded mobs only when the fangs bite (and
+    /// written back on save), so an owner that loads after the fangs
+    /// still counts. None: no owner was saved.
+    pub owner_uuid: Option<[i32; 4]>,
     pub started: bool,
     /// `Entity.deltaMovement`, once a tick has read the loaded `Motion`.
     pub velocity: Option<Vec3>,
@@ -73,29 +78,65 @@ impl Game<'_> {
             warmup: delay,
             life: 22,
             owner,
+            owner_uuid: self
+                .persist
+                .uuids
+                .get(&owner)
+                .copied()
+                .filter(|_| owner != 0),
             started: false,
             velocity: None,
             random: horizon_client::mobs::entity_random(id, Vec3::new(at[0], at[1], at[2])),
         });
+    }
+    /// A loaded fangs whose saved owner may not be in the level yet:
+    /// `EvokerFangs.readAdditionalSaveData` keeps the `EntityReference`
+    /// UUID and resolves it in `getOwner` at bite time, not at load.
+    pub(super) fn insert_loaded_fangs(
+        &mut self,
+        id: u32,
+        at: [f64; 3],
+        yaw: f32,
+        delay: i32,
+        owner_uuid: Option<[i32; 4]>,
+    ) {
+        let owner = owner_uuid.and_then(|u| self.mob_by_uuid(u)).unwrap_or(0);
+        self.insert_fangs(id, at, yaw, delay, owner);
+        if let Some(i) = self.fangs.list.iter().position(|f| f.id == id) {
+            self.fangs.list.update(i, |f| f.owner_uuid = owner_uuid);
+        }
     }
     pub(super) fn fangs_to_nbt(&self, f: &Fangs, uuid: [i32; 4]) -> horizon_core::nbt::Tag {
         horizon_client::entity_nbt::evoker_fangs_to_nbt(
             Vec3::new(f.pos[0], f.pos[1], f.pos[2]),
             f.yaw,
             f.warmup,
-            self.persist.uuids.get(&f.owner).copied(),
+            self.persist.uuids.get(&f.owner).copied().or(f.owner_uuid),
             uuid,
             self.persist.raw.get(&f.id),
             f.velocity,
         )
     }
-    pub(super) fn loaded_fangs_owner(&self, tag: &horizon_core::nbt::Tag) -> u32 {
+    /// `EntityReference.read(input, "Owner")`: the saved owner UUID.
+    pub(super) fn fangs_owner_uuid(tag: &horizon_core::nbt::Tag) -> Option<[i32; 4]> {
         match tag.get("Owner") {
             Some(horizon_core::nbt::Tag::IntArray(v)) => v.as_slice().try_into().ok(),
             _ => None,
         }
-        .and_then(|u| self.mob_by_uuid(u))
-        .unwrap_or(0)
+    }
+    pub(super) fn loaded_fangs_owner(&self, tag: &horizon_core::nbt::Tag) -> u32 {
+        Self::fangs_owner_uuid(tag)
+            .and_then(|u| self.mob_by_uuid(u))
+            .unwrap_or(0)
+    }
+    /// `EntityReference.getLivingEntity(owner, level)` at bite time.
+    fn resolve_fangs_owner(&self, f: &mut Fangs) {
+        if f.owner == 0
+            && let Some(uuid) = f.owner_uuid
+            && let Some(id) = self.mob_by_uuid(uuid)
+        {
+            f.owner = id;
+        }
     }
     /// `EvokerFangs.handleEntityEvent`: only event 4 starts a client attack.
     /// `playLocalSound` at `nextFloat() * 0.2 + 0.85`. The fangs this client
@@ -162,8 +203,10 @@ impl Game<'_> {
             if !ticking(f.pos[0].floor() as i32, f.pos[2].floor() as i32) {
                 return true;
             }
-            // Entity.baseTick: a burning fang's loaded Fire counts down.
+            // Entity.baseTick: the loaded PortalCooldown and a burning fang's
+            // loaded Fire count down.
             if let Some(raw) = self.persist.raw.get_mut(&f.id) {
+                horizon_client::entity_nbt::count_down_portal_cooldown(raw);
                 horizon_client::entity_nbt::count_down_fire(raw);
             }
             // `EvokerFangs.tick` -> `Entity.baseTick` -> `updateFluidInteraction`:
@@ -217,7 +260,8 @@ impl Game<'_> {
     }
     /// `dealDamageTo` everything alive in the fangs' box (0.5 x 0.8,
     /// inflated 0.2 sideways) but the evoker's allies.
-    fn fangs_bite(&mut self, f: &Fangs) {
+    fn fangs_bite(&mut self, f: &mut Fangs) {
+        self.resolve_fangs_owner(f);
         let half = 0.25 + 0.2;
         let lo = Vec3::new(f.pos[0] - half, f.pos[1], f.pos[2] - half);
         let hi = Vec3::new(f.pos[0] + half, f.pos[1] + 0.8, f.pos[2] + half);
@@ -231,10 +275,14 @@ impl Game<'_> {
             .iter()
             .any(|m| m.id == f.owner && m.alive())
             .then_some(f.owner);
+        // `currentOwner.isAlliedTo(entity)`; a missing owner hurts everyone.
+        let loaded_owner = self.mobs.iter().any(|m| m.id == f.owner).then_some(f.owner);
         let bite = move |g: &mut Self| {
             if let Some(p) = g.player_view()
                 && p.alive
                 && p.bounds.intersects(b)
+                && !loaded_owner
+                    .is_some_and(|id| g.targets_are_allied(Target::Mob(id), Target::Player))
             {
                 let kind = match owner {
                     Some(_) => "minecraft:indirect_magic",
@@ -247,58 +295,27 @@ impl Game<'_> {
         };
         bite(self);
         self.each_guest_hit(bite);
-        // `Entity.isAlliedTo`: the owner's or the target's
-        // `considersEntityAsAlly`, teams included.
-        let teams = self.mob_teams();
-        let illagers: Vec<u32> = self
-            .mobs
-            .iter()
-            .filter(|m| is_illager(m.species()))
-            .map(|m| m.id)
-            .collect();
-        // A missing owner hurts everyone (`currentOwner == null`).
-        let owner_known = illagers.contains(&f.owner);
-        let team_of = |id: u32| teams.of(horizon_client::mobs::Who::Mob(id));
-        let allies: Vec<u32> = if owner_known {
+        let allies: Vec<u32> = if loaded_owner.is_some() {
             self.mobs
                 .iter()
-                .filter(|m| {
-                    let other = Party {
-                        illager: is_illager(m.species()),
-                        team: team_of(m.id),
-                    };
-                    let root = (m.species() == Species::Vex)
-                        .then_some(m.extra.counter2 as u32)
-                        .filter(|r| illagers.contains(r))
-                        .map(|r| {
-                            (
-                                r == f.owner,
-                                Party {
-                                    illager: true,
-                                    team: team_of(r),
-                                },
-                            )
-                        });
-                    let owner = Party {
-                        illager: true,
-                        team: team_of(f.owner),
-                    };
-                    fangs_allied(owner, other, root)
-                })
+                .filter(|m| m.bounds().intersects(b) && self.mobs_are_allied(f.owner, m.id))
                 .map(|m| m.id)
                 .collect()
         } else {
             Vec::new()
         };
+        let attack = horizon_client::health::Attack {
+            attacker: owner.unwrap_or_default() as i32,
+            direct: owner.map(|_| f.id as i32),
+            position: owner.map(|_| pos),
+            ..Default::default()
+        };
         for index in 0..self.mobs.len() {
             let m = &mut self.mobs[index];
             let id = m.id;
-            if id != f.owner
-                && !allies.contains(&id)
-                && m.alive()
-                && m.bounds().intersects(b)
-                && m.damage(
-                    crate::game::entity::damage_level_of!(self),
+            if id != f.owner && !allies.contains(&id) && m.alive() && m.bounds().intersects(b) {
+                let hurt = m.damage(
+                    crate::game::entity::damage_level_of!(self, &attack),
                     6.0,
                     horizon_client::mobs::Damage {
                         kind: if owner.is_some() {
@@ -309,42 +326,46 @@ impl Game<'_> {
                         attacker: owner.map(horizon_client::mobs::Who::Mob),
                         from: Some(f.pos),
                         attacker_species: None,
+                        // `indirectMagic(fangs, owner)`: the fangs are the
+                        // direct entity with or without an owner.
+                        direct: true,
+                        direct_on_fire: false,
                     },
-                )
-                && owner.is_some()
-            {
-                self.mob_post_attack(
-                    id,
-                    owner.map(horizon_client::mobs::Who::Mob),
-                    Some("minecraft:evoker_fangs"),
-                    Some("minecraft:indirect_magic"),
                 );
+                self.settle_creaking_hurt(id);
+                if hurt && owner.is_some() {
+                    self.mob_post_attack(
+                        id,
+                        owner.map(horizon_client::mobs::Who::Mob),
+                        Some("minecraft:evoker_fangs"),
+                        Some("minecraft:indirect_magic"),
+                    );
+                }
             }
         }
     }
     /// `EvokerFangsRenderer`: the jaws snapping up and closing.
+    /// The mods' render hooks are asked about each with `entities` (a frame's draw, not a count).
     pub(super) fn fangs_geometry(
         &self,
         camera: glam::DVec3,
         alpha: f64,
-        out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
-    ) {
-        let Some(model) = self.fangs.model.as_ref() else {
-            return;
-        };
-        let Some(r) = self
+        entities: bool,
+    ) -> impl FnMut(&Fangs, &mut Vec<horizon_client_render::render_geometry::Vertex>) + '_ {
+        let sprite = self
             .gui
             .atlas
             .sprites
             .get("entity/illager/evoker_fangs")
-            .copied()
-        else {
-            return;
-        };
+            .copied();
         let partial = alpha as f32;
-        for f in &self.fangs.list {
+        let mut poses = Poses::pooled();
+        move |f, out| {
+            let (Some(model), Some(r)) = (self.fangs.model.as_ref(), sprite) else {
+                return;
+            };
             if !f.started {
-                continue;
+                return;
             }
             // getAnimationProgress.
             let i = f.life - 2;
@@ -354,9 +375,25 @@ impl Game<'_> {
                 1.0 - (i as f32 - partial) / 20.0
             };
             if bite == 0.0 {
-                continue;
+                return;
             }
-            let mut poses = Poses::new(model);
+            if entities
+                && !self.mod_entity_pre(camera, out, || {
+                    let at = glam::DVec3::from_array(f.pos);
+                    super::native_thing_draw::Thing::new(
+                        f.id,
+                        "minecraft:evoker_fangs",
+                        partial,
+                        at,
+                        at,
+                    )
+                    .turned(None, [f.yaw, 0.0])
+                    .in_run()
+                })
+            {
+                return;
+            }
+            poses.reset(model);
             let amount = (bite * 2.0).min(1.0);
             let amount = 1.0 - amount * amount * amount;
             let pi = std::f32::consts::PI;
@@ -394,7 +431,7 @@ impl Game<'_> {
     }
 }
 /// `EntityTypeTags.ILLAGER` members, the types of `ILLAGER_FRIENDS`.
-fn is_illager(s: Species) -> bool {
+pub(super) fn is_illager(s: Species) -> bool {
     matches!(
         s,
         Species::Evoker | Species::Illusioner | Species::Pillager | Species::Vindicator
@@ -402,32 +439,22 @@ fn is_illager(s: Species) -> bool {
 }
 /// One side of an ally check: whether it is an illager and its team.
 #[derive(Clone, Copy)]
-struct Party<'a> {
-    illager: bool,
-    team: Option<&'a horizon_client::scoreboard::Team>,
+pub(super) struct Party<'a> {
+    pub(super) illager: bool,
+    pub(super) team: Option<&'a horizon_client::scoreboard::Team>,
 }
 /// `AbstractIllager.considersEntityAsAlly(other)`: the base rule (the teams
 /// are allied), or an illager friend while both have no team.
-fn illager_considers(me: Party, other: Party) -> bool {
+pub(super) fn illager_considers(me: Party, other: Party) -> bool {
     horizon_client::scoreboard::teams_allied(me.team, other.team)
         || other.illager && me.team.is_none() && other.team.is_none()
-}
-/// `owner.isAlliedTo(other)` for an evoker owner: `Evoker.considersEntityAsAlly`
-/// either way round. `vex_root` is the root owner of a vex target (whether it
-/// is the owner itself, and its party); the owner treats such a vex as an ally
-/// when its root owner is.
-fn fangs_allied(owner: Party, other: Party, vex_root: Option<(bool, Party)>) -> bool {
-    illager_considers(owner, other)
-        || other.illager && illager_considers(other, owner)
-        || !other.illager && horizon_client::scoreboard::teams_allied(other.team, owner.team)
-        || vex_root.is_some_and(|(is_owner, root)| is_owner || illager_considers(owner, root))
 }
 fn p_zrot(p: &mut Poses, part: &str, v: f32) {
     p.zrot(part, v);
 }
 #[cfg(test)]
 mod tests {
-    use super::{Party, fang_attack_pitch, fang_crit, fangs_allied};
+    use super::{Fangs, Game, Party, fang_attack_pitch, fang_crit, illager_considers};
     use horizon_core::random::LegacyRandom;
 
     #[test]
@@ -455,6 +482,61 @@ mod tests {
                     .map(|f| (f.id, f.warmup))
                     .collect::<Vec<_>>(),
                 [(first, 29), (second, 29), (next + 1, 40), (next + 2, 50)]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn loaded_fangs_owner_resolves_at_bite_time_not_at_load() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            use horizon_client::mobs::Mob;
+            use horizon_core::geometry::Vec3;
+            let owner_uuid = [9, 8, 7, 6];
+            // The fangs load before their evoker: the owner id is 0, the
+            // saved UUID is kept for the bite and for the next save.
+            game.insert_loaded_fangs(50, [0.0, 80.0, 0.0], 0.0, -7, Some(owner_uuid));
+            {
+                let f = &game.fangs.list[0];
+                assert_eq!(f.owner, 0);
+                let tag = game.fangs_to_nbt(f, [1, 2, 3, 4]);
+                assert_eq!(
+                    tag.get("Owner"),
+                    Some(&horizon_core::nbt::Tag::IntArray(owner_uuid.to_vec())),
+                    "the unresolved owner survives a save"
+                );
+            }
+            let evoker = game
+                .res
+                .mob_types()
+                .get("minecraft:evoker")
+                .unwrap()
+                .clone();
+            let vindicator = game
+                .res
+                .mob_types()
+                .get("minecraft:vindicator")
+                .unwrap()
+                .clone();
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.persist.uuids.insert(51, owner_uuid);
+            game.mobs
+                .push(Mob::new(51, evoker, Vec3::new(5.0, 80.0, 0.0), 0.0));
+            game.mobs
+                .push(Mob::new(52, vindicator, Vec3::new(0.0, 80.0, 0.0), 0.0));
+            game.mobs
+                .push(Mob::new(53, pig, Vec3::new(0.2, 80.0, 0.0), 0.0));
+            let ally_health = game.mobs[1].health;
+            let pig_health = game.mobs[2].health;
+            game.tick_fangs();
+            assert_eq!(game.fangs.list[0].owner, 51, "resolved at the bite");
+            assert_eq!(
+                game.mobs[1].health, ally_health,
+                "the owner's illager ally is not bitten"
+            );
+            assert!(
+                game.mobs[2].health < pig_health,
+                "everything else in the box takes the 6 damage"
             );
         });
     }
@@ -498,40 +580,115 @@ mod tests {
     }
 
     #[test]
-    fn fangs_allies_follow_teams_and_the_illager_tag() {
+    fn illager_allies_follow_teams_and_the_illager_tag() {
         let mut board = horizon_client::scoreboard::Scoreboard::default();
         board.add_team("red");
         board.add_team("blue");
-        let red = board.team("red").unwrap();
-        let blue = board.team("blue").unwrap();
-        let evoker = |t| party(true, t);
+        let red = board.team("red");
+        let blue = board.team("blue");
         // Teamless illagers are friends.
-        assert!(fangs_allied(evoker(None), party(true, None), None));
-        // Different teams: the illager tag no longer applies.
-        assert!(!fangs_allied(
-            evoker(Some(red)),
-            party(true, Some(blue)),
-            None
-        ));
-        // One side with a team: still not allied.
-        assert!(!fangs_allied(evoker(Some(red)), party(true, None), None));
-        // The same team allies a non-illager mob.
-        assert!(fangs_allied(
-            evoker(Some(red)),
-            party(false, Some(red)),
-            None
-        ));
-        assert!(!fangs_allied(evoker(None), party(false, None), None));
-        // A vex follows its root owner.
-        assert!(fangs_allied(
-            evoker(None),
-            party(false, None),
-            Some((true, evoker(None)))
-        ));
-        assert!(!fangs_allied(
-            evoker(Some(red)),
-            party(false, None),
-            Some((false, party(true, Some(blue))))
-        ));
+        assert!(illager_considers(party(true, None), party(true, None)));
+        // A team on either side: the illager tag no longer applies.
+        assert!(!illager_considers(party(true, red), party(true, blue)));
+        assert!(!illager_considers(party(true, red), party(true, None)));
+        // The same team allies a mob that is no illager.
+        assert!(illager_considers(party(true, red), party(false, red)));
+        assert!(!illager_considers(party(true, None), party(false, None)));
+    }
+
+    fn fangs_of(owner: u32, pos: [f64; 3]) -> Fangs {
+        Fangs {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id: 600,
+            pos,
+            yaw: 0.0,
+            warmup: 0,
+            life: 22,
+            owner,
+            owner_uuid: None,
+            started: true,
+            velocity: None,
+            random: horizon_core::random::EntityRandom::own(LegacyRandom::new(0)),
+        }
+    }
+
+    /// `EvokerFangs.dealDamageTo`: `currentOwner.isAlliedTo(entity)` counts for players too.
+    #[test]
+    #[ignore = "daily"]
+    fn fangs_spare_a_player_on_the_evokers_team() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.mobs.clear();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:evoker")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(500, kind, Vec3::new(9.5, 64.0, 5.0), 0.0));
+            for command in [
+                "team add red",
+                "team add blue",
+                "team join red @e[type=evoker]",
+                "team join red guest12",
+                "team join blue guest13",
+            ] {
+                assert!(game.run_command(command), "{command}");
+            }
+            let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+            for i in 0..2 {
+                guests.update(i, |guest| {
+                    guest.loaded = true;
+                    guest.load_timeout = 0;
+                });
+            }
+            let health = |game: &Game<'_>| {
+                [12, 13].map(|conn| game.lan.as_ref().unwrap().hub.guest(conn).unwrap().health)
+            };
+            let before = health(game);
+            game.fangs_bite(&mut fangs_of(500, [3.0, 64.0, 5.0]));
+            assert_eq!(health(game), [before[0], before[1] - 6.0]);
+        });
+    }
+
+    /// `Evoker.considersEntityAsAlly` asks a vex for its root owner, so the fangs spare the vex
+    /// of the evoker's own vex too.
+    #[test]
+    #[ignore = "daily"]
+    fn fangs_spare_the_vexes_whose_root_owner_is_the_evoker() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let at = Vec3::new(0.5, 64.0, 0.5);
+            let owners = [
+                (500, "evoker", 0),
+                (501, "vex", 500),
+                (502, "vex", 501),
+                (503, "vex", 0),
+            ];
+            for (id, kind, owner) in owners {
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get(&format!("minecraft:{kind}"))
+                    .unwrap()
+                    .clone();
+                let mut mob = Mob::new(id, kind, at, 0.0);
+                mob.extra.counter2 = owner;
+                game.mobs.push(mob);
+            }
+            let health = |game: &Game<'_>| game.mobs.iter().map(|m| m.health).collect::<Vec<_>>();
+            let before = health(game);
+            let mut fangs = fangs_of(500, [0.5, 64.0, 0.5]);
+            game.fangs_bite(&mut fangs);
+            let after = health(game);
+            assert_eq!(after[..3], before[..3], "the evoker and its vexes");
+            assert_eq!(after[3], before[3] - 6.0, "a vex of nobody");
+        });
     }
 }

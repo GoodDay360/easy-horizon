@@ -137,8 +137,13 @@ fn local_level_requests_can_mute_sound_without_undoing_prediction() {
                 new,
                 "sound cancellation does not cancel the use"
             );
+            use horizon_core::random::RandomSource;
+            let mut expected = game.particles.level_random().clone();
             game.player_menu_sound(horizon_client::bundle::INSERT_FAIL);
+            expected.next_long();
+            assert_eq!(game.particles.level_random().state(), expected.state());
             let stack = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:apple".into(),
                 count: 1,
                 damage: 0,
@@ -429,5 +434,207 @@ fn crafter_slot_toggle_clicks_as_the_players_own_sound() {
             };
             assert_eq!(*requests.lock().unwrap(), [click(), click()]);
         });
+    });
+}
+
+/// `BucketItem.use`'s powder-snow pickup plays its fill through
+/// `player.playSound` on this client (`Player.getSoundSource` is PLAYERS):
+/// the actor hears its own prediction on Players, not the Blocks fallback
+/// an empty bucket's empty sound uses.
+#[test]
+#[ignore = "daily"]
+fn a_powder_snow_fill_prediction_plays_on_the_players_source() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![mod_api::ModEntry::new(
+        "local_tuner",
+        Box::new(LocalTuner(requests.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 65.0, 3.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 90.0;
+            game.streaming
+                .insert_remote(&mut game.world, Chunk::empty(0, 0));
+            let snow = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:powder_snow")
+                .unwrap();
+            game.world.set(0, 63, 3, snow).unwrap();
+            game.inventory[game.selected] = Some(ItemStack::new("minecraft:bucket", 1));
+            assert!(
+                game.remote_use_item(Hand::Main),
+                "the powder snow is picked up"
+            );
+            assert_eq!(
+                *requests.lock().unwrap(),
+                [Request {
+                    sound: "minecraft:item.bucket.fill_powder_snow".into(),
+                    source: SoundSource::Players,
+                    emitter: None,
+                    position: Some([0.5, 63.5, 3.5]),
+                }]
+            );
+        });
+    });
+}
+
+/// The client's half of `Level.playSound(player, ...)`: a click plays the clicked
+/// button's, comparator's or door's own sound once, and none the server sends the
+/// clicker too (a lever's, a cauldron's, a door's the button opens).
+#[test]
+#[ignore = "daily"]
+fn a_click_plays_only_the_sound_the_server_leaves_out() {
+    type Placed<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+    const AIR: Placed<'_> = ("minecraft:air", &[]);
+    const WIRE: Placed<'_> = ("minecraft:redstone_wire", &[]);
+    const FLOOR_FACE: &[(&str, &str)] = &[("face", "floor")];
+    const LEVER: Placed<'_> = ("minecraft:lever", FLOOR_FACE);
+    const BUTTON: Placed<'_> = ("minecraft:oak_button", FLOOR_FACE);
+    const COMPARATOR: Placed<'_> = ("minecraft:comparator", &[("facing", "west")]);
+    const GATE: Placed<'_> = ("minecraft:oak_fence_gate", &[]);
+    let press: &[&str] = &["minecraft:block.wooden_button.click_on"];
+    let compare: &[&str] = &["minecraft:block.comparator.click"];
+    let open: &[&str] = &["minecraft:block.fence_gate.open"];
+    let rows: &[(Placed<'_>, Placed<'_>, Option<&str>, &[&str])] = &[
+        (LEVER, AIR, None, &[]),
+        (LEVER, WIRE, None, &[]),
+        (BUTTON, AIR, None, press),
+        (BUTTON, WIRE, None, press),
+        (BUTTON, GATE, None, press),
+        (COMPARATOR, AIR, None, compare),
+        (COMPARATOR, WIRE, None, compare),
+        (GATE, AIR, None, open),
+        (GATE, WIRE, None, open),
+        (
+            ("minecraft:cauldron", &[]),
+            AIR,
+            Some("minecraft:water_bucket"),
+            &[],
+        ),
+    ];
+    with_client_game(|game| {
+        let _server = logged_client(game);
+        game.set_mode_id(1);
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 3.5)).unwrap());
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        let mut wrong = Vec::new();
+        for &(block, beside, held, expected) in rows {
+            for (pos, (name, props)) in [
+                ([1, 63, 1], ("minecraft:stone", &[][..])),
+                ([2, 63, 1], ("minecraft:stone", &[][..])),
+                ([1, 64, 1], block),
+                ([2, 64, 1], beside),
+            ] {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                let state = game.with_props(state, props).unwrap();
+                game.world.set(pos[0], pos[1], pos[2], state).unwrap();
+            }
+            game.inventory[game.selected] = held.map(|item| ItemStack::new(item, 1));
+            game.forced_hit = Some(crate::game::Hit {
+                pos: [1, 64, 1],
+                face: [0, 1, 0],
+                point: [1.5, 64.5, 1.5],
+                inside: false,
+            });
+            game.audio.heard.clear();
+            game.remote_use_item_on(Hand::Main);
+            // Held down, the button is clicked again before the server answers.
+            if block.0 == BUTTON.0 {
+                game.remote_use_item_on(Hand::Main);
+            }
+            let heard: Vec<_> = game
+                .audio
+                .heard
+                .iter()
+                .map(|(name, &times)| (name.as_str(), times))
+                .collect();
+            let expected: Vec<_> = expected.iter().map(|&name| (name, 1)).collect();
+            if heard != expected {
+                wrong.push(format!(
+                    "{} beside {}: {heard:?}, not {expected:?}",
+                    block.0, beside.0
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_hooks_and_local_sounds_share_level_random_in_order() {
+    use crate::game::level_sounds::LevelSound;
+    use horizon_core::random::{LegacyRandom, RandomSource};
+    use mod_api::LevelRandomHost;
+
+    with_client_game(|game| {
+        let _server = logged_client(game);
+        game.audio.engine.loaded = true;
+        game.audio.engine.registry.add_file(
+            "minecraft",
+            br#"{
+                "block.stone.step": {"replace": true, "sounds": [
+                    {"name":"step/stone1","pitch":0.75},
+                    {"name":"step/stone2","pitch":1.25,"weight":2}
+                ]}
+            }"#,
+            &|_, _| true,
+        );
+        let mut expected = LegacyRandom::new(42);
+        *game.particles.level_random() = expected.clone();
+        let server = game.world.random.state();
+        let mut trace = std::env::var_os("HORIZON_CLIENT_LEVEL_RANDOM_TRACE")
+            .map(|path| std::fs::File::create(path).unwrap());
+        let sound = || LevelSound::new("minecraft:block.stone.step", [1.0, 64.0, 1.0], 1.0, 1.0);
+        for _ in 0..8 {
+            let (hook, block) = game.with_level(|_, level, _| {
+                let host: &mut dyn LevelRandomHost = level;
+                assert!(host.is_client_side());
+                let hook = host.with_random(RandomSource::next_int).unwrap();
+                let block = horizon_world::level::LevelAccess::random(level).next_float();
+                (hook, block)
+            });
+            assert_eq!(hook, expected.next_int());
+            assert_eq!(block, expected.next_float());
+
+            // Packet seeds belong to the sender; they consume no client draw.
+            game.play_client_level_sound(sound(), -17);
+            game.play_client_local_sound(sound());
+            let mut sample = LegacyRandom::new(expected.next_long());
+            let expected_sound = match sample.next_int_bound(3).unwrap() {
+                0 => ("minecraft:step/stone1", 0.75),
+                _ => ("minecraft:step/stone2", 1.25),
+            };
+            let active = game.audio.engine.active_instances();
+            let instance = game
+                .audio
+                .engine
+                .instance_mut(*active.last().unwrap())
+                .unwrap();
+            let pitch = instance.get_pitch();
+            let file = instance.sound.as_ref().unwrap().location.as_str();
+            let sample_next = instance.random.next_long();
+            let level_next = game.particles.level_random().next_long();
+            assert_eq!((file, pitch), expected_sound);
+            assert_eq!(sample_next, sample.next_long());
+            assert_eq!(level_next, expected.next_long());
+            assert_eq!(game.world.random.state(), server);
+            if let Some(trace) = &mut trace {
+                use std::io::Write;
+                writeln!(
+                    trace,
+                    "{hook} {:08x} {file} {:08x} {sample_next} {level_next}",
+                    block.to_bits(),
+                    pitch.to_bits()
+                )
+                .unwrap();
+            }
+        }
     });
 }

@@ -6,6 +6,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 const TICK_KEYS: [&str; 5] = [
@@ -39,6 +40,7 @@ pub struct Stats {
     tick_present: u8,
     tick_dirty: u8,
     pub loaded: bool,
+    pub(crate) read_failed: bool,
     /// Ticks until the phantom spawner runs again.
     phantom_tick: i32,
     /// Statistic changes (type, key, amount; `None` = reset) for the
@@ -89,17 +91,28 @@ impl Stats {
         self.phantom_tick += ticks;
     }
     pub fn add(&mut self, ty: &str, key: &str, n: i32) {
+        self.add_recorded(ty, key, n, true);
+    }
+    /// [`Self::add`] with the scoreboard-criteria event queued only when `record` says so: the
+    /// caller knows whether any objective could read it (none ever does when the board has none,
+    /// as in [`Self::add_tick_mask`]'s `record_events`), and an unqueued event allocates two
+    /// strings nobody reads.
+    pub fn add_recorded(&mut self, ty: &str, key: &str, n: i32, record: bool) {
         namespaced(ty, |ty| {
             if let Some(idx) = tick_index(ty, key) {
                 self.tick_present |= 1 << idx;
                 self.tick_counters[idx] = self.tick_counters[idx].saturating_add(n);
                 self.tick_dirty |= 1 << idx;
-                self.events.push((ty.to_owned(), key.to_owned(), Some(n)));
+                if record {
+                    self.events.push((ty.to_owned(), key.to_owned(), Some(n)));
+                }
                 return;
             }
             let v = entry(entry(&mut self.values, ty), key);
             *v = v.saturating_add(n);
-            self.events.push((ty.to_owned(), key.to_owned(), Some(n)));
+            if record {
+                self.events.push((ty.to_owned(), key.to_owned(), Some(n)));
+            }
             self.mark_dirty(ty, key);
         });
     }
@@ -179,6 +192,7 @@ impl Stats {
     }
     /// Replace stored counters from a parsed `Stats` file while preserving load state.
     pub fn load_from(&mut self, other: Self) {
+        self.read_failed |= other.read_failed;
         self.values = other.values;
         self.tick_counters = other.tick_counters;
         self.tick_present = other.tick_present;
@@ -278,13 +292,17 @@ impl Stats {
             })
             .collect()
     }
-    /// `ServerStatsCounter.parseLocal`: the counters of a stats file.
+    /// `ServerStatsCounter.parseLocal`: the counters of a stats file, upgraded as it is read
+    /// ([`read_stats_json`]).
     pub fn read(path: &Path) -> Self {
-        let json = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .unwrap_or_default();
-        Self::from_json(&json)
+        match load_player_json(path, horizon_world::datafix::files::upgrade_stats_json) {
+            Ok(Some(json)) => Self::from_json(&json),
+            result => Self {
+                loaded: true,
+                read_failed: result.is_err(),
+                ..Self::default()
+            },
+        }
     }
     /// The counters of a stats file's JSON, or of a hand-over's record (`player-import`).
     pub fn from_json(json: &serde_json::Value) -> Self {
@@ -349,20 +367,30 @@ impl Stats {
         }
         serde_json::json!({
             "stats": stats,
-            "DataVersion": horizon_world::DATA_VERSION,
+            "DataVersion": horizon_world::WORLD_DATA_VERSION,
         })
     }
     /// `ServerStatsCounter.save`: written whole (`save::write_durable`), so a crash or a full disk
     /// leaves the old file; a failure is logged.
     pub fn write(&self, path: &Path) {
-        if let Err(e) = self.try_write(path) {
-            log::warn!("could not save the statistics file {}: {e}", path.display());
+        self.write_fenced(path, None);
+    }
+    /// [`Self::write`], unless the game that writes is `abandoned` by the time the file would be replaced.
+    pub fn write_fenced(&self, path: &Path, abandoned: Option<&AtomicBool>) {
+        if !self.read_failed
+            && let Err(e) = write_player_json_fenced(path, &self.to_json(), abandoned)
+        {
+            log::warn!("{e}");
         }
     }
     /// [`Self::write`], reporting why it failed. The old file is left as it was then.
     pub fn try_write(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(&self.to_json()).map_err(std::io::Error::other)?;
-        horizon_client::save::write_durable_io(path, text.as_bytes())
+        if self.read_failed {
+            return Err(std::io::Error::other(
+                "statistics could not be loaded this session",
+            ));
+        }
+        write_player_json_io(path, &self.to_json(), None)
     }
     /// The counters of a snapshot a mod hands over (`player_set_statistics`), read strictly: a JSON
     /// object with a `stats` object of type objects of whole numbers that fit an `i32`. Anything else is
@@ -384,9 +412,93 @@ impl Stats {
 /// A player's advancements or statistics file written whole (`save::write_durable`): a crash
 /// during the write leaves the old file, and a failure names the file.
 pub fn write_player_json(path: &Path, json: &serde_json::Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(json).map_err(|e| e.to_string())?;
-    horizon_client::save::write_durable(path, text.as_bytes())
+    write_player_json_fenced(path, json, None)
+}
+/// [`write_player_json`], unless the game that writes is `abandoned` by the time the file would be replaced.
+pub fn write_player_json_fenced(
+    path: &Path,
+    json: &serde_json::Value,
+    abandoned: Option<&AtomicBool>,
+) -> Result<(), String> {
+    write_player_json_io(path, json, abandoned)
         .map_err(|e| format!("{} is not saved: {e}", path.display()))
+}
+
+fn write_player_json_io(
+    path: &Path,
+    json: &serde_json::Value,
+    abandoned: Option<&AtomicBool>,
+) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(json).map_err(std::io::Error::other)?;
+    horizon_client::save::write_durable_fenced(path, text.as_bytes(), abandoned).map(|_| ())
+}
+/// Read-only lookups (including offline queries) never move a player's files.
+pub fn read_stats_json(path: &Path) -> Option<serde_json::Value> {
+    parse_player_json(
+        &std::fs::read(path).ok()?,
+        horizon_world::datafix::files::upgrade_stats_json,
+    )
+}
+
+pub fn read_advancements_json(path: &Path) -> Option<serde_json::Value> {
+    parse_player_json(
+        &std::fs::read(path).ok()?,
+        horizon_world::datafix::files::upgrade_advancements_json,
+    )
+}
+
+fn parse_player_json(
+    bytes: &[u8],
+    upgrade: fn(&str) -> Option<String>,
+) -> Option<serde_json::Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    if !json.is_object() {
+        return None;
+    }
+    Some(
+        upgrade(text)
+            .and_then(|fixed| serde_json::from_str(&fixed).ok())
+            .unwrap_or(json),
+    )
+}
+
+/// Load for play. Only a missing or safely preserved file can start fresh.
+pub fn load_advancements_json(path: &Path) -> std::io::Result<Option<serde_json::Value>> {
+    load_player_json(
+        path,
+        horizon_world::datafix::files::upgrade_advancements_json,
+    )
+}
+
+fn load_player_json(
+    path: &Path,
+    upgrade: fn(&str) -> Option<String>,
+) -> std::io::Result<Option<serde_json::Value>> {
+    let load = || {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_file() => return Err(std::io::Error::other("not a regular file")),
+            Ok(_) => {}
+        }
+        if let Some(json) = parse_player_json(&std::fs::read(path)?, upgrade) {
+            return Ok(Some(json));
+        }
+        let backup = horizon_client::save::set_aside_player_json(path)?;
+        log::warn!(
+            "Moved damaged player data {} to {}",
+            path.display(),
+            backup.display()
+        );
+        Ok(None)
+    };
+    load().inspect_err(|e| {
+        log::warn!(
+            "Cannot load or preserve {}: {e}. This file will not be saved this session.",
+            path.display()
+        )
+    })
 }
 /// `players/<dir>/<uuid>.json` of a world (advancements, stats).
 pub fn player_json(world: &Path, dir: &str, uuid: [i32; 4]) -> PathBuf {
@@ -452,6 +564,44 @@ pub fn phantom_group_size(random: &mut impl RandomSource, difficulty_id: i32) ->
 mod tests {
     use super::*;
 
+    /// #20903 `ServerStatsCounter.parse` and `PlayerAdvancements.load`: a player's statistics and
+    /// advancements files saved by an older version, in a world whose level.dat is current, are
+    /// upgraded as they are read: 1.16.5's `play_one_minute` is 1.17's `play_time` (V2710), and
+    /// 1.21.4's `nether/use_lodestone` is 1.21.5's `adventure/use_lodestone` (V4311).
+    #[test]
+    fn older_statistics_and_advancements_files_are_upgraded_as_they_are_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-old-player-json-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stats = dir.join("stats.json");
+        std::fs::write(
+            &stats,
+            r#"{"DataVersion":2586,"stats":{"minecraft:custom":{"minecraft:play_one_minute":40}}}"#,
+        )
+        .unwrap();
+        let read = Stats::read(&stats);
+        assert_eq!(read.get("custom", "minecraft:play_time"), 40);
+        let advancements = dir.join("advancements.json");
+        std::fs::write(
+            &advancements,
+            r#"{"minecraft:nether/use_lodestone":{"criteria":{"use_lodestone":"2024-01-01 00:00:00 +0000"},"done":true},"DataVersion":4300}"#,
+        )
+        .unwrap();
+        let json = read_advancements_json(&advancements).unwrap();
+        assert!(
+            json.get("minecraft:adventure/use_lodestone").is_some(),
+            "{json}"
+        );
+        assert!(
+            json.get("minecraft:nether/use_lodestone").is_none(),
+            "{json}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `PlayerList.locateStatsFile`: a stats file an older version named after the player is moved
     /// to the uuid file the first time it is asked for; a uuid file that is already there wins, and
     /// a name vanilla would not write as a path segment is not looked for at all.
@@ -494,6 +644,67 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&world);
+    }
+
+    #[test]
+    fn statistics_stay_unsaved_after_a_transient_read_failure() {
+        let world = std::env::temp_dir().join(format!("horizon-stats-io-{}", std::process::id()));
+        let path = player_json(&world, "stats", [1, 2, 3, 4]);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(load_advancements_json(&path).is_err());
+        let guest = Stats::read(&path);
+        std::fs::remove_dir(&path).unwrap();
+        let original = br#"{"stats":{"minecraft:custom":{"minecraft:jump":42}}}"#;
+        std::fs::write(&path, original).unwrap();
+        guest.write_fenced(&path, None);
+        let mut local = Stats::default();
+        local.load_from(guest);
+        local.write(&path);
+        assert!(local.try_write(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        Stats::read(&path).try_write(&path).unwrap();
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn damaged_records_are_set_aside_once_and_new_progress_saves() {
+        let world =
+            std::env::temp_dir().join(format!("horizon-json-recovery-{}", std::process::id()));
+        for (dir, damaged) in [("stats", &br#"{"stats":"#[..]), ("advancements", &b""[..])] {
+            let path = player_json(&world, dir, [1, 2, 3, 4]);
+            let folder = path.parent().unwrap();
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(&path, damaged).unwrap();
+            if dir == "stats" {
+                let mut stats = Stats::read(&path);
+                assert!(!path.exists());
+                stats.set_received("minecraft:custom".into(), "minecraft:jump".into(), 7);
+                stats.try_write(&path).unwrap();
+                assert_eq!(
+                    read_stats_json(&path).unwrap()["stats"]["minecraft:custom"]["minecraft:jump"],
+                    7
+                );
+            } else {
+                assert!(load_advancements_json(&path).unwrap().is_none());
+                assert!(!path.exists());
+                let json = serde_json::json!({"minecraft:story/root":{"done":true},"DataVersion":horizon_world::WORLD_DATA_VERSION});
+                write_player_json(&path, &json).unwrap();
+                assert_eq!(load_advancements_json(&path).unwrap(), Some(json));
+            }
+            let copies: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains("_corrupted_")
+                })
+                .collect();
+            assert_eq!(copies.len(), 1);
+            assert_eq!(std::fs::read(&copies[0]).unwrap(), damaged);
+        }
+        std::fs::remove_dir_all(world).unwrap();
     }
 
     /// An advancements file is replaced whole: when the new one cannot be written, the old one is

@@ -39,7 +39,7 @@ impl Stopwatches {
         let mut s = Self::default();
         let now = current_time();
         if let Some(Tag::Compound(data)) =
-            save::read_dat(&file(root)).and_then(|t| t.get("data").cloned())
+            save::read_saved_dat(&file(root)).and_then(|t| t.get("data").cloned())
             && let Some(Tag::Compound(map)) = data.get(&JavaString::from("stopwatches"))
         {
             for (k, v) in map.iter() {
@@ -71,7 +71,7 @@ impl Stopwatches {
             &file(root),
             Tag::compound([
                 ("data", Tag::compound([("stopwatches", Tag::Compound(map))])),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
             ]),
         ) {
             log::warn!("Horizon: the stopwatches are not saved: {e}");

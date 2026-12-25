@@ -2,8 +2,11 @@
 //! slots of the player, mobs, armor stands, item frames and containers.
 use super::{Arg, Context, Game, R, Target, err};
 use horizon_client::{
-    command::{CommandError, args::ItemInput},
-    containers::BlockEntity,
+    command::{
+        CommandError,
+        args::{ItemInput, slot_range_ids},
+    },
+    containers::{BlockEntity, HOPPER_SLOTS},
     furnace::FurnaceCooking,
     items::ItemStack,
     scoreboard_cmd::{Holder, Tracker},
@@ -40,6 +43,8 @@ pub(in crate::game) enum Slot {
     Item(u32),
     /// A chest or hopper minecart's slot (`ContainerEntity.getChestVehicleSlot`).
     Cart(u32, usize),
+    /// A chest boat's or chest raft's slot (`ContainerEntity.getChestVehicleSlot`).
+    Boat(u32, usize),
     Block([i32; 3], usize),
     /// A slot of another player (`for_player`): reached with their state in place.
     Guest(u32, Box<Slot>),
@@ -107,7 +112,7 @@ fn mob_slot(name: &str) -> Option<usize> {
 
 /// The player's slot names and the inventory index each addresses.
 fn player_slot_names() -> Vec<(String, usize)> {
-    let mut v = Vec::new();
+    let mut v = vec![("contents".to_owned(), 0)];
     for i in 0..36 {
         v.push((format!("container.{i}"), i));
     }
@@ -125,6 +130,16 @@ fn matches_name(pattern: &str, name: &str) -> bool {
         Some(prefix) => name.starts_with(&format!("{prefix}.")),
         None => pattern == name,
     }
+}
+
+/// The slots a `SlotRanges` name reaches in a container of `size` slots whose
+/// `getSlot` takes any id below its size.
+fn container_slots(name: &str, size: usize) -> impl Iterator<Item = usize> {
+    slot_range_ids(name)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| usize::try_from(id).ok())
+        .filter(move |&i| i < size)
 }
 
 impl Game<'_> {
@@ -169,8 +184,20 @@ impl Game<'_> {
         match owner {
             Owner::Block(p) => {
                 let size = self.block_container_size(*p).unwrap_or(0);
+                // Vanilla's one global slot-id space (SlotRanges): contents
+                // is id 0, hotbar.<i> is id i (0..9), inventory.<i> is id
+                // 9+i (0..27); Container.getSlot bounds-checks the id
+                // against the container size.
+                if size > 0 && matches_name(name, "contents") {
+                    add(Slot::Block(*p, 0));
+                }
                 for i in 0..size {
-                    if matches_name(name, &format!("container.{i}")) {
+                    if matches_name(name, &format!("container.{i}"))
+                        || matches_name(name, &format!("hotbar.{i}")) && i < 9
+                    {
+                        add(Slot::Block(*p, i));
+                    }
+                    if (9..36).contains(&i) && matches_name(name, &format!("inventory.{}", i - 9)) {
                         add(Slot::Block(*p, i));
                     }
                 }
@@ -227,9 +254,22 @@ impl Game<'_> {
                 }
             }
             // A stand and the dragon hold the shared `Equipment`: every slot.
+            // Vanilla range order (SlotRanges): weapon.mainhand/offhand,
+            // then armor.* as HEAD, CHEST, LEGS, FEET, BODY — the head is
+            // unrestricted, so a wildcard replace reaches it first.
             Owner::Entity(target @ (Target::Stand(id) | Target::Dragon(id))) => {
-                for (i, key) in horizon_items::equipment::SLOT_NAMES.iter().enumerate() {
-                    let aliases: &[&str] = match *key {
+                for i in [
+                    horizon_items::equipment::MAINHAND,
+                    horizon_items::equipment::OFFHAND,
+                    horizon_items::equipment::HEAD,
+                    horizon_items::equipment::CHEST,
+                    horizon_items::equipment::LEGS,
+                    horizon_items::equipment::FEET,
+                    horizon_items::equipment::BODY,
+                    horizon_items::equipment::SADDLE,
+                ] {
+                    let key = horizon_items::equipment::SLOT_NAMES[i];
+                    let aliases: &[&str] = match key {
                         "mainhand" => &["weapon", "weapon.mainhand"],
                         "offhand" => &["weapon.offhand"],
                         "feet" => &["armor.feet"],
@@ -248,8 +288,9 @@ impl Game<'_> {
                     }
                 }
             }
+            // `ItemFrame.getSlot(0)`.
             Owner::Entity(Target::Frame(id)) => {
-                if matches_name(name, "container.0") || matches_name(name, "contents") {
+                if container_slots(name, 1).next().is_some() {
                     add(Slot::Frame(*id));
                 }
             }
@@ -270,10 +311,18 @@ impl Game<'_> {
                     .iter()
                     .find(|c| c.id == *id)
                     .map_or(0, |c| c.kind.slots());
-                for i in 0..size {
-                    if matches_name(name, &format!("container.{i}")) {
-                        add(Slot::Cart(*id, i));
-                    }
+                for i in container_slots(name, size) {
+                    add(Slot::Cart(*id, i));
+                }
+            }
+            Owner::Entity(Target::Boat(id)) => {
+                let size = self
+                    .boats
+                    .iter()
+                    .find(|b| b.id == *id && b.chest)
+                    .map_or(0, |b| b.items.len());
+                for i in container_slots(name, size) {
+                    add(Slot::Boat(*id, i));
                 }
             }
             Owner::Entity(_) => {}
@@ -305,11 +354,8 @@ impl Game<'_> {
                 .flat_map(|s| self.inline_slots(owner, s))
                 .collect();
         }
-        match source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:")
-        {
+        let kind = slot_sources::kind(source["type"].as_str().unwrap_or_default());
+        match kind.as_str() {
             "group" => source["terms"].as_array().map_or_else(Vec::new, |terms| {
                 terms
                     .iter()
@@ -398,11 +444,8 @@ impl Game<'_> {
             }
             return;
         }
-        match source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:")
-        {
+        let kind = slot_sources::kind(source["type"].as_str().unwrap_or_default());
+        match kind.as_str() {
             "group" => {
                 if let Some(terms) = source["terms"].as_array() {
                     for term in terms {
@@ -483,7 +526,7 @@ impl Game<'_> {
             Slot::Armor(i) => self.armor.get(*i).cloned().flatten(),
             Slot::Offhand => self.offhand.clone(),
             Slot::Equipment(i) => self.equipment.get(*i).cloned(),
-            Slot::Ender(i) => self.ender_items.get(*i).cloned().flatten(),
+            Slot::Ender(i) => self.live_ender_items().get(*i).cloned().flatten(),
             Slot::Mob(id, key) => {
                 let m = self.mobs.iter().find(|m| m.id == *id)?;
                 m.equipment_stacks()[mob_slot(key)?].clone()
@@ -501,33 +544,49 @@ impl Game<'_> {
                 .find(|e| e.id == *id)
                 .map(|e| e.stack.clone())
                 .filter(|s| &*s.item != "minecraft:air" && s.count > 0),
-            Slot::Dragon(id, i) => self
-                .dragon
-                .as_ref()
-                .filter(|d| d.id == *id)?
-                .equipment
-                .get(*i)
-                .cloned(),
+            Slot::Dragon(id, i) => self.dragon.get(*id)?.equipment.get(*i).cloned(),
             Slot::Frame(id) => self.item_frames.iter().find(|f| f.id == *id)?.item.clone(),
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| slots.get(*i).cloned().flatten())
                 .flatten(),
-            Slot::Block(p, i) => self.loot_inventory_item((p[0], p[1], p[2]), *i),
+            Slot::Boat(id, i) => self
+                .edit_chest_boat_slots(*id, |slots| slots.get(*i).cloned().flatten())
+                .flatten(),
+            Slot::Block(p, i) => {
+                if *i == 0
+                    && let Some(tag) = self.pot_tag(*p)
+                {
+                    let had_loot = self
+                        .pot_data(*p)
+                        .is_some_and(|t| t.get("LootTable").is_some());
+                    let item = self.pot_item_for_transfer(&tag);
+                    if had_loot {
+                        let mut tag = tag;
+                        self.pot_store((p[0], p[1], p[2]), &mut tag, item.clone());
+                    }
+                    item
+                } else {
+                    self.loot_inventory_item((p[0], p[1], p[2]), *i)
+                }
+            }
         }
     }
     pub(in crate::game) fn slot_accepts(&self, s: &Slot, stack: Option<&ItemStack>) -> bool {
         let Slot::Block(p, i) = s else {
             return true;
         };
-        let air = ItemStack {
-            item: "minecraft:air".into(),
-            count: 0,
-            damage: 0,
-            extra: None,
+        let stack = match stack {
+            Some(stack) => stack,
+            None => &ItemStack::new("minecraft:air", 0),
         };
-        self.block_can_place(*p, *i, stack.unwrap_or(&air))
+        self.block_can_place(*p, *i, stack)
     }
-    fn block_container_size(&self, p: [i32; 3]) -> Option<usize> {
+    pub(super) fn block_container_size(&self, p: [i32; 3]) -> Option<usize> {
+        // A decorated pot is a one-slot ContainerSingleItem kept in its
+        // saved tag, outside world.block_entities.
+        if self.pot_data(p).is_some() {
+            return Some(1);
+        }
         let size = match self.world.block_entities.get(&(p[0], p[1], p[2]))? {
             BlockEntity::Mod(m) if m.id().is_empty() => 0,
             BlockEntity::Mod(_) => self
@@ -539,30 +598,68 @@ impl Game<'_> {
         };
         (size > 0).then_some(size)
     }
-    fn block_slot_set(&mut self, p: [i32; 3], i: usize, stack: Option<ItemStack>) -> bool {
+    /// `BaseContainerBlockEntity.setItem` and `ListBackedContainer.setItemNoUpdate`
+    /// cap the stored stack. Chiseled bookshelves override setItem, and the
+    /// single-item containers and mod containers have their own writers.
+    fn limit_block_stack(&self, pos: [i32; 3], stack: &mut ItemStack) {
+        if matches!(
+            self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+            Some(
+                BlockEntity::Chest(_)
+                    | BlockEntity::Furnace(_)
+                    | BlockEntity::Brewing(_)
+                    | BlockEntity::Crafter(_)
+                    | BlockEntity::Shelf(_)
+            )
+        ) {
+            crate::furnace::limit_size(world_items!(self), stack);
+        }
+    }
+
+    fn is_bookshelf_book(&self, stack: &ItemStack) -> bool {
+        self.items()
+            .item_tags
+            .get("minecraft:bookshelf_books")
+            .is_some_and(|books| books.contains(&*stack.item))
+    }
+
+    /// `Container.setItem`: each container decides whether to call `setChanged`.
+    fn block_slot_set(&mut self, p: [i32; 3], i: usize, mut stack: Option<ItemStack>) -> bool {
         let key = (p[0], p[1], p[2]);
         let Some(size) = self.block_container_size(p).filter(|&size| i < size) else {
             return false;
         };
         self.unpack_loot(crate::game::container_loot::LootTarget::Block(key), None);
-        let book = stack.as_ref().is_none_or(|s| {
-            self.items()
-                .item_tags
-                .get("minecraft:bookshelf_books")
-                .is_some_and(|m| m.contains(&*s.item))
-        });
+        if let Some(stack) = &mut stack {
+            self.limit_block_stack(p, stack);
+        }
+        let book = stack.as_ref().is_none_or(|s| self.is_bookshelf_book(s));
         let recipes = world_recipes!(self);
+        let items = world_items!(self);
         // `ChiseledBookShelfBlockEntity.setItem`: the slot written is the one
         // `updateState` takes, even when its occupancy does not change.
         let mut shelf_slot = None;
+        let mut notify = true;
         match self.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Furnace(f)) if i == 0 => {
-                f.set_input(&self.loop_context, recipes, stack)
+                notify = f.set_input(&self.loop_context, recipes, items, stack);
+            }
+            // HopperBlockEntity.setItem stores the stack without setChanged.
+            Some(BlockEntity::Chest(slots)) if slots.len() == HOPPER_SLOTS => {
+                slots[i] = stack;
+                notify = false;
+            }
+            // BlockItemAccessor.getContainer addresses a single chest block
+            // entity, even when opening it would create a double chest.
+            Some(BlockEntity::Chest(slots)) if slots.len() == 27 => {
+                slots[i] = stack;
+                self.notify_contents_changed(key);
+                self.container_changed_at(key);
+                return true;
             }
             Some(BlockEntity::Furnace(f)) => {
                 f.items[i] = stack;
-                self.world.modified.insert((p[0] >> 4, p[2] >> 4));
-                return true;
+                notify = false;
             }
             Some(BlockEntity::ChiseledBookshelf(_)) if !book => return true,
             Some(BlockEntity::ChiseledBookshelf(b)) => {
@@ -589,23 +686,46 @@ impl Game<'_> {
                 m.items[i] = stack;
             }
             Some(entity) => entity.slots_mut()[i] = stack,
-            None => return false,
+            None => {
+                if i != 0 {
+                    return false;
+                }
+                let Some(mut tag) = self.pot_tag(p) else {
+                    return false;
+                };
+                self.pot_store(key, &mut tag, stack);
+                self.container_changed(key);
+                return true;
+            }
         }
         if let Some(slot) = shelf_slot {
             self.chiseled_bookshelf_update_state(p, slot);
         }
-        self.container_changed(key);
+        if notify {
+            self.container_changed(key);
+        } else {
+            self.container_written_without_signal(key);
+        }
         true
     }
     /// `LivingEntity.createEquipmentSlotAccess`'s predicate for the slots of a
     /// living entity that are not the head or a hand: an empty stack, or
-    /// one whose `getEquipmentSlotForItem` is this very slot. A stand's
-    /// `canUseSlot` refuses body, saddle and the slots its `DisabledSlots`
-    /// lock, so such an item is MAINHAND's. Every other slot takes anything.
+    /// one whose `getEquipmentSlotForItem` is this very slot: the stack's
+    /// `equippable` slot when the entity's `canUseSlot` allows it, else
+    /// MAINHAND. A stand's `canUseSlot` refuses body, saddle and the slots
+    /// its `DisabledSlots` lock; a mob's is its species'
+    /// (`dispenser::mob_can_use_slot`); a player's and the dragon's allow
+    /// every slot.
     fn equipment_slot_accepts(&self, slot: &Slot, stack: &Option<ItemStack>) -> bool {
         use horizon_items::equipment::{BODY, CHEST, FEET, LEGS, MAINHAND, SADDLE};
+        let mob = match slot {
+            Slot::Mob(id, _) => self.mobs.iter().find(|m| m.id == *id),
+            _ => None,
+        };
         let (index, stand) = match slot {
             Slot::Stand(id, i) => (*i, self.armor_stands.iter().find(|a| a.id == *id)),
+            // `Player.getSlot` hands body and saddle to `LivingEntity.getSlot`.
+            Slot::Equipment(i) => (*i, None),
             Slot::Dragon(_, i) => (*i, None),
             Slot::Guest(_, inner) => return self.equipment_slot_accepts(inner, stack),
             Slot::Armor(i @ 1..=3) => ([CHEST, LEGS, FEET][*i - 1], None),
@@ -627,16 +747,16 @@ impl Game<'_> {
         let usable = |s: usize| match (&stand, slot) {
             (Some(a), _) => s != BODY && s != SADDLE && !a.is_disabled(s),
             (None, Slot::Stand(..)) => false,
-            _ => true,
+            // `LivingEntity.canUseSlot` and the species' overrides.
+            _ => mob.is_none_or(|m| super::super::dispenser::mob_can_use_equipment_slot(m, s)),
         };
-        // SulfurCube.getEquipmentSlotForItem: swallowable items occupy the body slot.
-        if let Slot::Mob(id, "body") = slot
-            && self.mobs.iter().find(|m| m.id == *id).is_some_and(|m| {
-                m.species() == horizon_client::mobs::Species::SulfurCube
-                    && horizon_client::mobs::sulfur_cube::swallowable(m, &stack.item)
-            })
-        {
-            return true;
+        // SulfurCube.getEquipmentSlotForItem: a swallowable stack is a body
+        // item, whatever its `equippable` component says.
+        if mob.is_some_and(|m| {
+            m.species() == horizon_client::mobs::Species::SulfurCube
+                && horizon_client::mobs::sulfur_cube::swallowable(m, &stack.item)
+        }) {
+            return index == BODY;
         }
         worn.filter(|s| usable(*s)).unwrap_or(MAINHAND) == index
     }
@@ -649,8 +769,141 @@ impl Game<'_> {
         stack: Option<ItemStack>,
     ) -> bool {
         let stack = stack.filter(|s| s.count > 0 && &*s.item != "minecraft:air");
-        self.equipment_slot_accepts(slot, &stack) && self.slot_set(slot, stack)
+        let written = self.equipment_slot_accepts(slot, &stack) && self.slot_set(slot, stack);
+        if written && let Slot::Block([x, y, z], _) = slot {
+            self.post_shelf_activation((*x, *y, *z));
+        }
+        written
     }
+    /// `SimpleContainer.setItem`'s limit for an ender chest slot: capped at
+    /// `min(99, stack.getMaxStackSize())` (`Container.getMaxStackSize`), the
+    /// stack's own effective max in any numeric `max_stack_size` form. Applied
+    /// before a command mint is prepared so the recorded count is the stored
+    /// count, and by the slot writer itself for every other write.
+    fn ender_limited(&self, slot: &Slot, stack: Option<ItemStack>) -> Option<ItemStack> {
+        fn ender(slot: &Slot) -> bool {
+            match slot {
+                Slot::Ender(_) => true,
+                Slot::Guest(_, inner) => ender(inner),
+                _ => false,
+            }
+        }
+        if !ender(slot) {
+            return stack;
+        }
+        stack.map(|mut s| {
+            s.count = s.count.min(99).min(self.stack_max_size(&s));
+            s
+        })
+    }
+
+    pub(super) fn slot_set_minted_by_command(
+        &mut self,
+        slot: &Slot,
+        stack: Option<ItemStack>,
+        original: Option<&ItemStack>,
+    ) -> bool {
+        if !self.provenance_on() || !self.equipment_slot_accepts(slot, &stack) {
+            return self.slot_set_by_command(slot, stack);
+        }
+        let mut stack = self.ender_limited(slot, stack);
+        // Prepare the mint for the amount the slot will actually store.
+        let block = match slot {
+            Slot::Block(pos, _) => Some(*pos),
+            Slot::Guest(_, inner) => match &**inner {
+                Slot::Block(pos, _) => Some(*pos),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(pos), Some(item)) = (block, &mut stack) {
+            // Container.getSlot reports success even when
+            // ChiseledBookShelfBlockEntity.setItem ignores a non-book.
+            if matches!(
+                self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                Some(BlockEntity::ChiseledBookshelf(_))
+            ) && !self.is_bookshelf_book(item)
+            {
+                return self.slot_set_by_command(slot, stack);
+            }
+            self.limit_block_stack(pos, item);
+        }
+        let event = stack
+            .as_mut()
+            .and_then(|stack| self.prepare_command_slot_mint(slot, stack, original));
+        self.with_command_mints(slot, event, |game| game.slot_set_by_command(slot, stack))
+    }
+
+    fn with_command_mints(
+        &mut self,
+        slot: &Slot,
+        mints: impl IntoIterator<Item = horizon_core::provenance::Minted>,
+        set: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        fn guest(slot: &Slot) -> Option<u32> {
+            match slot {
+                Slot::Guest(conn, _) => Some(*conn),
+                Slot::ContentItem(parent, ..) => guest(parent),
+                _ => None,
+            }
+        }
+
+        let mut mints = mints.into_iter().peekable();
+        if mints.peek().is_none() {
+            return set(self);
+        }
+        self.observe_give(guest(slot), |game| {
+            let set = set(game);
+            if set {
+                for mint in mints {
+                    game.report_command_mint(Some(mint));
+                }
+            }
+            set
+        })
+    }
+
+    fn prepare_command_slot_mint(
+        &self,
+        slot: &Slot,
+        stack: &mut ItemStack,
+        original: Option<&ItemStack>,
+    ) -> Option<horizon_core::provenance::Minted> {
+        if !self.provenance_on() {
+            return None;
+        }
+        let at = match slot {
+            Slot::Block(pos, _) => *pos,
+            _ => self.source_position().map(|v| v.floor() as i32),
+        };
+        if let Some(old) = original.filter(|old| old.item == stack.item) {
+            stack.stack_id = old.stack_id;
+            let added = stack.count.saturating_sub(old.count);
+            self.prepare_command_mint(stack, at, Some(added))
+        } else {
+            self.prepare_command_mint(stack, at, None)
+        }
+    }
+
+    fn store_ender_slot(&mut self, i: usize, stack: Option<ItemStack>) -> bool {
+        let Some(slot) = self.ender_items.get_mut(i) else {
+            return false;
+        };
+        *slot = stack.clone();
+        // Closing an open ender menu copies its slots back over ender_items.
+        // Mirror writes only while the same block entity is open.
+        if let Some((key, expected)) = self.ender_open
+            && expected.is_none_or(|generation| {
+                self.world.block_entities.generation(&key) == Some(generation)
+            })
+            && let Some(BlockEntity::Chest(items)) = self.world.block_entities.get_mut(&key)
+            && let Some(open) = items.get_mut(i)
+        {
+            *open = stack;
+        }
+        true
+    }
+
     /// Put a stack (or nothing) in a slot; false when the slot cannot take it.
     pub(in crate::game) fn slot_set(&mut self, s: &Slot, stack: Option<ItemStack>) -> bool {
         self.slot_set_with_effects(s, stack, true)
@@ -683,7 +936,7 @@ impl Game<'_> {
                 };
                 *slot = stack;
                 component.store(&mut outer, slots);
-                self.slot_set(parent, Some(outer))
+                self.store_contents_parent(parent, outer)
             }
             Slot::Guest(conn, slot) => self
                 .for_player(Target::Guest(*conn), |g| g.slot_set(slot, stack))
@@ -732,22 +985,7 @@ impl Game<'_> {
                 );
                 true
             }
-            Slot::Ender(i) => match self.ender_items.get_mut(*i) {
-                Some(slot) => {
-                    *slot = stack.clone();
-                    // An open ender chest menu shows a copy, which closing copies back
-                    // over `ender_items`: the write goes into the copy as well.
-                    if let Some(key) = self.ender_open
-                        && let Some(BlockEntity::Chest(items)) =
-                            self.world.block_entities.get_mut(&key)
-                        && let Some(open) = items.get_mut(*i)
-                    {
-                        *open = stack;
-                    }
-                    true
-                }
-                None => false,
-            },
+            Slot::Ender(i) => self.store_ender_slot(*i, self.ender_limited(s, stack)),
             Slot::Mob(id, key) => {
                 let Some(index) = self.mobs.iter().position(|m| m.id == *id) else {
                     return false;
@@ -823,8 +1061,7 @@ impl Game<'_> {
             }
             Slot::Dragon(id, i) => self
                 .dragon
-                .as_mut()
-                .filter(|d| d.id == *id)
+                .get_mut(*id)
                 .is_some_and(|d| d.equipment.set(*i, stack)),
             Slot::Item(id) => match self.dropped.iter_mut().find(|e| e.id == *id) {
                 Some(entity) => {
@@ -846,6 +1083,15 @@ impl Game<'_> {
             },
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| match slots.get_mut(*i) {
+                    Some(slot) => {
+                        *slot = stack;
+                        true
+                    }
+                    None => false,
+                })
+                .unwrap_or(false),
+            Slot::Boat(id, i) => self
+                .edit_chest_boat_slots(*id, |slots| match slots.get_mut(*i) {
                     Some(slot) => {
                         *slot = stack;
                         true
@@ -918,6 +1164,7 @@ impl Game<'_> {
             None => (0, None),
         };
         let mut stack = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: id.as_str().into(),
             count,
             damage,
@@ -947,6 +1194,43 @@ impl Game<'_> {
                 "arguments.item.malformed",
                 &[&"Item cannot be both damageable and stackable"],
             ));
+        }
+        // validateStrict: a broken stack (its clamped damage reaching the
+        // effective maximum) is malformed. `isDamageableItem` also needs the
+        // damage and max_damage components and no unbreakable.
+        let max_damage = horizon_world::datafix::dynamic::as_int(
+            components.get(&"minecraft:max_damage".to_owned()),
+            0,
+        );
+        let unbreakable = components
+            .get(&"minecraft:unbreakable".to_owned())
+            .is_some()
+            || stack
+                .data()
+                .is_some_and(|data| data.other("minecraft:unbreakable").is_some());
+        if max_damage > 0
+            && !unbreakable
+            && components.get(&"minecraft:damage".to_owned()).is_some()
+        {
+            let clamped = stack.damage.min(max_damage as u32);
+            if clamped >= max_damage as u32 {
+                return Err(err(
+                    "arguments.item.malformed",
+                    &[&format!(
+                        "Item stack damage {clamped} was equal to or greater than maximum: {max_damage}"
+                    )],
+                ));
+            }
+        }
+
+        // ItemStack.validateComponents' contained-stack rules, after the
+        // damageable rule: an over-size child in the container, the bundle
+        // contents (or an overflowing bundle weight), or the charged
+        // projectiles is malformed with that rule's message.
+        if let Some(message) =
+            horizon_client::item_data::strict_contained_violation(&stack, self.items())
+        {
+            return Err(err("arguments.item.malformed", &[&message]));
         }
         Ok(stack)
     }
@@ -1145,7 +1429,9 @@ impl Game<'_> {
                     }
                     "minecraft:set_enchantments" => {
                         let add = m["add"].as_bool() == Some(true);
-                        let d = stack.extra.get_or_insert_with(Default::default);
+                        let d = std::sync::Arc::make_mut(
+                            stack.extra.get_or_insert_with(Default::default),
+                        );
                         let target = if &*stack.item == "minecraft:enchanted_book" {
                             &mut d.stored_enchantments
                         } else {
@@ -1167,8 +1453,10 @@ impl Game<'_> {
                     }
                     "minecraft:set_potion" => {
                         if let Some(p) = m["id"].as_str() {
-                            stack.extra.get_or_insert_with(Default::default).potion =
-                                Some(p.into());
+                            std::sync::Arc::make_mut(
+                                stack.extra.get_or_insert_with(Default::default),
+                            )
+                            .potion = Some(p.into());
                         }
                     }
                     "minecraft:set_lore" => {
@@ -1294,6 +1582,24 @@ impl Game<'_> {
     pub(in crate::game) fn stack_max_size(&self, s: &ItemStack) -> u32 {
         s.max_stack_size(self.items())
     }
+    /// `ItemStack.getMaxStackSize` for an item and the components on it,
+    /// without a stack to read them from (`ItemInput.createItemStack(1)`,
+    /// the prototype `/give` limits and splits by).
+    pub(in crate::game) fn stack_max_size_of(
+        &self,
+        item: &str,
+        data: Option<&horizon_client::item_data::StackData>,
+    ) -> u32 {
+        // The prototype stack the limit and the split read their size from.
+        let prototype = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
+            item: item.into(),
+            count: 1,
+            damage: 0,
+            extra: data.cloned().map(std::sync::Arc::new),
+        };
+        self.stack_max_size(&prototype)
+    }
     /// `ResourceOrIdArgument.getLootModifier`: an inline modifier (SNBT) or
     /// a registered one.
     fn item_modifier_arg(&self, ctx: &Context, name: &str) -> R<(serde_json::Value, Option<Tag>)> {
@@ -1381,14 +1687,16 @@ impl Game<'_> {
                     );
                     continue;
                 }
-                if !self.select_slot(candidate, &mut selected, true) {
+                // 26.4 `modifyItems`: a TrackingSlotSelector over the slot
+                // source's collection visits empty slots too, and
+                // CountingModifier counts every successful set.
+                if !self.select_slot(candidate, &mut selected, false) {
                     continue;
                 }
                 let slot = &candidate.slot;
-                // SlotSelector.NON_EMPTY_SLOTS
-                let Some(current) = self.slot_get(slot) else {
-                    continue;
-                };
+                let current = self
+                    .slot_get(slot)
+                    .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
                 let new = self.apply_item_modifier(
                     modifier,
                     Some(current.clone()),
@@ -1404,7 +1712,7 @@ impl Game<'_> {
                     s.count = s.count.min(max);
                     s
                 });
-                if self.slot_set_by_command(slot, new) {
+                if self.slot_set_minted_by_command(slot, new, Some(&current)) {
                     changed += 1;
                 }
             }
@@ -1483,18 +1791,25 @@ impl Game<'_> {
                 }
             }
             if found.is_empty() {
-                return Err(match &sources[..] {
-                    // ItemCommands.getContainer: a block entity that is no Container
-                    // (a sign, a lectern, a beacon) is no source either.
-                    [Owner::Block(p)] if self.block_container_size(*p).is_none() => err(
+                // BlockItemAccessor.getSlots still requires a container, even for override.
+                if let [Owner::Block(p)] = sources.as_slice()
+                    && self.block_container_size(*p).is_none()
+                {
+                    return Err(err(
                         "commands.item.source.not_a_container",
                         &[&p[0], &p[1], &p[2]],
-                    ),
-                    _ if source_slots.starts_with('{') || source_slots.starts_with('[') => {
-                        err("commands.item.source.no_such_slot.unnamed", &[])
-                    }
-                    _ => err("commands.item.source.no_such_slot", &[&source_slots]),
-                });
+                    ));
+                }
+                // ItemCommands.getItems lets override clear target slots with an empty source.
+                if mode != "override" {
+                    return Err(
+                        if source_slots.starts_with('{') || source_slots.starts_with('[') {
+                            err("commands.item.source.no_such_slot.unnamed", &[])
+                        } else {
+                            err("commands.item.source.no_such_slot", &[&source_slots])
+                        },
+                    );
+                }
             }
             // ItemCommands.applyModifier on each source stack.
             if ctx.get("modifier").is_some() {
@@ -1571,7 +1886,7 @@ impl Game<'_> {
                 // ItemStack.isEmpty: air (or a count of 0) is an empty slot.
                 // SlotAccess.set counts every slot it sets, the same item too.
                 let item = item.filter(|s| &*s.item != "minecraft:air" && s.count > 0);
-                if self.slot_set_by_command(slot, item) {
+                if self.slot_set_minted_by_command(slot, item, None) {
                     changed += 1;
                 }
             }
@@ -1881,6 +2196,120 @@ mod list_operation_tests {
             list_operation(&m, ints(0..3), ints(7..9)),
             [7, 8].map(Tag::Int)
         );
+    }
+}
+
+#[cfg(test)]
+mod ender_mint_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_core::provenance::{
+        Alert, Census, Flush, Minted, Policy, Sink, Transaction, Verdict,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Mints(Arc<Mutex<Vec<(String, u32)>>>);
+    impl Sink for Mints {
+        fn policy(&self) -> Policy {
+            // Dirt mints are recorded (as the antidupe ledger's policy does
+            // for its mint items); untracked stackables prepare no event.
+            let mut policy = Policy::default();
+            policy.mint_items = ["minecraft:dirt".into()].into();
+            policy
+        }
+        fn reserve(&self, count: u32) -> std::ops::Range<u64> {
+            1..1 + u64::from(count)
+        }
+        fn transaction(&self, _: &Transaction<'_>) -> Verdict {
+            Verdict::Allow
+        }
+        fn census(&self, _: &Census<'_>) {}
+        fn alerts(&self, _: &mut Vec<Alert>) {}
+        fn flush(&self, _: Flush) {}
+        fn minted(&self, m: &Minted) {
+            self.0.lock().unwrap().push((m.item.to_string(), m.count));
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_hopper_command_mint_records_the_capped_count() {
+        check_block_mint(HOPPER_SLOTS);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_chest_command_mint_records_the_capped_count() {
+        check_block_mint(27);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn ignored_bookshelf_write_succeeds_without_a_mint() {
+        with_guests(|game| {
+            let mints = Arc::new(Mutex::new(Vec::new()));
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(Arc::new(Mints(mints.clone()))));
+            game.world
+                .block_entities
+                .insert((4, 200, 4), BlockEntity::ChiseledBookshelf(Box::default()));
+            let slot = Slot::Block([4, 200, 4], 0);
+            assert!(game.slot_set_minted_by_command(
+                &slot,
+                Some(ItemStack::new("minecraft:dirt", 1)),
+                None
+            ));
+            assert!(game.slot_get(&slot).is_none());
+            assert!(mints.lock().unwrap().is_empty());
+        });
+    }
+
+    fn check_block_mint(slots: usize) {
+        with_guests(|game| {
+            let mints = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::new(Mints(mints.clone()));
+            game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
+            game.world
+                .block_entities
+                .insert((4, 200, 4), BlockEntity::Chest(vec![None; slots]));
+            let slot = Slot::Block([4, 200, 4], 0);
+            assert!(game.slot_set_minted_by_command(
+                &slot,
+                Some(ItemStack::new("minecraft:dirt", 99)),
+                None,
+            ));
+            assert_eq!(*mints.lock().unwrap(), vec![("minecraft:dirt".into(), 64)]);
+            assert_eq!(game.slot_get(&slot).unwrap().count, 64);
+        });
+    }
+
+    /// The mint a command write records is the count the container accepted:
+    /// 100 dirt written to an empty ender slot store 64 and record 64, never
+    /// the requested 100 (`slot_set_minted_by_command` limits before it
+    /// prepares the mint).
+    #[test]
+    #[ignore = "daily"]
+    fn a_command_mint_for_an_over_max_ender_write_records_the_stored_count() {
+        with_guests(|game| {
+            let mints = Arc::new(Mutex::new(Vec::new()));
+            let sink: Arc<Mints> = Arc::new(Mints(mints.clone()));
+            game.lan.as_mut().unwrap().hub.set_provenance(Some(sink));
+            game.ender_items = vec![None; 27];
+            assert!(game.slot_set_minted_by_command(
+                &Slot::Ender(0),
+                Some(ItemStack::new("minecraft:dirt", 100)),
+                None,
+            ));
+            assert_eq!(game.ender_items[0].as_ref().map(|s| s.count), Some(64));
+            assert_eq!(
+                *mints.lock().unwrap(),
+                vec![("minecraft:dirt".to_string(), 64)]
+            );
+        });
     }
 }
 
@@ -2311,6 +2740,139 @@ mod mob_equipment_command_tests {
             // An empty stack always fits: the body comes off.
             assert!(game.run_command(&format!("{replace} air")));
             assert_eq!(body(game), None);
+        });
+    }
+    /// `createEquipmentSlotAccess` asks `getEquipmentSlotForItem`, which asks the
+    /// entity's `canUseSlot`: a pig's and a strider's saddle is for a living adult
+    /// (`Pig.canUseSlot`, `Strider.canUseSlot`), a donkey's and a mule's for a
+    /// tamed adult (`AbstractHorse.canUseSlot`; `Camel.isTamed` is always true), a
+    /// nautilus's saddle and body for one its owner tamed
+    /// (`AbstractNautilus.canUseSlot`), a happy ghast's and a sulfur cube's body
+    /// for a living adult (`HappyGhast.canUseSlot`, `SulfurCube.canUseSlot`). A
+    /// horse, a skeleton horse, a zombie horse and the llamas override it back to
+    /// every slot. The player's body and saddle take the predicate too:
+    /// `Player.getSlot` hands them to `LivingEntity.getSlot` (#8277).
+    #[test]
+    #[ignore = "daily"]
+    fn item_commands_ask_the_species_can_use_slot() {
+        fn spawn(game: &mut Game<'_>, n: i32, kind: &str, nbt: &str) -> String {
+            let uuid = format!("00000019-0000-0000-0000-{n:012x}");
+            let nbt = if nbt.is_empty() {
+                String::new()
+            } else {
+                format!(",{nbt}")
+            };
+            assert!(
+                game.run_command(&format!(
+                    "summon {kind} 4.5 200 5.5 {{UUID:[I;25,0,0,{n}],NoAI:1b,NoGravity:1b,Silent:1b{nbt}}}"
+                )),
+                "{kind}: {:?}",
+                game.ui.chat.recent_lines(3)
+            );
+            uuid
+        }
+        with_game(|game| {
+            const BABY: &str = "Age:-24000";
+            const TAME: &str = "Tame:1b";
+            const TAME_BABY: &str = "Tame:1b,Age:-24000";
+            // `TamableAnimal.readAdditionalSaveData`: an owner tames, `Tame` alone does not.
+            const OWNER: &str = "Owner:[I;1,2,3,4]";
+            const OWNER_BABY: &str = "Owner:[I;1,2,3,4],Age:-24000";
+            // A swallowable item whose component says it is for the chest.
+            const SWALLOWABLE_CHEST: &str = r#"white_wool[minecraft:equippable={slot:"chest"}]"#;
+            const NAUTILUS_ARMOR: &str = "iron_nautilus_armor";
+            // (kind, NBT, slot, item): whether `/item replace` changes the slot.
+            let cases = [
+                ("pig", "", "saddle", "saddle", true),
+                ("pig", BABY, "saddle", "saddle", false),
+                ("strider", "", "saddle", "saddle", true),
+                ("strider", BABY, "saddle", "saddle", false),
+                ("donkey", "", "saddle", "saddle", false),
+                ("donkey", TAME, "saddle", "saddle", true),
+                ("donkey", TAME_BABY, "saddle", "saddle", false),
+                ("mule", "", "saddle", "saddle", false),
+                // `Camel.isTamed` is always true, and a camel husk is never a baby.
+                ("camel", "", "saddle", "saddle", true),
+                ("camel", BABY, "saddle", "saddle", false),
+                ("camel_husk", "", "saddle", "saddle", true),
+                ("camel_husk", BABY, "saddle", "saddle", true),
+                ("horse", BABY, "saddle", "saddle", true),
+                ("skeleton_horse", "", "saddle", "saddle", true),
+                ("zombie_horse", "", "saddle", "saddle", true),
+                ("llama", BABY, "saddle", "saddle", true),
+                ("trader_llama", "", "saddle", "saddle", true),
+                ("nautilus", "", "saddle", "saddle", false),
+                ("nautilus", TAME, "saddle", "saddle", false),
+                ("nautilus", OWNER, "saddle", "saddle", true),
+                ("nautilus", OWNER, "armor.body", NAUTILUS_ARMOR, true),
+                ("nautilus", OWNER_BABY, "saddle", "saddle", false),
+                ("nautilus", OWNER_BABY, "armor.body", NAUTILUS_ARMOR, false),
+                ("zombie_nautilus", OWNER, "saddle", "saddle", true),
+                ("cow", "", "saddle", "saddle", true),
+                ("nautilus", "", "armor.body", NAUTILUS_ARMOR, false),
+                ("happy_ghast", "", "armor.body", "white_harness", true),
+                ("happy_ghast", BABY, "armor.body", "white_harness", false),
+                ("sulfur_cube", "", "armor.body", "iron_horse_armor", true),
+                ("sulfur_cube", BABY, "armor.body", "iron_horse_armor", false),
+                // A swallowable item is a body item without asking `canUseSlot`...
+                ("sulfur_cube", BABY, "armor.body", "white_wool", true),
+                // ...and a body item whatever `equippable` says (`SulfurCube.getEquipmentSlotForItem`).
+                ("sulfur_cube", "", "armor.chest", SWALLOWABLE_CHEST, false),
+                // The same stack is a chest item anywhere else.
+                ("cow", "", "armor.chest", SWALLOWABLE_CHEST, true),
+                ("cow", "", "armor.body", "iron_horse_armor", true),
+                // Every other slot keeps `LivingEntity.canUseSlot`.
+                ("donkey", "", "armor.chest", "iron_chestplate", true),
+                ("pig", BABY, "armor.chest", "iron_chestplate", true),
+            ];
+            for (n, (kind, nbt, slot, item, takes)) in cases.into_iter().enumerate() {
+                let uuid = spawn(game, 50 + n as i32, kind, nbt);
+                assert_eq!(
+                    game.run_command(&format!("item replace entity {uuid} {slot} with {item}")),
+                    takes,
+                    "{kind}{{{nbt}}}: {slot} <- {item}"
+                );
+            }
+            // `isAlive`: a dying pig's saddle is refused, and stays empty.
+            let dying = spawn(game, 99, "pig", "");
+            assert!(game.run_command(&format!("kill {dying}")));
+            assert!(!game.run_command(&format!("item replace entity {dying} saddle with saddle")));
+            let id = game
+                .mobs
+                .iter()
+                .find(|m| game.persist.uuid_of(m.id) == Some([25, 0, 0, 99]))
+                .map(|m| m.id)
+                .expect("the dying pig is still in the world");
+            assert!(game.slot_get(&super::Slot::Mob(id, "saddle")).is_none());
+            // The player the commands run as: `@s` is them.
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(4.5, 200.0, 4.5),
+                )
+                .unwrap(),
+            );
+            use horizon_items::equipment::{BODY, SADDLE};
+            for (slot, index, item, takes) in [
+                ("armor.body", BODY, "stone", false),
+                ("armor.body", BODY, "iron_horse_armor", true),
+                ("saddle", SADDLE, "stone", false),
+                ("saddle", SADDLE, "saddle", true),
+            ] {
+                assert_eq!(
+                    game.run_command(&format!("item replace entity @s {slot} with {item}")),
+                    takes,
+                    "player: {slot} <- {item}"
+                );
+                let held: Option<std::sync::Arc<str>> =
+                    takes.then(|| format!("minecraft:{item}").into());
+                assert_eq!(
+                    game.slot_get(&super::Slot::Equipment(index))
+                        .map(|stack| stack.item),
+                    held,
+                    "player: {slot} after {item}"
+                );
+            }
         });
     }
     #[test]
@@ -3128,9 +3690,12 @@ mod registered_slot_source_preservation_tests {
             commands.push(format!(
                 "item {mode} block 0 100 0 parity:this with diamond"
             ));
-            commands.push(format!(
-                "item {mode} block 0 100 0 container.0 from block 0 100 0 parity:this"
-            ));
+            // `override` takes no source as empty stacks: below.
+            if mode != "override" {
+                commands.push(format!(
+                    "item {mode} block 0 100 0 container.0 from block 0 100 0 parity:this"
+                ));
+            }
         }
         for command in commands {
             let dispatcher = horizon_client::command::vanilla::game_dispatcher();
@@ -3153,6 +3718,15 @@ mod registered_slot_source_preservation_tests {
             assert_eq!(game.player.is_some(), player_was_present);
             assert_eq!(game.world.game_time, clock);
         }
+        // `ItemCommands.getItems` (26.4) lets `override` go on without a source stack, and
+        // `overrideItemProvider` then hands out empty ones: the slot is cleared.
+        assert!(game.run_command("execute if items block 0 100 0 container.0 *"));
+        assert!(
+            game.run_command(
+                "item override block 0 100 0 container.0 from block 0 100 0 parity:this"
+            )
+        );
+        assert!(!game.run_command("execute if items block 0 100 0 container.0 *"));
     }
 
     /// SlotSources.CODEC is a holder codec: a quoted id is the same reference
@@ -3289,3 +3863,25 @@ mod set_custom_data_tests {
 
 #[cfg(test)]
 mod item_entity_contents_tests;
+
+#[cfg(test)]
+mod container_slots_tests {
+    use super::container_slots;
+
+    /// `SlotRanges`: `contents` is id 0, `container.N` and `hotbar.N` id N and `inventory.N` id 9 + N;
+    /// `ContainerEntity.getChestVehicleSlot` takes an id below the container's size.
+    #[test]
+    fn slot_names_reach_a_vehicles_container_by_their_vanilla_ids() {
+        let slots = |name, size| container_slots(name, size).collect::<Vec<_>>();
+        assert_eq!(slots("contents", 27), [0]);
+        assert_eq!(slots("container.26", 27), [26]);
+        assert_eq!(slots("hotbar.3", 27), [3]);
+        assert_eq!(slots("inventory.0", 27), [9]);
+        assert_eq!(slots("inventory.*", 27), (9..27).collect::<Vec<_>>());
+        // A hopper minecart has five slots, a plain boat none.
+        assert_eq!(slots("container.*", 5), [0, 1, 2, 3, 4]);
+        assert!(slots("inventory.0", 5).is_empty());
+        assert!(slots("container.*", 0).is_empty());
+        assert!(slots("weapon.mainhand", 27).is_empty());
+    }
+}

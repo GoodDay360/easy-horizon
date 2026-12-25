@@ -59,7 +59,8 @@ macro_rules! packet_enum {
             fn decode_reader(id: i32, mut r: $crate::buf::Reader<'_>) -> $crate::Result<Self> {
                 use $ids as ids;
                 let packet = match id {
-                    $(ids::$id => Self::$variant(<$crate::packet_codec!($ty $(, $codec)?) as $crate::buf::Codec<$ty>>::read(&mut r)?),)*
+                    $(ids::$id => Self::$variant(<$crate::packet_codec!($ty $(, $codec)?) as $crate::buf::Codec<$ty>>::read(&mut r)
+                        .map_err(|e| e.in_packet(stringify!($ids), stringify!($variant)))?),)*
                     _ => return Ok(Self::Unknown(id, r.rest().to_vec())),
                 };
                 if r.remaining() != 0 {
@@ -91,13 +92,22 @@ macro_rules! packet_enum {
             /// The packet body: VarInt id then payload, for trusted values.
             /// Use `try_encode` for values supplied by mods or other untrusted producers.
             pub fn encode(&self) -> Vec<u8> {
+                let mut body = Vec::new();
+                self.encode_into(&mut body);
+                body
+            }
+            /// [`Self::encode`] over `body`, keeping its allocation.
+            pub fn encode_into(&self, body: &mut Vec<u8>) {
+                body.clear();
                 let mut w = $crate::buf::Writer::new();
+                w.data = std::mem::take(body);
                 w.varint(self.id());
                 match self {
                     $(Self::$variant(p) => <$crate::packet_codec!($ty $(, $codec)?) as $crate::buf::Codec<$ty>>::write(p, &mut w),)*
                     Self::Unknown(_, payload) => w.bytes(payload),
                 }
-                w.data
+                $crate::buf::report_large_nbt(stringify!($ids), self.name(), w.data.len(), &w.large_nbt);
+                *body = w.data;
             }
         }
     };

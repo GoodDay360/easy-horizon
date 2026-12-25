@@ -3,8 +3,8 @@
 use crate::{
     Result,
     buf::{
-        Bool, Byte, Codec, Ident, Int, List, Long, Nbt, Opt, Reader, Str, StrN, UByte, Uuid,
-        VarInt, Writer,
+        Bool, Byte, Codec, Ident, Int, List, ListN, Long, Nbt, Opt, Reader, Str, StrN, TrustedNbt,
+        UByte, Uuid, VarInt, Writer,
     },
     packet, packet_enum,
     packets::Empty,
@@ -14,8 +14,9 @@ use horizon_core::nbt::Tag;
 packet!(CookieRequest { key: String => Ident });
 pub use super::custom_payload::CustomPayload;
 packet!(
-    /// Common disconnect: a chat component (NBT).
-    Disconnect { reason: Tag => Nbt }
+    /// Common disconnect: a chat component (NBT). Vanilla:
+    /// `ComponentSerialization.TRUSTED_CONTEXT_FREE_STREAM_CODEC`.
+    Disconnect { reason: Tag => TrustedNbt }
 );
 packet!(KeepAlive { id: i64 => Long });
 packet!(Ping { id: i32 => Int });
@@ -31,12 +32,34 @@ packet!(ResourcePackPush {
     url: String => Str,
     hash: String => StrN<40>,
     required: bool => Bool,
-    prompt: Option<Tag> => Opt<Nbt>,
+    prompt: Option<Tag> => Opt<TrustedNbt>,
 });
 /// Vanilla's cookie payloads are `ByteBufCodecs.byteArray(5120)`.
 pub const MAX_COOKIE: usize = 5120;
 packet!(StoreCookie { key: String => Ident, payload: Vec<u8> => crate::buf::BytesN<MAX_COOKIE> });
-packet!(Transfer { host: String => Str, port: i32 => VarInt });
+/// ByteBufCodecs.map(STRING_UTF8, STRING_UTF8): VarInt count then each key and value.
+pub struct Properties;
+impl Codec<Vec<(String, String)>> for Properties {
+    fn read(r: &mut Reader) -> Result<Vec<(String, String)>> {
+        r.collect(r.remaining(), |r| Ok((Str::read(r)?, Str::read(r)?)))
+    }
+    fn write(v: &Vec<(String, String)>, w: &mut Writer) {
+        w.varint(v.len() as i32);
+        for (key, value) in v {
+            w.string(key);
+            w.string(value);
+        }
+    }
+}
+packet!(
+    /// ClientboundTransferPacket. 26.4 added the connection properties; releases through 26.3 end
+    /// at the port.
+    Transfer {
+        host: String => Str,
+        port: i32 => VarInt,
+        properties: Vec<(String, String)> => Properties,
+    }
+);
 packet!(UpdateEnabledFeatures { features: Vec<String> => List<Ident> });
 packet!(TagEntry { name: String => Ident, ids: Vec<i32> => List<VarInt> });
 packet!(RegistryTags { registry: String => Ident, tags: Vec<TagEntry> => List<TagEntry> });
@@ -46,6 +69,22 @@ packet!(
 );
 packet!(KnownPack { namespace: String => Str, id: String => Str, version: String => Str });
 packet!(SelectKnownPacks { packs: Vec<KnownPack> => List<KnownPack> });
+/// ServerboundSelectKnownPacks.STREAM_CODEC: at most 64 packs (`ByteBufCodecs.list(64)`); the
+/// clientbound packet's list has no limit.
+pub struct ServerboundKnownPacks;
+impl Codec<SelectKnownPacks> for ServerboundKnownPacks {
+    fn read(r: &mut Reader) -> Result<SelectKnownPacks> {
+        Ok(SelectKnownPacks {
+            packs: ListN::<KnownPack, 64>::read(r)?,
+        })
+    }
+    fn write(v: &SelectKnownPacks, w: &mut Writer) {
+        SelectKnownPacks::write(v, w)
+    }
+    fn validate(v: &SelectKnownPacks) -> Result<()> {
+        ListN::<KnownPack, 64>::validate(&v.packs)
+    }
+}
 packet!(CodeOfConduct { text: String => Str });
 
 /// ServerLinks.UntrustedEntry's `type` (Either<KnownLinkType, Component>): a
@@ -69,7 +108,7 @@ impl Codec<ServerLink> for ServerLink {
         let kind = if Bool::read(r)? {
             ServerLinkKind::Known(VarInt::read(r)?)
         } else {
-            ServerLinkKind::Custom(Nbt::read(r)?)
+            ServerLinkKind::Custom(r.nbt_trusted()?)
         };
         Ok(Self {
             kind,
@@ -97,8 +136,9 @@ packet!(
 );
 packet!(
     /// ClientboundShowDialogPacket.CONTEXT_FREE_STREAM_CODEC: the dialog
-    /// itself (`Dialog.DIRECT_CODEC` as NBT).
-    ShowDialog { dialog: Tag => Nbt }
+    /// itself (`Dialog.DIRECT_CODEC` as NBT). Vanilla's context-free codec
+    /// is `fromCodecTrusted` (unlimited heap).
+    ShowDialog { dialog: Tag => TrustedNbt }
 );
 packet!(
     /// ServerboundCustomClickActionPacket: a `custom` click event's id and
@@ -106,12 +146,17 @@ packet!(
     CustomClickAction { id: String => Ident, payload: Option<Tag> => ClickPayload }
 );
 /// ServerboundCustomClickActionPacket.UNTRUSTED_TAG_CODEC: an optional tag
-/// (`End` when there is none) behind its length, 65536 bytes at most.
+/// (`End` when there is none) behind its length, 65536 bytes at most, read
+/// with `new NbtAccounter(32768, 16)`.
 pub struct ClickPayload;
 impl Codec<Option<Tag>> for ClickPayload {
     fn read(r: &mut Reader) -> Result<Option<Tag>> {
         let n = r.count(65536)?;
-        let tag = Reader::new(r.bytes(n)?).nbt()?;
+        let limits = horizon_core::nbt::Limits {
+            max_depth: 16,
+            ..horizon_core::nbt::Limits::network()
+        };
+        let tag = r.within(n, |r| r.nbt_accounted(limits, 32768))?;
         Ok((tag != Tag::End).then_some(tag))
     }
     fn write(v: &Option<Tag>, w: &mut Writer) {
@@ -142,6 +187,7 @@ packet_enum!(Clientbound, crate::ids::configuration::clientbound {
     ServerLinks(ServerLinks) = SERVER_LINKS,
     ShowDialog(ShowDialog) = SHOW_DIALOG,
     CodeOfConduct(CodeOfConduct) = CODE_OF_CONDUCT,
+    Commands(crate::packets::play::Commands) = COMMANDS,
 });
 
 /// ClientInformation.
@@ -218,7 +264,7 @@ packet_enum!(Serverbound, crate::ids::configuration::serverbound {
     KeepAlive(KeepAlive) = KEEP_ALIVE,
     Pong(Ping) = PONG,
     ResourcePack(ResourcePackResponse) = RESOURCE_PACK,
-    SelectKnownPacks(SelectKnownPacks) = SELECT_KNOWN_PACKS,
+    SelectKnownPacks(SelectKnownPacks) = SELECT_KNOWN_PACKS => ServerboundKnownPacks,
     AcceptCodeOfConduct(Empty) = ACCEPT_CODE_OF_CONDUCT,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
 });
@@ -287,6 +333,37 @@ impl crate::retained::OwnedHeap for ClientInformation {
 mod tests {
     use super::*;
     use crate::packets::round_trip;
+
+    /// A click payload of `tag`'s network bytes behind their length.
+    fn click_payload(tag: &[u8]) -> Result<Option<Tag>> {
+        let mut w = Writer::new();
+        w.varint(tag.len() as i32);
+        w.bytes(tag);
+        ClickPayload::read(&mut Reader::new(&w.data))
+    }
+
+    #[test]
+    fn click_payload_is_read_under_vanillas_small_untrusted_accounter() {
+        // ServerboundCustomClickActionPacket.UNTRUSTED_TAG_CODEC: NbtAccounter(32768, 16).
+        // `levels` compounds nested in one another: 16 fit the depth, 17 do not.
+        let nested = |levels: usize| {
+            let mut bytes = vec![10];
+            bytes.extend((1..levels).flat_map(|_| [10, 0, 0]));
+            bytes.extend(std::iter::repeat_n(0, levels));
+            bytes
+        };
+        assert!(click_payload(&nested(16)).unwrap().is_some());
+        assert!(click_payload(&nested(17)).is_err());
+        // A byte array is charged 24 plus its length: 32,744 bytes fill the quota exactly.
+        let bytes = |len: usize| {
+            let mut bytes = vec![7];
+            bytes.extend_from_slice(&(len as i32).to_be_bytes());
+            bytes.resize(bytes.len() + len, 1);
+            bytes
+        };
+        assert!(click_payload(&bytes(32_744)).unwrap().is_some());
+        assert!(click_payload(&bytes(32_745)).is_err());
+    }
 
     #[test]
     fn configuration_round_trips() {

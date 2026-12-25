@@ -11,11 +11,32 @@ pub trait ConfigHost {
     /// Exact Minecraft version supported by this process.
     #[access(Metadata)]
     fn game_version(&self) -> &'static str;
+    /// The ids of every mod loaded at startup (`horizon-mod.toml` ids, native, wasm and content
+    /// packages), in dispatch order. Fabric's `FabricLoader.getAllMods` and NeoForge's `ModList`,
+    /// as Paper's `PluginManager.getPlugins` lists plugins; a mod is "enabled" in the sense of
+    /// Paper's `isPluginEnabled` when its id is in this list. Fixed for the process; a mod the
+    /// player turned off in Options > Mods (`on`) stays in the list.
+    #[access(Metadata)]
+    fn loaded_mod_ids(&self) -> Vec<String>;
+    /// The packages enabled and admitted at startup, in dispatch order: the same view
+    /// registration reads through [`RegistrationContext::mods`]. Shared, so cloning it
+    /// copies no package.
+    #[access(Metadata)]
+    #[published(loaded_mods)]
+    fn mods(&self) -> LoadedMods;
     /// The engine's `DataVersion` written into level data and chunks.
     /// Constant on both sides, including before a world is open; this describes this
     /// game build, not the version of a remote server or an older save.
     #[access(Metadata)]
     fn server_data_version(&self) -> i32;
+    /// The network protocol number of this game build (`SharedConstants.getProtocolVersion()`, 777 for 26.3).
+    /// Constant on both sides, before a world is open.
+    #[access(Metadata)]
+    fn game_protocol_version(&self) -> i32;
+    /// The Minecraft version name of `protocol`, such as "26.3", for this build's own protocol number. None for any
+    /// other number: this build carries no names of older protocols.
+    #[access(Metadata)]
+    fn protocol_name(&self, protocol: i32) -> Option<&'static str>;
     /// Horizon version printed in crash reports.
     #[access(Metadata)]
     fn horizon_version(&self) -> &'static str;
@@ -101,6 +122,12 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn tick_stats(&self) -> (f32, f64);
     /// Side: server.
+    /// Whether the dedicated server runs in online mode (`online-mode` of server.properties,
+    /// Paper's `Bukkit.getOnlineMode`): its players sign in with their accounts. None off a
+    /// dedicated server and before it listens, so a client or an integrated game gives None.
+    #[access(WorldOnly)]
+    fn server_online_mode(&self) -> Option<bool>;
+    /// Side: server.
     /// The last 100 server ticks' durations in nanoseconds, as
     /// `MinecraftServer.getTickTimesNanos` lays them out: the tick numbered `n` at index
     /// `n % 100`, 0 where none was recorded yet. Sort a copy for percentiles; `tick_stats`
@@ -127,6 +154,17 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn count_packets(&mut self, on: bool) -> bool;
     /// Side: server.
+    /// Names the clientbound play packet ids (`packet_id` of `server_packet`) the mod rules on, from
+    /// now on (`on`) or no longer. Only a packet of a watched id is offered to `server_packet`;
+    /// the others are sent at once. A watched packet and every packet sent to that player after
+    /// it in the same tick wait for the end of the tick, so the order is kept: watch the few ids
+    /// you need. Several mods may watch the same id; each stops on its own. The watch is
+    /// server-wide: `server_packet` is told every watched packet of every mod that listens to
+    /// it, so a mod that watches nothing hears the ids others watch, and filters on `packet_id`
+    /// itself. False on a client.
+    #[access(WorldOnly)]
+    fn watch_outgoing_packets(&mut self, ids: &[i32], on: bool) -> bool;
+    /// Side: server.
     /// The server's view distance in chunks (`PlayerList.getViewDistance`, `view-distance`):
     /// how far players are sent chunks at most. None off a server open to players.
     #[access(WorldOnly)]
@@ -137,6 +175,13 @@ pub trait ConfigServerHost {
     /// to players.
     #[access(WorldOnly)]
     fn server_simulation_distance(&self) -> Option<i32>;
+    /// Side: server.
+    /// Whether the server is open to remote players (`MinecraftServer.isPublished`):
+    /// true on a dedicated server, and on an integrated server while it is open
+    /// to LAN (`/publish` until `/unpublish`). False on a client and on an
+    /// unpublished single-player world.
+    #[access(WorldOnly)]
+    fn server_is_published(&self) -> bool;
     /// Side: server.
     /// Sets the server's view distance live, as `PlayerList.setViewDistance` (and the
     /// management protocol's `serversettings/view_distance/set`) do: every player is sent
@@ -164,6 +209,13 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn set_tick_rate(&mut self, rate: f32) -> bool;
     /// Side: server.
+    /// Whether the server's tick rate is frozen (`TickRateManager.isFrozen`,
+    /// `/tick freeze`): `Some(true)` while ticking is frozen (including during
+    /// `/tick step` ticks), `Some(false)` when running normally, and `None` on
+    /// a client.
+    #[access(WorldOnly)]
+    fn tick_rate_is_frozen(&self) -> Option<bool>;
+    /// Side: server.
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's
     /// backups carry it. None when no world is open.
@@ -172,6 +224,18 @@ pub trait ConfigServerHost {
     /// keeps world data in level attachments.
     #[access(WorldOnly)]
     fn world_dir(&self) -> Option<PathBuf>;
+    /// Side: server.
+    /// The open world's dimension stems as its creation saved them (`dimensions` of
+    /// `world_gen_settings`): what a mod's preset editor committed to Create World with
+    /// `set_preset_editor_dimensions`, each stem's `generator` with the fields the mod added to
+    /// it. So a choice made before the world exists (a size, a depth, an option) is read back
+    /// here, on every start of the world. A copy; changing it changes nothing.
+    ///
+    /// Read it in `level_load`, which comes before any chunk of the level, to set up a chunk
+    /// generator, which has no host itself. None before the world opens (so in
+    /// `server_about_to_start` and `server_starting`) and on a client.
+    #[access(WorldOnly)]
+    fn world_gen_dimensions(&self) -> Option<Compound>;
     /// Side: server.
     /// The path of the server log being written now (`logs/latest.log` under the game's home).
     /// Paper has no such call; a plugin builds the path by convention. Whether the file exists
@@ -226,6 +290,22 @@ pub trait ConfigClientHost {
     #[access(ClientSetup)]
     fn translate(&self, key: &str) -> Option<String>;
     /// Side: client.
+    /// Replaces the calling mod's runtime translation entries for language `code`. The mod's
+    /// entries overlay resource-pack values, survive resource reloads and language switches, and
+    /// fall back to the mod's `en_us` entries for other languages as pack files do. An empty
+    /// slice drops the mod's entries for `code`. Mods apply in id order.
+    ///
+    /// Returns `None` without changing anything if called outside a mod's call, if `code` is not
+    /// 1 to 16 ASCII characters of `[a-z0-9_]`, if `entries` has more than 65,536 items, if any
+    /// key is empty or longer than 256 bytes, or if any text is longer than 32,767 bytes.
+    #[access(ClientSetup)]
+    fn set_translations(&self, code: &str, entries: &[(String, String)]) -> Option<()>;
+    /// Side: client.
+    /// Removes all runtime translation entries registered by the calling mod, restoring any
+    /// resource-pack values they overlaid. Returns `None` outside a mod's call.
+    #[access(ClientSetup)]
+    fn clear_translations(&self) -> Option<()>;
+    /// Side: client.
     /// The calling mod's toggle `key` (`Registrar::register_setting`): the player's choice, else
     /// its default. None when the mod registered no toggle by that key.
     #[access(WorldOnly)]
@@ -245,6 +325,16 @@ pub trait ConfigClientHost {
     /// when the mod registered no colour by that key.
     #[access(WorldOnly)]
     fn setting_color(&self, key: &str) -> Option<u32>;
+    /// Side: client.
+    /// The calling mod's text `key`: the player's text, else its default. None when the mod
+    /// registered no text by that key.
+    #[access(WorldOnly)]
+    fn setting_text(&self, key: &str) -> Option<String>;
+    /// Side: client.
+    /// The calling mod's text list `key`: the player's entries in the order the page shows
+    /// them, else its default. None when the mod registered no text list by that key.
+    #[access(WorldOnly)]
+    fn setting_text_list(&self, key: &str) -> Option<Vec<String>>;
     /// Side: client.
     /// The calling mod's old settings from `horizon-extras.txt`, when it is the official mod
     /// that took over a built-in extra (`fps_overlay`, `keystrokes`, `minimap`, `zoom`): each

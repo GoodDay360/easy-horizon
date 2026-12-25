@@ -185,7 +185,6 @@ fn bounds(camera: DVec3, pos: DVec3, radius: f32) -> (glam::Vec3, glam::Vec3) {
 }
 
 /// Shadow quads for an entity at `pos` (interpolated feet position).
-#[allow(clippy::too_many_arguments)]
 pub fn shadow(
     world: &World,
     facts: &BlockFacts,
@@ -492,6 +491,8 @@ mod tests {
             None,
             |_| {},
         );
+        // The flag follows the effect at sync (`updateDataBeforeSync`).
+        crate::mobs::ai::update_data_before_sync(&mut potion);
         let mobs = [seen, flagged, potion];
         let casters: Vec<_> = mob_casters(&mobs, 0.5).collect();
         assert_eq!(

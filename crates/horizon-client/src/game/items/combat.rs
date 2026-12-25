@@ -3,16 +3,19 @@
 use super::{Game, commands::Target};
 
 #[cfg(test)]
+#[path = "tests/damage_command_entities_tests.rs"]
+mod damage_command_entities_tests;
+#[cfg(test)]
 #[path = "tests/infested_roll_tests.rs"]
 mod infested_roll_tests;
 use horizon_client::{
     health::{Attack, HealthEvent},
-    mobs::{Damage, Mob, Species, Who, stuck::Stuck},
+    mobs::{Damage, HurtWho, Mob, Species, Who, stuck::Stuck},
     motion::MotionEvent,
     particles::{ParticleOptions, ParticleType},
     text::{ClickEvent, Style, Text},
 };
-use horizon_core::random::RandomSource;
+use horizon_core::{geometry::Aabb, random::RandomSource};
 
 /// `EntityEvent.DROWN_PARTICLES`: broadcast with the drowning damage.
 pub(super) const DROWN_EVENT: i8 = 67;
@@ -31,16 +34,22 @@ struct Entry {
     /// (`DamageSource.directEntity`: a potion with no thrower, a cloud).
     direct: Option<Text>,
 }
+#[derive(Default)]
 struct PendingAttacker {
     damage_type: String,
-    attacker: (u32, Text),
+    attacker: Option<(u32, Text)>,
     item: Option<Text>,
     living: bool,
     credit: bool,
+    /// The hit's direct entity (the arrow or crystal), for the combat recording: read
+    /// while its attack is in place, which it no longer is when the hit is drained.
+    direct: Option<u32>,
+    /// That entity's name, for the death message of a hit nobody caused.
+    direct_name: Option<Text>,
 }
 
 /// `LivingEntity.lastHurtByPlayer`: a reference that survives a disconnect.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlayerCredit(pub(super) u128);
 impl CombatTracker {
     /// `LivingEntity.lastHurtByPlayer`, remembered for 100 ticks (taken, as a
@@ -65,6 +74,19 @@ impl CombatTracker {
         self.last_hurt_by_player = Some((credit, now));
     }
 }
+/// The blocks that may collide (`BlockCollisionRegistry::may_collide`) in a box around a blast centre, as a bit
+/// per block. Used from the third entity box asked about the same centre; a column is read when first asked about,
+/// and trusted while the box stays where it is and the stamps of the sections it covers are unchanged.
+#[derive(Default)]
+pub(super) struct AirMemo {
+    pub(super) center: [f64; 3],
+    pub(super) asked: u32,
+    pub(super) lo: [i32; 3],
+    /// `World::section_stamps` of the table's box when its columns were forgotten.
+    pub(super) stamps: Vec<Option<(u64, u32)>>,
+    pub(super) table: horizon_core::geometry::ColumnMask,
+}
+
 #[derive(Default)]
 pub(super) struct CombatTracker {
     /// The arrows and bee stingers stuck in the body.
@@ -72,20 +94,44 @@ pub(super) struct CombatTracker {
     entries: Vec<Entry>,
     last_damage: i64,
     in_combat: bool,
-    /// Attackers of damage dealt this tick, claimed by the matching
-    /// `RecordedDamage` event.
+    /// `CombatTracker.combatStartTime`: when the fight in progress began.
+    combat_start: i64,
+    /// `CombatTracker.combatEndTime`: when `recheckStatus` (or death) ended
+    /// it; `getCombatDuration` reads the span between the two.
+    combat_end: i64,
+    /// The fight was ended by death (`combat_death_message_for` clearing
+    /// `in_combat`), so its `ClientboundPlayerCombatEndPacket` is still owed
+    /// at removal, in `guest_respawn` (`PlayerList.respawn` removes the dead
+    /// player, and `LivingEntity.remove` rechecks the tracker).
+    death_leave_pending: bool,
+    /// The integrated owner's `entity_killed_player` already fired for this
+    /// death (`Entity.awardKillScore`, once at `die`); cleared while the
+    /// player is alive, so the next death fires again.
+    killed_player_fired: bool,
+    /// The source of each hit dealt this tick, in hit order, claimed by the
+    /// hit's `RecordedDamage` event, or its `Criterion` when it has none.
     pending: Vec<PendingAttacker>,
-    /// `pending` for a direct entity with no causing entity: only its name.
-    pending_direct: Vec<(String, Text)>,
-    /// The lengths of `pending` and `pending_direct` before the first
-    /// attacker noted for the hurt being dealt now (`forget_noted`).
-    noted_since: Option<(usize, usize)>,
+    /// `ENTITY_HURT_PLAYER` views stashed by the hurts that know their
+    /// causing and direct entities (`hurt_player_from`, a falling block),
+    /// each with the player's effects at that hurt: fired by `record_combat`
+    /// when the hurt's `Criterion` event drains, so environmental hurts
+    /// reach the same trigger from the same place and no hurt fires it
+    /// twice.
+    pub(super) criterion_views: Vec<(
+        horizon_client::advancements::DamageView,
+        Vec<horizon_client::advancements::EffectView>,
+    )>,
+    /// The length of `pending` before the first entity noted for the hurt
+    /// being dealt now (`forget_noted`).
+    noted_since: Option<usize>,
     /// `LivingEntity.lastHurtByMob` and its timestamp (the kill credit).
     last_hurt_by: Option<((u32, Text), i64)>,
+    /// UUID of the last hurting mob, preserved when it departs for another dimension.
+    last_hurt_by_uuid: Option<[i32; 4]>,
     /// `LivingEntity.lastHurtByPlayer` and its timestamp.
     last_hurt_by_player: Option<(PlayerCredit, i64)>,
-    /// The mob the player last hurt (`getLastHurtMob`) and when.
-    pub(super) last_hurt_mob: Option<(u32, i64)>,
+    /// `LivingEntity.getLastHurtMob` and the player's own tickCount.
+    pub(super) last_hurt_mob: Option<(u32, i32)>,
     /// The attack the hits on the player land in now: who attacks and what they hold. Set only
     /// by [`Game::with_attack`], which restores the previous one on return.
     attack: Attack,
@@ -137,6 +183,10 @@ pub(super) struct CombatTracker {
     /// once `super.doHurtTarget` did (`MobEvent::IgniteIfHit` follows the
     /// attack it rides).
     pub(super) hit_landed: bool,
+    /// Whether `MobEvent::IronGolemHit` should also record its `hurt` result in `hit_landed`
+    /// (enabled only during a mod's `MobRef::do_hurt_target` so a mob tick's golem hit cannot
+    /// leak into a `StabMemory` read in the same batch).
+    pub(super) record_golem_hit: bool,
     /// A firework rocket's burst is hurting the player now: the rocket is
     /// the direct entity (`rocket_hurt_player`).
     pub(super) rocket_hit: bool,
@@ -164,6 +214,10 @@ pub(super) struct CombatTracker {
     /// blast leaves it out (`getEntities(source, box)`). A source guessed
     /// from the mobs near the centre is still hurt: it may be a bystander.
     pub(super) explosion_source_named: bool,
+    /// `explosion_source`'s bounds, carried from its `ExplosionSource`
+    /// event: the mob may be out of the list by blast time, and the blast
+    /// event's border check (`Warden.canTargetEntity`) still reads them.
+    pub(super) explosion_source_bounds: Option<Aabb>,
     /// The entity list a listening `explosion_detonate` left behind, in the
     /// order the blast visits it: the listeners took the spared entities out
     /// and may have added others. `None` when no mod listened, and the walks
@@ -176,6 +230,8 @@ pub(super) struct CombatTracker {
     /// `.isInWater`): paintings, item frames and cushions ignore it
     /// (`BlockAttachedEntity.ignoreExplosion`).
     pub(super) explosion_in_water: bool,
+    /// `Game::collider_memo`'s table of the blocks that may collide around the blast centre now asked about
+    pub(super) air_memo: std::cell::RefCell<AirMemo>,
     /// The blast now going off comes from a primed TNT, creeper, wither
     /// skull, wither or TNT minecart, the sources that empty a hive they
     /// destroy (`BeehiveBlock.getDrops`).
@@ -209,6 +265,40 @@ pub(super) struct CombatTracker {
     fall_before: f64,
 }
 impl CombatTracker {
+    /// `CombatTracker.getCombatDuration`: ticks from the fight's start to
+    /// now while it runs, to its end once it is over.
+    pub(super) fn combat_duration(&self, now: i64) -> i32 {
+        let end = if self.in_combat { now } else { self.combat_end };
+        (end - self.combat_start) as i32
+    }
+    /// `LivingEntity.remove`'s recheck at death: a fight the death ends
+    /// leaves combat, its end packet owed at removal. Arming is every
+    /// death's, whatever route the death message takes, and idempotent:
+    /// `take_death_leave` sends it once.
+    pub(super) fn note_death_in_combat(&mut self, now: i64) {
+        if self.in_combat && !self.death_leave_pending {
+            self.combat_end = now;
+            self.death_leave_pending = true;
+        }
+    }
+    /// The end packet owed at removal for a fight death ended, taken once.
+    pub(super) fn take_death_leave(&mut self) -> Option<i32> {
+        if self.death_leave_pending {
+            self.death_leave_pending = false;
+            Some((self.combat_end - self.combat_start) as i32)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_death_leave_for_test(&mut self, duration: i32) {
+        self.in_combat = false;
+        self.combat_start = 0;
+        self.combat_end = i64::from(duration);
+        self.death_leave_pending = true;
+    }
+
     /// Whether the blast now hurting entities visits `id`: the storages are
     /// the walk, unless a listening `explosion_detonate` left a list, and
     /// then only what that list names is.
@@ -238,14 +328,71 @@ impl CombatTracker {
         Some((&e.damage_type, e.attacker.as_ref().map_or(0, |a| a.0)))
     }
     fn mark(&mut self) {
-        let marks = (self.pending.len(), self.pending_direct.len());
-        self.noted_since.get_or_insert(marks);
+        self.noted_since.get_or_insert(self.pending.len());
+    }
+    /// Whether the hurt being dealt now has an entry in `pending`.
+    fn hit_noted(&self) -> bool {
+        self.noted_since
+            .is_some_and(|start| start < self.pending.len())
+    }
+    fn add_hit(&mut self, damage_type: &str) {
+        self.pending.push(PendingAttacker {
+            damage_type: damage_type.to_owned(),
+            ..Default::default()
+        });
+    }
+    /// The entry an attacker of the hurt being dealt now goes in: the hit's
+    /// own while it names no attacker, else a new one.
+    fn hit_to_credit(&mut self, damage_type: &str) -> &mut PendingAttacker {
+        self.mark();
+        if !self.hit_noted() || self.pending.last().is_some_and(|p| p.attacker.is_some()) {
+            self.add_hit(damage_type);
+        }
+        self.pending.last_mut().expect("a hit was added")
+    }
+    /// Names the direct entity of the hurt being dealt now, in the hit's own entry.
+    fn name_direct(&mut self, damage_type: &str, name: Text) {
+        self.mark();
+        if !self.hit_noted() {
+            self.add_hit(damage_type);
+        }
+        if let Some(hit) = self.pending.last_mut() {
+            hit.direct_name.get_or_insert(name);
+        }
+    }
+    /// Whether `entity_killed_player` already fired for this death (the
+    /// owner's drain in `record_combat`); `guest_die` then owes
+    /// the integrated owner nothing more.
+    pub(in crate::game) fn killed_player_already_fired(&self) -> bool {
+        self.killed_player_fired
     }
     /// `CombatTracker.getKiller`'s credited attacker: the entity that last
     /// hurt the body, within a hundred ticks of the hurt.
     pub(super) fn kill_credit(&self, now: i64) -> Option<u32> {
         let ((id, _), at) = self.last_hurt_by.as_ref()?;
         (now - at <= 100).then_some(*id)
+    }
+    /// The credited attacker id and any preserved UUID for cross-dimension
+    /// resolution, within a hundred ticks of the hurt.
+    pub(super) fn kill_credit_ref(&self, now: i64) -> Option<(u32, Option<[i32; 4]>)> {
+        let ((id, _), at) = self.last_hurt_by.as_ref()?;
+        (now - at <= 100).then_some((*id, self.last_hurt_by_uuid))
+    }
+    /// Preserve the attacker's UUID when it leaves this level for another
+    /// dimension so kill credit follows it to its new entity id.
+    pub(super) fn remember_last_hurt_by_uuid(&mut self, id: u32, uuid: [i32; 4]) {
+        if self
+            .last_hurt_by
+            .as_ref()
+            .is_some_and(|((attacker, _), _)| *attacker == id)
+        {
+            self.last_hurt_by_uuid = Some(uuid);
+        }
+    }
+    #[cfg(test)]
+    pub(in crate::game) fn set_last_hurt_by_for_test(&mut self, id: u32, name: Text, at: i64) {
+        self.last_hurt_by = Some(((id, name), at));
+        self.last_hurt_by_uuid = None;
     }
     /// `LivingEntity.getLastDamageSource` for an advancement's
     /// `killing_blow`: the newest combat entry's type and causing entity.
@@ -257,17 +404,39 @@ impl CombatTracker {
             )
         })
     }
+    // A direct hit without an owner must also consume a slot, or its
+    // criterion or damage record can take the next hit's attacker.
+    pub(super) fn finish_hit(&mut self, damage_type: &str, accepted: bool) {
+        if accepted && !self.hit_noted() {
+            self.add_hit(damage_type);
+        }
+        self.forget_noted(!accepted);
+    }
+
     /// The player's hurt is over: when a native mod canceled it, the
     /// attackers noted for it go, as no combat entry takes them and the next
     /// hit of the same damage type must not be credited to them.
     pub(super) fn forget_noted(&mut self, canceled: bool) {
-        if let Some((attackers, directs)) = self.noted_since.take()
+        if let Some(start) = self.noted_since.take()
             && canceled
         {
-            self.pending.truncate(attackers);
-            self.pending_direct.truncate(directs);
+            self.pending.truncate(start);
         }
     }
+}
+/// Whether the hit that added `events` got past the hurt cooldown: only then
+/// does `record_combat` claim its `pending` entry.
+pub(super) fn hit_recorded(
+    events: Option<&[MotionEvent]>,
+    source: Option<horizon_world::damage_source::DamageTypeId>,
+) -> bool {
+    events.is_some_and(|events| {
+        events.iter().any(|event| {
+            matches!(event, MotionEvent::Health(
+                HealthEvent::RecordedDamage { source: s, .. } | HealthEvent::Criterion { source: s, .. }
+            ) if Some(*s) == source)
+        })
+    })
 }
 impl Game<'_> {
     /// Runs `f` with `attack` as the attack the hits on the player land in, and puts the previous
@@ -280,6 +449,63 @@ impl Game<'_> {
         let result = f(self);
         self.combat.attack = outer;
         result
+    }
+    /// `DamageSource.is(DamageTypeTags.BYPASSES_INVULNERABILITY)`.
+    pub(super) fn bypasses_invulnerability(&self, damage_type: &str) -> bool {
+        let registry = &self.health_resources.damage;
+        registry
+            .id(damage_type)
+            .is_some_and(|kind| registry.in_tag(kind, "minecraft:bypasses_invulnerability"))
+    }
+    /// `Player.hurtServer`'s refusal of a hit the player's abilities shrug off:
+    /// `abilities.invulnerable` (creative or spectator), which only
+    /// `#bypasses_invulnerability` passes.
+    pub(super) fn abilities_refuse_hit(&self, damage_type: &str) -> bool {
+        (self.creative || self.spectator()) && !self.bypasses_invulnerability(damage_type)
+    }
+    /// The causing entity's `Abilities` the decoration hurt checks read:
+    /// `hasInfiniteMaterials` (`ItemFrame.canHurtWhenFixed`, `Painting.dropItem`)
+    /// and `mayBuild` (`Cushion.isBreakingDeniedFor`).
+    pub(in crate::game) fn causing_abilities(&self, causing: Option<Target>) -> (bool, bool) {
+        match causing {
+            Some(Target::Player) => (self.creative, self.may_build()),
+            Some(Target::Guest(conn)) if self.lan_acting == Some(conn) => {
+                (self.creative, self.may_build())
+            }
+            Some(Target::Guest(conn)) => self
+                .command_guest(conn)
+                .map_or((false, false), |g| (g.creative(), g.abilities.may_build)),
+            _ => (false, false),
+        }
+    }
+    /// `DamageSource.getEntity` for a projectile's owner: the guest who shot it,
+    /// else its owner (`Who::Player` is the host, or the player in place).
+    fn projectile_cause(owner: Option<Who>, guest: Option<u32>) -> Option<Target> {
+        match (guest, owner) {
+            (Some(conn), _) => Some(Target::Guest(conn)),
+            (None, Some(Who::Player)) => Some(Target::Player),
+            (None, Some(Who::Mob(id))) => Some(Target::Mob(id)),
+            (None, None) => None,
+        }
+    }
+    /// A projectile's damage source: its causing entity, and whether that is a
+    /// creative player (`DamageSource.isCreativePlayer`).
+    pub(super) fn projectile_source(
+        &self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> (Option<Target>, bool) {
+        let causing = Self::projectile_cause(owner, guest);
+        (causing, self.causing_abilities(causing).0)
+    }
+    /// The attack in place when `attacker` made it, else none: for a hit that goes on in a
+    /// guest's turn, whose combat state does not see this one's.
+    pub(super) fn attack_made_by(&self, attacker: i32) -> Attack {
+        if attacker != 0 && self.combat.attack.attacker == attacker {
+            self.combat.attack.clone()
+        } else {
+            Attack::default()
+        }
     }
     /// The attack the hits on the player land in now (a reader of `combat.attack`).
     pub(super) fn current_attack(&self) -> Attack {
@@ -354,10 +580,53 @@ impl Game<'_> {
             None => Text::translate(&format!("entity.{}", m.kind.id.replace(':', ".")), &[]),
         })
     }
-    /// `getLastHurtByMob`: the last mob to hurt the player, for 100 ticks.
-    pub(super) fn player_hurt_by(&self) -> Option<(horizon_client::mobs::Who, i64)> {
+    /// `LivingEntity.setLastHurtMob`: an attack, not a damage attribution.
+    /// A nonliving target replaces the previous living target with nothing.
+    pub(super) fn set_player_hurt_target(&mut self, target: Option<u32>) {
+        self.combat.last_hurt_mob = target.zip(self.own_tick_count());
+    }
+
+    /// `LivingEntity.baseTick`: forget dead targets, without the 100-tick
+    /// timeout of the opposite (hurt-by) record. Guest checks run with the
+    /// hub in place, before swapping out a player's body.
+    pub(super) fn tick_player_hurt_target(&mut self, guest: Option<u32>) {
+        let record = match guest {
+            Some(conn) => self.guest_combat.get(&conn).and_then(|c| c.last_hurt_mob),
+            None => self.combat.last_hurt_mob,
+        };
+        if let Some((id, _)) = record
+            && !self.hurt_target_alive(id)
+        {
+            match guest {
+                Some(conn) => self.guest_combat.get_mut(&conn).unwrap().last_hurt_mob = None,
+                None => self.combat.last_hurt_mob = None,
+            }
+        }
+    }
+
+    /// The mob pass uses its own indexed snapshot for lent mobs. All
+    /// other living targets still resolve in the server's resident table.
+    pub(super) fn hurt_target_alive(&self, id: u32) -> bool {
+        use horizon_client::join_seq::residency::table::EntityLookup;
+        matches!(self.server_resident_entity(id), EntityLookup::Found { value, .. }
+            if self.target_alive(value))
+    }
+
+    /// `getLastHurtByMob`: who hurt the player last, for 100 ticks. The
+    /// recorded entity id is classified itself (mob, guest, acting player
+    /// or host — `hurt_mob_who`), never raced against the
+    /// `lastHurtByPlayer` kill credit: a player's hit writes both records
+    /// at the same tick, and a tame wolf's hit credits its owner at the
+    /// wolf's tick, while `getLastHurtByMob` names the wolf. A tamed pet
+    /// reads this to avenge its owner, so a player attacker must be
+    /// named, not just marked.
+    pub(super) fn player_hurt_by(&self) -> Option<(HurtWho, i64)> {
         let ((id, _), at) = self.combat.last_hurt_by.as_ref()?;
-        (self.world.game_time - at <= 100).then_some((horizon_client::mobs::Who::Mob(*id), *at))
+        let own_id = self
+            .player
+            .as_ref()
+            .and_then(|p| u32::try_from(p.entity_id).ok());
+        (self.world.game_time - at <= 100).then_some((self.hurt_mob_who(*id, own_id), *at))
     }
     /// Remember who deals the next `damage_type` damage to the player.
     pub(super) fn note_attacker(&mut self, damage_type: &str, mob: u32) {
@@ -379,14 +648,21 @@ impl Game<'_> {
         name: Text,
         item: Option<Text>,
     ) {
-        self.combat.mark();
-        self.combat.pending.push(PendingAttacker {
-            damage_type: damage_type.to_owned(),
-            attacker: (id, name),
-            item,
-            living: true,
-            credit: true,
-        });
+        let direct = self.hit_direct_entity();
+        let hit = self.combat.hit_to_credit(damage_type);
+        hit.attacker = Some((id, name));
+        hit.item = item;
+        hit.living = true;
+        hit.credit = true;
+        hit.direct = direct;
+    }
+    fn hit_direct_entity(&self) -> Option<u32> {
+        self.combat
+            .attack
+            .direct
+            .and_then(|d| u32::try_from(d).ok())
+            .filter(|&d| d != 0)
+            .or(self.combat.explosion_direct)
     }
     /// A non-living or already removed cause remains in the damage source,
     /// but cannot resolve as an EntityReference for kill credit.
@@ -398,23 +674,19 @@ impl Game<'_> {
         item: Option<Text>,
         living: bool,
     ) {
-        self.combat.mark();
-        self.combat.pending.push(PendingAttacker {
-            damage_type: damage_type.to_owned(),
-            attacker: (id, name),
-            item,
-            living,
-            credit: false,
-        });
+        let direct = self.hit_direct_entity();
+        let hit = self.combat.hit_to_credit(damage_type);
+        hit.attacker = Some((id, name));
+        hit.item = item;
+        hit.living = living;
+        hit.credit = false;
+        hit.direct = direct;
     }
     /// The `DamageSource.directEntity` of the next `damage_type` damage when
     /// nothing caused it (a splash potion nobody threw): the death message
     /// names it instead (`getLocalizedDeathMessage`). It is no kill credit.
     pub(super) fn note_direct_entity(&mut self, damage_type: &str, name: Text) {
-        self.combat.mark();
-        self.combat
-            .pending_direct
-            .push((damage_type.to_owned(), name));
+        self.combat.name_direct(damage_type, name);
     }
     /// `LivingEntity.resolvePlayerResponsibleForDamage` for the player in place,
     /// hit by entity `id`, which only a native mod reads: a player's hit names
@@ -444,11 +716,24 @@ impl Game<'_> {
             Some(_) => {}
         }
     }
+    /// `ServerPlayer.onEnterCombat` / `onLeaveCombat`: the fight's packet
+    /// goes to the fighting player's own connection. In a guest's turn that
+    /// is their queued packets; the host's own player has no connection to
+    /// send on (vanilla's integrated client handler for both packets is a
+    /// no-op), and a fake player never reads its queue.
+    fn send_combat_transition(&mut self, packet: horizon_protocol::packets::play::Clientbound) {
+        if self.lan_acting.is_some() {
+            self.guest_packets.push(packet);
+        }
+    }
+
     /// `CombatTracker.recordDamage` for the motion events of this tick.
     pub(super) fn record_combat(&mut self, events: &[MotionEvent]) {
+        self.apply_player_hit_writes();
         self.recheck_combat();
-        // The attacker of the hit whose damage was just recorded, for its criterion.
-        let mut recorded: Option<(String, u32)> = None;
+        // The attacker of the hit whose damage was just recorded and whether its
+        // direct entity was named, for its criterion.
+        let mut recorded: Option<(String, Option<u32>, bool)> = None;
         for e in events {
             // `LivingEntity.hurtServer` ends with the effects' `onMobHurt`,
             // whatever `actuallyHurt` made of the hit: a hit absorption or
@@ -460,27 +745,118 @@ impl Game<'_> {
             let (name, amount) = match e {
                 // LivingEntity.hurtServer reached resolvePlayerResponsibleForDamage:
                 // every hit that got past the cooldown, absorbed or blocked too.
-                MotionEvent::Health(HealthEvent::Criterion { source, .. }) => {
+                MotionEvent::Health(HealthEvent::Criterion {
+                    source,
+                    original,
+                    amount: dealt,
+                    blocked,
+                }) => {
                     if let Some(d) = self.health_resources.damage.definition(*source) {
-                        let attacker = match recorded.take() {
-                            Some((t, id)) if t == d.name => Some(id),
+                        let name = d.name.clone();
+                        let (attacker, direct_named) = match recorded.take() {
+                            Some((t, id, direct_named)) if t == name => (id, direct_named),
                             _ => {
-                                if let Some(pending) = self
+                                // A fully absorbed or blocked hit has a criterion but no
+                                // RecordedDamage. Consume its attribution here instead.
+                                let hit = self
                                     .combat
                                     .pending
                                     .iter()
-                                    .find(|pending| pending.damage_type == d.name)
-                                {
+                                    .position(|pending| pending.damage_type == name)
+                                    .map(|index| self.combat.pending.remove(index))
+                                    .unwrap_or_default();
+                                let id = hit.attacker.map(|attacker| {
+                                    let id = attacker.0;
                                     self.combat.last_hurt_by =
-                                        Some((pending.attacker.clone(), self.world.game_time));
-                                    Some(pending.attacker.0)
-                                } else {
-                                    None
-                                }
+                                        Some((attacker, self.world.game_time));
+                                    self.combat.last_hurt_by_uuid = self.persist.uuid_of(id);
+                                    id
+                                });
+                                (id, hit.direct_name.is_some())
                             }
                         };
                         if let Some(id) = attacker {
                             self.resolve_player_responsible_for_player(id);
+                        }
+                        // `LivingEntity.hurtServer`'s tail: ENTITY_HURT_PLAYER
+                        // for every hurt that reached it (this event is its
+                        // emission), environmental ones included. A hurt that
+                        // knew its entities stashed its view; the rest carry
+                        // the attacker the combat record resolved, if any.
+                        if self.player.is_some() {
+                            // A stashed view belongs to its own hurt: the
+                            // `Criterion` event carries that hurt's dealt
+                            // and blocked amounts, so match on kind, dealt
+                            // and blocked, not the damage type alone (a
+                            // dragon's breath must not take an evoker
+                            // fang's view, both `indirect_magic` in one
+                            // turn). Deliberately not `original`: the
+                            // stash holds the amount `hurt_player_from`
+                            // was called with, before Easy/Hard difficulty
+                            // scaling, while the event's `original` is
+                            // after it. Stashes are in hurt order, so the
+                            // first match is this hurt; its `original` is
+                            // overwritten with the event's below, which is
+                            // what vanilla's `dealt` predicate reads.
+                            let (mut view, effects) = self
+                                .combat
+                                .criterion_views
+                                .iter()
+                                .position(|(v, _)| {
+                                    v.kind == name && v.actual == *dealt && v.blocked == *blocked
+                                })
+                                .map(|i| self.combat.criterion_views.remove(i))
+                                .map(|(view, effects)| (view, Some(effects)))
+                                .unwrap_or_else(|| {
+                                    let source_view = attacker
+                                        .and_then(|id| {
+                                            self.mobs
+                                                .iter()
+                                                .find(|m| m.id == id)
+                                                .map(|m| self.mob_entity(m))
+                                        })
+                                        .or_else(|| {
+                                            attacker.and_then(|id| {
+                                                let target = Target::Dragon(id);
+                                                self.target_position(target)
+                                                    .map(|_| self.entity_view_of(target))
+                                            })
+                                        });
+                                    // The attacker resolved above is only
+                                    // the causing entity. For a hurt whose
+                                    // type names its projectile (`arrow`,
+                                    // `indirect_magic`'s cloud/potion, ...)
+                                    // or that noted a direct entity with no
+                                    // causing one, the direct entity is not
+                                    // the attacker: leave it unset (we hold
+                                    // no view of it here) and report the
+                                    // hurt indirect, rather than crediting
+                                    // the attacker as direct. Otherwise
+                                    // direct == causing (both the attacker's
+                                    // view, or both absent sourceless), so
+                                    // the hurt is direct.
+                                    let indirect =
+                                        horizon_client::health::names_its_projectile(&name)
+                                            || direct_named;
+                                    (
+                                        horizon_client::advancements::DamageView {
+                                            kind: name.clone(),
+                                            direct: if indirect {
+                                                None
+                                            } else {
+                                                source_view.clone()
+                                            },
+                                            is_direct: !indirect,
+                                            source: source_view,
+                                            original: *original,
+                                            actual: *dealt,
+                                            blocked: *blocked,
+                                        },
+                                        None,
+                                    )
+                                });
+                            view.original = *original;
+                            self.trigger_entity_hurt_player(&view, effects.as_deref());
                         }
                     }
                     continue;
@@ -511,7 +887,7 @@ impl Game<'_> {
                 }
                 _ => continue,
             };
-            let (attacker, item, living, credit) = self
+            let (attacker, item, living, credit, direct_id, direct_name) = self
                 .combat
                 .pending
                 .iter()
@@ -522,33 +898,126 @@ impl Game<'_> {
                         item,
                         living,
                         credit,
+                        direct,
+                        direct_name,
                         ..
                     } = self.combat.pending.remove(i);
-                    (Some(attacker), item, living, credit)
+                    (attacker, item, living, credit, direct, direct_name)
                 })
                 .unwrap_or_default();
-            let direct = match attacker {
-                Some(_) => None,
-                None => self
-                    .combat
-                    .pending_direct
-                    .iter()
-                    .position(|(t, _)| *t == name)
-                    .map(|i| self.combat.pending_direct.remove(i).1),
-            };
+            recorded = Some((
+                name.clone(),
+                attacker.as_ref().map(|a| a.0),
+                direct_name.is_some(),
+            ));
+            // `getLocalizedDeathMessage` names the direct entity only without a causing one.
+            let direct = direct_name.filter(|_| attacker.is_none());
             let (fall_location, fall_distance) = self.fall_location();
             let now = self.world.game_time;
             if let Some(a) = &attacker {
                 if living {
                     self.combat.last_hurt_by = credit.then(|| (a.clone(), now));
+                    self.combat.last_hurt_by_uuid = if credit {
+                        self.persist.uuid_of(a.0)
+                    } else {
+                        None
+                    };
                 }
-                recorded = Some((name.clone(), a.0));
                 if living && !self.combat.in_combat {
                     self.combat.in_combat = true;
+                    self.combat.combat_start = now;
+                    self.combat.combat_end = now;
+                    self.combat.death_leave_pending = false;
+                    // ServerPlayer.onEnterCombat: the enter packet.
+                    self.send_combat_transition(
+                        horizon_protocol::packets::play::Clientbound::PlayerCombatEnter(
+                            horizon_protocol::packets::Empty,
+                        ),
+                    );
                 }
             }
             if let Some(tenths) = damage_taken_award(amount) {
                 self.award_custom_stat("damage_taken", tenths);
+            }
+            if let Some(victim_conn) = self.lan_acting
+                && self.lan.as_ref().is_some_and(|h| h.hub.recorder_active())
+            {
+                let victim_pos = self
+                    .player
+                    .as_ref()
+                    .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
+                let attacker_id = attacker.as_ref().map(|(id, _)| *id as i32);
+                let mut attacker_uuid = attacker.as_ref().and_then(|(id, _)| {
+                    self.persist.uuid_of(*id).map(|u| {
+                        (u128::from(u[0] as u32) << 96)
+                            | (u128::from(u[1] as u32) << 64)
+                            | (u128::from(u[2] as u32) << 32)
+                            | u128::from(u[3] as u32)
+                    })
+                });
+                let victim_part = self.lan_acting_uuid.map(|uuid| {
+                    horizon_client::lan::prediction::window::Participant {
+                        uuid,
+                        name: self.lan_acting_name.clone().unwrap_or_default(),
+                        entity_id: self
+                            .lan
+                            .as_ref()
+                            .and_then(|h| h.hub.guest(victim_conn))
+                            .map_or(0, |g| g.entity_id),
+                    }
+                });
+                if let Some(host) = self.lan.as_mut() {
+                    let attacker_guest = attacker_id.and_then(|aid| {
+                        host.hub
+                            .guests
+                            .iter()
+                            .find(|g| g.entity_id == aid)
+                            .map(|g| {
+                                (
+                                    g.conn,
+                                    g.uuid,
+                                    horizon_client::lan::prediction::window::Participant {
+                                        uuid: g.uuid,
+                                        name: g.name.clone(),
+                                        entity_id: g.entity_id,
+                                    },
+                                )
+                            })
+                    });
+                    if attacker_uuid.is_none()
+                        && let Some((_, u, _)) = &attacker_guest
+                    {
+                        attacker_uuid = Some(*u);
+                    }
+                    let other = attacker_guest.as_ref().map(|(_, _, p)| p.clone());
+                    let focus = if attacker_guest.is_some() || direct_id.is_some() {
+                        Some([
+                            victim_pos[0].floor() as i32,
+                            victim_pos[1].floor() as i32,
+                            victim_pos[2].floor() as i32,
+                        ])
+                    } else {
+                        None
+                    };
+                    host.hub.record_combat_event(
+                        victim_conn,
+                        horizon_client::lan::prediction::window::CombatEventKind::Damage {
+                            source: name.clone(),
+                            amount,
+                            attacker_id,
+                            attacker_uuid,
+                            direct_id,
+                            victim_pos,
+                        },
+                        focus,
+                        other,
+                    );
+                    if let (Some((attacker_conn, _, _)), Some(vp)) = (attacker_guest, victim_part)
+                        && attacker_conn != victim_conn
+                    {
+                        host.hub.record_hit(attacker_conn, vp);
+                    }
+                }
             }
             self.combat.entries.push(Entry {
                 damage_type: name,
@@ -562,11 +1031,75 @@ impl Game<'_> {
             self.combat.last_damage = now;
         }
         self.combat.pending.clear();
-        self.combat.pending_direct.clear();
+        self.combat.criterion_views.clear();
         self.combat.noted_since = None;
         self.combat.projectile_direct = None;
         self.combat.projectile_attacker = None;
         self.combat.fall_before = self.player.as_ref().map_or(0.0, |p| p.fall_distance);
+        // The integrated owner's block-contact criteria and death trigger:
+        // a LAN guest's turn drains theirs in its body (`guest_body`) and
+        // its death fires from `guest_die`; the owner's serving turn drains
+        // here instead, exactly once per event.
+        if self.acting_is_integrated_owner() {
+            self.drain_motion_triggers(events);
+            self.owner_killed_player_trigger();
+        }
+    }
+    /// Whether `conn` is the integrated server's owner: the guest whose
+    /// uuid is the host's owner (`IntegratedServer`'s own player), as
+    /// opposed to a LAN guest.
+    pub(in crate::game) fn conn_is_integrated_owner(&self, conn: u32) -> bool {
+        let Some(host) = self.lan.as_ref() else {
+            return false;
+        };
+        let Some(owner) = host.owner.as_ref() else {
+            return false;
+        };
+        host.hub.guest(conn).is_some_and(|g| g.uuid == owner.uuid)
+    }
+
+    /// Whether the player in place is the integrated owner in its serving
+    /// turn. A LAN guest's turn is not: its drains stay in `guest_body` and
+    /// `guest_die`, unchanged. Nobody acting (a fixture's in-place player)
+    /// is not a production turn and drains nothing here.
+    pub(in crate::game) fn acting_is_integrated_owner(&self) -> bool {
+        match self.lan_acting {
+            None => false,
+            Some(conn) => self.conn_is_integrated_owner(conn),
+        }
+    }
+
+    /// `Entity.awardKillScore` for the integrated owner: when the damage
+    /// this drain recorded killed them, `entity_killed_player` with the
+    /// entity the combat record credits (`LivingEntity.getKillCredit`) and
+    /// the killing blow, once per death.
+    pub(super) fn owner_killed_player_trigger(&mut self) {
+        const TRIGGER: &str = "minecraft:entity_killed_player";
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        // A totem that fired on the lethal blow leaves health ≤ 0 with
+        // `totem_used` set until `apply_totem` restores it at turn-leave,
+        // after this drain: that save is no death, so nothing fires (as
+        // `guest_die` only ever saw the restored health).
+        if !player.health.dead_or_dying() || player.health.totem_used {
+            self.combat.killed_player_fired = false;
+            return;
+        }
+        if self.combat.killed_player_fired {
+            return;
+        }
+        let now = self.world.game_time;
+        let Some(id) = self.combat.kill_credit(now) else {
+            return;
+        };
+        let at = [player.position.x, player.position.y, player.position.z];
+        let Some(killer) = self.guest_entity_view(id, TRIGGER) else {
+            return;
+        };
+        let blow = self.guest_killing_blow(self.combat.killing_blow(), at, TRIGGER);
+        self.combat.killed_player_fired = true;
+        self.trigger_killed_as(TRIGGER, &killer, blow.as_ref());
     }
     /// `FallLocation.getCurrentFallLocation` and the fall distance so far.
     fn fall_location(&self) -> (Option<&'static str>, f32) {
@@ -586,22 +1119,32 @@ impl Game<'_> {
                 .is_some_and(|tag| tag.contains(&*name));
             Some(fall_location_of(&name, trapdoor))
         } else {
-            let f = self.res.facts().get(self.world.block(
-                p.position.x.floor() as i32,
-                (p.position.y + 0.1).floor() as i32,
-                p.position.z.floor() as i32,
-            ));
-            (f.fluid == horizon_client::blocks::Fluid::Water || f.waterlogged).then_some("water")
+            // `Entity.isInWater`: the `wasTouchingWater` flag, not water at
+            // the feet block.
+            p.fluids.was_touching_water.then_some("water")
         };
         (location, distance)
     }
     /// `CombatTracker.recheckStatus`: forget old fights.
     fn recheck_combat(&mut self) {
         let reset = if self.combat.in_combat { 300 } else { 100 };
-        if !self.combat.entries.is_empty() && self.world.game_time - self.combat.last_damage > reset
-        {
+        let now = self.world.game_time;
+        if !self.combat.entries.is_empty() && now - self.combat.last_damage > reset {
+            let was_in_combat = self.combat.in_combat;
             self.combat.entries.clear();
             self.combat.in_combat = false;
+            self.combat.combat_end = now;
+            self.combat.death_leave_pending = false;
+            if was_in_combat {
+                // ServerPlayer.onLeaveCombat: the end packet, with the
+                // duration `getCombatDuration` reads after the leave.
+                let duration = self.combat.combat_duration(now);
+                self.send_combat_transition(
+                    horizon_protocol::packets::play::Clientbound::PlayerCombatEnd(
+                        horizon_protocol::packets::play::PlayerCombatEnd { duration },
+                    ),
+                );
+            }
         }
     }
     fn damage_in_tag(&self, name: &str, tag: &str) -> bool {
@@ -678,6 +1221,11 @@ impl Game<'_> {
     pub(super) fn combat_death_message_for(&mut self, me: Text) -> Text {
         self.recheck_combat();
         let entries = std::mem::take(&mut self.combat.entries);
+        // `LivingEntity.remove`'s recheck leaves combat at death; the
+        // packet waits for removal (`guest_respawn`), so only the end
+        // time and the debt are kept here. A mob's borrowed tracker is
+        // discarded by its caller, debt and all.
+        self.combat.note_death_in_combat(self.world.game_time);
         self.combat.in_combat = false;
         let Some(killing) = entries.last() else {
             return Text::translate("death.attack.generic", &[me]);
@@ -730,18 +1278,20 @@ impl Game<'_> {
         }
         let key = format!("death.attack.{}", def.0);
         if def.1 == "intentional_game_design" {
-            // CombatTracker.INTENTIONAL_GAME_DESIGN_STYLE: the bracketed link
+            // CombatTracker.INTENTIONAL_GAME_DESIGN_STYLE:
+            // `ComponentUtils.wrapInSquareBrackets(link)`; the bracketed link
             // opens the bug tracker and shows its id.
-            let link = Text::literal("[")
-                .append(Text::translate(&format!("{key}.link"), &[]))
-                .append(Text::literal("]"))
-                .with_style(&Style {
-                    click: Some(ClickEvent::OpenUrl(
-                        "https://bugs.mojang.com/browse/MCPE-28723".into(),
-                    )),
-                    hover: Some(std::sync::Arc::new(Text::literal("MCPE-28723"))),
-                    ..Style::default()
-                });
+            let link = Text::translate(
+                "chat.square_brackets",
+                &[Text::translate(&format!("{key}.link"), &[])],
+            )
+            .with_style(&Style {
+                click: Some(ClickEvent::OpenUrl(
+                    "https://bugs.mojang.com/browse/MCPE-28723".into(),
+                )),
+                hover: Some(std::sync::Arc::new(Text::literal("MCPE-28723"))),
+                ..Style::default()
+            });
             return Text::translate(&format!("{key}.message"), &[me, link]);
         }
         // `getLocalizedDeathMessage`: the causing entity's name, or the
@@ -923,12 +1473,97 @@ fn has_custom_name(stack: &horizon_client::items::ItemStack) -> bool {
 }
 
 /// `Entity.getDisplayName` of a mob: its custom name or its type's name.
-fn mob_name(m: &Mob) -> Text {
+pub(in crate::game) fn mob_name(m: &Mob) -> Text {
     match (&m.custom_name_text, &m.custom_name) {
         (Some(text), _) => text.clone(),
         (None, Some(name)) => Text::literal(name.clone()),
         (None, None) => Text::translate(&format!("entity.{}", m.kind.id.replace(':', ".")), &[]),
     }
+}
+
+/// `LivingEntity.die`'s server log line for a named entity: `Named entity `
+/// with `Entity.toString` (the class's simple name, its plain name and id,
+/// the level and the position at two decimals) and the combat tracker's
+/// death message as plain text.
+/// `Entity.getClass().getSimpleName()` for an entity type id: the registry
+/// id in PascalCase, excepting the types whose class is named differently
+/// (`EntityTypes.java`: `mooshroom` is `MushroomCow`, `wither` is
+/// `WitherBoss`).
+fn entity_class_name(class_id: &str) -> String {
+    let short = class_id.rsplit(':').next().unwrap_or_default();
+    let exception = match short {
+        "acacia_boat" => "Boat",
+        "acacia_chest_boat" => "ChestBoat",
+        "bamboo_chest_raft" => "ChestRaft",
+        "bamboo_raft" => "Raft",
+        "birch_boat" => "Boat",
+        "birch_chest_boat" => "ChestBoat",
+        "cherry_boat" => "Boat",
+        "cherry_chest_boat" => "ChestBoat",
+        "chest_minecart" => "MinecartChest",
+        "command_block_minecart" => "MinecartCommandBlock",
+        "dark_oak_boat" => "Boat",
+        "dark_oak_chest_boat" => "ChestBoat",
+        "egg" => "ThrownEgg",
+        "ender_pearl" => "ThrownEnderpearl",
+        "experience_bottle" => "ThrownExperienceBottle",
+        "falling_block" => "FallingBlockEntity",
+        "fireball" => "LargeFireball",
+        "firework_rocket" => "FireworkRocketEntity",
+        "fishing_bobber" => "FishingHook",
+        "furnace_minecart" => "MinecartFurnace",
+        "hopper_minecart" => "MinecartHopper",
+        "item" => "ItemEntity",
+        "jungle_boat" => "Boat",
+        "jungle_chest_boat" => "ChestBoat",
+        "lingering_potion" => "ThrownLingeringPotion",
+        "mangrove_boat" => "Boat",
+        "mangrove_chest_boat" => "ChestBoat",
+        "mooshroom" => "MushroomCow",
+        "oak_boat" => "Boat",
+        "oak_chest_boat" => "ChestBoat",
+        "pale_oak_boat" => "Boat",
+        "pale_oak_chest_boat" => "ChestBoat",
+        "poplar_boat" => "Boat",
+        "poplar_chest_boat" => "ChestBoat",
+        "spawner_minecart" => "MinecartSpawner",
+        "splash_potion" => "ThrownSplashPotion",
+        "spruce_boat" => "Boat",
+        "spruce_chest_boat" => "ChestBoat",
+        "tnt" => "PrimedTnt",
+        "tnt_minecart" => "MinecartTNT",
+        "trident" => "ThrownTrident",
+        "wither" => "WitherBoss",
+        _ => "",
+    };
+    if !exception.is_empty() {
+        return exception.to_owned();
+    }
+    short
+        .split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+pub(in crate::game) fn named_death_line(m: &Mob, level_name: &str, message: &str) -> String {
+    let class = entity_class_name(m.kind.class_id());
+    // `Entity.toString` formats the coordinates with Java's `%.2f` (half-up
+    // on the shortest decimal, `Infinity` for infinity), which Rust's
+    // `{:.2}` does not reproduce.
+    let x = horizon_core::java_number::format_fixed2(m.position.x);
+    let y = horizon_core::java_number::format_fixed2(m.position.y);
+    let z = horizon_core::java_number::format_fixed2(m.position.z);
+    format!(
+        "Named entity {class}['{}'/{}, l='ServerLevel[{level_name}]', x={x}, y={y}, z={z}] died: {message}",
+        mob_name(m).plain(),
+        m.id,
+    )
 }
 
 /// `Player.actuallyHurt`'s DAMAGE_TAKEN award: `dmg * 10.0F` rounded as Java
@@ -974,6 +1609,28 @@ pub(super) fn killed_by_player(m: &Mob) -> bool {
 pub(super) use horizon_client::health::melee;
 
 #[cfg(test)]
+mod entity_class_name_tests {
+    use super::entity_class_name;
+
+    /// `Entity.toString` names the class, not the registry id: the types
+    /// whose class name is not the id in PascalCase keep their class name
+    /// (`EntityTypes.java`), the rest are the id title-cased.
+    #[test]
+    fn class_names_follow_the_vanilla_classes() {
+        for (id, want) in [
+            ("minecraft:mooshroom", "MushroomCow"),
+            ("minecraft:wither", "WitherBoss"),
+            ("minecraft:sheep", "Sheep"),
+            ("minecraft:polar_bear", "PolarBear"),
+            ("minecraft:zombified_piglin", "ZombifiedPiglin"),
+            ("minecraft:tnt", "PrimedTnt"),
+        ] {
+            assert_eq!(entity_class_name(id), want, "{id}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod fall_location_tests {
     use super::fall_location_of;
 
@@ -1008,14 +1665,17 @@ impl Game<'_> {
         amount: f32,
         source: horizon_client::mobs::Damage,
     ) -> bool {
+        let weapon = match source.attacker {
+            Some(Who::Mob(id)) => self.mob_weapon_snapshot(id),
+            _ => None,
+        };
         let hurt = self.mob_hits_mob(target, amount, source);
         if hurt {
-            self.mob_post_attack(
-                target,
-                source.attacker,
-                None,
-                Some(super::creatures::damage_type(source.kind, false)),
-            );
+            let damage_type = super::creatures::damage_type(source.kind, false);
+            self.mob_post_attack(target, source.attacker, None, Some(damage_type));
+            if let Some(attacker) = weapon {
+                self.mob_weapon_post_attack_on_mob(attacker, target, damage_type);
+            }
         }
         hurt
     }
@@ -1049,12 +1709,16 @@ impl Game<'_> {
                     self.give_player_effect("minecraft:poison", poison_ticks, 0);
                 }
             }
-            Who::Mob(id) if poison_ticks > 0 => {
+            Who::Mob(id) => {
                 if let Some(t) = self.mobs.iter_mut().find(|m| m.id == id) {
-                    t.add_effect("minecraft:poison", poison_ticks, 0);
+                    // `Bee.doHurtTarget`: any hurt living victim keeps the
+                    // stinger, poisoned or not.
+                    t.extra.stuck.add_stinger();
+                    if poison_ticks > 0 {
+                        t.add_effect("minecraft:poison", poison_ticks, 0);
+                    }
                 }
             }
-            Who::Mob(_) => {}
         }
         let Some(mob) = mob else {
             return;
@@ -1130,15 +1794,53 @@ mod held_item_tests {
         sword.data_mut().custom_name = Some(Tag::String("Peacemaker".into()));
         assert!(has_custom_name(&sword));
         // An empty stack never does, even with the component.
-        let mut gone = sword.clone();
-        gone.count = 0;
-        assert!(!has_custom_name(&gone));
+        sword.count = 0;
+        assert!(!has_custom_name(&sword));
     }
 }
 #[cfg(test)]
 mod noted_tests {
-    use super::{CombatTracker, PendingAttacker};
+    use super::CombatTracker;
     use horizon_client::text::Text;
+
+    /// The name of a hit's direct entity stays with that hit, whether or not
+    /// the hits around it have an attacker or a name of their own.
+    #[test]
+    fn each_hit_keeps_its_own_direct_entity() {
+        let mut c = CombatTracker::default();
+        let kind = "minecraft:arrow";
+        // An owned arrow, one nobody shot, a hit with neither, one in the hurt
+        // cooldown, then another nobody shot.
+        c.hit_to_credit(kind).attacker = Some((1, Text::literal("skeleton")));
+        c.name_direct(kind, Text::literal("first"));
+        c.finish_hit(kind, true);
+        c.name_direct(kind, Text::literal("second"));
+        c.finish_hit(kind, true);
+        c.finish_hit(kind, true);
+        c.name_direct(kind, Text::literal("refused"));
+        c.finish_hit(kind, false);
+        c.name_direct(kind, Text::literal("last"));
+        c.finish_hit(kind, true);
+        let hits: Vec<_> = c
+            .pending
+            .iter()
+            .map(|p| {
+                (
+                    p.attacker.as_ref().map(|a| a.0),
+                    p.direct_name.as_ref().map(Text::plain),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                (Some(1), Some("first".into())),
+                (None, Some("second".into())),
+                (None, None),
+                (None, Some("last".into())),
+            ]
+        );
+    }
 
     /// A canceled hit forgets what was noted for it, also before its hurt
     /// started (a PvP blow, `/damage`), and nothing a landed hit noted.
@@ -1146,27 +1848,20 @@ mod noted_tests {
     fn a_canceled_hit_forgets_only_its_own_attackers() {
         let mut c = CombatTracker::default();
         let arrow = |c: &mut CombatTracker, id| {
-            c.mark();
-            c.pending.push(PendingAttacker {
-                damage_type: "minecraft:arrow".into(),
-                attacker: (id, Text::literal("skeleton")),
-                item: None,
-                living: true,
-                credit: true,
-            });
+            c.hit_to_credit("minecraft:arrow").attacker = Some((id, Text::literal("skeleton")));
         };
         arrow(&mut c, 1);
         c.forget_noted(false);
         arrow(&mut c, 2);
-        c.mark();
-        c.pending_direct
-            .push(("minecraft:arrow".into(), Text::literal("arrow")));
+        c.name_direct("minecraft:arrow", Text::literal("arrow"));
         c.forget_noted(true);
         assert_eq!(
-            c.pending.iter().map(|p| p.attacker.0).collect::<Vec<_>>(),
+            c.pending
+                .iter()
+                .map(|p| p.attacker.as_ref().unwrap().0)
+                .collect::<Vec<_>>(),
             [1]
         );
-        assert!(c.pending_direct.is_empty());
         // A hit noted and landed, then one noted and canceled: the landed
         // one keeps its attacker.
         c.forget_noted(false);
@@ -1175,7 +1870,10 @@ mod noted_tests {
         arrow(&mut c, 4);
         c.forget_noted(true);
         assert_eq!(
-            c.pending.iter().map(|p| p.attacker.0).collect::<Vec<_>>(),
+            c.pending
+                .iter()
+                .map(|p| p.attacker.as_ref().unwrap().0)
+                .collect::<Vec<_>>(),
             [1, 3]
         );
     }
@@ -1194,6 +1892,24 @@ mod kill_credit_tests {
             Some(123)
         );
         assert!(tracker.player_credit(1_100).is_none());
+    }
+
+    #[test]
+    fn remember_last_hurt_by_uuid_follows_only_the_matching_attacker() {
+        let mut tracker = CombatTracker::default();
+        tracker.set_last_hurt_by_for_test(7, Text::literal("zombie"), 1_000);
+        tracker.remember_last_hurt_by_uuid(8, [9, 9, 9, 9]);
+        assert_eq!(tracker.kill_credit_ref(1_050), Some((7, None)));
+        tracker.remember_last_hurt_by_uuid(7, [1, 2, 3, 4]);
+        assert_eq!(
+            tracker.kill_credit_ref(1_050),
+            Some((7, Some([1, 2, 3, 4])))
+        );
+        assert_eq!(
+            tracker.kill_credit_ref(1_100),
+            Some((7, Some([1, 2, 3, 4])))
+        );
+        assert_eq!(tracker.kill_credit_ref(1_101), None);
     }
 
     /// `CombatTracker.getKiller`'s window: a hundred ticks after the hurt
@@ -1245,6 +1961,56 @@ mod pet_credit_tests {
             }
         });
     }
+
+    /// `getLastHurtByMob` names the entity that hit, classified by its id:
+    /// a guest's hit at tick T writes the mob record (the guest's entity
+    /// id) and the kill credit (the guest's UUID) at the same T, and a
+    /// tame wolf's hit credits its owner at the wolf's tick — the record
+    /// must still name the guest, and the wolf, never the credit. During
+    /// a guest's own view the host (body swapped out, in neither the
+    /// guest list nor the body in place) still resolves by id.
+    #[test]
+    #[ignore = "daily"]
+    fn hurt_by_names_the_attacker_by_id_not_the_kill_credit() {
+        use horizon_client::mobs::HurtWho;
+        use horizon_client::motion::PlayerMotion;
+        use horizon_client::text::Text;
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut host = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+            host.entity_id = 14;
+            game.player = Some(host);
+            let wolf_kind = game.res.mob_types().get("minecraft:wolf").cloned().unwrap();
+            game.mobs.push(Mob::new(7, wolf_kind, Vec3::ZERO, 0.0));
+            let at = game.world.game_time;
+            for (id, credit, expected) in [
+                (13, 13, HurtWho::Player(uuid_ints(13))),
+                (7, 12, HurtWho::Mob(7)),
+            ] {
+                game.combat.last_hurt_by = Some(((id, Text::literal("attacker")), at));
+                game.combat.last_hurt_by_player = Some((super::PlayerCredit(credit), at));
+                assert_eq!(
+                    game.player_hurt_by(),
+                    Some((expected, at)),
+                    "attacker id {id}, credit {credit}"
+                );
+            }
+            // A guest's view of a hit on the host: the host's body is
+            // swapped out, so their id resolves through the identity the
+            // view carries for them.
+            let host_id = u32::try_from(game.player.as_ref().unwrap().entity_id).unwrap();
+            let host_uuid = game.level.ensure_player_uuid();
+            game.as_guest(13, |g| {
+                g.guest_view_host = Some((host_uuid, host_id));
+                g.combat.last_hurt_by = Some(((host_id, Text::literal("host")), at));
+                assert_eq!(
+                    g.player_hurt_by(),
+                    Some((HurtWho::Player(host_uuid), at)),
+                    "the host hit the guest in place"
+                );
+            })
+            .unwrap();
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1271,11 +2037,13 @@ mod guest_hit_tests {
             let from = [1.5, 100.0, 0.5];
             let hits = [
                 MobEvent::AttackPlayerWithEffect {
+                    attacker: 5,
                     amount: 2.0,
                     from,
                     effect: "minecraft:poison",
                     ticks: 140,
                     amplifier: 0,
+                    motion: None,
                 },
                 MobEvent::Sting {
                     target: Who::Player,
@@ -1286,13 +2054,17 @@ mod guest_hit_tests {
                         attacker: Some(Who::Mob(5)),
                         from: Some(from),
                         attacker_species: Some(Species::Bee),
+                        direct: false,
+                        direct_on_fire: false,
                     },
                 },
             ];
             for hit in hits {
                 game.combat.pending.clear();
                 game.guest_mob_event(5, hit);
-                let noted: Vec<u32> = (game.combat.pending.iter()).map(|p| p.attacker.0).collect();
+                let noted: Vec<u32> = (game.combat.pending.iter())
+                    .map(|p| p.attacker.as_ref().unwrap().0)
+                    .collect();
                 assert_eq!(noted, [5]);
                 assert_eq!(game.combat.melee_mob, None, "the hit used it up");
             }
@@ -1311,6 +2083,10 @@ mod bee_sting_tests;
 #[cfg(test)]
 #[path = "combat/death_message_tests.rs"]
 mod death_message_tests;
+
+#[cfg(test)]
+#[path = "combat/criterion_trigger_tests.rs"]
+mod criterion_trigger_tests;
 #[cfg(test)]
 #[path = "combat/mob_weapon_hit_tests.rs"]
 mod mob_weapon_hit_tests;

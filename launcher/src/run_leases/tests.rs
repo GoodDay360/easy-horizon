@@ -214,7 +214,7 @@ fn routed_lifetime(stop: bool) {
             .spawn()
             .unwrap(),
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + super::ANSWER + std::time::Duration::from_secs(5);
     while !data.join("routed-ready").exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -314,7 +314,7 @@ fn routing_actor() {
             }
         } else {
             let (mut game, _runtime) = crate::backend::prepare_command(game).unwrap();
-            let mut child = super::spawn(&mut game, false).unwrap();
+            let mut child = super::spawn(&mut game, false, None).unwrap();
             let _ = child.wait();
         }
     } else {
@@ -336,6 +336,87 @@ fn routing_actor() {
             std::thread::yield_now();
         }
     }
+}
+
+/// The launch of an installed game that runs `script`: taken for one that answers the launcher,
+/// but it never does.
+#[cfg(unix)]
+fn silent_game(script: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let data = crate::backend::data_dir();
+    let (install, home) = (data.join("install"), data.join("instances/player"));
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(install.join(".installed"), "").unwrap();
+    let program = install.join(crate::backend::CLIENT);
+    let capability = horizon_platform::mod_package::holder::CAPABILITY;
+    let capability = std::str::from_utf8(&capability).unwrap();
+    fs::write(&program, format!("#!/bin/sh\n# {capability}\n{script}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut game = Command::new(&program);
+    game.current_dir(&home);
+    mark(&mut game, &install);
+    crate::launch::wrap(game, &crate::launch::Launch::default()).unwrap()
+}
+
+/// A game that ends before it answers is reported in the player's language.
+#[cfg(unix)]
+#[test]
+fn a_game_that_ends_while_it_starts_says_so() {
+    if !crate::native_mods::tests::in_own_home(
+        "run_leases::tests::a_game_that_ends_while_it_starts_says_so",
+    ) {
+        return;
+    }
+    let (mut game, _runtime) = crate::backend::prepare_command(silent_game("exit 3")).unwrap();
+    let error = spawn(&mut game, true, None).unwrap_err();
+    let said = crate::i18n::trf(
+        "the game ended while it was starting ({status})",
+        &[("status", "exit status: 3")],
+    );
+    assert!(error.to_string().starts_with(&said), "{error}");
+}
+
+/// Closing the launcher does not wait for a game that has not answered yet: on a Mac the system
+/// may still be checking a new one. The game is ended and its start says so.
+#[cfg(unix)]
+#[test]
+fn closing_gives_up_a_game_that_has_not_answered() {
+    use std::time::{Duration, Instant};
+    if !crate::native_mods::tests::in_own_home(
+        "run_leases::tests::closing_gives_up_a_game_that_has_not_answered",
+    ) {
+        return;
+    }
+    let game = silent_game("echo $$ > \"$0.new\"\nmv \"$0.new\" \"$0.pid\"\nexec sleep 100");
+    let pid = std::path::PathBuf::from(game.get_program()).with_extension("pid");
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = std::thread::spawn({
+        let stop = stop.clone();
+        move || crate::backend::start_game(game, &stop, &std::sync::mpsc::channel().0).err()
+    });
+    let end = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        if let Ok(pid) = fs::read_to_string(&pid) {
+            break pid.trim().parse().unwrap();
+        }
+        assert!(
+            Instant::now() < end && !start.is_finished(),
+            "the game never ran"
+        );
+        std::thread::yield_now();
+    };
+    let closing = Instant::now();
+    crate::backend::stop_start(&stop);
+    assert!(
+        closing.elapsed() < ANSWER / 2,
+        "closing waited for the game"
+    );
+    assert!(
+        start.join().unwrap().is_some(),
+        "the start says it was given up"
+    );
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the game was ended");
 }
 
 #[test]
@@ -613,4 +694,165 @@ fn wrapped_game_starts_and_holds_the_wrappers_resources() {
         Err(Error::Busy)
     ));
     drop(claims);
+}
+
+fn spawn_without_horizon_home(env_key: &str, test_name: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let launcher = root.path().join("launcher");
+    fs::create_dir_all(&launcher).unwrap();
+    assert!(Command::new(std::env::current_exe().unwrap())
+        .args(["--include-ignored", "--exact", test_name])
+        .env(env_key, root.path())
+        .env_remove("HORIZON_HOME")
+        .env("HORIZON_LAUNCHER_HOME", &launcher)
+        .env(
+            "HORIZON_LAUNCHER_LOCATION_FILE",
+            root.path().join("location.json"),
+        )
+        .env("XDG_DATA_HOME", root.path().join("platform"))
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("HOME", root.path().join("user"))
+        .env("USERPROFILE", root.path().join("user"))
+        .env("APPDATA", root.path().join("platform"))
+        .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
+        .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
+        .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
+        .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
+        .env("HORIZON_NO_AUDIO", "1")
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn assert_default_homes_absent(root: &Path) {
+    for default_home in [
+        root.join("platform/horizon"),
+        root.join("user/.local/share/horizon"),
+        root.join("user/Library/Application Support/horizon"),
+    ] {
+        assert!(!default_home.exists(), "created {}", default_home.display());
+    }
+}
+
+#[test]
+fn a_java_edition_launch_without_horizon_home_starts_when_default_home_is_missing() {
+    const ENV: &str = "JAVA_NO_DEFAULT_HOME_ROOT";
+    if let Some(root) = std::env::var_os(ENV) {
+        let root = Path::new(&root);
+        let instance = root.join("instance");
+        fs::create_dir_all(&instance).unwrap();
+        let mut java = Command::new("java");
+        java.args([
+            "-cp",
+            "client.jar",
+            "net.minecraft.client.main.Main",
+            "--gameDir",
+            instance.to_str().unwrap(),
+        ])
+        .current_dir(&instance);
+        let java = crate::launch::wrap(java, &crate::launch::Launch::default()).unwrap();
+        let _claims = shared(&java)
+            .map_err(crate::native_mods::cache_error)
+            .unwrap();
+        let (_command, guard) = crate::backend::prepare_command(java).unwrap();
+        assert!(guard.warning.is_none(), "{:?}", guard.warning);
+        assert_default_homes_absent(root);
+        return;
+    }
+    spawn_without_horizon_home(
+        ENV,
+        "run_leases::tests::a_java_edition_launch_without_horizon_home_starts_when_default_home_is_missing",
+    );
+}
+
+#[test]
+fn a_horizon_launch_without_horizon_home_skips_missing_default_home() {
+    const ENV: &str = "HORIZON_NO_DEFAULT_HOME_ROOT";
+    if let Some(root) = std::env::var_os(ENV) {
+        let root = Path::new(&root);
+        let home = root.join("home");
+        let source = root.join("versions/native-fixture");
+        let resources = root.join("resources");
+        for folder in [&home, &source, &resources] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let mut game = horizon_game(root);
+        game.current_dir(&home);
+        snapshot(&mut game);
+        let claims = shared(&game).unwrap();
+        let registry = Registry::open().unwrap();
+        assert!(matches!(
+            registry.lock(&directory(&resources), LockMode::Exclusive),
+            Err(Error::Busy)
+        ));
+        drop(claims);
+        assert_default_homes_absent(root);
+        // An explicit `--home` is not the default fallback: a missing one still
+        // fails, naming the folder.
+        let missing_home = root.join("missing-explicit-home");
+        let mut explicit = horizon_game(root);
+        explicit.arg("--home").arg(&missing_home).current_dir(&home);
+        snapshot(&mut explicit);
+        let Err(error) = shared(&explicit).map_err(crate::native_mods::cache_error) else {
+            panic!("a missing explicit --home started");
+        };
+        let shown_home = crate::backend::plain(missing_home).display().to_string();
+        assert!(error.contains(&shown_home), "{error}");
+        let server = crate::backend::server_command("nightly", &home).unwrap();
+        assert_eq!(
+            override_value(&server, "HORIZON_HOME"),
+            Some(Some(home.as_os_str()))
+        );
+        let relative_server =
+            crate::backend::server_command("nightly", Path::new("relative-server")).unwrap();
+        let expected_relative = std::path::absolute(Path::new("relative-server")).unwrap();
+        assert_eq!(
+            override_value(&relative_server, "HORIZON_HOME"),
+            Some(Some(expected_relative.as_os_str()))
+        );
+        // An inherited `HORIZON_HOME` relocates the server too: no override is set,
+        // so the child inherits the launcher's own.
+        std::env::set_var("HORIZON_HOME", root.join("elsewhere"));
+        let inherited = crate::backend::server_command("nightly", &home).unwrap();
+        assert_eq!(override_value(&inherited, "HORIZON_HOME"), None);
+        std::env::remove_var("HORIZON_HOME");
+        return;
+    }
+    spawn_without_horizon_home(
+        ENV,
+        "run_leases::tests::a_horizon_launch_without_horizon_home_skips_missing_default_home",
+    );
+}
+
+#[test]
+fn shared_canonicalize_errors_name_the_missing_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let missing_home = root.path().join("missing-instance");
+    let mut cmd = Command::new("game");
+    cmd.current_dir(&missing_home);
+    let Err(error) = shared(&cmd).map_err(crate::native_mods::cache_error) else {
+        panic!("missing working directory succeeded");
+    };
+    let shown_home = crate::backend::plain(missing_home).display().to_string();
+    assert!(error.contains(&shown_home), "{error}");
+
+    let home = root.path().join("instance");
+    let source = root.path().join("versions/native-fixture");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    let missing_resources = root.path().join("missing-resources");
+    let mut game = Command::new(root.path().join("game"));
+    game.arg("--resources")
+        .arg(&missing_resources)
+        .current_dir(&home)
+        .env("HORIZON_HOME", &home);
+    mark(&mut game, &source);
+    snapshot(&mut game);
+    let Err(error) = shared(&game).map_err(crate::native_mods::cache_error) else {
+        panic!("missing resources succeeded");
+    };
+    let shown_resources = crate::backend::plain(missing_resources)
+        .display()
+        .to_string();
+    assert!(error.contains(&shown_resources), "{error}");
 }

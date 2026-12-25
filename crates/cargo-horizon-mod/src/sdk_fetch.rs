@@ -21,7 +21,9 @@ use horizon_release_sign::{
     dist::{self, Releases},
     dist_store::{self, Anchor},
 };
+use mod_surface::Surface;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -46,8 +48,172 @@ const SMALL: u64 = 16 << 20;
 const MAX_SUMS: u64 = 1 << 20;
 /// The most the API source may unpack to.
 const API_LIMIT: u64 = 512 << 20;
+/// The most a compiled SDK slice (`runtime`, `api`, `engine`) may unpack to.
+const SLICE_LIMIT: u64 = 8 << 30;
 /// The most the build data may unpack to: its four files at the tool's bound for one.
 const BUILD_DATA_LIMIT: u64 = 4 * crate::bounded::MAX_CATALOG;
+
+/// Unpacked, verified prebuilt SDK slices for compiling and running a native mod.
+#[derive(Debug, Clone)]
+pub(crate) struct PrebuiltSdk {
+    /// The Rust toolchain version required by the SDK (from `sdk.json`, if fetched from an index).
+    pub(crate) rustc_version: Option<String>,
+    pub(crate) runtime: PathBuf,
+    pub(crate) api: PathBuf,
+    pub(crate) engine: Option<PathBuf>,
+}
+
+/// Shared user-level cache directory for unpacked prebuilt SDK slices across projects.
+pub(crate) fn prebuilt_cache_dir() -> PathBuf {
+    crate::jar::default_jar_store().with_file_name("cargo-horizon-mod/prebuilt")
+}
+
+/// Fetch (or reuse from the user cache) the verified prebuilt SDK slices required by `route`
+/// (`"api"` or `"engine"`) for `build` on `target` and `side`.
+///
+/// If `HORIZON_PREBUILT_SDK` (or `HORIZON_LAUNCHER_DEVELOPER_SDK`) is set, uses that local
+/// prebuilt directory directly without network access.
+pub(crate) fn ensure_slices(
+    build: &str,
+    route: &str,
+    target: &str,
+    side: sdk::Side,
+) -> Result<PrebuiltSdk, String> {
+    for var in ["HORIZON_PREBUILT_SDK", "HORIZON_LAUNCHER_DEVELOPER_SDK"] {
+        if let Some(local) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(local);
+            return local_prebuilt(&root, route);
+        }
+    }
+    let base = Base::from_env();
+    let trust = Trust::read_for(&base, build)?;
+    ensure_slices_from(
+        &base,
+        &trust,
+        &prebuilt_cache_dir(),
+        build,
+        route,
+        target,
+        side,
+    )
+}
+
+fn local_prebuilt(root: &Path, route: &str) -> Result<PrebuiltSdk, String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "local prebuilt SDK folder does not exist: {}",
+            root.display()
+        ));
+    }
+    let (runtime, api, engine) = if root.join("runtime").is_dir() && root.join("api").is_dir() {
+        let eng = root.join("engine");
+        (
+            root.join("runtime"),
+            root.join("api"),
+            (route == "engine" || eng.is_dir()).then_some(eng),
+        )
+    } else {
+        (
+            root.to_path_buf(),
+            root.to_path_buf(),
+            (route == "engine").then(|| root.to_path_buf()),
+        )
+    };
+    Ok(PrebuiltSdk {
+        rustc_version: None,
+        runtime,
+        api,
+        engine,
+    })
+}
+
+pub(crate) fn ensure_slices_from(
+    base: &Base,
+    trust: &Trust,
+    cache_root: &Path,
+    build: &str,
+    route: &str,
+    target: &str,
+    side: sdk::Side,
+) -> Result<PrebuiltSdk, String> {
+    let meta_dir = cache_root.join("meta").join(build);
+    let (trust, index) = match kept(trust, build, &meta_dir, false) {
+        Some((index, _surface)) => (Cow::Borrowed(trust), index),
+        None => {
+            let trust = trust.refreshed_if_missing(base, build)?;
+            let index = if matches!(trust, Cow::Owned(_))
+                && let Some((index, _surface)) = kept(&trust, build, &meta_dir, false)
+            {
+                index
+            } else {
+                fresh(base, &trust, build, &meta_dir, false)
+                    .map_err(String::from)?
+                    .0
+            };
+            (trust, index)
+        }
+    };
+    let trust = trust.as_ref();
+    let index_bytes = fs::read(meta_dir.join(sdk::INDEX))
+        .map_err(|e| format!("{}: {e}", meta_dir.join(sdk::INDEX).display()))?;
+    let suffix = if side == sdk::Side::Server {
+        "-server"
+    } else {
+        ""
+    };
+    let unit = cache_root.join(format!("{build}-{target}{suffix}"));
+    fs::create_dir_all(&unit).map_err(|e| format!("{}: {e}", unit.display()))?;
+    let assets = index
+        .route_assets(route, target, side)
+        .map_err(|e| format!("sdk-{build}: {e}"))?;
+    let listed = trust
+        .list
+        .as_ref()
+        .and_then(|list| list.tag(&format!("sdk-{build}")));
+    let hosts = base.hosts(trust);
+    for asset_name in &assets {
+        let (kind, _, _, _) = sdk::Asset::parts_of(asset_name)
+            .ok_or_else(|| format!("sdk-{build}: unexpected slice name {asset_name}"))?;
+        agrees(listed, &index, asset_name)?;
+        let expected_sha = &index
+            .asset(asset_name)
+            .map_err(|e| format!("sdk-{build}: {e}"))?
+            .sha256;
+        let slice_name = kind.name();
+        let slice_dir = unit.join(slice_name);
+        let stamp_path = unit.join(format!("{slice_name}.stamp"));
+        let already_ok = slice_dir.is_dir()
+            && fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|s| s.trim() == expected_sha);
+        if already_ok {
+            continue;
+        }
+        // New download: verify index is still authorized for fresh downloads.
+        still_trusted(trust, false, build, &meta_dir, &index_bytes)?;
+        if slice_dir.exists() {
+            fs::remove_dir_all(&slice_dir).map_err(|e| format!("{}: {e}", slice_dir.display()))?;
+        }
+        let _ = fs::remove_file(&stamp_path);
+        println!("Fetching SDK slice {asset_name}...");
+        unpack(&hosts, &index, asset_name, &unit, slice_name, SLICE_LIMIT).map_err(String::from)?;
+        fs::write(&stamp_path, expected_sha)
+            .map_err(|e| format!("{}: {e}", stamp_path.display()))?;
+    }
+    Ok(PrebuiltSdk {
+        rustc_version: Some(index.toolchain.rust),
+        runtime: unit.join("runtime"),
+        api: unit.join("api"),
+        engine: (route == "engine").then(|| unit.join("engine")),
+    })
+}
+
+/// Read the required Rust version from an already-fetched `.horizon/sdk/sdk.json`, if present.
+pub(crate) fn cached_rustc_version(project: &Path) -> Option<String> {
+    let bytes = fs::read(project.join(DIR).join(sdk::INDEX)).ok()?;
+    let build = pin(project).ok()?;
+    Index::read(&bytes, &build).ok().map(|i| i.toolchain.rust)
+}
 
 /// A fetched, verified SDK.
 #[derive(Debug)]
@@ -57,8 +223,14 @@ pub(crate) struct PinnedSdk {
     /// The form people read: `nightly-2026-11-13 (afe471c)`, or the short sha.
     pub(crate) name: String,
     pub(crate) dir: PathBuf,
-    /// The build's surface export, `surface.json` in `dir`.
+    /// The build's surface export, `surface.json` in `dir`: named for diagnostics; the surface
+    /// itself is read from `surface_bytes`, never reopened after verification.
     pub(crate) surface: PathBuf,
+    /// The verified `surface.json` bytes retained from the fetch (or the kept entry's check),
+    /// bounded by the size the signed index lists for it.
+    pub(crate) surface_bytes: Vec<u8>,
+    /// The surface parsed from `surface_bytes` on first use, and its parse error if it has one.
+    pub(crate) surface_parsed: std::sync::OnceLock<Result<Surface, String>>,
 }
 
 /// The SDK the project at `project` pins, in its `.horizon/sdk/`, fetched first when the folder is
@@ -70,7 +242,65 @@ pub(crate) fn ensure_sdk(project: &Path) -> Result<PinnedSdk, String> {
 fn ensure_sdk_from(base: &Base, project: &Path) -> Result<PinnedSdk, String> {
     let build = pin(project)?;
     let dir = project.join(DIR);
-    fetch(base, &Trust::read(base, false)?, &build, &dir, true)
+    fetch(base, &Trust::read_for(base, &build)?, &build, &dir, true)
+}
+
+/// The SDK the project at `project` pins, already prepared in its `.horizon/sdk/`: verified
+/// against stored trust records without network requests or filesystem writes.
+pub(crate) fn prepared_sdk(project: &Path) -> Result<PinnedSdk, String> {
+    let base = Base::from_env();
+    let trust = Trust::read_stored(&base)?;
+    prepared_sdk_with(&trust, project)
+}
+
+pub(crate) fn prepared_sdk_with(trust: &Trust, project: &Path) -> Result<PinnedSdk, String> {
+    let build = pin(project)?;
+    let dir = project.join(DIR);
+    let prepare = "Run `cargo horizon-mod check` or `cargo horizon-mod build` to prepare it.";
+    for ancestor in [project.join(".horizon"), dir.clone()] {
+        match fs::symlink_metadata(&ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a symbolic link, not a prepared SDK folder for build {build}. {prepare}",
+                    ancestor.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{} is not a prepared SDK folder for build {build}. {prepare}",
+                    ancestor.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "no prepared SDK for build {build} in {}. {prepare}",
+                    dir.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("{}: {e}. {prepare}", ancestor.display()));
+            }
+        }
+    }
+    for name in [STAMP, sdk::INDEX, SURFACE] {
+        let path = dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "{} is a symbolic link, not a prepared SDK file for build {build}. {prepare}",
+                path.display()
+            ));
+        }
+    }
+    let (index, surface) = verify_kept(trust, &build, &dir, true).map_err(|why| {
+        format!(
+            "prepared SDK for build {build} in {} is not ready ({why}). {prepare}",
+            dir.display()
+        )
+    })?;
+    Ok(pinned(&index, &dir, surface))
 }
 
 /// The game checkout the project at `project` builds against, when its `horizon-mod-api`
@@ -100,10 +330,9 @@ pub(crate) fn game_tree(project: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     };
     let Some(root) = dependency
-        .ends_with("crates/horizon-mod-api")
-        .then(|| dependency.parent().and_then(Path::parent))
-        .flatten()
-        .filter(|root| project.starts_with(root))
+        .ancestors()
+        .nth(2)
+        .filter(|root| dependency.ends_with("crates/horizon-mod-api") && project.starts_with(root))
     else {
         return Ok(None);
     };
@@ -151,37 +380,51 @@ pub(crate) fn pin(project: &Path) -> Result<String, String> {
     Ok(build)
 }
 
-/// Pins the project at `project` to `build`, a full sha, and drops the SDK of the old pin: the
-/// next command fetches the new one.
+/// Pins the wasm mod at `project` to `build`, a full sha, in its `Cargo.toml`, and drops the old
+/// pin's SDK.
 pub(crate) fn repin(project: &Path, build: &str) -> Result<(), String> {
+    let path = project.join("Cargo.toml");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let item = &mut doc["package"]["metadata"]["horizon"]["sdk"];
     // The pin's own comment and spacing stay: only its value changes.
-    let edit = |name: &str, pin: &dyn Fn(&mut toml_edit::DocumentMut) -> &mut toml_edit::Item| {
-        let path = project.join(name);
-        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut doc: toml_edit::DocumentMut = text
-            .parse()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let item = pin(&mut doc);
-        match item.as_value_mut() {
-            Some(value) => crate::internals::set_string(value, build),
-            None => *item = toml_edit::value(build),
-        }
-        fs::write(&path, doc.to_string()).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let manifest = Manifest::parse(
-        &fs::read_to_string(project.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?,
-    )?;
-    if manifest.native.is_some() {
-        edit(MANIFEST, &|doc| &mut doc["native"]["horizon"])?;
-    } else {
-        edit("Cargo.toml", &|doc| {
-            &mut doc["package"]["metadata"]["horizon"]["sdk"]
-        })?;
+    match item.as_value_mut() {
+        Some(value) => crate::internals::set_string(value, build),
+        None => *item = toml_edit::value(build),
     }
+    crate::internals::atomic_write_manifest(&path, doc.to_string())?;
+    drop_sdk(project)
+}
+
+/// Drops the SDK of the project's old pin: the next command fetches the new one.
+pub(crate) fn drop_sdk(project: &Path) -> Result<(), String> {
     match fs::remove_dir_all(project.join(DIR)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{DIR}: {e}")),
         _ => Ok(()),
     }
+}
+
+/// The verified index of the SDK of the build `text` names ([`resolve`]): what a new mod's pins
+/// come from. Only `sdk.json` is read, and nothing is kept.
+pub(crate) fn release_index(text: &str) -> Result<Index, String> {
+    let base = Base::from_env();
+    let trust = Trust::read(&base, !horizon_mod_package::manifest::revision(text))?;
+    release_index_from(&base, &trust, text)
+}
+
+fn release_index_from(base: &Base, trust: &Trust, text: &str) -> Result<Index, String> {
+    let build = resolve(base, trust, text)?;
+    let trust = trust.refreshed_if_missing(base, &build)?;
+    Ok(verified_index(base, &trust, &build)?.1)
+}
+
+/// The index a fetch verified and left in `sdk`'s folder.
+pub(crate) fn index_of(sdk: &PinnedSdk) -> Result<Index, String> {
+    let path = sdk.dir.join(sdk::INDEX);
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Index::read(&bytes, &sdk.build).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The build id `text` names: a full sha as written; `nightly` or `nightly-<date>` through the newest
@@ -248,7 +491,8 @@ pub(crate) fn resolve(base: &Base, trust: &Trust, text: &str) -> Result<String, 
 
 /// The SDK of the newest Nightly `list` offers named `text` (`nightly`, or `nightly-<date>` for
 /// that day's). A Nightly's tag names its commit by 7 digits only, so its SDK is the listed one
-/// whose build starts with them and whose pinned `sdk.json` says it is that day's Nightly.
+/// whose build starts with them and whose pinned `sdk.json` doesn't name another Nightly (CI
+/// publishes an SDK before its Nightly exists, so the index usually names none).
 fn listed_nightly(hosts: &[Host], list: &Releases, text: &str) -> Result<String, String> {
     let nightly = list
         .tags
@@ -271,7 +515,7 @@ fn listed_nightly(hosts: &[Host], list: &Releases, text: &str) -> Result<String,
                     let pin = t.file(sdk::INDEX).ok_or("no sdk.json pin")?;
                     Index::read(&host.read_pinned(&t.tag, pin)?, build).map_err(|e| e.to_string())
                 })
-                .is_ok_and(|index| index.build.nightly.as_deref() == Some(name))
+                .is_ok_and(|index| index.build.nightly.as_deref().is_none_or(|n| n == name))
         })
         .map(|(_, build)| build)
         .collect();
@@ -308,6 +552,7 @@ fn sdk_starting(releases: &[String], prefix: &str) -> Result<String, String> {
 
 /// What SDK releases are checked against, from one reading of Horizon's signed lists: a listed SDK
 /// by the list's pins, any other by its `SHA256SUMS` signed with the current roles' release keys.
+#[derive(Clone)]
 pub(crate) struct Trust {
     /// The current roles' release keys while their releases list is current: what a new download
     /// is checked by.
@@ -317,6 +562,15 @@ pub(crate) struct Trust {
     kept_keys: Vec<PublicKey>,
     /// The current releases list, when there is one.
     list: Option<Releases>,
+    /// Whether this reading has already refreshed Horizon's signed lists from the network.
+    refreshed: bool,
+    /// Why a host gave that refresh no good releases list. Another host may still have given one.
+    list_problem: Option<String>,
+    /// The keys Horizon's releases are signed with, whichever the roles name. They never let an
+    /// SDK in: they only tell one the list doesn't name from one nobody at Horizon signed.
+    signers: Vec<PublicKey>,
+    /// The trust anchor used when refreshing Horizon's signed lists.
+    anchor: Anchor<'static>,
 }
 
 impl Trust {
@@ -325,16 +579,86 @@ impl Trust {
     /// roles epoch superseded. A `HORIZON_SDK_BASE` override reads only what is stored. A damaged
     /// releases record refuses every download until it is repaired.
     pub(crate) fn read(base: &Base, refresh: bool) -> Result<Self, String> {
+        Self::read_with(base, Anchor::built_in(), refresh)
+    }
+
+    fn read_with(base: &Base, anchor: Anchor<'static>, refresh: bool) -> Result<Self, String> {
         let records = records_of(base);
-        let anchor = Anchor::built_in();
         dist_store::private_dir(&records, &anchor)?;
         let mut snapshot = dist_store::snapshot(&records, &anchor)?;
+        let mut refreshed = false;
         if let Base::Dist { bases, .. } = base
             && (refresh || snapshot.releases().is_err())
         {
             let fetch = |url: &str, cap: usize| get(url, cap as u64);
             snapshot = dist_store::refresh(&records, &anchor, bases, fetch)?.snapshot;
+            refreshed = true;
         }
+        if let Some(dist::Record::Damaged(_)) = snapshot.releases {
+            return Err(snapshot.releases().expect_err("a damaged record"));
+        }
+        let mut trust = Self::from_snapshot(&snapshot);
+        trust.refreshed = refreshed;
+        trust.list_problem = (snapshot.refused.iter().chain(&snapshot.failed))
+            .find(|(kind, _)| *kind == dist::Kind::Releases)
+            .map(|(_, why)| why.clone());
+        trust.anchor = anchor;
+        Ok(trust)
+    }
+
+    /// Refreshes Horizon's signed lists once when `base` is Horizon's hosts, this reading has not
+    /// already refreshed, and the stored releases list does not list `sdk-<build>`.
+    fn refreshed_if_missing<'a>(
+        &'a self,
+        base: &Base,
+        build: &str,
+    ) -> Result<Cow<'a, Self>, String> {
+        let tag = format!("sdk-{build}");
+        if self.refreshed
+            || !matches!(base, Base::Dist { .. })
+            || self
+                .list
+                .as_ref()
+                .is_some_and(|list| list.tag(&tag).is_some())
+        {
+            return Ok(Cow::Borrowed(self));
+        }
+        Ok(Cow::Owned(Self::read_with(
+            base,
+            self.anchor.clone(),
+            true,
+        )?))
+    }
+
+    /// [`Trust::read`] for `build`'s SDK: when the stored releases list does not name it (a pin
+    /// newer than the list, #25144), the lists are read again first, so the fetch and every
+    /// download it authorizes (slices, build data) check against the current pins and keys
+    /// instead of falling back to a by-name signature check the release was not signed with.
+    /// Offline, the stored trust stays. Callers that already refreshed (a Nightly name) keep
+    /// theirs: their list names the build, so nothing is read again.
+    pub(crate) fn read_for(base: &Base, build: &str) -> Result<Self, String> {
+        Ok(Self::read(base, false)?.or_refreshed(build, || Self::read(base, true)))
+    }
+
+    /// `self` when its list names `build`'s SDK, else what `refresh` gives, else `self`.
+    fn or_refreshed(self, build: &str, refresh: impl FnOnce() -> Result<Self, String>) -> Self {
+        let tag = format!("sdk-{build}");
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|list| list.tag(&tag).is_some())
+        {
+            return self;
+        }
+        refresh().unwrap_or(self)
+    }
+
+    /// From the records already stored for Horizon's hosts, without creating directories,
+    /// writing anything, or contacting the network.
+    pub(crate) fn read_stored(base: &Base) -> Result<Self, String> {
+        let records = records_of(base);
+        let anchor = Anchor::built_in();
+        let snapshot = dist_store::snapshot(&records, &anchor)?;
         if let Some(dist::Record::Damaged(_)) = snapshot.releases {
             return Err(snapshot.releases().expect_err("a damaged record"));
         }
@@ -362,6 +686,23 @@ impl Trust {
             keys,
             kept_keys,
             list,
+            refreshed: true,
+            list_problem: None,
+            signers: horizon_release_sign::trusted_keys(),
+            anchor: Anchor::built_in(),
+        }
+    }
+
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            keys: Vec::new(),
+            kept_keys: Vec::new(),
+            list: None,
+            refreshed: true,
+            list_problem: None,
+            signers: Vec::new(),
+            anchor: Anchor::built_in(),
         }
     }
 }
@@ -417,6 +758,9 @@ impl Base {
             Self::Dist { bases, .. } => trust
                 .list
                 .as_ref()
+                // Tests only: a signed list takes https bases alone, so a test with a local
+                // http server signs an empty list and keeps its own bases.
+                .filter(|list| !(cfg!(test) && list.bases.is_empty()))
                 .map_or(bases, |list| &list.bases)
                 .iter()
                 .map(|base| Host::Template(base))
@@ -465,10 +809,15 @@ impl Host<'_> {
 
     fn open(&self, release: &str, file: &str) -> Result<Box<dyn Read>, Unread> {
         let url = self.url(release, file);
-        let agent = match self {
+        let kind = match self {
             // Tests serve plain http on the loopback.
-            Self::Template(_) => dist_agent(&url, !cfg!(test)),
-            Self::Url(_) => horizon_port_pack::net::agent(&url),
+            Self::Template(_) => RouteKind::Dist {
+                https_only: !cfg!(test),
+            },
+            Self::Url(_) => RouteKind::Url {
+                https_only: horizon_port_pack::net::scheme_of(&url)
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https")),
+            },
             Self::Folder(base) => {
                 let path = base.join(release).join(file);
                 // A base folder that isn't there (mistyped, unmounted) answers nothing.
@@ -479,10 +828,7 @@ impl Host<'_> {
                 return Ok(Box::new(file));
             }
         };
-        let response = agent.get(&url).call().map_err(|e| Unread {
-            missing: matches!(e, ureq::Error::Status(404, _)),
-            why: format!("{url}: {e}"),
-        })?;
+        let response = open_url(&url, kind)?;
         Ok(Box::new(response.into_reader()))
     }
 
@@ -575,13 +921,120 @@ fn agrees(listed: Option<&dist::Tag>, index: &Index, name: &str) -> Result<(), S
     Ok(())
 }
 
+/// Maximum redirect hops followed for an SDK download.
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Clone, Copy)]
+enum RouteKind {
+    /// Horizon's distribution hosts (signed lists and release templates).
+    Dist { https_only: bool },
+    /// Plain URL override (`HORIZON_SDK_BASE`).
+    Url { https_only: bool },
+}
+
 /// `url` from Horizon's hosts, refused past `limit` bytes.
 fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let response = dist_agent(url, !cfg!(test))
-        .get(url)
-        .call()
-        .map_err(|e| format!("{url}: {e}"))?;
+    let response = open_url(
+        url,
+        RouteKind::Dist {
+            https_only: !cfg!(test),
+        },
+    )
+    .map_err(String::from)?;
     capped(response.into_reader(), url, limit)
+}
+
+fn open_url(url: &str, kind: RouteKind) -> Result<ureq::Response, Unread> {
+    let https_only = match kind {
+        RouteKind::Dist { https_only } | RouteKind::Url { https_only } => https_only,
+    };
+    follow_with(
+        url,
+        https_only,
+        horizon_port_pack::net::spec_for,
+        |hop, proxy| {
+            let agent = match kind {
+                RouteKind::Dist { https_only } => dist_agent_for(proxy, https_only),
+                RouteKind::Url { https_only } => url_agent_for(proxy, https_only),
+            };
+            agent.get(hop).call().map_err(|e| Unread {
+                missing: matches!(e, ureq::Error::Status(404, _)),
+                // Not `{e}`: ureq's message carries the URL with its userinfo.
+                why: format!("{}: {}", display_url_str(hop), describe(&e)),
+            })
+        },
+    )
+}
+
+/// Follows up to [`MAX_REDIRECTS`] redirects manually, re-deciding the proxy route and checking
+/// the URL scheme on every hop. Cross-origin redirects drop any URL userinfo from the previous hop.
+fn follow_with(
+    url: &str,
+    https_only: bool,
+    mut route: impl FnMut(&str) -> Option<String>,
+    mut send: impl FnMut(&str, Option<&str>) -> Result<ureq::Response, Unread>,
+) -> Result<ureq::Response, Unread> {
+    let mut current = url::Url::parse(url).map_err(|e| format!("{}: {e}", display_url_str(url)))?;
+    checked_hop(&current, https_only)?;
+    for _ in 0..=MAX_REDIRECTS {
+        let proxy = route(current.as_str());
+        let response = send(current.as_str(), proxy.as_deref())?;
+        if !(300..400).contains(&response.status()) {
+            return Ok(response);
+        }
+        let location = response
+            .header("Location")
+            .ok_or_else(|| format!("{}: redirect without Location", display_url(&current)))?;
+        let next = current
+            .join(location)
+            .map_err(|e| format!("{}: invalid redirect Location: {e}", display_url(&current)))?;
+        // Never back to plaintext once a hop was HTTPS, even on an HTTP mirror.
+        checked_hop(&next, https_only || current.scheme() == "https")?;
+        current = next;
+    }
+    Err(format!("{}: too many redirects", display_url(&current)).into())
+}
+
+/// A request failure without its URL.
+fn describe(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(code, _) => format!("status code {code}"),
+        ureq::Error::Transport(t) => match t.message() {
+            Some(message) => format!("{}: {message}", t.kind()),
+            None => t.kind().to_string(),
+        },
+    }
+}
+
+fn checked_hop(url: &url::Url, https_only: bool) -> Result<(), String> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if !https_only => Ok(()),
+        _ if https_only => Err(format!(
+            "{}: refused non-HTTPS download URL",
+            display_url(url)
+        )),
+        scheme => Err(format!(
+            "{}: refused unsupported URL scheme `{scheme}`",
+            display_url(url)
+        )),
+    }
+}
+
+fn display_url(url: &url::Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.as_str().to_owned();
+    }
+    let mut redacted = url.clone();
+    let _ = redacted.set_username("");
+    let _ = redacted.set_password(None);
+    redacted.into()
+}
+
+fn display_url_str(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|parsed| display_url(&parsed))
+        .unwrap_or_else(|_| url.to_owned())
 }
 
 fn capped(body: impl Read, url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -595,20 +1048,40 @@ fn capped(body: impl Read, url: &str, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The agent for Horizon's hosts: the environment's proxy, and `https_only` for every redirect too.
+/// The agent for Horizon's hosts: the environment's proxy, redirects disabled (followed per hop
+/// in [`follow_with`]), and `https_only` enforced on every hop.
+#[cfg(test)]
 fn dist_agent(url: &str, https_only: bool) -> ureq::Agent {
-    use horizon_port_pack::net;
-    let proxy = (!net::direct(url)).then(|| net::env_for("https")).flatten();
+    let proxy = horizon_port_pack::net::spec_for(url);
+    dist_agent_for(proxy.as_deref(), https_only)
+}
+
+fn dist_agent_for(proxy: Option<&str>, https_only: bool) -> ureq::Agent {
     let slot = if https_only {
         "sdk-dist"
     } else {
         "sdk-dist-any"
     };
-    net::keep(slot, proxy.as_deref(), |proxy| {
+    horizon_port_pack::net::keep(slot, proxy, |proxy| {
         let builder = ureq::AgentBuilder::new()
             .https_only(https_only)
+            .redirects(0)
             .timeout_connect(std::time::Duration::from_secs(15))
             .timeout_read(std::time::Duration::from_secs(60));
+        match proxy {
+            Some(proxy) => builder.proxy(proxy).build(),
+            None => builder.build(),
+        }
+    })
+}
+
+fn url_agent_for(proxy: Option<&str>, https_only: bool) -> ureq::Agent {
+    let slot = if https_only { "sdk-url" } else { "sdk-url-any" };
+    horizon_port_pack::net::keep(slot, proxy, |proxy| {
+        let builder = ureq::AgentBuilder::new()
+            .https_only(https_only)
+            .redirects(0)
+            .timeout_read(std::time::Duration::from_secs(30));
         match proxy {
             Some(proxy) => builder.proxy(proxy).build(),
             None => builder.build(),
@@ -632,22 +1105,56 @@ fn first<T>(
     Err(why)
 }
 
-/// `dir`'s index when its stamp names `build` and the entry still checks under `trust`: its
-/// `sdk.json` still trusted, its surface the one that index lists, and the releases list's pins
-/// for the surface (and, with `api`, the API source) that index's own. The API source in `dir` is
-/// the one that index lists: a fetch swaps the whole entry in.
-fn kept(trust: &Trust, build: &str, dir: &Path, api: bool) -> Option<Index> {
-    let read = |name: &str| fs::read(dir.join(name)).ok();
-    if read(STAMP)? != build.as_bytes() {
-        return None;
+/// `dir`'s index and verified surface bytes when its stamp names `build` and the entry still
+/// checks under `trust`: its `sdk.json` still trusted, its surface the one that index lists
+/// (read no larger than the size that index lists), and the releases list's pins for the surface
+/// (and, with `api`, the API source) that index's own. The API source in `dir` is the one that
+/// index lists: a fetch swaps the whole entry in.
+fn verify_kept(
+    trust: &Trust,
+    build: &str,
+    dir: &Path,
+    api: bool,
+) -> Result<(Index, Vec<u8>), String> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let stamp = read(STAMP)?;
+    if stamp != build.as_bytes() {
+        return Err(format!(
+            "{} is for build {}, not {build}",
+            dir.display(),
+            String::from_utf8_lossy(&stamp)
+        ));
     }
     let bytes = read(sdk::INDEX)?;
-    still_trusted(trust, true, build, dir, &bytes).ok()?;
-    let index = Index::read(&bytes, build).ok()?;
+    still_trusted(trust, true, build, dir, &bytes)?;
+    let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
     let listed = (trust.list.as_ref()).and_then(|list| list.tag(&format!("sdk-{build}")));
-    agrees(listed, &index, SURFACE).ok()?;
-    index.verify(SURFACE, read(SURFACE)?.as_slice()).ok()?;
-    (!api || agrees(listed, &index, API_SOURCE).is_ok()).then_some(index)
+    agrees(listed, &index, SURFACE)?;
+    let surface_path = dir.join(SURFACE);
+    let surface_file =
+        fs::File::open(&surface_path).map_err(|e| format!("{}: {e}", surface_path.display()))?;
+    let surface = capped(
+        surface_file,
+        &surface_path.display().to_string(),
+        index
+            .asset(SURFACE)
+            .map_err(|e| format!("sdk-{build}: {e}"))?
+            .size,
+    )?;
+    index
+        .verify(SURFACE, surface.as_slice())
+        .map_err(|e| format!("sdk-{build}: {e}"))?;
+    if api {
+        agrees(listed, &index, API_SOURCE)?;
+    }
+    Ok((index, surface))
+}
+
+fn kept(trust: &Trust, build: &str, dir: &Path, api: bool) -> Option<(Index, Vec<u8>)> {
+    verify_kept(trust, build, dir, api).ok()
 }
 
 /// `build`'s verified SDK in `dir`: reused while the entry there still checks under `trust`
@@ -660,39 +1167,47 @@ pub(crate) fn fetch(
     dir: &Path,
     api: bool,
 ) -> Result<PinnedSdk, String> {
-    if let Some(index) = kept(trust, build, dir, api) {
-        return Ok(pinned(&index, dir));
+    if let Some((index, surface)) = kept(trust, build, dir, api) {
+        return Ok(pinned(&index, dir, surface));
     }
-    Ok(pinned(&fresh(base, trust, build, dir, api)?, dir))
+    let trust = trust.refreshed_if_missing(base, build)?;
+    if matches!(trust, Cow::Owned(_))
+        && let Some((index, surface)) = kept(&trust, build, dir, api)
+    {
+        return Ok(pinned(&index, dir, surface));
+    }
+    let (index, surface) = fresh(base, &trust, build, dir, api)?;
+    Ok(pinned(&index, dir, surface))
 }
 
 /// `build`'s SDK fetched whole into a staging folder of this call's own, checked there, and only
-/// then swapped in for the entry `dir`: the index it verified. Every SDK fetch takes this one path,
-/// and nothing else writes or deletes a cache entry.
-fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Result<Index, Unread> {
-    let staging = claim_staging(dir, build)?;
-    let fetched = fetch_into(base, trust, build, &staging, api).and_then(|index| {
-        publish(&staging, dir)?;
-        Ok(index)
-    });
-    let _ = fs::remove_dir_all(&staging);
-    fetched
-}
-
-/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index. `missing` when
-/// every host answered it has no such release: no `sdk.json` where the releases list pins one, else
-/// no `SHA256SUMS` to fetch it by name.
-fn fetch_into(
+/// then swapped in for the entry `dir`: the index it verified and its verified surface bytes.
+/// Every SDK fetch takes this one path, and nothing else writes or deletes a cache entry.
+fn fresh(
     base: &Base,
     trust: &Trust,
     build: &str,
     dir: &Path,
     api: bool,
-) -> Result<Index, Unread> {
+) -> Result<(Index, Vec<u8>), Unread> {
+    let staging = claim_staging(dir, build)?;
+    let fetched = fetch_into(base, trust, build, &staging, api).and_then(|verified| {
+        publish(&staging, dir)?;
+        Ok(verified)
+    });
+    let _ = fs::remove_dir_all(&staging);
+    fetched
+}
+
+/// An SDK's `sdk.json`, its parsed index, and for an SDK the releases list doesn't pin, the
+/// `SHA256SUMS` and signature that vouch for it.
+type VerifiedIndex = (Vec<u8>, Index, Option<(Vec<u8>, Vec<u8>)>);
+
+/// `build`'s verified `sdk.json`, from the first host with a copy that checks.
+fn verified_index(base: &Base, trust: &Trust, build: &str) -> Result<VerifiedIndex, Unread> {
     let tag = format!("sdk-{build}");
-    let hosts = base.hosts(trust);
     let listed = trust.list.as_ref().and_then(|list| list.tag(&tag));
-    let (bytes, index, proof) = first_of_release(&hosts, |host| {
+    first_of_release(&base.hosts(trust), |host| {
         let (bytes, proof) = match listed {
             Some(entry) => {
                 let pin = entry.file(sdk::INDEX).ok_or_else(|| {
@@ -707,7 +1222,24 @@ fn fetch_into(
         };
         let index = Index::read(&bytes, build).map_err(|e| format!("{tag}: {e}"))?;
         Ok((bytes, index, proof))
-    })?;
+    })
+}
+
+/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index and the verified
+/// surface bytes (read no larger than the size that index lists). `missing` when every host
+/// answered it has no such release: no `sdk.json` where the releases list pins one, else no
+/// `SHA256SUMS` to fetch it by name.
+fn fetch_into(
+    base: &Base,
+    trust: &Trust,
+    build: &str,
+    dir: &Path,
+    api: bool,
+) -> Result<(Index, Vec<u8>), Unread> {
+    let tag = format!("sdk-{build}");
+    let hosts = base.hosts(trust);
+    let listed = trust.list.as_ref().and_then(|list| list.tag(&tag));
+    let (bytes, index, proof) = verified_index(base, trust, build)?;
     agrees(listed, &index, SURFACE)?;
     let surface = first(&hosts, |host| {
         let size = index
@@ -735,7 +1267,7 @@ fn fetch_into(
     }
     write(sdk::INDEX, &bytes)?;
     write(STAMP, build.as_bytes())?;
-    Ok(index)
+    Ok((index, surface))
 }
 
 /// An unlisted SDK's `sdk.json` from `host`, with the `SHA256SUMS` and signature that vouch for it.
@@ -748,8 +1280,13 @@ fn by_name(
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Unread> {
     let sums = (host.read(tag, horizon_release_sign::SUMS, MAX_SUMS)).map_err(|e| Unread {
         why: format!(
-            "game build {build} has no signed SDK (release {tag}): {}",
-            e.why
+            "game build {build} has no signed SDK (release {tag}): {}{}",
+            e.why,
+            if e.missing && matches!(host, Host::Template(_)) {
+                ". If it was only just released, it can take an hour to get there: try again later"
+            } else {
+                ""
+            }
         ),
         ..e
     })?;
@@ -789,13 +1326,25 @@ fn signed_index(
             "Horizon's signed lists haven't been fetched yet: {how} them"
         ));
     }
-    let listed =
-        horizon_release_sign::verify(tag, sums, &String::from_utf8_lossy(signature), keys)?;
+    let signature = String::from_utf8_lossy(signature);
     let digest = format!("{:x}", Sha256::digest(bytes));
-    if !listed
-        .iter()
-        .any(|(name, sha)| name == sdk::INDEX && *sha == digest)
-    {
+    let names_index = |listed: &[(String, String)]| {
+        (listed.iter()).any(|(name, sha)| name == sdk::INDEX && *sha == digest)
+    };
+    let listed = horizon_release_sign::verify(tag, sums, &signature, keys).map_err(|why| {
+        // Still refused, but an SDK Horizon did sign, with the `sdk.json` it signed, was not
+        // tampered with: the list is behind.
+        let message = horizon_release_sign::message(tag, sums);
+        if horizon_release_sign::signs(&message, &signature, &trust.signers)
+            && horizon_release_sign::parse_sums(&String::from_utf8_lossy(sums))
+                .is_ok_and(|listed| names_index(&listed))
+        {
+            not_listed(trust, tag)
+        } else {
+            why
+        }
+    })?;
+    if !names_index(&listed) {
         return Err(format!(
             "{tag}: its {} is not the one its signed {} list",
             sdk::INDEX,
@@ -803,6 +1352,26 @@ fn signed_index(
         ));
     }
     Ok(())
+}
+
+/// Why `tag`, an SDK Horizon signed that the releases list at hand doesn't name, is refused, and
+/// what to do about it.
+fn not_listed(trust: &Trust, tag: &str) -> String {
+    let fix = if std::env::var_os("HORIZON_SDK_BASE").is_some_and(|base| !base.is_empty()) {
+        "HORIZON_SDK_BASE keeps the list from being updated: run once without it".to_owned()
+    } else {
+        let problem = (trust.list_problem.as_ref())
+            .map(|why| format!(". One download of the list failed: {why}"))
+            .unwrap_or_default();
+        format!(
+            "A new SDK is added to the list a few minutes after its files: try again then. If \
+             it's an old one, move to a newer build: cargo horizon-mod update{problem}"
+        )
+    };
+    format!(
+        "{tag} is signed by Horizon, but the releases list this computer has doesn't name it, so \
+         it was not installed. {fix}"
+    )
 }
 
 /// Whether the SDK cached in `dir` (its `sdk.json`, `bytes`) is still trusted today: by the
@@ -872,7 +1441,7 @@ fn unpack(
     })
 }
 
-fn pinned(index: &Index, dir: &Path) -> PinnedSdk {
+fn pinned(index: &Index, dir: &Path, surface_bytes: Vec<u8>) -> PinnedSdk {
     let build = index.build.commit.clone();
     let short = &build[..7];
     PinnedSdk {
@@ -883,6 +1452,8 @@ fn pinned(index: &Index, dir: &Path) -> PinnedSdk {
         build,
         dir: dir.to_owned(),
         surface: dir.join(SURFACE),
+        surface_bytes,
+        surface_parsed: std::sync::OnceLock::new(),
     }
 }
 
@@ -893,8 +1464,57 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
     let base = Base::from_env();
     let trust = Trust::read(&base, !horizon_mod_package::manifest::revision(text))?;
     let build = resolve(&base, &trust, text)?;
+    // A full-SHA text reads without refreshing above; a pin newer than the stored list
+    // refreshes the same way `read_for` does for the pinned paths (#25144).
+    let trust = trust.or_refreshed(&build, || Trust::read(&base, true));
     let dir = project.join(CACHE).join(&build);
     fetch(&base, &trust, &build, &dir, false)
+}
+
+/// Load a Wasm boundary on demand. Older SDKs may have no calls.json. Never substitute
+/// the source surface for a missing boundary or trust a cached file without its signed pin.
+pub(crate) fn boundary(sdk: &PinnedSdk) -> Result<mod_surface::boundary::Boundary, String> {
+    let base = Base::from_env();
+    let trust = Trust::read(&base, false)?;
+    boundary_from(&base, &trust, sdk)
+}
+
+fn boundary_from(
+    base: &Base,
+    trust: &Trust,
+    sdk: &PinnedSdk,
+) -> Result<mod_surface::boundary::Boundary, String> {
+    const CALLS: &str = "calls.json";
+    let tag = format!("sdk-{}", sdk.build);
+    let (index, _) = verify_kept(trust, &sdk.build, &sdk.dir, false)?;
+    agrees(
+        trust.list.as_ref().and_then(|list| list.tag(&tag)),
+        &index,
+        CALLS,
+    )?;
+    let size = index.asset(CALLS).map_err(|e| format!("{tag}: {e}"))?.size;
+    let path = sdk.dir.join(CALLS);
+    let verify = |bytes: &[u8]| {
+        index
+            .verify(CALLS, bytes)
+            .map_err(|e| format!("{tag}: {e}"))?;
+        mod_surface::boundary::Boundary::read(bytes).map_err(|e| format!("{tag}/{CALLS}: {e}"))
+    };
+    if let Ok(file) = fs::File::open(&path)
+        && let Ok(bytes) = capped(file, CALLS, size)
+        && let Ok(checked) = verify(&bytes)
+    {
+        return Ok(checked);
+    }
+    first(&base.hosts(trust), |host| {
+        let bytes = host.read(&tag, CALLS, size)?;
+        let checked = verify(&bytes)?;
+        crate::internals::atomic_write(
+            &path,
+            String::from_utf8(bytes).map_err(|e| e.to_string())?,
+        )?;
+        Ok(checked)
+    })
 }
 
 /// The folder holding `build`'s build data, from its signed SDK's `build-data.tar.xz`, unpacked
@@ -903,9 +1523,12 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
 /// old pin's signatures once its release is gone, while its kept `sdk.json` still checks.
 pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
     let base = Base::from_env();
-    let trust = Trust::read(&base, false)?;
+    let trust = Trust::read_for(&base, build)?;
     build_data_from(&base, &trust, project, build).map_err(|error| match error {
-        BuildDataError::MovedOn(why) => moved_on(&base, &trust, build, why),
+        BuildDataError::MovedOn(why) => {
+            let trust = Trust::read_stored(&base).unwrap_or(trust);
+            moved_on(&base, &trust, build, why)
+        }
         BuildDataError::Other(why) => why,
     })
 }
@@ -914,7 +1537,7 @@ pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String>
 /// why, with no newer build looked up to name.
 pub(crate) fn update_build_data(project: &Path, build: &str) -> Result<PathBuf, BuildDataError> {
     let base = Base::from_env();
-    build_data_from(&base, &Trust::read(&base, false)?, project, build)
+    build_data_from(&base, &Trust::read_for(&base, build)?, project, build)
 }
 
 /// Why build data was refused.
@@ -1010,10 +1633,21 @@ fn build_data_from(
     // A cached `sdk.json` authorizes no new download by itself: it is used only while the entry
     // checks under today's roles or releases list ([`kept`]). Otherwise the SDK is fetched again,
     // as any miss is, and the index that fetch verified is the one used.
-    let index = match kept(trust, build, &dir, false) {
-        Some(index) => index,
-        None => fresh(base, trust, build, &dir, false).map_err(refused)?,
+    let (trust, index) = match kept(trust, build, &dir, false) {
+        Some((index, _surface)) => (Cow::Borrowed(trust), index),
+        None => {
+            let trust = trust.refreshed_if_missing(base, build)?;
+            let index = if matches!(trust, Cow::Owned(_))
+                && let Some((index, _surface)) = kept(&trust, build, &dir, false)
+            {
+                index
+            } else {
+                fresh(base, &trust, build, &dir, false).map_err(refused)?.0
+            };
+            (trust, index)
+        }
     };
+    let trust = trust.as_ref();
     agrees(
         trust
             .list
@@ -1166,4 +1800,4 @@ fn set_aside(dir: &Path, aside: &Path) -> Result<Option<String>, String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

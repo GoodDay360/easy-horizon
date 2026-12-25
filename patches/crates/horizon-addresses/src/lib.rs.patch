@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-addresses/src/lib.rs b/crates/horizon-addresses/src/lib.rs
-index b82e50c2fb..26bdd49a11 100644
+index 4e56a6ba75..eab0b6c86a 100644
 --- a/crates/horizon-addresses/src/lib.rs
 +++ b/crates/horizon-addresses/src/lib.rs
-@@ -103,6 +103,14 @@ pub const DIST_BASES: &[&str] = &["https://dl.playhorizon.dev/{tag}/{file}"];
+@@ -124,6 +124,14 @@ pub const DIST_BASES: &[&str] = &["https://dl.playhorizon.dev/{tag}/{file}"];
  pub const HORIZON_MIXINS_SOURCE: &str =
      "https://codeload.github.com/horizon-rust/horizon-mixins/tar.gz";
  

@@ -12,8 +12,9 @@
 //! (`keep`), so the two agree whatever the player set — and there is one copy of the rules to
 //! change when they need it.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use ureq::rustls;
 
 /// What the launcher set, when it did.
 static PROXY: Mutex<Option<String>> = Mutex::new(None);
@@ -21,6 +22,15 @@ static PROXY: Mutex<Option<String>> = Mutex::new(None);
 /// Agents kept for reuse, named by the part that asked and the proxy they use: a fresh `Agent`
 /// starts a new connection pool, so building one per request costs a handshake per file.
 static KEPT: Mutex<Option<HashMap<String, ureq::Agent>>> = Mutex::new(None);
+
+static TLS_CONFIG: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(None);
+static CONFIG_VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_tls_config(config: Option<Arc<rustls::ClientConfig>>) {
+    *lock(&TLS_CONFIG) = config;
+    CONFIG_VERSION.fetch_add(1, Ordering::Relaxed);
+    *lock(&KEPT) = None;
+}
 
 /// The proxy to use from now on: the launcher's setting, or None to fall back to the environment.
 /// The agents built so far are dropped when it changes, since they hold the address it replaces.
@@ -37,7 +47,7 @@ pub fn set_proxy(spec: Option<String>) {
 
 /// The proxy address `url` is fetched through: what the launcher set, else the environment's for
 /// its scheme, unless `url` is a host that must be reached directly.
-fn spec_for(url: &str) -> Option<String> {
+pub fn spec_for(url: &str) -> Option<String> {
     if direct(url) {
         return None;
     }
@@ -47,29 +57,65 @@ fn spec_for(url: &str) -> Option<String> {
 }
 
 /// An agent for downloading `url`: through the proxy when one is set, unless `url` is a host that
-/// must be reached directly.
+/// must be reached directly. Only sets `timeout_read` (no whole-request timeout) so large archive
+/// downloads (such as SDK mirrors) are not aborted mid-transfer.
 pub fn agent(url: &str) -> ureq::Agent {
     keep("port-pack", spec_for(url).as_deref(), |proxy| {
-        let builder = ureq::AgentBuilder::new();
-        match proxy {
-            Some(proxy) => builder.proxy(proxy).build(),
-            None => builder.build(),
-        }
+        configure_builder(
+            ureq::AgentBuilder::new().timeout_read(std::time::Duration::from_secs(30)),
+            proxy,
+        )
+        .build()
     })
 }
 
+/// An agent for short metadata/checksum lookups (Modrinth API, `.sha1` sidecars): bounds both
+/// per-read stalls and overall request time so slow-drip responses cannot hang verification.
+pub(crate) fn lookup_agent(url: &str) -> ureq::Agent {
+    keep("port-pack-lookup", spec_for(url).as_deref(), |proxy| {
+        configure_builder(
+            ureq::AgentBuilder::new()
+                .timeout_read(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(60)),
+            proxy,
+        )
+        .build()
+    })
+}
+
+/// Only transport and host failures can leave a jar unchecked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchError {
+    Unavailable(String),
+    Failed(String),
+}
+
+impl From<FetchError> for String {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::Unavailable(reason) | FetchError::Failed(reason) => reason,
+        }
+    }
+}
+
 /// GET from allowed HTTPS hosts, validating every redirect before contacting it.
-pub(crate) fn get_from_hosts(url: &str, hosts: &[&str]) -> Result<Option<ureq::Response>, String> {
+pub(crate) fn get_from_hosts(
+    url: &str,
+    hosts: &[&str],
+) -> Result<Option<ureq::Response>, FetchError> {
     follow(url, hosts, |address| {
         let agent = keep(
             "port-pack-no-redirect",
             spec_for(address).as_deref(),
             |proxy| {
-                let builder = ureq::AgentBuilder::new().redirects(0);
-                match proxy {
-                    Some(proxy) => builder.proxy(proxy).build(),
-                    None => builder.build(),
-                }
+                configure_builder(
+                    ureq::AgentBuilder::new()
+                        .timeout_read(std::time::Duration::from_secs(30))
+                        .timeout(crate::fetch::MAX_TRANSFER)
+                        .redirects(0),
+                    proxy,
+                )
+                .build()
             },
         );
         match agent
@@ -79,7 +125,7 @@ pub(crate) fn get_from_hosts(url: &str, hosts: &[&str]) -> Result<Option<ureq::R
         {
             Ok(response) => Ok(Some(response)),
             Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(error) => Err(format!("{address}: {error}")),
+            Err(error) => Err(FetchError::Unavailable(format!("{address}: {error}"))),
         }
     })
 }
@@ -87,9 +133,9 @@ pub(crate) fn get_from_hosts(url: &str, hosts: &[&str]) -> Result<Option<ureq::R
 fn follow(
     url: &str,
     hosts: &[&str],
-    mut request: impl FnMut(&str) -> Result<Option<ureq::Response>, String>,
-) -> Result<Option<ureq::Response>, String> {
-    let mut current = checked_url(url, hosts)?;
+    mut request: impl FnMut(&str) -> Result<Option<ureq::Response>, FetchError>,
+) -> Result<Option<ureq::Response>, FetchError> {
+    let mut current = checked_url(url, hosts).map_err(FetchError::Failed)?;
     for _ in 0..=5 {
         let Some(response) = request(current.as_str())? else {
             return Ok(None);
@@ -99,18 +145,27 @@ fn follow(
         }
         let location = response
             .header("Location")
-            .ok_or("Redirect without Location")?;
-        current = checked_url(
-            current.join(location).map_err(|e| e.to_string())?.as_str(),
-            hosts,
-        )?;
+            .ok_or_else(|| FetchError::Failed("Redirect without Location".into()))?;
+        let next = current
+            .join(location)
+            .map_err(|e| FetchError::Failed(e.to_string()))?;
+        current = checked_url(next.as_str(), hosts).map_err(FetchError::Failed)?;
     }
-    Err("Too many redirects".into())
+    Err(FetchError::Failed("Too many redirects".into()))
 }
 
 #[cfg(test)]
 mod redirect_tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_https_host_can_use_uppercase_letters() {
+        let pinned = "https://Downloads.Example/pinned.jar";
+        let allowed = host_of(pinned).unwrap();
+        let url = checked_url(pinned, &[allowed]).unwrap();
+        assert_eq!(url.as_str(), "https://downloads.example/pinned.jar");
+    }
+
     #[test]
     fn checks_each_redirect_before_requesting_it() {
         let mut seen = Vec::new();
@@ -172,7 +227,7 @@ mod redirect_tests {
             follow(
                 "https://cdn.modrinth.com/a",
                 &["cdn.modrinth.com"],
-                |_| Err("network failure".into())
+                |_| Err(FetchError::Unavailable("network failure".into()))
             )
             .is_err()
         );
@@ -182,7 +237,11 @@ mod redirect_tests {
 fn checked_url(address: &str, hosts: &[&str]) -> Result<url::Url, String> {
     let url = url::Url::parse(address).map_err(|e| e.to_string())?;
     if url.scheme() != "https"
-        || !url.host_str().is_some_and(|host| hosts.contains(&host))
+        || !url.host_str().is_some_and(|host| {
+            hosts
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        })
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -190,6 +249,21 @@ fn checked_url(address: &str, hosts: &[&str]) -> Result<url::Url, String> {
         return Err("Refused download URL outside allowed HTTPS hosts".into());
     }
     Ok(url)
+}
+
+/// Applies the shared TLS configuration and proxy to a `ureq::AgentBuilder`.
+/// This ensures all agents use the same trust rules and routing.
+pub fn configure_builder(
+    mut builder: ureq::AgentBuilder,
+    proxy: Option<ureq::Proxy>,
+) -> ureq::AgentBuilder {
+    if let Some(p) = proxy {
+        builder = builder.proxy(p);
+    }
+    if let Some(config) = lock(&TLS_CONFIG).as_ref() {
+        builder = builder.tls_config(config.clone());
+    }
+    builder
 }
 
 /// The agent `url` is fetched with, built by `build` and then kept for the next request that names
@@ -203,12 +277,13 @@ pub fn keep(
     let proxy = spec.and_then(parse);
     // An address that isn't a proxy is used as none, and remembered as none.
     let key = format!(
-        "{slot} {}",
+        "{slot} {} v{}",
         if proxy.is_some() {
             spec.unwrap_or_default()
         } else {
             ""
-        }
+        },
+        CONFIG_VERSION.load(Ordering::Relaxed)
     );
     if let Some(agent) = lock(&KEPT).as_ref().and_then(|kept| kept.get(&key)) {
         return agent.clone();
@@ -295,8 +370,18 @@ fn refusal(address: &str) -> Option<&'static str> {
 }
 
 /// Whether `url` is reached without the proxy: a local address, or a host `NO_PROXY` names. The
-/// launcher asks this of its own requests, so both reach the same hosts directly.
+/// launcher asks this of its own requests, so both reach the same hosts directly. The host is
+/// read with the URL parser the HTTP clients use, not a raw-string split: the two disagree on a
+/// backslash in the authority and on non-canonical loopback spellings (`http://2130706433/`,
+/// `http://0x7f000001/`, `http://localhost./`, an expanded IPv6 loopback all parse to a loopback
+/// host), and classifying by the string while fetching by the parse would send a plain-http
+/// loopback address to the proxy — or read a remote one as local.
 pub fn direct(url: &str) -> bool {
+    if let Ok(parsed) = url::Url::parse(url) {
+        return parsed
+            .host_str()
+            .is_some_and(|host| local(host) || excluded(host, &no_proxy()));
+    }
     host_of(url).is_some_and(|host| local(host) || excluded(host, &no_proxy()))
 }
 
@@ -348,6 +433,9 @@ fn local(host: &str) -> bool {
         || host.ends_with(".localhost")
         || host == "::1"
         || host == "0.0.0.0"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
         || is_loopback_v4(&host)
 }
 
@@ -387,9 +475,12 @@ fn excluded(host: &str, no_proxy: &str) -> bool {
         })
 }
 
-/// A host without the brackets an IPv6 literal wears, lower case.
+/// A host without the brackets an IPv6 literal wears, a trailing dot, lower case.
 fn bare(host: &str) -> String {
-    host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
+    host.trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 /// Said once, however many downloads follow: a wrong address is one thing to report, not one
@@ -450,6 +541,16 @@ mod tests {
         assert!(direct("http://127.0.0.1:8130/api/v1/status"));
         assert!(direct("http://localhost/api/v1/status"));
         assert!(direct("https://[::1]:25565/"));
+        // Non-canonical spellings of the same loopback hosts parse to them, so they are
+        // reached directly too — never sent to a proxy in plain http.
+        assert!(direct("http://localhost./api/v1/status"));
+        assert!(direct("http://2130706433/api/v1/status"));
+        assert!(direct("http://0x7f000001/api/v1/status"));
+        assert!(direct("http://[0:0:0:0:0:0:0:1]:25565/"));
+        // A backslash ends the authority for the clients' parser: this connects to the
+        // first host, not the loopback name after the `\@`.
+        assert!(!direct("http://remote.example\\@127.0.0.1/x.jar"));
+        assert!(!direct("http://remote.example\\@localhost/x.jar"));
     }
 
     #[test]
@@ -483,8 +584,10 @@ mod tests {
         for host in [
             "localhost",
             "LOCALHOST",
+            "localhost.",
             "[::1]",
             "::1",
+            "[0:0:0:0:0:0:0:1]",
             "127.0.0.1",
             "127.1.2.3",
         ] {

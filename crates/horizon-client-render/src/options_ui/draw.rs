@@ -35,7 +35,6 @@ pub(super) enum FrameDraw {
     RadialName,
     SplitSetup,
     SplitProfiles,
-    Studio([f32; 4]),
     Mods,
     Packs,
     Standard(std::sync::Arc<OptionsLayout>),
@@ -51,6 +50,7 @@ impl OptionsUi {
         if let Some(FrameDraw::Shell(page)) = self.frame_draw.take() {
             let hosted: &mut dyn shell::Hosted = match page {
                 Page::Extras => &mut self.extras,
+                Page::Added(_) => &mut self.added,
                 page if Self::graphics_page(page).is_some() => &mut self.graphics,
                 Page::ControllerRadial => &mut self.radial,
                 Page::ControllerRadialPick => &mut self.radial_pick,
@@ -95,12 +95,13 @@ impl OptionsUi {
         } else if page == Page::ControllerRadialName && self.radial.screen.naming.is_some() {
             ui::menu_background(batch, atlas, 0.0, 0.0, w.ceil(), h.ceil(), in_world);
             FrameDraw::RadialName
-        } else if let Some(shell) = self.shell_mut() {
+        } else if let Some(shell) = {
+            self.graphics.screen.framebuffer = [w, h].map(|v| (v * batch.scale).round() as i32);
+            self.shell_mut()
+        } {
             shell.draw_background(s, batch, atlas, in_world, waiting);
             self.size = (w, h);
             FrameDraw::Shell(page)
-        } else if page == Page::Studio {
-            FrameDraw::Studio(self.studio.draw_background(batch, atlas, in_world))
         } else if matches!(
             page,
             Page::SplitSetup | Page::SplitProfiles | Page::Mods | Page::Packs
@@ -188,10 +189,6 @@ impl OptionsUi {
                 cursor,
                 self.pad_glyphs,
             )),
-            FrameDraw::Studio(rect) => {
-                self.studio.draw_contents(batch, atlas, cursor, rect);
-                FrameDraw::Complete
-            }
             kind @ (FrameDraw::Mods | FrameDraw::Packs) => {
                 let size = (batch.width, batch.height);
                 let blink = self.pack_focus.elapsed().as_millis() as u64;
@@ -203,7 +200,9 @@ impl OptionsUi {
                     screen.bind_icons(&mut draws, atlas, &mut batch.patches);
                     draws
                 } else {
+                    let mouse_input = self.mouse_input;
                     let screen = self.packs(atlas, size);
+                    screen.mouse_input = mouse_input;
                     let mut draws = screen.draw(&m, mouse, blink, crate::hud_overlays::now_ms());
                     screen.bind_icons(&mut draws, atlas, &mut batch.patches);
                     draws
@@ -368,7 +367,7 @@ impl OptionsUi {
             // does not: the description goes when the mouse leaves, like
             // vanilla's.
             let tip_hover = pointer_over || (is_focused && self.focus_from_keyboard);
-            if tip_hover && let Some(tip) = tooltip_text(s, wd) {
+            if tip_hover && let Some(tip) = tooltip_text(self, s, wd) {
                 tooltip = Some(match &wd.kind {
                     // The duplicate keybinds tooltip keeps its own lines.
                     WKind::Button {
@@ -397,7 +396,7 @@ impl OptionsUi {
                         button_id(page, act),
                     );
                     crate::widgets::last_narratable(|n| {
-                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
+                        narrate_widget(self, n, s, wd, hover, list_key, framebuffer);
                     });
                 }
                 WKind::Slider { label, value, opt } => {
@@ -419,7 +418,7 @@ impl OptionsUi {
                         opt.agent_id(),
                     );
                     crate::widgets::last_narratable(|n| {
-                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
+                        narrate_widget(self, n, s, wd, hover, list_key, framebuffer);
                     });
                 }
                 WKind::Text {
@@ -454,8 +453,84 @@ impl OptionsUi {
                             true,
                         );
                     } else {
-                        batch.text_styled(atlas, text, wd.x, wd.y, *color, true);
+                        // Clip to the widget width so a long label (e.g. a translated
+                        // keybind name) cannot run into the buttons after it.
+                        let m = crate::screen_draw::Measure(&atlas.font);
+                        let max = wd.w as i32;
+                        let shown = if max <= 0 || m.width(text) <= max {
+                            if max <= 0 {
+                                Text::empty()
+                            } else {
+                                text.clone()
+                            }
+                        } else if max < m.width_str("...") {
+                            Text::empty()
+                        } else {
+                            crate::screen_draw::clip(&m, text, max)
+                        };
+                        batch.text_styled(atlas, &shown, wd.x, wd.y, *color, true);
                     }
+                }
+                WKind::Header { text } => {
+                    // `FocusableTextWidget`: the text centred in a widget
+                    // padded by 4; focused, a black fill with a white border
+                    // (`BackgroundFill.ON_FOCUS`, `alwaysShowBorder(false)`).
+                    let tw = atlas.font.width_text(text);
+                    let tx = wd.x + ((wd.w - tw) / 2.0).floor();
+                    let rect = [tx - 4.0, wd.y, tw + 8.0, wd.h];
+                    crate::widgets::narratable(|| {
+                        crate::widgets::Narratable::text(text.plain(), rect)
+                            .key(crate::widgets::key_of(&(list_key, wd.row)))
+                            .child_of(list_key, wd.row)
+                    });
+                    // The registering helper, not narration alone: the
+                    // keyboard/controller focus (`key_focus::drawn_targets`)
+                    // tabs through registered targets, so a header it never
+                    // registered is skipped whenever the screen's own keys
+                    // never run. A press on it is a click `OptionsUi::click`
+                    // focuses, with no activation.
+                    crate::widgets::target_as(rect, crate::widgets::Kind::Button);
+                    // focus only, the mouse alone draws no box
+                    if is_focused || self.nav_focus == Some(rect) {
+                        batch.fill(atlas, rect[0], rect[1], rect[2], rect[3], u32::MAX);
+                        batch.fill(
+                            atlas,
+                            rect[0] + 1.0,
+                            rect[1] + 1.0,
+                            rect[2] - 2.0,
+                            rect[3] - 2.0,
+                            rgba(0, 0, 0, 255),
+                        );
+                    }
+                    batch.text_styled(atlas, text, tx, wd.y + 4.0, u32::MAX, true);
+                }
+                WKind::Field {
+                    value,
+                    max_len,
+                    act,
+                    message,
+                } => {
+                    let focused_box = self.native_box.as_ref().filter(|((i, j, k), _)| {
+                        is_focused && *act == Act::NativeField(*i, *j, *k)
+                    });
+                    let mut edit = if let Some((_, edit)) = focused_box {
+                        edit.clone()
+                    } else {
+                        let mut edit = ui::EditBox::new(0.0, 0.0, wd.w, wd.h);
+                        edit.max_length = *max_len;
+                        edit.value.clone_from(value);
+                        edit.key(winit::keyboard::KeyCode::Home, false, false);
+                        edit.focused = false;
+                        edit
+                    };
+                    [edit.x, edit.y, edit.width, edit.height] = [wd.x, wd.y, wd.w, wd.h];
+                    let hovered = edit.hovered_at(cursor);
+                    edit.draw_hovered(batch, atlas, None, hovered);
+                    crate::widgets::last_narratable(|n| {
+                        if let crate::widgets::What::EditBox { message: named, .. } = &mut n.what {
+                            named.clone_from(message);
+                        }
+                    });
                 }
                 WKind::LanguageRow {
                     label, selected, ..
@@ -515,7 +590,8 @@ impl OptionsUi {
             if self.focus == Some(FocusId::Search) {
                 search.focused = true;
             }
-            search.draw(batch, atlas, None);
+            let hovered = search.hovered_at(cursor);
+            search.draw_hovered(batch, atlas, None, hovered);
             // LanguageSelectScreen's header search box (no message), added
             // before the list.
             crate::widgets::last_narratable(|n| n.order = -1);
@@ -539,7 +615,8 @@ impl OptionsUi {
             if self.focus == Some(FocusId::Search) {
                 search.focused = true;
             }
-            search.draw(batch, atlas, None);
+            let hovered = search.hovered_at(cursor);
+            search.draw_hovered(batch, atlas, None, hovered);
             let hint = match self.page() {
                 Page::ModBrowser => "horizon.mods.browse.search",
                 _ => "horizon.options.search",

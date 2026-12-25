@@ -10,7 +10,6 @@ transformations, special-renderer configurations and baked quads."""
 import json
 import os
 import platform
-import random
 import subprocess
 import sys
 import zipfile
@@ -22,8 +21,6 @@ except ImportError:
 
 CONTEXTS = ['gui', 'ground', 'fixed', 'head', 'thirdperson_righthand', 'thirdperson_lefthand',
             'firstperson_righthand', 'firstperson_lefthand', 'on_shelf', 'none']
-DYES = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan',
-        'purple', 'blue', 'brown', 'green', 'red', 'black']
 TRIM_MATERIALS = ['quartz', 'iron', 'netherite', 'redstone', 'copper', 'gold', 'emerald', 'diamond', 'lapis',
                   'amethyst', 'resin']
 NEEDED = ('assets/minecraft/items/', 'assets/minecraft/models/', 'assets/minecraft/textures/item/',
@@ -53,7 +50,6 @@ def owner(using, remaining, arm='right', entity='minecraft:player'):
 
 def corpus(prototypes):
     """Representative stacks for every registered item."""
-    rng = random.Random(0x4954454d)
     cases = []
     def add(item, context='gui', count=1, components=None, **extra):
         case = {'id': str(len(cases)), 'item': item, 'count': count, 'context': context}
@@ -123,6 +119,18 @@ def corpus(prototypes):
             for context in ('firstperson_righthand', 'thirdperson_righthand'):
                 add(item, context, owner=owner(True, remaining))
         add(item, 'firstperson_righthand', owner=owner(False, 5))
+    # Bundle contents the flat count/max-stack sum mis-weighs: a beehive
+    # carrying bees, a nested bundle (its contents plus 1/16, an empty one
+    # 1/16) and an overfull bundle. The range_fullness cases in
+    # definition_cases are the ones that select on the weight; these run the
+    # same stacks through the real bundle definition.
+    beehive = {'id': 'minecraft:beehive', 'count': 1, 'components': {'minecraft:bees': [
+        {'entity_data': {'id': 'minecraft:bee'}, 'ticks_in_hive': 0, 'min_ticks_in_hive': 600}]}}
+    for contents in ([], [{'id': 'minecraft:stone', 'count': 16}], [beehive],
+                     [{'id': 'minecraft:bundle', 'count': 1, 'components': {
+                         'minecraft:bundle_contents': [{'id': 'minecraft:stone', 'count': 32}]}}],
+                     [{'id': 'minecraft:bundle', 'count': 1}], [beehive, beehive]):
+        add('minecraft:bundle', 'gui', components={'minecraft:bundle_contents': contents})
     # Item definitions with every shape the codec accepts and rejects.
     return cases
 
@@ -211,6 +219,7 @@ def definitions():
     put('range_cycle_bad', ranges('use_cycle', [(0, model)], period=0))
     put('range_crossbow', ranges('crossbow/pull', [(0, model), (0.5, other)]))
     put('range_fullness', ranges('bundle/fullness', [(0, model), (0.5, other)]))
+    put('range_fullness_high', ranges('bundle/fullness', [(0, model), (1.5, other)]))
     put('range_time', ranges('time', [(0, model)], source='daytime'))
     put('range_compass', ranges('compass', [(0, model)], target='spawn'))
     put('range_compass_bad', ranges('compass', [(0, model)], target='moon'))
@@ -354,13 +363,30 @@ def definition_cases(rows):
                             case['bundle_selected'] = stack_index % 2
                         case['local_time'] = '12-25' if stack_index % 2 else '01-01'
                         cases.append(case)
+    # The bundle/fullness range dispatch selects on the typed contents
+    # weight (thresholds 0 and 0.5 in `range_fullness`): empty 0, 16 stone
+    # 0.25, a beehive with bees 1, a nested bundle 0.5 + 1/16, an empty
+    # nested bundle 1/16, two bee-filled beehives overfull. A flat
+    # count/max-stack sum picks the wrong side of 0.5 for the beehive,
+    # empty-nested and overfull rows.
+    beehive = {'id': 'minecraft:beehive', 'count': 1, 'components': {'minecraft:bees': [
+        {'entity_data': {'id': 'minecraft:bee'}, 'ticks_in_hive': 0, 'min_ticks_in_hive': 600}]}}
+    for contents in ([], [{'id': 'minecraft:stone', 'count': 16}], [beehive],
+                     [{'id': 'minecraft:bundle', 'count': 1, 'components': {
+                         'minecraft:bundle_contents': [{'id': 'minecraft:stone', 'count': 32}]}}],
+                     [{'id': 'minecraft:bundle', 'count': 1}], [beehive, beehive]):
+        cases.append({'id': f'd{len(cases)}', 'item': 'minecraft:bundle', 'count': 1, 'context': 'gui',
+                      'components': {'minecraft:bundle_contents': contents,
+                                     'minecraft:item_model': 'horizon:range_fullness'}})
+        cases.append({**cases[-1], 'id': f'd{len(cases)}', 'components': {**cases[-1]['components'], 'minecraft:item_model': 'horizon:range_fullness_high'}})
     return cases
 
 
 import struct
 def float_bits(value):
     return struct.unpack('<I', struct.pack('<f', value))[0]
-THIN = (float_bits(7.5 / 16), float_bits(8.5 / 16))
+# 26.4 extruded layers: sides span 7.5-0.001*layer .. 8.5+0.001*layer (layer <= 4).
+THIN = (float_bits(7.49 / 16), float_bits(8.51 / 16))
 
 
 def canonical_quads(quads):

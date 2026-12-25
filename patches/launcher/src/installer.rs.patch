@@ -1,8 +1,8 @@
 diff --git a/launcher/src/installer.rs b/launcher/src/installer.rs
-index d5c7242849..8b52151671 100644
+index 12201eb543..194dfb8945 100644
 --- a/launcher/src/installer.rs
 +++ b/launcher/src/installer.rs
-@@ -21,12 +21,12 @@ use std::path::{Path, PathBuf};
+@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
  use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
  use winreg::RegKey;
  
@@ -20,7 +20,7 @@ index d5c7242849..8b52151671 100644
  const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";
  
  pub use crate::setup_args::Mode;
-@@ -89,7 +89,7 @@ pub fn is_setup_exe() -> bool {
+@@ -88,7 +88,7 @@ pub fn is_setup_exe() -> bool {
      backend::exe_path()
          .file_stem()
          .and_then(|s| s.to_str())

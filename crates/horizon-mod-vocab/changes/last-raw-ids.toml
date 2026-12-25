@@ -1,0 +1,20 @@
+ids = [
+    "handle:PackBinding::validate_syntax",
+    "handle:PrepareItemCraftResultEvent::player_ref",
+    "handle:PrepareSmithingResultEvent::player_ref",
+    "hook:prepare_item_craft_result.player",
+    "hook:prepare_smithing_result.player",
+    "hook:set_player_pose.player_ref",
+    "hook:set_player_pose.player_uuid",
+    "method:Hooks::prepare_item_craft_result",
+    "method:Hooks::prepare_smithing_result",
+    "method:Hooks::set_player_pose",
+    "type:PackBindingError",
+    "type:PrepareItemCraftResultEvent.player",
+    "type:PrepareSmithingResultEvent.player",
+    "type:SetPlayerPoseEvent.player_ref",
+    "type:SetPlayerPoseEvent.player_uuid",
+]
+why = "None of these is in a published SDK. The three hooks carry a PlayerRef instead of a raw UUID, and PackBinding::validate_syntax says what is wrong with PackBindingError instead of a sentence."
+migrate = "Code for a build of main since the last SDK: event.player is a PlayerRef in prepare_item_craft_result and prepare_smithing_result, and set_player_pose has event.player_ref instead of event.player_uuid; .uuid() gives the UUID. Their player_ref methods are gone, as the field is the handle."
+refuses_wasm = "No published SDK or Nightly had the hooks, so only mods built from main since the last SDK are refused."

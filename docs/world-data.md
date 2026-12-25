@@ -1,6 +1,6 @@
 # Horizon world data
 
-`crates/horizon-world` holds the storage layer for the pinned Java Edition **26.3**, data version **5023**: NBT,
+`crates/horizon-world` holds the storage layer for the pinned Java Edition **26.4.1**, data version **5141**: NBT,
 region files, saved palettes, resident block sections, saved tick lists and the data fixers that upgrade older
 worlds. It also has a small offline tool for inspecting and copying region files.
 
@@ -40,6 +40,8 @@ supplies defaults, and `BlockSection` uses that registry for resident storage.
 
 NBT handles all tag types, named and unnamed network roots, Java modified UTF-8
 including unpaired UTF-16 surrogates, and 26.3 heterogeneous list wrappers.
+In UTF-8 SNBT, an unpaired surrogate in a key or string value is written
+as a `\u` escape so it stays distinct from a replacement character or literal backslash.
 Compound key order is not preserved; duplicate keys resolve to their last
 value. Java's negative-zero normalization on loading and NaN canonicalization
 on writing are reproduced. Defaults bound encoded/decoded NBT to 64 MiB,
@@ -69,7 +71,7 @@ The registry loader checks data version, duplicate states, default IDs and
 block-name coverage. The local oracle exports all 35,723 state identities and
 defaults from vanilla. This imports identities, not block implementations,
 shapes or behavior. Registry exports and game-derived fixtures stay in `.local/`.
-Chunk access requires data version 5023. A world saved by an older version is upgraded when it is opened, as 26.3 does: the file fixes (`FileFixerUpper`) and level.dat, then vanilla's DataFixers over every chunk, entity chunk, POI chunk, player, saved data, advancements and statistics file (`horizon_world::datafix`; vanilla upgrades each file as it reads it, Horizon all of them on opening). `tools/test_datafix_parity.py` compares the result with vanilla's own upgrade over worlds written by older server jars. Every server data fix is ported, from the saves of 1.8 (no DataVersion) on; only the fixes of client files (options, debug profiles) are not. `BlockRegistry::resolve` rejects invalid property descriptors. The separate
+Chunk access requires data version 5141. A world saved by an older version is upgraded when it is opened, as 26.4.1 does: the file fixes (`FileFixerUpper`) and level.dat, then vanilla's DataFixers over every chunk, entity chunk, POI chunk, player, saved data, advancements and statistics file (`horizon_world::datafix`; vanilla upgrades each file as it reads it, Horizon all of them on opening). `tools/test_datafix_parity.py` compares the result with vanilla's own upgrade over worlds written by older server jars. Every server data fix is ported, from the saves of 1.8 (no DataVersion) on; only the fixes of client files (options, debug profiles) are not. `BlockRegistry::resolve` rejects invalid property descriptors. The separate
 block-state JSON codec reproduces vanilla property
 fallback for compact and full JSON forms.
 

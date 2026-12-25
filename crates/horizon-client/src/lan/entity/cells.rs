@@ -18,6 +18,7 @@
 
 use super::{Probe, SEES, TRACKS, Viewer};
 use crate::fast_hash::FxHashMap;
+use crate::lan::hub::Hub;
 
 /// `ServerPlayer.broadcastToPlayer` (`Entity`'s is `true`): to a spectator,
 /// a player is shown only while its camera is itself; to anyone else, a
@@ -29,7 +30,10 @@ fn broadcast_to_player(v: &Viewer, p: &Probe) -> bool {
         v.permission,
         p.spectator,
         p.watching,
-        p.hidden,
+        // A player hidden by a permission node is shown to the viewers the node grants, but not
+        // while a profile refresh takes them out of every world (`Hub::tracker_hidden`).
+        p.hidden
+            .filter(|&level| level == Hub::REFRESH_HIDDEN || !v.tracker.sees_hidden(p.uuid)),
     )
 }
 
@@ -40,11 +44,31 @@ fn broadcast_to_player(v: &Viewer, p: &Probe) -> bool {
 /// every player) and in a chunk the client has. `held` remembers for
 /// each of the tick's chunks whether the client has it (0: not looked up
 /// yet, 1: no, 2: yes), so each chunk is looked up once per client.
-pub(super) fn sees(v: &Viewer, p: &Probe, chunks: &[(i32, i32)], held: &mut [u8]) -> bool {
+///
+/// With a chunk alias the entity is measured at its alias nearest the client, and the client
+/// holds its chunk by the stored chunk.
+#[inline]
+pub(super) fn sees(
+    v: &Viewer,
+    p: &Probe,
+    chunks: &[(i32, i32)],
+    held: &mut [u8],
+    alias: &horizon_core::chunk_alias::LevelAlias,
+    touched: Option<&mut Vec<usize>>,
+) -> bool {
+    // `ChunkMap.addEntity` never registers a range-0 type, so no client
+    // pairs with it at any distance (a marker never reaches `sees`'s
+    // distance test, which 0 would pass only exactly on top of it).
+    if p.never || (p.general && (!v.general_entity || v.sources.is_some())) {
+        return false;
+    }
     let near = match v.sources {
         None => {
             let range = f64::from(p.range.min(v.view_distance * 16));
-            let (dx, dz) = (v.position[0] - p.x, v.position[2] - p.z);
+            let (bx, bz) = (p.x.floor() as i32, p.z.floor() as i32);
+            let (ax, az) = alias.nearest_block(bx, bz, &[[v.position[0], v.position[2]]]);
+            let (px, pz) = (p.x + f64::from(ax - bx), p.z + f64::from(az - bz));
+            let (dx, dz) = (v.position[0] - px, v.position[2] - pz);
             dx * dx + dz * dz <= range * range
         }
         Some(areas) => super::super::viewed_levels::entities::in_reach(
@@ -54,11 +78,22 @@ pub(super) fn sees(v: &Viewer, p: &Probe, chunks: &[(i32, i32)], held: &mut [u8]
         ),
     };
     near && broadcast_to_player(v, p) && !v.tracker.hidden.contains(&p.uuid) && {
-        let held = &mut held[p.chunk as usize];
-        if *held == 0 {
-            *held = 1 + u8::from(v.chunks.contains(&chunks[p.chunk as usize]));
+        let idx = p.chunk as usize;
+        let slot = &mut held[idx];
+        if *slot == 0 {
+            // By the chunk's key, its stored chunk or its alias nearest the client: which one
+            // the client was sent depends on who moves positions (a mod's packet hook).
+            let (cx, cz) = chunks[idx];
+            let (ax, az) = alias.nearest_block(cx * 16, cz * 16, &[[v.position[0], v.position[2]]]);
+            let has = [(cx, cz), alias.chunk(cx, cz), (ax >> 4, az >> 4)]
+                .iter()
+                .any(|key| v.chunks.contains(key));
+            *slot = 1 + u8::from(has);
+            if let Some(touched) = touched {
+                touched.push(idx);
+            }
         }
-        *held == 2
+        *slot == 2
     }
 }
 
@@ -144,7 +179,10 @@ impl Cells {
             for &i in members {
                 let p = &probes[i as usize];
                 rmin = rmin.min(p.range);
-                plain &= !p.spectator && !p.watching && p.hidden.is_none();
+                // A never-paired entity keeps its cell from being met whole:
+                // `skip` would flag it tracked without a `sees` check.
+                plain &=
+                    !p.spectator && !p.watching && p.hidden.is_none() && !p.never && !p.general;
                 changed |= is_moved[i as usize];
                 sum = sum.wrapping_add(mix(p.id));
             }

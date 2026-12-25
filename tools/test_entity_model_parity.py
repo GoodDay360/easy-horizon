@@ -6,7 +6,9 @@ state class with the generated walk/age/head/attack inputs (plus per-species
 state fields), runs the real `setupAnim` and writes every part's pose.
 `examples/probe/entity_anim_fixture` replays the same inputs through Horizon's
 `mobs::anim::setup` and the loaded model tree; the two must agree on every part
-pose and on the baked polygon count and vertex sums.
+pose and on the baked polygon count and vertex sums. Walk samples and part
+scales compare as Java floats, baked sums as doubles. Animated translations
+and rotations still allow small differences in pose arithmetic.
 
 Both sides then draw the posed model under LivingEntityRenderer's root transform
 (vanilla: ModelPart.render's PoseStack walk and Cube.compile into a capturing
@@ -18,25 +20,23 @@ difference is accepted only where vanilla's float lies within --normal-edge of a
 truncation step (float rounding); any other difference fails. A checksum of each
 drawn part's posed positions is compared too.
 
-  test_entity_model_parity.py [--filter SUBSTRING] [--detail LAYER] [--tolerance EPS]
+  test_entity_model_parity.py [--filter SUBSTRING] [--detail LAYER]
                               [--normal-edge EPS] [--position-tolerance EPS]
 """
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import random
 import re
 import subprocess
 import sys
+import zipfile
 
 try:
     from . import lab, test_rust_parity as base, test_model_baking_parity as baking
 except ImportError:
     import lab, test_rust_parity as base, test_model_baking_parity as baking
-
-CLIENT = lab.GAME / 'sources' / 'client' / 'net' / 'minecraft' / 'client'
 
 # Models that no renderer builds with a plain `new Model(context.bakeLayer(CONSTANT))`.
 EXTRAS = [
@@ -88,18 +88,33 @@ def layer_constant(name):
     return name.split(':')[1].split('#')[0].upper()
 
 
-def renderer_pairs():
-    pairs = {}
-    pattern = re.compile(r'new (\w+)\(\s*(?:context|this\.context|\w*)\.bakeLayer\(ModelLayers\.(\w+)\)')
-    for path in sorted((CLIENT / 'renderer').rglob('*.java')):
-        for match in pattern.finditer(path.read_text()):
-            pairs[match.group(2)] = match.group(1)
+def baked_layers(bytecode):
+    """{ModelLayers constant: model class} for each `new Model(context.bakeLayer(ModelLayers.CONSTANT))` in what javap -c
+    prints, the model class generic or not."""
+    pattern = re.compile(r'new +#\d+ +// class (?:[\w$]+/)*(?:\w+\$)*(\w+)\n'
+                         r'\s*\d+: dup\n'
+                         r'\s*\d+: aload\S*(?: +\d+)?\n'
+                         r'(?:\s*\d+: getfield .*\n)?'
+                         r'\s*\d+: getstatic .*// Field net/minecraft/client/model/geom/ModelLayers\.(\w+):.*\n'
+                         r'\s*\d+: invokevirtual .*\.bakeLayer:')
+    return {constant: model for model, constant in pattern.findall(bytecode)}
+
+
+def renderer_pairs(client):
+    """baked_layers of every renderer in the client jar: its classes, so no decompiled sources are needed."""
+    with zipfile.ZipFile(client) as jar:
+        names = sorted(name.removesuffix('.class').replace('/', '.') for name in jar.namelist()
+                       if name.startswith('net/minecraft/client/renderer/') and name.endswith('.class'))
+    pairs = baked_layers(subprocess.run(['javap', '-c', '-p', '-cp', str(client), *names], check=True,
+                                        capture_output=True, text=True).stdout)
+    if len(pairs) < 150:  # 185 in 26.3
+        sys.exit(f'only {len(pairs)} models found in the renderers: javap prints them in another form now')
     return pairs
 
 
-def layers(models):
+def layers(models, client):
     chosen = {}
-    pairs = renderer_pairs()
+    pairs = renderer_pairs(client)
     for key in models:
         if not key.endswith('#main') or SKIP_LAYERS.search(key):
             continue
@@ -285,6 +300,21 @@ def species_cases(layer, base_cases):
     for extra in SPECIES.get(name, []):
         for index in (2, 3, 6):
             yield {**base_cases[index], **extra}
+    if name in ('piglin', 'piglin_brute'):
+        # Live arm-pose selection, not an injected armPose. Include a replacement
+        # item tag and ensure neither an active hand nor a main-hand ingot suffices.
+        for offhand, loved, ticks in [
+                ('gold_ingot', 'gold_ingot', 0), ('gold_ingot', 'gold_ingot', 12), ('stone', 'gold_ingot', 12),
+                ('gold_ingot', 'emerald', 0), ('emerald', 'emerald', 0), (None, 'gold_ingot', 0)]:
+            yield {**base_cases[2], 'isBrute': name == 'piglin_brute',
+                   '@piglinLoved': 'minecraft:' + loved, 'ticksUsingItem': ticks,
+                   '@offhand': 'minecraft:' + offhand if offhand else None,
+                   '@mainhand': 'minecraft:gold_ingot'}
+        if name == 'piglin':
+            for dancing in (False, True):
+                yield {**base_cases[2], '@piglinLoved': 'minecraft:gold_ingot',
+                       '@offhand': 'minecraft:gold_ingot', '@mainhand': 'minecraft:crossbow',
+                       '@dancing': dancing, '@charging': True}
     if name == 'bat':
         # Entity clocks, rather than injected render clocks: flight, rest, transitions and
         # unrelated flag bits. Exercise the server's tick and the client's visual update.
@@ -349,7 +379,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--filter', default='')
     parser.add_argument('--detail', default='')
-    parser.add_argument('--tolerance', type=float, default=5e-7)
     parser.add_argument('--normal-edge', type=float, default=1e-4,
                         help='accept a one-byte normal step when vanilla\'s float * 127 is this close to an integer')
     parser.add_argument('--position-tolerance', type=float, default=1e-5,
@@ -360,7 +389,7 @@ def main():
     build = lab.LOCAL / 'rust-entity-model-parity'; build.mkdir(parents=True, exist_ok=True)
     resources = lab.RESOURCES
     models = json.loads((resources / 'entity-models.json').read_text())
-    chosen = {k: v for k, v in layers(models).items() if args.filter in k}
+    chosen = {k: v for k, v in layers(models, jars['client']).items() if args.filter in k}
     extra_cases = json.loads((Path(__file__).with_suffix('.cases.json')).read_text()) \
         if Path(__file__).with_suffix('.cases.json').exists() else {}
     lines = []
@@ -388,6 +417,7 @@ def main():
     assert len(vanilla) == len(rust), (len(vanilla), len(rust))
     errors, skipped, mismatched, checked = {}, set(), {}, 0
     stats = dict.fromkeys(['parts', 'vertices', 'exact', 'edge', 'degenerate', 'max_bytes'], 0)
+    names = ('x', 'y', 'z', 'xRot', 'yRot', 'zRot', 'xScale', 'yScale', 'zScale', 'visible', 'polys', 'vsum')
     for v, r in zip(vanilla, rust):
         layer = v['layer']
         if 'error' in v:
@@ -396,25 +426,26 @@ def main():
             skipped.add(layer); continue
         checked += 1
         bad = []
-        if 'walk' in v:
-            for a, b in zip(v['walk'], r['walk']):
-                if abs(a - b) > args.tolerance * (1.0 + abs(a)):
-                    bad.append(('@walk', f'{v["walk"]} != {r["walk"]}'))
+        if 'walk' in v and (len(v['walk']) != len(r['walk']) or
+                            any(lab.fbits(a) != lab.fbits(b) for a, b in zip(v['walk'], r['walk']))):
+            bad.append(('@walk', f'{v["walk"]} != {r["walk"]}'))
         for path, expected in v['parts'].items():
             got = r['parts'].get(path)
             if got is None:
                 bad.append((path, 'missing in Horizon')); continue
-            names = ['x', 'y', 'z', 'xRot', 'yRot', 'zRot', 'xScale', 'yScale', 'zScale', 'visible', 'polys', 'vsum']
-            for i, (a, b) in enumerate(zip(expected, got)):
-                if i == 11 and abs(a - b) <= 1e-3 * max(1, abs(a)):
-                    continue
-                if i == 9:
-                    a, b = bool(a), bool(b)
-                    if a != b:
-                        bad.append((path, f'visible {a} != {b}'))
-                    continue
-                if abs(a - b) > args.tolerance * (1.0 + abs(a)):
-                    bad.append((path, f'{names[i]} {a!r} != {b!r}'))
+            if len(expected) != len(got):
+                bad.append((path, f'{len(expected)} part fields != {len(got)}')); continue
+            for name, a, b in zip(names, expected, got, strict=True):
+                if name == 'vsum':
+                    same = lab.dbits(a) == lab.dbits(b)
+                elif name.endswith('Scale'):
+                    same = lab.fbits(a) == lab.fbits(b)
+                elif name in ('visible', 'polys'):
+                    same = a == b
+                else:
+                    same = abs(a - b) <= 5e-7 * (1.0 + abs(a))
+                if not same:
+                    bad.append((path, f'{name} {a!r} != {b!r}'))
         for path in r['parts']:
             if path not in v['parts']:
                 bad.append((path, 'extra in Horizon'))

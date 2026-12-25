@@ -20,8 +20,11 @@ pub(super) fn builtin(by: ProvidedBy, capability: &str, kind: &str) -> bool {
                 return false;
             }
             if capability == mod_api::ITEMS.name {
-                // Composters expose state-backed ports rather than a block entity.
-                BlockEntity::has_builtin_item_container(kind) || is_composter(kind)
+                // Composters and decorated pots expose saved/state-backed slots rather
+                // than a block entity in generic container discovery.
+                BlockEntity::has_builtin_item_container(kind)
+                    || is_composter(kind)
+                    || kind == "minecraft:decorated_pot"
             } else if capability == mod_api::FLUIDS.name {
                 cauldron_contents::vanilla_block_has_fluids(kind)
             } else {
@@ -74,6 +77,19 @@ fn automation_container(kind: &str) -> bool {
         || boats::any_boat_wood(kind).is_some_and(|(_, chest)| chest)
 }
 
+/// Whether `kind` is a built-in living entity type (player, armor stand, ender dragon, or any
+/// mob in the species catalog).
+pub(super) fn entity_type_is_living(kind: &str) -> bool {
+    mod_api::__private::parts_installation::builtin_player_inventory_type(kind)
+        || kind == armor_stands::TYPE_ID
+        || kind == "minecraft:ender_dragon"
+        || kind.strip_prefix("minecraft:").is_some_and(|name| {
+            species::ALL
+                .iter()
+                .any(|definition| definition.name == name)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +139,7 @@ mod tests {
                 "minecraft:chiseled_bookshelf",
                 "minecraft:oak_shelf",
                 "minecraft:composter",
+                "minecraft:decorated_pot",
             ] {
                 assert!(
                     builtin(ProvidedBy::Block, capability, kind),
@@ -132,7 +149,6 @@ mod tests {
             for kind in [
                 "minecraft:stone",
                 "minecraft:campfire",
-                "minecraft:decorated_pot",
                 "minecraft:lectern",
                 "minecraft:beehive",
                 "minecraft:suspicious_sand",
@@ -236,6 +252,8 @@ mod tests {
             "minecraft:bucket",
             "minecraft:water_bucket",
             "minecraft:lava_bucket",
+            "minecraft:glass_bottle",
+            "minecraft:potion",
         ] {
             assert!(
                 builtin(ProvidedBy::Item, mod_api::ITEM_FLUIDS.name, kind),
@@ -246,21 +264,42 @@ mod tests {
             "minecraft:milk_bucket",
             "minecraft:powder_snow_bucket",
             "minecraft:cod_bucket",
+            "minecraft:splash_potion",
         ] {
             assert!(
                 !builtin(ProvidedBy::Item, mod_api::ITEM_FLUIDS.name, kind),
                 "{kind}"
             );
         }
-        assert!(!builtin(
+        assert!(builtin(
             ProvidedBy::Item,
             mod_api::ITEM_ITEMS.name,
             "minecraft:shulker_box"
+        ));
+        assert!(builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_ITEMS.name,
+            "minecraft:red_shulker_box"
+        ));
+        assert!(!builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_ITEMS.name,
+            "minecraft:stone"
+        ));
+        assert!(!builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_ITEMS.name,
+            "mymod:shulker_box"
         ));
         assert!(!builtin(
             ProvidedBy::Item,
             mod_api::ITEM_ENERGY.name,
             "minecraft:bucket"
+        ));
+        assert!(!builtin(
+            ProvidedBy::Item,
+            mod_api::ITEM_ITEMS.name,
+            "minecraft:bundle"
         ));
         assert!(!builtin(
             ProvidedBy::Block,
@@ -277,5 +316,21 @@ mod tests {
             "test:capability",
             "minecraft:player"
         ));
+        for kind in [
+            "minecraft:oak_boat",
+            "minecraft:arrow",
+            "minecraft:item",
+            "test:robot",
+        ] {
+            assert!(!entity_type_is_living(kind), "{kind}");
+        }
+        for kind in [
+            "minecraft:player",
+            "minecraft:armor_stand",
+            "minecraft:ender_dragon",
+            "minecraft:zombie",
+        ] {
+            assert!(entity_type_is_living(kind), "{kind}");
+        }
     }
 }

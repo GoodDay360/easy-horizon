@@ -169,7 +169,7 @@ fn real_packs_read() {
                     declarations: "layout(location = 0) in vec3 hz_v_pos;".into(),
                     body: "    hz_Vertex = vec4(hz_v_pos, 1.0);\n    hz_Color = vec4(1.0);\n"
                         .into(),
-                    attributes: vec![("mc_Entity".into(), "vec4(-1.0)".into())],
+                    attributes: vec![("mc_Entity", "vec4", "vec4(-1.0)")],
                     ..Default::default()
                 };
                 let inputs = horizon_shaders::GameInputs {
@@ -196,6 +196,7 @@ fn real_packs_read() {
                     }),
                     ..terrain.clone()
                 }),
+                split_terrain_parts: false,
                 terrain_geometry: Some(horizon_shaders::GeometryInputs {
                     inputs: horizon_shaders::GbuffersInputs {
                         declarations: format!(
@@ -222,6 +223,7 @@ fn real_packs_read() {
                         .into(),
                     index: "uint(@)".into(),
                 }),
+                mod_programs: Vec::new(),
             };
                 let mut macros = macros.clone();
                 if std::env::var_os("SUBGROUPS").is_some() {
@@ -332,6 +334,8 @@ fn backends(post: &horizon_shaders::Post) {
         &post.weather,
         &post.hand,
         &post.shadow,
+        &post.shadow_plain,
+        &post.shadow_cutout,
         &post.shadow_water,
         &post.shadow_entities,
         &post.shadow_block,
@@ -396,6 +400,7 @@ fn backends(post: &horizon_shaders::Post) {
                 };
                 let pipeline = hlsl::PipelineOptions {
                     entry_point: Some((stage, point.clone())),
+                    multisampled: false,
                 };
                 let mut out = String::new();
                 hlsl::Writer::new(&mut out, &options, &pipeline)

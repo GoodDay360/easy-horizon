@@ -1,0 +1,3 @@
+ids = ["hook:night_vision_scale", "type:NightVisionScaleEvent"]
+why = "A client mod can change how strongly night vision brightens the view, such as removing its flicker or making it weaker."
+migrate = "Additive. Implement Hooks::night_vision_scale and set event.scale between 0 and 1."

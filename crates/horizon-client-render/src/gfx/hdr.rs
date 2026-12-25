@@ -592,6 +592,7 @@ impl Hdr {
                 format,
                 usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let frame = texture(
@@ -751,15 +752,16 @@ impl Hdr {
             (5, t.hud.as_ref()?),
         ]
         .map(|(binding, texture)| (binding, texture.create_view(&Default::default())));
+        let entries = views
+            .each_ref()
+            .map(|(binding, view)| wgpu::BindGroupEntry {
+                binding: *binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("HDR SDR screenshot"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &views
-                .each_ref()
-                .map(|(binding, view)| wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: wgpu::BindingResource::TextureView(view),
-                }),
+            entries: if world_only { &entries[..1] } else { &entries },
         });
         let copy = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Horizon screenshot copy"),
@@ -770,6 +772,7 @@ impl Hdr {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Self::draw(
             encoder,
@@ -991,6 +994,7 @@ impl Hdr {
             format: Output::Pq.format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let group = self.group(
             device,
@@ -1161,6 +1165,7 @@ fn logo_mask(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
                 format: wgpu::TextureFormat::R8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &mask,
@@ -1278,12 +1283,7 @@ var<private> params: ReferenceParams;
     #[test]
     fn coverage_target_resizes_resets_and_shows_in_the_debug_view() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         for enabled in [false, true] {
@@ -1363,10 +1363,9 @@ var<private> params: ReferenceParams;
     }
 
     pub(super) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let adapter = crate::gfx::test_gpu::adapter()?;
         eprintln!("HDR GPU {:?}", adapter.get_info());
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::request_device(&adapter, &Default::default())
     }
 
     /// Clears all of `texture` to `color`.
@@ -1383,6 +1382,24 @@ var<private> params: ReferenceParams;
             color_attachments: &[Some(attachment)],
             ..Default::default()
         });
+    }
+
+    fn readback_target(device: &wgpu::Device, format: F) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
     }
 
     /// The first texel of `texture` once `encoder` ran: four half floats, 10-bit PQ codes
@@ -1896,6 +1913,7 @@ var<private> params: ReferenceParams;
                     format: hdr.output.format(),
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             if !capture {
@@ -1967,20 +1985,7 @@ var<private> params: ReferenceParams;
         for output in [Output::Pq, Output::ScRgb] {
             let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, output, true, None);
             (hdr.paper_white, hdr.peak) = (paper as f32, peak as f32);
-            let target = device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: output.format(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            let target = readback_target(&device, output.format());
             for black in [0.0, 0.005, 0.05, 0.5] {
                 hdr.black = black as f32;
                 // Black, the shadows, paper white and the peak, in units of paper white, grey
@@ -2084,12 +2089,9 @@ var<private> params: ReferenceParams;
     #[ignore = "requires a Vulkan/Metal/DX12 adapter"]
     fn a_frame_without_room_keeps_no_targets_and_the_next_makes_them() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
         let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
         assert!(hdr.ready(&device, [4, 2]));
         // The window grew while video memory was full.
@@ -2291,20 +2293,7 @@ var<private> params: ReferenceParams;
             return;
         };
         let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: F::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let target = readback_target(&device, F::Rgba16Float);
         // The world's light, the HUD's target over it (on the world clipped to white), its
         // coverage, UI Brightness, and the composite, all in gamma as the frame stores them.
         for (world, hud, coverage, ui, want) in [
@@ -2349,20 +2338,7 @@ var<private> params: ReferenceParams;
         };
         let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba8Unorm, Output::ScRgb, false, None);
         (hdr.paper_white, hdr.peak, hdr.ui) = (200.0, 300.0, 2.0);
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: Output::ScRgb.format(),
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let target = readback_target(&device, Output::ScRgb.format());
         // White and a mid grey (128 of 255), in nits.
         let grey = 128.0 / 255.0;
         for (colour, want) in [(1.0, 200.0), (grey, 200.0 * f64::powf(grey, 2.2))] {
@@ -2403,9 +2379,10 @@ var<private> params: ReferenceParams;
         blur.blur(&device, &queue, &mut encoder, &view, size, 3.0, None);
         hdr.hud_backdrop(&mut encoder, None);
         let hud = hdr.hud().unwrap().clone();
-        // The blurred world keeps its light, and the HUD's backdrop starts again from it.
+        // The blurred world keeps its light, and the HUD's backdrop starts again from it. Each of
+        // the six passes may lose one step of the half floats, which AMD's cards cut down to.
         let [r, ..] = texel(&device, &queue, encoder, &frame);
-        assert!((r - 4.0).abs() < 0.01, "{r}");
+        assert!((r - 4.0).abs() <= 6.0 / 512.0, "{r}");
         let encoder = device.create_command_encoder(&Default::default());
         assert_eq!(texel(&device, &queue, encoder, &hud), [1.0, 1.0, 1.0, 0.0]);
     }

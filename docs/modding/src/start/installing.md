@@ -1,7 +1,7 @@
 # Installing and using mods
 
 Mods are off until you install and turn them on. A fresh Horizon install has no mods folder and plays exactly
-like vanilla 26.3.
+like vanilla 26.4.1.
 
 ## Installing a mod
 
@@ -19,7 +19,7 @@ WebAssembly mods install from the launcher or by hand.
 
 Fabric and NeoForge jars do not run in Horizon: they target Minecraft's Java runtime, which Horizon does not have.
 The data and assets inside a jar can be carried over; see
-[Porting Java modpacks](https://gitlab.com/horizon-rust/horizon/-/blob/main/docs/modpacks.md).
+[Porting Java modpacks](https://github.com/horizon-rust/horizon/blob/main/docs/modpacks.md).
 
 ## Turning mods on
 
@@ -54,7 +54,7 @@ The screen has no on/off switch; the launcher and `horizon-mods.txt` decide whic
 ## Horizon's own mods
 
 Horizon's optional extras are native mods in
-[horizon-rust/horizon-mods](https://gitlab.com/horizon-rust/horizon-mods), under `native/<name>/`:
+[horizon-rust/horizon-mods](https://github.com/horizon-rust/horizon-mods), under `native/<name>/`:
 
 | Mod | Folder | Adds |
 | --- | --- | --- |

@@ -222,11 +222,39 @@ def first_difference(a, b, path=''):
     return None if a == b else (path, a, b)
 
 
+def report_oracle_errors(errors, *, limit=None):
+    for case, message in sorted(errors, key=lambda error: error[0])[:limit]:
+        print('ORACLE ERROR', case, message)
+
+
+def read_results(path, expected, errors, prefix=''):
+    """Read one result for every input case, in order, even when a case reports an error."""
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    # Keep errors from requested cases even if this or a later stream fails coverage.
+    expected_cases = set(expected)
+    for row in rows:
+        if isinstance(row, dict) and 'error' in row:
+            case = row.get('case')
+            if type(case) is int and case in expected_cases:
+                errors.append((case, f"{prefix}{row['error']}"))
+    if len(rows) != len(expected):
+        report_oracle_errors(errors)
+        sys.exit(f'{path.name}: expected {len(expected)} cases, got {len(rows)}')
+    for index, (case, row) in enumerate(zip(expected, rows), 1):
+        actual = row.get('case') if isinstance(row, dict) else None
+        if type(actual) is not int or actual != case:
+            report_oracle_errors(errors)
+            sys.exit(f'{path.name}: row {index}: expected case {case}, got {actual!r}')
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--count', type=int, default=500)
     parser.add_argument('--detail', type=int, default=4)
     args = parser.parse_args()
+    if args.count <= 0:
+        parser.error('--count must be positive')
     lock, jars, libraries = base.verify_artifacts()
     build = lab.LOCAL / 'scoreboard-parity'
     build.mkdir(parents=True, exist_ok=True)
@@ -252,35 +280,47 @@ def main():
     chosen = cases(args.count, registries)
     inputs = build / 'inputs.jsonl'
     inputs.write_text(''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in chosen), encoding='utf-8')
-    run([*oracle, 'run', inputs, build / 'vanilla.jsonl'], 'vanilla')
+    expected_cases = [case['case'] for case in chosen]
+    errors = []
+    vanilla_path = build / 'vanilla.jsonl'
+    run([*oracle, 'run', inputs, vanilla_path], 'vanilla')
+    vanilla = read_results(vanilla_path, expected_cases, errors)
     run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples' / ('client_probe.exe' if os.name=='nt' else 'client_probe')
-    run([binary, 'scoreboard_fixture',build / 'registries.json', inputs, build / 'rust.jsonl', build / 'vanilla.jsonl'], 'rust')
-    read = lambda p: [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines()]
-    vanilla, rust = read(build / 'vanilla.jsonl'), read(build / 'rust.jsonl')
-    assert len(vanilla) == len(rust)
+    rust_path = build / 'rust.jsonl'
+    run([binary, 'scoreboard_fixture', build / 'registries.json', inputs, rust_path, vanilla_path], 'rust')
+    rust = read_results(rust_path, expected_cases, errors, 'horizon: ')
+    if any('error' in row for row in rust):
+        # A failed Horizon case cannot supply the NBT needed for the reload.
+        report_oracle_errors(errors)
+        sys.exit(1)
     (build / 'horizon-nbt.jsonl').write_text(''.join(json.dumps({'case': r['case'], 'nbt': r['nbt']}) + '\n' for r in rust))
-    run([*oracle, 'reload', build / 'horizon-nbt.jsonl', build / 'vanilla-reload.jsonl'], 'vanilla-reload')
-    reloads = {r['case']: r for r in read(build / 'vanilla-reload.jsonl')}
-    bad, errors, ops = [], [], 0
-    for v, r in zip(vanilla, rust):
-        if 'error' in v:
-            errors.append((v['case'], v['error']))
+    reload_path = build / 'vanilla-reload.jsonl'
+    run([*oracle, 'reload', build / 'horizon-nbt.jsonl', reload_path], 'vanilla-reload')
+    reloads = read_results(reload_path, expected_cases, errors, 'vanilla reload: ')
+    error_cases = {case for case, _ in errors}
+    bad, ops = [], 0
+    for case, v, r, reload in zip(chosen, vanilla, rust, reloads):
+        if case['case'] in error_cases:
             continue
-        ops += len(v['out'])
+        expected_ops = len(case['ops'])
+        counts = tuple(len(out) if isinstance(out, list) else None for out in (v.get('out'), r.get('out')))
+        if counts != (expected_ops, expected_ops):
+            bad.append((v['case'], 'results', (f'(operation count, expected {expected_ops})', *counts)))
+            continue
+        ops += expected_ops
         checks = [('results', v['out'], r['out']), ('pack', normalize(v['pack']), normalize(r['pack'])),
                   ('reload', normalize(v['reload']), normalize(r['reload'])), ('reload_dump', v['reload_dump'], r['reload_dump']),
                   # Loading inserts in the saved order, so the maps may iterate differently than before saving.
                   ('horizon loads vanilla NBT', normalize(v['reload']), normalize(r.get('vreload'))),
-                  ('vanilla loads horizon NBT', normalize(v['reload']), normalize(reloads.get(v['case'], {}).get('pack')))]
+                  ('vanilla loads horizon NBT', normalize(v['reload']), normalize(reload.get('pack')))]
         for what, a, b in checks:
             d = first_difference(a, b)
             if d:
                 bad.append((v['case'], what, d))
                 break
-    for case, e in errors[:5]:
-        print('ORACLE ERROR', case, e)
+    report_oracle_errors(errors, limit=5)
     ops_of = {c['case']: c['ops'] for c in chosen}
     for case, what, (path, a, b) in bad[:args.detail]:
         print(f'MISMATCH case {case} in {what} at {path}')
@@ -289,7 +329,7 @@ def main():
             print('   op', json.dumps(ops_of[case][i], ensure_ascii=False)[:400])
         print('   vanilla', json.dumps(a, ensure_ascii=False)[:600])
         print('   horizon', json.dumps(b, ensure_ascii=False)[:600])
-    print(f'{len(vanilla) - len(bad) - len(errors)}/{len(vanilla)} scoreboard cases match ({ops} operations); '
+    print(f'{len(vanilla) - len(bad) - len(error_cases)}/{len(vanilla)} scoreboard cases match ({ops} operations); '
           f'{len(errors)} oracle errors')
     if bad or errors:
         sys.exit(1)

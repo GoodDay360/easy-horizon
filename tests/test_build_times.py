@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools import build_times as bt
+from tests.environment import patched_environment
 
 # The UNIT_DATA cargo 1.99.1 wrote for a workspace of a (lib) <- b (lib) <- c (bin with a build script).
 # `c` bin waited for the build script's run, which waited for the build script: that chain decided the end.
@@ -186,6 +187,11 @@ FAKE_CARGO = textwrap.dedent('''
         probe = any(("build-times probe" in pathlib.Path(f).read_text()) for f in state["watch"])
         built = target / "built"
         cold = not built.exists()
+        failed_noop = target / "failed-noop"
+        if state.get("fail_on_noop") and not cold and not probe and not failed_noop.exists():
+            failed_noop.touch()
+            print("error: the fake compiler refuses the no-op build")
+            sys.exit(101)
         built.write_text("x")
         units = state["cold_units"] if cold else (state["edit_units"] if probe else [])
         if not state.get("no_timings"):
@@ -232,14 +238,13 @@ class RunTests(unittest.TestCase):
             "edit_units": [unit(0, "horizon-items", 0, 1.5, unblocks=[1]), unit(1, "horizon-client", 1.5, 2.0, target=' x "bin"')],
         }
         self.write_state()
-        patches = [mock.patch.dict(os.environ, {"FAKE_CARGO_STATE": str(self.state_path)}),
+        patches = [patched_environment({"FAKE_CARGO_STATE": str(self.state_path)}),
                    mock.patch.object(bt, "other_build_processes", return_value=[]),
                    mock.patch.object(bt, "cpu_busy_percent", return_value=1.0),
                    mock.patch.object(bt, "machine_info", return_value={"os": "linux", "cpu": "Test CPU", "cpu_threads": 8,
                                                                        "ram_mb": 16384, "os_version": "x", "arch": "x86_64"})]
         for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+            self.enterContext(p)
         for key in ("CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "RUSTC_WRAPPER", "CARGO_INCREMENTAL"):
             os.environ.pop(key, None)
 
@@ -298,7 +303,7 @@ class RunTests(unittest.TestCase):
         self.assertTrue(any(c["args"][0] == "fetch" for c in map(json.loads, self.calls.read_text().splitlines())))
 
     def test_jobs_come_from_the_environment_when_not_given(self):
-        with mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "4"}):
+        with patched_environment({"CARGO_BUILD_JOBS": "4"}):
             _, report, _, _ = self.report("--profiles", "dev", "--only", "cold")
         self.assertEqual(report["jobs"], {"jobs": "4", "source": "CARGO_BUILD_JOBS"})
         self.assertEqual(report["environment"]["CARGO_BUILD_JOBS"], "4")
@@ -333,6 +338,16 @@ class RunTests(unittest.TestCase):
         self.assertIn("refuses the edit", entry["runs"][0]["error"])
         self.assertIn("FAILED", out)
         self.assertEqual(list((self.root / ".local/build-times").glob("pending-*.json")), [])
+
+    def test_a_failed_noop_build_fails_the_run_and_keeps_later_measurements(self):
+        self.state["fail_on_noop"] = True
+        self.write_state()
+        code, report, out, _ = self.report("--profiles", "dev", "--only", "incremental", "--crates", "horizon-items")
+        self.assertEqual(code, 1)
+        self.assertFalse(report["noop"]["dev"]["ok"])
+        self.assertRegex(out, r"no-op dev: .* FAILED")
+        self.assertTrue(report["incremental"]["dev"]["horizon-items"]["ok"])
+        self.assertEqual([any(call["seen_probe"]) for call in self.builds()], [False, False, True, False])
 
     def test_a_failed_edit_is_built_back_before_the_next_crate_is_measured(self):
         # else the next measurement also pays for recompiling the crate that failed
@@ -397,6 +412,60 @@ class RunTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mtime_ns, 1_500_000_000_000_000_000)
         self.assertIn("restored", err)
         self.assertFalse(report["commit"]["dirty"])
+
+    def test_a_killed_touch_restores_the_original_modification_time(self):
+        path = self.root / self.files["horizon-items"]
+        before = path.read_bytes()
+        stamp = 1_500_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        bt.Probe(path, self.root).apply("touch", "left-behind")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertGreater(path.stat().st_mtime_ns, stamp)
+
+        code, report, _, err = self.report("--profiles", "dev", "--only", "cold")
+        self.assertEqual(code, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+        self.assertIn("restored", err)
+        self.assertFalse(report["commit"]["dirty"])
+        self.assertFalse(bt.pending_note(self.root).exists())
+
+    def test_a_run_killed_after_restoring_bytes_still_restores_the_modification_time(self):
+        path = self.root / self.files["horizon-items"]
+        before = path.read_bytes()
+        stamp = 1_500_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        probe = bt.Probe(path, self.root)
+        probe.apply("append", "left-behind")
+        probe.restore_content()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertGreater(path.stat().st_mtime_ns, stamp)
+
+        code, report, _, err = self.report("--profiles", "dev", "--only", "cold")
+        self.assertEqual(code, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+        self.assertIn("restored", err)
+        self.assertFalse(report["commit"]["dirty"])
+        self.assertFalse(bt.pending_note(self.root).exists())
+
+    def test_a_failed_timestamp_recovery_keeps_the_pending_note(self):
+        path = self.root / self.files["horizon-items"]
+        before = path.read_bytes()
+        stamp = 1_500_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        bt.Probe(path, self.root).apply("touch", "left-behind")
+        note = bt.pending_note(self.root)
+
+        with mock.patch.object(bt.os, "utime", side_effect=OSError("cannot restore times")):
+            with self.assertRaises(OSError):
+                bt.recover_pending(self.root)
+        self.assertTrue(note.exists())
+        self.assertEqual(path.read_bytes(), before)
+
+        self.assertEqual(bt.recover_pending(self.root), path)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+        self.assertFalse(note.exists())
 
     def test_a_run_killed_while_writing_the_file_is_undone_too(self):
         path = self.root / self.files["horizon-items"]
@@ -472,7 +541,7 @@ class RunTests(unittest.TestCase):
         mine = Path(self.tmp.name, "my-target")
         mine.mkdir()
         (mine / "keep.txt").write_text("precious")
-        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(mine)}):
+        with patched_environment({"CARGO_TARGET_DIR": str(mine)}):
             _, report, _, _ = self.report("--profiles", "dev", "--only", "cold")
         self.assertEqual(sorted(p.name for p in mine.iterdir()), ["keep.txt"])
         build = self.builds()[0]
@@ -601,6 +670,25 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(reports), 2)
         self.assertTrue({r + "-2" for r in reports} & reports, reports)
 
+    def test_repeat_run_keeps_the_markdown_after_moving_the_json(self):
+        report = sample({"cold": 10, "noop": 1, "items": 2, "world": 3})
+        first, markdown = bt.write_report(report, self.root)
+        first.rename(self.root / "saved.json")
+        markdown.write_text("previous run")
+        second, table = bt.write_report(report, self.root)
+        self.assertEqual(markdown.read_text(), "previous run")
+        self.assertEqual(second.stem, first.stem + "-2")
+        self.assertEqual(table, second.with_suffix(".md"))
+
+    def test_run_rejects_a_markdown_output_before_building(self):
+        output = Path(self.tmp.name, "report.md")
+        output.write_text("previous run")
+        code, _, err = self.call("run", "--output", str(output), "--only", "cold", "--profiles", "dev")
+        self.assertEqual(code, 2)
+        self.assertIn("--output", err)
+        self.assertEqual(output.read_text(), "previous run")
+        self.assertFalse(self.calls.exists())
+
     def test_a_failed_cold_build_is_reported_and_stops_the_profile(self):
         with mock.patch.object(bt.Builder, "build", return_value={"ok": False, "seconds": 3.0, "log": str(self.root / "x.log"),
                                                                    "code": 101, "units": None, "timings": None}):
@@ -627,6 +715,28 @@ def sample(seconds, cpu="Test CPU", jobs=8, commit="aaaaaaaaa"):
 
 
 class CompareTests(unittest.TestCase):
+    def test_compare_keeps_literal_pipes_in_the_commit_cell(self):
+        timings = {"cold": 10.0, "noop": 1.0, "items": 2.0, "world": 3.0}
+        before = sample(timings)
+        after = sample(timings, commit="bbbbbbbbb")
+        before["commit"]["subject"] = r"keep sky scale 0.5 | 0.25, x \| y and x \\| y"
+        after["commit"]["subject"] = r"run `x \| y` and `x \\| y`"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = Path(tmp, "before.json")
+            new_path = Path(tmp, "after.json")
+            output_path = Path(tmp, "comparison.md")
+            old_path.write_text(json.dumps(before), encoding="utf-8")
+            new_path.write_text(json.dumps(after), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = bt.main(["compare", str(old_path), str(new_path), "--output", str(output_path)])
+            self.assertEqual(result, 0)
+            self.assertIn(
+                r"| Commit | `aaaaaaaaa` keep sky scale 0.5 \| 0.25, x \| y and x \\\| y | "
+                r"`bbbbbbbbb` run `x \| y` and `x \\| y` |",
+                output_path.read_text(encoding="utf-8").splitlines(),
+            )
+
     def test_shows_before_after_and_the_change(self):
         a = sample({"cold": 200.0, "noop": 1.0, "items": 20.0, "world": 80.0})
         b = sample({"cold": 150.0, "noop": 1.0, "items": 25.0, "world": 40.0}, commit="bbbbbbbbb")

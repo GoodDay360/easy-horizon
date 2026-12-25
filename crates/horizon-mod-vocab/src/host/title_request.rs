@@ -11,11 +11,14 @@ pub trait TitleRequestClientHost {
     /// (Singleplayer), `CreateWorld`, `ServerList` (Multiplayer), `Connect(address)`, `Options`, `Mods`, `Quit` or `MainPage`. The
     /// request is queued, and the title's next frame runs it through the same path as the button, so a world list,
     /// a create screen or the server list opens over the title as usual and their Cancel or Back comes back to
-    /// the main page. Only on the title's main page with no world open; `MainPage` goes from any title screen (the server
-    /// list, a disconnect screen), for a mod that keeps its players on its own page.
+    /// the main page. Only on the title's main page with no world open, except `MainPage`, which goes from any
+    /// title screen (the server list, a disconnect screen), and `Connect`, which also goes from the
+    /// disconnected screen.
     ///
-    /// `Connect` joins as Direct Connection's Join does and keeps the address as the last direct one; only the
-    /// calling mod's own bundle's `[native] world_control` grants it (default off), even if another enabled mod
+    /// `Connect` joins as Direct Connection's Join does and keeps the address as the last direct one. From the
+    /// disconnected screen it is the reconnect route for a mod that read
+    /// `ClientSession::client_last_disconnect`. Only the calling mod's own bundle's `[native] world_control`
+    /// grants it (default off), even if another enabled mod
     /// declares it, and a caller that is unidentified is refused with `NotPermitted`. The other requests are what
     /// any player can click on the title and need no permission.
     ///
@@ -24,4 +27,12 @@ pub trait TitleRequestClientHost {
     /// title frame, or a world entry is already waiting for its resources).
     #[access(ClientSetup)]
     fn request_title(&mut self, request: TitleRequest) -> NativeTitleResult;
+
+    /// Side: client.
+    /// Queues a built-in Options page from the title's main page for the next title frame.
+    /// Use a page name from `options_page()`, such as `"main"`, `"controls"` or `"key_binds"`.
+    /// An unknown page returns `InvalidRequest`. Another queued title request or a pending world
+    /// entry returns `Busy`. Outside the title's main page this returns `NotTitle`.
+    #[access(ClientSetup)]
+    fn request_title_options_page(&mut self, page: String) -> NativeTitleResult;
 }

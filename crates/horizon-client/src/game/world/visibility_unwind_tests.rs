@@ -38,7 +38,7 @@ pub(super) fn with_save_game(root: &std::path::Path, test: impl FnOnce(&mut Game
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.0, 64.0, 2.0)).unwrap());
         game.level.player_uuid = Some([0, 0, 0, 99]);
         test(game);
@@ -137,7 +137,7 @@ fn integrated_save_completes_while_the_client_has_a_render_pass() {
                 let _local_pass = PassLease::enter();
                 assert_eq!(
                     game.save_game().unwrap_err().to_string(),
-                    "entity pass is lifted"
+                    "entity pass is lifted (1 outstanding)"
                 );
                 assert!(!level.exists());
             }

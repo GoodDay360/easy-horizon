@@ -2,22 +2,30 @@
 
     python3 tools/ci/run_test_binaries.py --jobs 3 -- cargo test $JOBS --profile test --workspace --lib --bins --tests
 
+--jobs 0 picks the count from the runner's CPUs and memory: min(CPUs, memory // --job-mib), at least one, where
+--job-mib is the memory one concurrent test binary may need (1 GiB by default). An explicit --jobs is used as given.
+
 The cargo command (without anything after its own `--`) is run once more with `--no-run
---message-format=json-render-diagnostics` to list the test executables, already built, so nothing compiles. Each
-binary runs from its package's directory with the arguments after `--`, the package's main CARGO_* variables
+--message-format=json-render-diagnostics` to list the test executables, already built, so nothing compiles.
+`--from-messages FILE` skips that listing pass: FILE holds the build pass's own
+`--message-format=json-render-diagnostics` output (CI emits it there), so Cargo runs once (#24216). It must
+end its JSON records with a single successful `build-finished` message; an incomplete or failed build is refused.
+Each binary runs from its package's directory with the arguments after `--`, the package's main CARGO_* variables
 (manifest dir and path, package name and version, crate name), CARGO, and a library path with the target's and the
 toolchain's libraries; this is close to `cargo test`'s environment, not all of it. Output goes to a temporary file per
 binary and is printed whole when the binary ends. Binaries start largest first, since the largest are the slow ones.
 Every binary runs; one that fails, crashes, is killed or cannot start fails the run, and the run ends with a list of
 the failing binaries and their failed tests' names. A listing with no test binaries fails too.
 
-`--network-guard LIBRARY` (Linux verify) preloads each binary and records inet and resolver calls. Green
+Hosted `verify-test` uses `--jobs 4` and `--from-messages`. The following guards are available for standalone runs.
+
+`--network-guard LIBRARY` preloads each Linux binary and records inet and resolver calls. Green
 binaries run normally, with the same timing logs and output. Only a binary recording a violation is rerun one
 test at a time to name the culprits, even when they swallow the refusal. A binary still fails if isolation cannot
 reproduce its violation. Missing preload fails closed by scheduled PID. Unix sockets remain allowed.
 
-`--time-limits WARN,FAIL` (verify uses `2,5`) is the unit tier's timing guard (CONTRIBUTING.md "CI tiers"): every
-binary also gets libtest's `-Z unstable-options --report-time --logfile FILE`. libtest then adds each test's time to
+`--time-limits WARN,FAIL` times libtest targets (for example `--time-limits 2,5`). Each libtest binary also gets
+libtest's `-Z unstable-options --report-time --logfile FILE`. libtest then adds each test's time to
 its result line and writes one record per test (`ok a::b <0.012s>`) to FILE, from its own thread, apart from the
 output that tests and their child processes interleave on stdout; the same tests run and fail the same way. Those
 flags need RUSTC_BOOTSTRAP=1, set in the test processes only (never for the build), so a test's own child processes
@@ -26,15 +34,14 @@ lacks a timed record for one of its listed, not ignored tests fails the run, nam
 A test over FAIL seconds is rerun once, alone after all binary workers finish, with the same binary and environment.
 Only a second time over FAIL fails the timing guard; a failed or unmeasurable rerun also fails closed. Both times
 are printed. One over WARN only warns. The time is libtest's elapsed (wall) time with `--jobs` binaries and each binary's test threads running at
-once, not an isolated measurement, so FAIL keeps a margin over the 2 s target. A `harness = false` target runs its own main, not libtest: it runs, untimed. Only these binaries are timed: the
-documentation examples and the Python steps of `verify` are not under the guard. The run ends with the slowest five
-tests and the summed test seconds. (libtest's own `--ensure-time` was the alternative: it fails a slow test inside
+once, not an isolated measurement, so FAIL keeps a margin over the 2 s target. A `harness = false` target runs its
+own main with the caller's arguments and is untimed. The run ends with the slowest five tests and the summed test seconds.
+(libtest's own `--ensure-time` was the alternative: it fails a slow test inside
 the binary with libtest's words, not the instruction, and needs a threshold variable per kind of test target.)
 
-`--no-data-skips` (verify) fails the run when a test that ran prints the `skipped: no vanilla data; test=NAME` line of
+`--no-data-skips` fails the run when a test that ran prints the `skipped: no vanilla data; test=NAME` line of
 the shared helper (`crates/horizon-client/src/test_fixtures.rs`, `report_missing`): such a test returns early and is
-counted as passed, though verify has no prepared resources. Every one is listed with its package and the fix. The
-daily run has the data, so those tests print nothing there and do not pass the flag.
+counted as passed by libtest. Every missing-data skip is listed with its package and the fix.
 """
 import argparse
 import json
@@ -49,7 +56,60 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import cargo_jobs
 import network_guard
+
+# Memory one concurrent test binary may need, in MiB, when --jobs 0 picks the count. A binary's peak is its
+# libtest threads' fixtures plus its child processes; 1 GiB leaves room for the usual ones and is a flag's
+# value away from the heavy ones.
+JOB_MIB = 1024
+
+
+def _host_memory_bytes() -> int:
+    if hasattr(os, "sysconf"):
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    if os.name == "nt":
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) and status.ullTotalPhys > 0:
+            return int(status.ullTotalPhys)
+    return JOB_MIB << 20
+
+
+def runner_limits() -> tuple[int, int]:
+    """(CPUs, memory bytes) this runner may use: its cgroup's quota on Linux, else the machine's own.
+
+    On the CI runner the job's cgroup, not the host, is the size that matters: nproc there reports every core
+    of the host, and the memory limit is what bounds how many test binaries fit."""
+    if sys.platform == "linux":
+        return cargo_jobs.limits(Path("/sys/fs/cgroup"))
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    return cpus, _host_memory_bytes()
+
+
+def auto_jobs(cpus: int, memory: int, job_mib: int = JOB_MIB) -> int:
+    """--jobs 0's count: no more binaries at once than CPUs, nor than the memory holds at job_mib each.
+
+    At least one always runs, so a tiny limit still makes progress; job_mib must be positive."""
+    if job_mib <= 0:
+        raise ValueError(f"job_mib must be positive, got {job_mib}")
+    return max(1, min(cpus, memory // (job_mib << 20)))
 
 
 def package_identity(package_id: str) -> tuple[str, str]:
@@ -101,9 +161,10 @@ def uses_libtest(manifest: str, target: dict) -> bool:
     except (OSError, tomllib.TOMLDecodeError):
         return True
     sections = {"test": "test", "bin": "bin", "bench": "bench", "example": "example"}
-    entries = [entry for kind in target.get("kind", []) for entry in table.get(sections.get(kind, ""), [])
+    kinds = target.get("kind", [])
+    entries = [entry for kind in kinds for entry in table.get(sections.get(kind, ""), [])
                if entry.get("name") == target["name"]]
-    if "lib" in target.get("kind", []) or "rlib" in target.get("kind", []):
+    if {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}.intersection(kinds):
         entries.append(table.get("lib", {}))
     return all(entry.get("harness", True) for entry in entries)
 
@@ -143,11 +204,12 @@ def run_one(binary: dict, extra_env: dict, test_args: list[str], timed: bool = F
     """Run one test binary with its output in a temporary file, never raising: a binary that cannot start fails.
 
     `timed`: also list its tests and write libtest's per-test log, for the timing guard (`listed`, `log`)."""
-    result = {"binary": binary, "output": tempfile.TemporaryFile("w+", errors="replace"), "max_rss_kib": 0}
+    result = {"binary": binary, "output": tempfile.TemporaryFile("w+", errors="replace"), "max_rss_kib": None}
     env = {**os.environ, **extra_env, **binary["env"]}
     log = None
     timed = timed and binary.get("libtest", True)
     if timed:
+        test_args = ["-Z", "unstable-options", "--report-time", *test_args]
         list_env = env if listing_env is None else {**os.environ, **listing_env, **binary["env"]}
         result["listed"] = [binary["isolated_test"]] if "isolated_test" in binary else listed_tests(binary, list_env, test_args)
         handle, log = tempfile.mkstemp(prefix="libtest-", suffix=".log")
@@ -163,10 +225,14 @@ def run_one(binary: dict, extra_env: dict, test_args: list[str], timed: bool = F
             os.unlink(log)
         return result
     result["pid"] = process.pid
-    _, wait_status, usage = os.wait4(process.pid, 0)
-    process.returncode = code = os.waitstatus_to_exitcode(wait_status)
+    if hasattr(os, "wait4"):
+        _, wait_status, usage = os.wait4(process.pid, 0)
+        process.returncode = code = os.waitstatus_to_exitcode(wait_status)
+        result["max_rss_kib"] = usage.ru_maxrss
+    else:
+        code = process.wait()
     status = "ok" if code == 0 else f"killed by signal {-code}" if code < 0 else f"exit {code}"
-    result.update(status=status, seconds=time.monotonic() - started, max_rss_kib=usage.ru_maxrss)
+    result.update(status=status, seconds=time.monotonic() - started)
     if log:
         result["log"] = read_log(Path(log).read_text(errors="replace"))
         os.unlink(log)
@@ -199,8 +265,9 @@ def report(result: dict) -> list[str]:
     """Print one finished binary's output, streamed from its file, and return its failed test names.
 
     The tests that skipped for missing data are left in `result["data_skips"]`."""
-    print(f"     Running {result['binary']['label']} [{result['seconds']:.1f}s, "
-          f"max RSS {result['max_rss_kib'] // 1024} MiB]")
+    kib = result["max_rss_kib"]
+    rss = f"{kib // 1024} MiB" if kib is not None else "unavailable"
+    print(f"     Running {result['binary']['label']} [{result['seconds']:.1f}s, max RSS {rss}]")
     output, failed_tests = result["output"], []
     result["data_skips"] = []
     output.seek(0)
@@ -248,7 +315,7 @@ def confirm_slow_tests(times: list[tuple[float, str, str]], binaries: list[dict]
         # Replace filters/thread counts rather than append: libtest ORs positional filters. Keep ignored selection
         # when this runner is used outside verify, but run exactly this test on one libtest thread.
         selection = [arg for arg in test_args if arg in ("--ignored", "--include-ignored")]
-        args = ["-Z", "unstable-options", "--report-time", *selection, "--exact", test, "--test-threads=1"]
+        args = [*selection, "--exact", test, "--test-threads=1"]
         result = (network_guard.run((by_label[label], args), extra_env, True, guard, run_one) if guard
                   else run_one(by_label[label], extra_env, args, timed=True))
         report(result)
@@ -266,17 +333,69 @@ def confirm_slow_tests(times: list[tuple[float, str, str]], binaries: list[dict]
     return errors
 
 
+def listing_messages(args, command) -> tuple[int, str]:
+    """Cargo's listing output: the build pass's prebuilt messages, or a fresh listing pass.
+
+    A prebuilt file that cannot be read, or lacks a single successful terminal Cargo build record, fails closed
+    (status 1) rather than running the subset of test executables that happened to build."""
+    if args.from_messages is not None:
+        try:
+            messages = Path(args.from_messages).read_text(errors="replace")
+        except OSError as error:
+            print(f"::error::reading the prebuilt cargo messages ({args.from_messages}) failed: {error}")
+            return 1, ""
+        try:
+            finished = False
+            for line in messages.splitlines():
+                if not line.startswith("{"):
+                    continue  # As in test_binaries: incidental non-JSON output is not a Cargo record.
+                message = json.loads(line)
+                if finished:
+                    raise ValueError("JSON record after build-finished")
+                if message.get("reason") == "build-finished":
+                    if message.get("success") is not True:
+                        raise ValueError("build-finished does not report success")
+                    finished = True
+            if not finished:
+                raise ValueError("missing build-finished")
+        except ValueError as error:
+            print(f"::error::invalid prebuilt cargo messages ({args.from_messages}): {error}")
+            return 1, ""
+        return 0, messages
+    listing = subprocess.run([*command, "--no-run", "--message-format=json-render-diagnostics"],
+                             stdout=subprocess.PIPE, text=True)
+    if listing.returncode:
+        print(f"::error::listing the test binaries failed (cargo exit {listing.returncode})")
+        return listing.returncode, ""
+    return 0, listing.stdout
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network-guard", type=Path, help="Linux preload library; fail recorded inet and resolver calls, rerunning only a violating binary test by test")
-    parser.add_argument("--jobs", type=int, required=True, help="test binaries running at once")
+    parser.add_argument("--jobs", type=int, default=0, help="test binaries running at once; 0 = auto, "
+                        "min(CPUs, memory // --job-mib)")
+    parser.add_argument("--job-mib", type=int, default=JOB_MIB, help="memory one concurrent test binary may need, "
+                        "in MiB, for --jobs 0 (default: %(default)s)")
     parser.add_argument("--time-limits", metavar="WARN,FAIL", help="seconds: warn about a test over WARN, fail one "
                         "over FAIL (adds libtest's --report-time)")
+    parser.add_argument("--from-messages", type=Path, metavar="FILE", help="read the listing from FILE's prebuilt "
+                        "cargo --message-format=json-render-diagnostics output instead of running the listing pass")
     parser.add_argument("--no-data-skips", action="store_true", help="fail the run when a test prints the missing-"
                         "vanilla-data skip line: it returns early and counts as passed")
     parser.add_argument("cargo", nargs=argparse.REMAINDER,
                         help="the cargo test command, after --; arguments after its own -- go to every test binary")
     args = parser.parse_args(argv)
+    if args.jobs < 0:
+        parser.error("--jobs must be 0 (auto) or more")
+    if args.job_mib <= 0:
+        parser.error("--job-mib must be positive")
+    jobs = args.jobs
+    if jobs == 0:
+        cpus, memory = runner_limits()
+        jobs = auto_jobs(cpus, memory, args.job_mib)
+        print(f"--jobs 0: {cpus} CPUs, {memory >> 20} MiB memory, {args.job_mib} MiB per test binary -> {jobs} at once",
+              flush=True)
     command = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
     command, test_args = (command[:command.index("--")], command[command.index("--") + 1:]) if "--" in command \
         else (command, [])
@@ -292,13 +411,10 @@ def main(argv: list[str]) -> int:
             parser.error(error)
         if any(not (value >= 0) for value in limits):
             parser.error("--time-limits needs non-negative WARN,FAIL (e.g. 2,5)")
-        test_args = ["-Z", "unstable-options", "--report-time", *test_args]
-    listing = subprocess.run([*command, "--no-run", "--message-format=json-render-diagnostics"],
-                             stdout=subprocess.PIPE, text=True)
-    if listing.returncode:
-        print(f"::error::listing the test binaries failed (cargo exit {listing.returncode})")
-        return listing.returncode
-    binaries = sorted(test_binaries(listing.stdout), key=lambda b: os.path.getsize(b["executable"]) if os.path.exists(b["executable"]) else 0,
+    status, listing_text = listing_messages(args, command)
+    if status:
+        return status
+    binaries = sorted(test_binaries(listing_text), key=lambda b: os.path.getsize(b["executable"]) if os.path.exists(b["executable"]) else 0,
                       reverse=True)
     if not binaries:
         print("::error::cargo listed no test binaries: nothing would be tested")
@@ -324,10 +440,10 @@ def main(argv: list[str]) -> int:
                  "CARGO": str(toolchain_cargo) if toolchain_cargo.is_file() else os.environ.get("CARGO", "cargo")}
     if limits:
         extra_env["RUSTC_BOOTSTRAP"] = "1"
-    print(f"running {len(binaries)} test binaries, {args.jobs} at a time", flush=True)
+    print(f"running {len(binaries)} test binaries, {jobs} at a time", flush=True)
     failures, peaks, times, missing, data_skips, started = [], [], [], [], [], time.monotonic()
     def results():
-        with ThreadPoolExecutor(args.jobs) as pool:
+        with ThreadPoolExecutor(jobs) as pool:
             if not args.network_guard:
                 yield from pool.map(lambda b: run_one(b, extra_env, test_args, timed=bool(limits)), binaries)
                 return
@@ -341,11 +457,13 @@ def main(argv: list[str]) -> int:
                      for test, (_, seconds) in result.get("log", {}).items() if seconds is not None)
         if limits and (lost := untimed(result)):
             missing.append((result["binary"]["label"], lost))
-        peaks.append((result["max_rss_kib"], result["binary"]["label"]))
+        if result["max_rss_kib"] is not None:
+            peaks.append((result["max_rss_kib"], result["binary"]["label"]))
         if result["status"] != "ok":
             failures.append((result["binary"]["label"], result["status"], failed_tests))
     print(f"ran {len(binaries)} test binaries in {time.monotonic() - started:.1f}s; {len(failures)} failed")
-    print("largest resident sets: " + ", ".join(f"{label} {kib // 1024} MiB" for kib, label in sorted(peaks)[-5:][::-1]))
+    peak_summary = ", ".join(f"{label} {kib // 1024} MiB" for kib, label in sorted(peaks)[-5:][::-1])
+    print(f"largest resident sets: {peak_summary or 'unavailable'}")
     slow = []
     if limits:
         _, warnings = timing_verdict(times, *limits)

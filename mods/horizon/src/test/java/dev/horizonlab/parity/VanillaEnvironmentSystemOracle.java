@@ -37,7 +37,7 @@ import org.joml.Vector4fc;
  */
 public final class VanillaEnvironmentSystemOracle {
     private static final Set<String> PORTED = Set.of(
-        "minecraft:boolean", "minecraft:float", "minecraft:angle_degrees", "minecraft:rgb_color", "minecraft:argb_color");
+        "minecraft:boolean", "minecraft:tri_state", "minecraft:float", "minecraft:angle_degrees", "minecraft:rgb_color", "minecraft:argb_color");
     private static final Map<String, EnvironmentAttributeMap> MAPS = new HashMap<>();
     /** The dimension's timelines in tag order, as JSON (their clocks need registries to parse). */
     private static final List<JsonObject> TIMELINES = new ArrayList<>();
@@ -131,7 +131,7 @@ public final class VanillaEnvironmentSystemOracle {
         SpatialAttributeInterpolator blend = null;
         if (c.get("blend").getAsBoolean()) {
             var interpolator = new SpatialAttributeInterpolator();
-            GaussianSampler.sample(position.scale(0.25), (x, y, z) -> MAPS.get(cell(grid, x, y, z)), interpolator::accumulate);
+            GaussianSampler.sample(position.scale(0.25), (x, y, z, w) -> interpolator.accumulate(w, MAPS.get(cell(grid, x, y, z))));
             blend = interpolator;
         }
         for (var raw : BuiltInRegistries.ENVIRONMENT_ATTRIBUTE) {

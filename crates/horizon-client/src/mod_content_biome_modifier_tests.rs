@@ -17,9 +17,10 @@ fn biome_modifier_climate_rejects_malformed_ranges() {
             r#"{{"type":"neoforge:add_features","biomes":{climate},"features":"zinc:ore_zinc","step":"underground_ores"}}"#
         );
         let m = zinc_mod(&scratch.join("zinc"), &[("bad", &modifier)]);
+        let warnings = build_fixture(&base, Path::new(""), &[m], &scratch.join("out")).unwrap();
         assert!(
-            build_fixture(&base, Path::new(""), &[m], &scratch.join("out")).is_err(),
-            "{climate}"
+            warnings.iter().any(|w| w.ends_with(": left out")),
+            "{climate}: {warnings:?}"
         );
         fs::remove_dir_all(&scratch).unwrap();
     }
@@ -418,9 +419,9 @@ fn mod_biomes_join_the_biome_bundle() {
 }
 
 /// An unknown biome, biome tag, feature, entity type, step or modifier type is
-/// skipped with a warning or fails the build with the mod and file named.
+/// skipped with a warning that names the mod and file, as a malformed modifier is.
 #[test]
-fn biome_modifiers_refuse_unknown_names() {
+fn biome_modifiers_skip_unknown_names_and_malformed_files() {
     let base = biome_base("biome-modifiers-errors");
     let scratch = base.parent().unwrap().to_owned();
     // A name the root doesn't have, or a type not read yet: that modifier is
@@ -473,7 +474,7 @@ fn biome_modifiers_refuse_unknown_names() {
             "{warnings:?}"
         );
     }
-    // A malformed modifier of a type Horizon reads is the mod's error.
+    // A malformed modifier of a type Horizon reads is left out.
     for (i, (modifier, err)) in [
         (
             r#"{"type":"neoforge:add_features","biomes":"minecraft:plains",
@@ -495,18 +496,13 @@ fn biome_modifiers_refuse_unknown_names() {
     .enumerate()
     {
         let m = zinc_mod(&scratch.join(format!("zinc-err{i}")), &[("bad", modifier)]);
-        let e = build_fixture(
-            &base,
-            Path::new(""),
-            &[m],
-            &scratch.join(format!("out-err{i}")),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(e.contains(err), "{e}");
+        let out = scratch.join(format!("out-err{i}"));
+        let warnings = build_fixture(&base, Path::new(""), &[m], &out).unwrap();
         assert!(
-            e.contains("mod zinc: data/zinc/neoforge/biome_modifier/bad.json"),
-            "{e}"
+            warnings.iter().any(|w| w.contains(err)
+                && w.contains("mod zinc: data/zinc/neoforge/biome_modifier/bad.json")
+                && w.ends_with(": left out")),
+            "{warnings:?}"
         );
     }
     let _ = fs::remove_dir_all(&scratch);
@@ -748,4 +744,168 @@ fn biome_modifiers_take_one_biome_or_a_list() {
         serde_json::json!([["minecraft:fossil"], ["minecraft:lake"]])
     );
     let _ = fs::remove_dir_all(&scratch);
+}
+
+/// A code-declared selector renders as a `horizon:biome_selector` biomes object and
+/// resolves against the final biomes and tags: tag inclusion reaches biomes no list
+/// named, exclusion wins, a biome matched twice is edited once, and names the world
+/// lacks skip only themselves (an absent exclusion is inert).
+#[test]
+fn biome_selector_include_exclude_and_missing_names() {
+    let base = biome_base("biome-selector");
+    let scratch = base.parent().unwrap().to_owned();
+    let m = zinc_mod(&scratch.join("zinc"), &[]);
+    let out = scratch.join("out");
+    build_fixture(&base, &base.join("jars"), &[m], &out).unwrap();
+    let packs = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+    let declared = [[
+        "zinc".to_owned(),
+        "data/zinc/neoforge/biome_modifier/select.json".to_owned(),
+        r##"{"type":"neoforge:add_features","features":"zinc:ore_zinc",
+        "step":"underground_ores",
+        "biomes":{"type":"horizon:biome_selector",
+            "include":["#minecraft:is_overworld","minecraft:plains",
+                "minecraft:missing","#minecraft:no_tag"],
+            "exclude":["minecraft:desert","minecraft:also_missing"],
+            "all":false}}"##
+            .to_owned(),
+    ]];
+    let after = biome_modifiers_over_packs(&out, &packs, &declared).unwrap();
+    let after = after.unwrap();
+    let features = |id: &str| -> Option<serde_json::Value> {
+        after
+            .entries("biomes")
+            .find(|(i, _)| *i == id)
+            .map(|(_, text)| {
+                serde_json::from_str::<serde_json::Value>(text).unwrap()["features"].clone()
+            })
+    };
+    assert_eq!(
+        features("minecraft:plains").unwrap()[6],
+        serde_json::json!(["minecraft:ore_coal", "zinc:ore_zinc"])
+    );
+    assert!(features("minecraft:desert").is_none());
+    assert!(features("minecraft:nether_wastes").is_none());
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// `all` matches every biome and a tag exclusion still wins over it; a selector
+/// matching nothing applies nowhere and does not fail the build.
+#[test]
+fn biome_selector_all_and_empty_resolution() {
+    let base = biome_base("biome-selector-all");
+    let scratch = base.parent().unwrap().to_owned();
+    let m = zinc_mod(&scratch.join("zinc"), &[]);
+    let out = scratch.join("out");
+    build_fixture(&base, &base.join("jars"), &[m], &out).unwrap();
+    let packs = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+    let declared = [
+        [
+            "zinc".to_owned(),
+            "data/zinc/neoforge/biome_modifier/everywhere.json".to_owned(),
+            r##"{"type":"neoforge:add_features","features":"zinc:ore_zinc",
+                "step":"underground_ores",
+                "biomes":{"type":"horizon:biome_selector","include":[],
+                    "exclude":["#minecraft:is_plains_like"],"all":true}}"##
+                .to_owned(),
+        ],
+        [
+            "zinc".to_owned(),
+            "data/zinc/neoforge/biome_modifier/nowhere.json".to_owned(),
+            r##"{"type":"neoforge:add_features","features":"zinc:ore_zinc",
+                "step":"underground_ores",
+                "biomes":{"type":"horizon:biome_selector",
+                    "include":["minecraft:missing"],"exclude":[],"all":false}}"##
+                .to_owned(),
+        ],
+    ];
+    let after = biome_modifiers_over_packs(&out, &packs, &declared).unwrap();
+    let after = after.unwrap();
+    let features = |id: &str| -> Option<serde_json::Value> {
+        after
+            .entries("biomes")
+            .find(|(i, _)| *i == id)
+            .map(|(_, text)| {
+                serde_json::from_str::<serde_json::Value>(text).unwrap()["features"].clone()
+            })
+    };
+    assert!(features("minecraft:plains").is_none());
+    assert_eq!(
+        features("minecraft:nether_wastes").unwrap()[6],
+        serde_json::json!(["minecraft:ore_coal", "zinc:ore_zinc"])
+    );
+    let desert = features("minecraft:desert").unwrap();
+    assert_eq!(desert[6], serde_json::json!(["zinc:ore_zinc"]));
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A `horizon:biome_selector` named in a mod data file is skipped, leaving the
+/// world unchanged rather than failing or applying the modifier.
+#[test]
+fn biome_selector_in_a_data_file_is_skipped() {
+    let base = biome_base("biome-selector-data-file");
+    let scratch = base.parent().unwrap().to_owned();
+    let m = zinc_mod(
+        &scratch.join("zinc"),
+        &[(
+            "select",
+            r##"{"type":"neoforge:add_features","features":"zinc:ore_zinc",
+                "step":"underground_ores",
+                "biomes":{"type":"horizon:biome_selector",
+                    "include":["#minecraft:is_overworld","minecraft:plains",
+                        "minecraft:missing","#minecraft:no_tag"],
+                    "exclude":["minecraft:desert","minecraft:also_missing"],
+                    "all":false}}"##,
+        )],
+    );
+    let out = scratch.join("out");
+    build_fixture(&base, Path::new(""), &[m], &out).unwrap();
+    let features = biome_features(&out);
+    assert_eq!(
+        features["minecraft:plains"][6],
+        serde_json::json!(["minecraft:ore_coal"])
+    );
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// A declared selector resolves over the final biomes and tags for `add_spawns`
+/// too, adding its spawners once even when a biome matches twice.
+#[test]
+fn biome_selector_add_spawns_applies_once() {
+    let base = biome_base("biome-selector-spawns");
+    let scratch = base.parent().unwrap().to_owned();
+    let m = zinc_mod(&scratch.join("zinc"), &[]);
+    let out = scratch.join("out");
+    build_fixture(&base, &base.join("jars"), &[m], &out).unwrap();
+    let packs = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+    let declared = [[
+        "zinc".to_owned(),
+        "data/zinc/neoforge/biome_modifier/spawns.json".to_owned(),
+        r##"{"type":"neoforge:add_spawns",
+        "biomes":{"type":"horizon:biome_selector",
+            "include":["#minecraft:is_overworld","minecraft:plains"],
+            "exclude":[],"all":false},
+        "spawners":[{"type":"minecraft:zombie","weight":10,"minCount":1,"maxCount":2}]}"##
+            .to_owned(),
+    ]];
+    let after = biome_modifiers_over_packs(&out, &packs, &declared).unwrap();
+    let after = after.unwrap();
+    let text = after
+        .entries("biomes")
+        .find(|(i, _)| *i == "minecraft:plains")
+        .unwrap()
+        .1;
+    let plains: serde_json::Value = serde_json::from_str(text).unwrap();
+    let monster = plains["attributes"]["minecraft:gameplay/natural_mob_spawns"]["argument"]
+        ["spawns_by_category"]["monster"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        monster
+            .iter()
+            .filter(|spawner| spawner["weight"] == serde_json::json!(10))
+            .count(),
+        1
+    );
+    fs::remove_dir_all(&scratch).unwrap();
 }

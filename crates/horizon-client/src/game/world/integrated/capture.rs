@@ -76,6 +76,7 @@ pub(in crate::game) enum Target {
         options: StartOptions,
         trigger: Trigger,
         dir: PathBuf,
+        on_finish: Option<Sender<String>>,
     },
 }
 
@@ -190,7 +191,8 @@ impl Game<'_> {
                     .join_capture(t, origin, join.sender, join.path, capture);
                 (began.map(|()| path), window)
             }
-            Target::Own { dir, .. } => {
+            Target::Own { dir, on_finish, .. } => {
+                side.reply = on_finish;
                 let window = match options.seconds {
                     Some(s) => (t + f64::from(s), StopReason::Normal),
                     None => (t + MAX_WINDOW_S, StopReason::WindowCap),
@@ -205,6 +207,7 @@ impl Game<'_> {
                 return Err(e.to_string());
             }
         };
+        side.perf.record_regions(&self.regions.tasks.profile);
         side.owner = owner;
         side.spans_were_on = was_on;
         side.recording = Some(Recording::here(options.seconds.unwrap_or(0)));
@@ -215,20 +218,10 @@ impl Game<'_> {
 
     /// What a capture of this server records as it starts.
     fn server_capture_options(&self, options: &StartOptions, trigger: Trigger) -> CaptureOptions {
-        let (view, simulation, max_players, players) =
-            self.lan.as_ref().map_or((0, 0, 1, 0), |h| {
-                let c = &h.hub.config;
-                (
-                    c.view_distance,
-                    c.simulation_distance,
-                    c.max_players,
-                    h.hub
-                        .guests
-                        .iter()
-                        .filter(|g| g.participates_online())
-                        .count(),
-                )
-            });
+        let (view, simulation, max_players) = self.lan.as_ref().map_or((0, 0, 1), |h| {
+            let c = &h.hub.config;
+            (c.view_distance, c.simulation_distance, c.max_players)
+        });
         let start = Start {
             mods: self.perf_mods(),
             build: Some(server_perf::build()),
@@ -243,7 +236,7 @@ impl Game<'_> {
             )),
             game_rules: Some(server_perf::game_rules(&self.ui.rules)),
             same_process: true,
-            players: players as u32,
+            players: self.perf_players(),
             ..Start::default()
         };
         CaptureOptions {
@@ -412,6 +405,7 @@ fn server_saved(side: &mut ServerSide, saved: io::Result<server_perf::Saved>) ->
                     ok: true,
                     sides: vec![ProfileSide::Server],
                     path: shown(&saved.path),
+                    summary_saved: saved.summary_saved,
                     open_at: horizon_client::client_perf::request::viewer(),
                     removed: removed.clone(),
                 }));

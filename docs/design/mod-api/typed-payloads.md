@@ -124,7 +124,16 @@ physical/provider credit before acceptance. Root commit publishes staged sends;
 rollback publishes none. Replies enter a subsequent receiving turn, including
 integrated play. Play delivery shares the connection's ordinary gameplay inbox, so
 movement/actions before a raw message are applied before its MAIN handler, and
-later inputs wait until that handler's root transaction finishes.
+later inputs wait until that handler's root transaction finishes. A client play
+MAIN payload releases the network reader once its event joins that inbox; the
+inbox budget bounds how many can wait there, and they run in order. Server play
+hands over up to 64 of a player's MAIN payloads at once, of 256 KiB together (a single
+larger one goes alone), since players share the LAN host inbox; the rest wait on their
+connection, and so do the player's own packets received after them. That is also the most
+of one player's MAIN payloads a tick runs. A NETWORK handler runs when its payload is
+received, without waiting for the MAIN handlers before it. Configuration payloads keep the
+receiving turn until their handlers finish: the configuration batch has no ordered
+per-connection inbox.
 
 Work and prepared sends bind to a physical connection and protocol incarnation.
 Reconfiguration invalidates old queued work; returning to Play cannot revive an old
@@ -227,7 +236,7 @@ impl Hooks for MyMod {
 | `decode_payload::<T>(body)` | The whole body as one `T`; a byte left over is `Trailing { bytes }` |
 | `encode_payload(&value, limit)` | The body, or `PayloadEncodeError`; the byte limit is the caller's (the transport's frame bound), checked before the buffer grows |
 | `PAYLOAD_MAX_DEPTH` | 64. Each list, each present option and each `nested` level counts one; level 65 is `TooDeep` |
-| `PAYLOAD_MAX_STRING_BYTES`, `PAYLOAD_MAX_LIST_ENTRIES` | 4096 each, the defaults of `String` and `Vec<T>`. A schema with another bound calls `str_within(limit)`, `bytes(limit)` or `list(limit, read)` itself, so these are not a transport ceiling |
+| `PAYLOAD_MAX_STRING_BYTES`, `PAYLOAD_MAX_LIST_ENTRIES` | 4096 each: `PAYLOAD_MAX_STRING_BYTES` is the default of `String`, while `Vec<T>` bounds its count by the bytes remaining in the body and `PAYLOAD_DECODE_BUDGET` (`PAYLOAD_MAX_LIST_ENTRIES` stays available for explicit `list(limit, read)` bounds). A schema with another bound calls `str_within(limit)`, `bytes(limit)` or `list(limit, read)` itself, so these are not a transport ceiling |
 | `PAYLOAD_DECODE_BUDGET` | 8,388,608 bytes of allocation for one value. A list is charged `count * size_of::<T>()` before it is reserved, an owned string its length, so a small body cannot ask for a large allocation |
 | `#[derive(PayloadCodec)]` | The generated codec, in `crates/horizon-mod-api-macros/src/payload.rs`. A struct is its fields in declaration order with nothing between them. An enum is a VarInt tag, the variant's position from 0 whatever its discriminant, then that variant's fields; a tag no variant has is `InvalidDiscriminant`. Each field goes through its own `PayloadCodec`, so the bounds above hold inside a derived type, and it adds no nesting level of its own. An enum with no variants, a union and a field without a codec do not compile |
 | `PayloadDecodeError` | `UnexpectedEnd`, `VarIntTooLong`, `NegativeLength`, `LengthOverLimit`, `Utf8`, `TooDeep`, `InvalidDiscriminant`, `NonFinite`, `BudgetExhausted`, `Trailing`, `InvalidValue`; has a Wire form |
@@ -329,6 +338,18 @@ an un-negotiated one, or one in the wrong direction or protocol, is a session re
 | Size | The connection's frame limits (arismoko/horizon#3087); the former 1,048,576-byte body cap is removed |
 | Refusals | Past the frame limits or unencodable: the typed `PayloadSendError` logged once per connection epoch, message not sent, player stays joined. `Backpressure` closes the connection, as a full queue did before |
 | Removed | The `brand == "horizon"` gate and the direct write to the connection |
+
+Head rotation sync is a second engine declaration under the same contract:
+`horizon:head_rotation_sync`, play, to-client, version `1`, optional. It carries the exact
+`f32` head yaw of tracked entities where the vanilla rotation packets carry a byte, and
+is sent only to a peer that offered it.
+
+`horizon:exhaustion_sync`, play, to-client, version `1`, optional. It carries the local
+player's exhaustion as an `f32` quantized to 0.05, which vanilla's health packet omits.
+A Horizon server always offers it. A client offers it only when a loaded mod asked with
+`Registrar::ask_player_exhaustion`, so a client-only HUD mod can receive the value from a
+server that does not have that mod. It is sent only to that player's client when the peer
+offered it, and only when the quantized value changes.
 
 Attachment sync keeps its message format. arismoko/horizon#796 stage 2 (tracked Part state) adds, on
 top of this route, scoped incarnation, schema and committed revision, authorised tracking

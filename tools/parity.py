@@ -10,9 +10,12 @@
     python3 tools/parity.py --changed-files F       # the same, for paths listed in F (a copy without Git history)
     python3 tools/parity.py --list          # what would run, without running it
     python3 tools/parity.py --status        # last result of every harness
+    python3 tools/parity.py --deep          # the deep tier only: slow, exhaustive harnesses
 
 Harnesses in parity_hosts.json's "named_only" run only when named or with --all
-(the nightly audit): no automatic selection picks them.
+(the nightly audit): no automatic selection picks them. A harness declaring
+PARITY_TIER = "deep" is the same, except that --deep runs every deep harness:
+the per-pull-request gate stays fast, and the deep tier runs nightly or on demand.
 
 Each harness runs unmodified, in parallel, under a tracer that records what it
 read: its Python modules, Java oracle sources, other repository files, and the
@@ -23,19 +26,23 @@ toolchains change; otherwise its last pass stands.
 Vanilla oracles are reused too: tools/parity_shim.py stands in for java and
 javac and replays an oracle run whose inputs are unchanged, so a Rust-only
 change costs only the Rust side. A harness that fails while reusing oracle
-results is rerun fresh, and stops reusing them if it then passes. --all and
---fresh never reuse them. The summary says what the shim did with each Java
-call: replayed, or run and why.
+results is recorded as failed at once and rerun fresh as a diagnostic; if the
+fresh rerun passes, the harness stops reusing oracle results next time, but
+the failure still stands. --all and --fresh never reuse them. The summary says
+what the shim did with each Java call: replayed, or run and why.
 
-A harness listed in parity_hosts.json's "known_flaky" (each with its reason)
-that fails runs once more from scratch instead, and a pass then counts. Every
-retry is printed as a RETRIED line in the summary and in the CI job's summary.
-Fix the cause, then take the harness off the list: nothing else gets this retry.
+A harness with a "known-flaky" entry in the differences registry
+(tools/differences/, each with its reason) that fails is recorded as failed
+at once and runs once more from scratch as a diagnostic. Every diagnostic
+rerun is printed as a RETRIED line in the summary and in the CI job's
+summary, while the recorded result remains failed. Fix the cause, then take
+the entry off: nothing else gets this retry. One that passes here without
+its retry is reported as stale.
 
-A harness or shard (datafix#2) listed in parity_hosts.json's "known_failing"
-("#issue: what differs") runs and reports as usual, but its failure, of any kind,
-doesn't fail the run: parity-main and the Nightly stop only for new failures
-(docs/parity-workflow.md).
+A harness or shard (datafix#2) with a "known-failing" registry entry
+("#issue: what differs") runs and reports as usual, but its failure, of any
+kind, doesn't fail the run: parity-main and the Nightly stop only for new
+failures (docs/parity-workflow.md). One that passes here is reported stale.
 
 Harness probes build into .local/parity-target with release optimisations but
 without LTO and with 16 codegen units (`PROFILE` below), which builds in
@@ -54,6 +61,7 @@ from collections import Counter
 import hashlib
 import json
 import locale
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -67,19 +75,24 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 try:
+    from . import parity_differences
     from . import parity_reach
     from . import compile_lock
     from . import fast_bins
     from . import file_lock
     from . import process_tree
+    from .parity_harness_settings import harness_settings
 except ImportError:
+    import parity_differences
     import parity_reach
     import compile_lock
     import fast_bins
     import file_lock
     import process_tree
+    from parity_harness_settings import harness_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
@@ -107,26 +120,15 @@ DEFAULT_MEMORY = 3 << 30  # assumed peak for a harness that never ran here
 FAILURE_TAILS, FAILURE_TAIL_LINES = 10, 30  # the summary prints the end of the first failures' logs
 
 
-def harness_settings(path):
-    """PARITY_SHARDS, PARITY_RUST_SCOPE and PARITY_MANUAL, read from a harness's source without running it."""
-    import ast
-    text = Path(path).read_text(encoding="utf-8")
-    settings = {}
-    if "PARITY_" in text:
-        for node in ast.parse(text).body:
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
-                    and node.targets[0].id in ("PARITY_SHARDS", "PARITY_RUST_SCOPE", "PARITY_MANUAL"):
-                settings[node.targets[0].id] = ast.literal_eval(node.value)
-    return settings
-
-
 SHARDS = {}  # "datafix#2" -> "2/8": the share of a sharded harness each entry runs (PARITY_SHARD)
 MANUAL = {}  # "guest_close_event" -> how to run it: a proof script that needs arguments, which no run starts
+TIERS = {}  # "deep_tick" -> "deep": a harness too slow for the per-pull-request gate (PARITY_TIER)
 
 
 def harnesses():
     """Harness names and scripts. A harness declaring PARITY_SHARDS = N runs as N entries, NAME#1 to NAME#N.
-    A script declaring PARITY_MANUAL = "<how to run it>" is a proof run by hand with arguments: left out (MANUAL)."""
+    A script declaring PARITY_MANUAL = "<how to run it>" is a proof run by hand with arguments: left out (MANUAL).
+    A harness declaring PARITY_TIER = "deep" is recorded in TIERS: it runs only when named, with --deep or with --all."""
     found = {}
     for path in sorted((ROOT / "tools").glob("test_*_parity.py")):
         name = path.name[len("test_"):-len("_parity.py")]
@@ -134,6 +136,8 @@ def harnesses():
         if settings.get("PARITY_MANUAL"):
             MANUAL[name] = settings["PARITY_MANUAL"]
             continue
+        if settings.get("PARITY_TIER"):
+            TIERS[name] = settings["PARITY_TIER"]
         count = settings.get("PARITY_SHARDS", 1)
         if count > 1:
             for index in range(1, count + 1):
@@ -877,29 +881,95 @@ def fast_test_selection(selection):
 
 
 # parity-main's probe prebuild ends the run past this, after its turn on the Mac (tools/compile_lock.py): a prebuild
-# that builds everything takes over 2 hours even alone, and this leaves 120 of the job's 360 min.
+# that builds everything takes over 2 hours even alone, and this leaves 240 of the job's 480 min.
 PREBUILD_LIMIT = {"main": 240 * 60}
+
+
+# What nearly every harness builds, as recorded artifacts and test selections: on 2026-12-23 all but 8 of the 244
+# recorded on parity-main's runner. Prebuilt in a long run for its harnesses with no record (recorded_builds).
+COMMON_ARTIFACTS = [
+    ["example", "world_probe", "fast", ["-p", "horizon-world"], True],
+    ["example", "client_probe", "dev", ["-p", "horizon-client-lib"], True],
+    ["example", "client_probe", "fast", ["-p", "horizon-client-lib"], True],
+    *(["bin", program, "fast", [part for package in fast_bins.PACKAGES for part in ("-p", package)], False]
+      for program in ("horizon-client", "horizon-ctl")),
+]
+COMMON_TESTS = [["-p", "horizon-client", "--lib"], ["-p", "horizon-client-lib", "--lib"]]
+COMMON_FROM = 20  # harnesses in the run: a shorter one doesn't pay for builds it may not need
+
+
+def recorded_builds(selected, records):
+    """What to prebuild for the selected harnesses: (artifacts, {harness: its artifacts}, test selections).
+
+    Those are the probes they built last time, here or (for those that never ran here) in another worktree. A harness
+    with no record builds its own: building every probe for it would be ~275 binaries. In a long run the common
+    builds are added for such harnesses. Otherwise they compile the client and the game inside their own time limits
+    while the others wait at Cargo's lock: 27 harnesses of nine hosted full runs timed out that way (2026-12-22 and
+    23), all in shards whose saved state had been evicted or was another shard's."""
+    artifacts, built_by, tests, unrecorded = [], {}, [], []
+    for name in selected:
+        record = records.get(name) or {}
+        # Else it never ran here, was killed before its trace was written, or failed before its first build.
+        traced = bool(record.get("dependencies")) and "artifacts" in record and bool(
+            record["artifacts"] or record.get("tests") or record.get("status", "pass") == "pass")
+        if not traced or "tests" not in record:
+            # A record from before `tests` was recorded takes another worktree's test selections meanwhile.
+            template = SHARED / "dependencies" / f"{name}.json"
+            shared = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
+            record = {**shared, **record} if traced else shared
+        if not record.get("dependencies"):  # no list in the shared folder either
+            unrecorded.append(name)
+        built_by[name] = recorded_artifacts(record)
+        artifacts += [artifact for artifact in built_by[name] if artifact not in artifacts]
+        tests += [selection for selection in record.get("tests", []) if selection not in tests]
+    if unrecorded and len(built_by) >= COMMON_FROM:
+        print(f"No recorded builds for {len(unrecorded)} of {len(built_by)} harnesses: the common ones are prebuilt "
+              "for them.", flush=True)
+        artifacts += [artifact for artifact in COMMON_ARTIFACTS if artifact not in artifacts]
+        tests += [selection for selection in COMMON_TESTS if selection not in tests]
+    return artifacts, built_by, tests
+
+
+def prebuild_lanes(commands):
+    """The prebuild's Cargo runs as [(number, command)] lists that may run side by side, one per profile folder. Cargo
+    locks each profile folder of a target folder by itself, so runs in different ones never wait for each other. Runs
+    in the same one keep their order (prebuild_commands relies on it)."""
+    lanes = {}
+    for number, command in enumerate(commands, 1):
+        profile = command[command.index("--profile") + 1] if "--profile" in command[:-1] else "dev"
+        lanes.setdefault("debug" if profile in ("dev", "test") else profile, []).append((number, command))
+    return list(lanes.values())
 
 
 def prebuild(artifacts, jobs, tests=()):
     """Build the recorded probes and test selections (prebuild_commands) before the harnesses start, so they don't
-    serialise on Cargo's lock or compile within their own time limits.
+    serialise on Cargo's lock or compile within their own time limits. The profile folders' runs go side by side
+    (prebuild_lanes) and share `jobs`.
 
-    On the self-hosted Mac the Cargo runs wait for a turn on the machine (tools/compile_lock.py), as the job's
+    On the self-hosted Mac the Cargo runs go one after another and wait for a turn on the machine (tools/compile_lock.py), as the job's
     HORIZON_COMPILE_LOCK_ROLE says: `main` for parity-main, else `pr`. A `pr` job gives the turn back between its runs
     while a priority job waits."""
     environment = run_environment()
-    environment["CARGO_BUILD_JOBS"] = str(jobs)
-    errors = ""
     packages = target_packages()
     commands = prebuild_commands(artifacts, packages, tests)
+    lanes = [list(enumerate(commands, 1))] if compile_lock.active(os.environ, sys.platform) \
+        else prebuild_lanes(commands) or [[]]
+    environment["CARGO_BUILD_JOBS"] = str(max(1, math.ceil(jobs / len(lanes))))
     role = os.environ.get("HORIZON_COMPILE_LOCK_ROLE") or "pr"
     timings = PrebuildTimings(environment) if os.environ.get(PREBUILD_TIMINGS) == "1" else None
+    expired, stopping = threading.Event(), threading.Event()
+
+    def pause(seconds):
+        """The turn's sleep, which the lanes wait with too: a stopped prebuild waits for no turn."""
+        if stopping.wait(seconds):
+            sys.exit(1)
+
     try:
-        with compile_lock.Turn(role) as turn:
+        with compile_lock.Turn(role, sleep=pause) as turn:
             limit = PREBUILD_LIMIT.get(role)
             deadline = time.monotonic() + limit if limit else None
-            expired = threading.Event()
+            # One lane's bookkeeping at a time; `running` holds the lanes' Cargo runs, for the main thread to stop.
+            lock, running, errors, failures = threading.RLock(), set(), {}, []
             load, stats = machine_load(), sccache_stats(environment)
 
             def build(command):
@@ -910,9 +980,15 @@ def prebuild(artifacts, jobs, tests=()):
                 # tests can pin it.
                 # Cargo leads a process group of its own, so the limit or a cancelled job ends rustc and build
                 # scripts with it, and none of them keeps the stderr pipe (and this loop) open.
-                with subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.PIPE, text=True, encoding=locale.getpreferredencoding(False),
-                                      errors="replace", start_new_session=os.name != "nt") as process:
+                with lock:
+                    if stopping.is_set():
+                        raise SystemExit(1)
+                    process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.PIPE, text=True,
+                                               encoding=locale.getpreferredencoding(False), errors="replace",
+                                               start_new_session=os.name != "nt")
+                    running.add(process)
+                with process:
                     # The line loop blocks while Cargo is quiet, so a timer ends a run past the limit.
                     def stop(process=process):
                         expired.set()
@@ -932,6 +1008,8 @@ def prebuild(artifacts, jobs, tests=()):
                             watchdog.cancel()
                             watchdog.join()
                         process.wait()
+                        with lock:
+                            running.discard(process)
                     except BaseException:
                         # A cancelled job's next signal must not cut this short: it only shortens the grace.
                         with compile_lock.Hurry():
@@ -944,40 +1022,78 @@ def prebuild(artifacts, jobs, tests=()):
 
             if timings:
                 timings.stats = stats
-            failed = False  # a call's last attempt exited nonzero, with or without output
-            for number, command in enumerate(commands, 1):
-                if number > 1:
-                    # A pull request's job lets a waiting parity-main or Mac build go first, outside the call's time.
-                    turn.yield_if_ahead()
-                if timings:
-                    timings.before_call()
-                started = time.monotonic()
-                # --timings is added here only: the run's line and the harnesses' records keep the command as
-                # selected.
-                returncode, lines = build(timings.command(command) if timings else command)
-                output, retried = lines, False
-                if returncode and timings and timings.on and not expired.is_set() \
-                        and not (deadline and time.monotonic() >= deadline):
-                    retried = True
-                    # Cargo fails a run whose timing report it could not write even when everything compiled: any
-                    # failure is run once more without the report, and that attempt is the call's result (a real
-                    # build error fails again, quickly).
-                    print(f"  cargo {number}/{len(commands)}: failed with --timings; run again without it, no "
-                          "timing report for it", flush=True)
-                    returncode, output = build(command)
-                    lines = lines + output
-                if returncode:
-                    failed = True
-                    errors += "".join(line for _, line in output)
-                summary = report(lambda: f"cargo {number}/{len(commands)}: "
-                                         f"{describe_cargo_build(command, lines, started, time.monotonic())}")
-                if expired.is_set():
-                    print(f"::error::The probe prebuild passed its {limit // 60:.0f} min limit at cargo {number}/"
-                          f"{len(commands)} and was stopped there.", flush=True)
-                    sys.exit(1)
-                if timings:
-                    # A rerun's call keeps no report: one the failed attempt wrote isn't the call's.
-                    timings.after_call(number, len(commands), summary, keep=not retried)
+
+            def run_lane(lane):
+                """A lane's Cargo runs in their order. A failed one doesn't stop the next; the limit stops them all."""
+                for index, (number, command) in enumerate(lane):
+                    if index:
+                        # A pull request's job lets a waiting parity-main or Mac build go first, outside the call's
+                        # time.
+                        turn.yield_if_ahead()
+                    started, dated = time.monotonic(), time.time()
+                    # --timings is added here only: the run's line and the harnesses' records keep the command as
+                    # selected.
+                    returncode, lines = build(timings.command(command) if timings else command)
+                    output, retried = lines, False
+                    if returncode and timings and timings.on and not (expired.is_set() or stopping.is_set()) \
+                            and not (deadline and time.monotonic() >= deadline):
+                        retried = True
+                        # Cargo fails a run whose timing report it could not write even when everything compiled: any
+                        # failure is run once more without the report, and that attempt is the call's result (a real
+                        # build error fails again, quickly).
+                        print(f"  cargo {number}/{len(commands)}: failed with --timings; run again without it, no "
+                              "timing report for it", flush=True)
+                        returncode, output = build(command)
+                        lines = lines + output
+                    ended = time.monotonic()
+                    with lock:
+                        if returncode:
+                            errors[number] = "".join(line for _, line in output)
+                        summary = report(lambda: f"cargo {number}/{len(commands)}: "
+                                                 f"{describe_cargo_build(command, lines, started, ended)}")
+                        if expired.is_set():
+                            if not stopping.is_set():
+                                stopping.set()  # the other lanes were stopped too: one line says so
+                                print(f"::error::The probe prebuild passed its {limit // 60:.0f} min limit at cargo "
+                                      f"{number}/{len(commands)} and was stopped there.", flush=True)
+                            sys.exit(1)
+                        if timings:
+                            # A rerun's call keeps no report: one the failed attempt wrote isn't the call's.
+                            timings.after_call(number, len(commands), summary, lines, dated, keep=not retried)
+
+            def run_beside(lane, delay):
+                try:
+                    # Cargo names its timing report after the millisecond it starts in.
+                    if not stopping.wait(delay):
+                        run_lane(lane)
+                except BaseException as failure:  # raised again in the main thread
+                    failures.append(failure)
+
+            # Python runs signal handlers in the main thread only, and neither a signal that another thread receives
+            # nor one that comes just before a wait ends that wait. So the main thread runs no lane, whose reads and
+            # waits have no limit; it waits in short steps, and a signal's exception then stops every run.
+            threads = [threading.Thread(target=run_beside, args=(lane, min(1, number)), daemon=True)
+                       for number, lane in enumerate(lanes)]
+            try:
+                for thread in threads:
+                    thread.start()
+                while any(thread.is_alive() for thread in threads):
+                    if failures:
+                        raise failures[0]
+                    time.sleep(0.05)
+            except BaseException:
+                with compile_lock.Hurry():
+                    with lock:
+                        stopping.set()
+                        others = list(running)
+                    for process in others:
+                        compile_lock.stop_group(process)
+                    for thread in threads:
+                        while thread.is_alive():
+                            thread.join(0.2)
+                raise
+            if failures:
+                raise failures[0]
             report(lambda: describe_machine(os.cpu_count(), load, machine_load()))
             report(lambda: describe_sccache(stats, sccache_stats(environment)))
         if timings:
@@ -988,7 +1104,8 @@ def prebuild(artifacts, jobs, tests=()):
         # After the turn is released (and the limit's error line): only file work on the collection folder.
         if timings:
             timings.finish()
-    return not errors and not failed, errors
+    # A run that failed without a word has an entry too.
+    return not errors, "".join(text for _, text in sorted(errors.items()))
 
 
 def report(line):
@@ -1104,6 +1221,8 @@ def describe_sccache(before, after):
 # (--timings) and the run's compiler-cache counts, which the job uploads, to tell which crates take its minutes.
 PREBUILD_TIMINGS = "HORIZON_PARITY_PREBUILD_TIMINGS"
 PREBUILD_TIMINGS_CAP = 20 << 20
+# What Cargo says once it has written a run's own report, only ever a file name of its own form.
+TIMING_REPORT = re.compile(r"Timing report saved to .*?(cargo-timing-[\w-]+\.html)\s*$")
 
 
 def remove_collection(path):
@@ -1167,7 +1286,7 @@ class PrebuildTimings:
     line, paths or environment (cargo 1.100).
 
     Collecting never fails or stops the prebuild: what fails prints one line and is left out. During the compile turn
-    it only clears and copies bounded files and reads sccache (within its timeout); finish() does the rest after."""
+    it only copies bounded files and reads sccache (within its timeout); finish() does the rest after."""
 
     def __init__(self, environment):
         run = os.environ.get("PARITY_RUN_ID")
@@ -1176,7 +1295,6 @@ class PrebuildTimings:
         # Cargo writes them to <target>/cargo-timings, the probe profiles' shared target folder; it outlives runs.
         self.reports = Path(environment["CARGO_TARGET_DIR"]) / "cargo-timings"
         self.environment, self.stats, self.on, self.calls = environment, None, False, []
-        self.previous, self.started = None, 0
         for folder in STATE_DIR.glob("prebuild-timings*"):
             if folder not in (self.published, self.folder):
                 try:
@@ -1197,6 +1315,8 @@ class PrebuildTimings:
         except Exception as error:
             self.fail("no working folder, no timings published", error)
             self.discard()
+            return
+        self.clear_reports()
 
     def fail(self, what, error):
         print(f"  prebuild timings: {what} ({type(error).__name__}: {error}); the prebuild goes on", flush=True)
@@ -1204,20 +1324,8 @@ class PrebuildTimings:
     def command(self, command):
         return [*command, "--timings"] if self.on else command
 
-    @staticmethod
-    def identity(info):
-        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
-
-    def report_identity(self):
-        try:
-            return self.identity(os.lstat(self.reports / "cargo-timing.html"))
-        except OSError:
-            return None
-
-    def before_call(self):
-        """Clears the reports Cargo left and notes the time, so only the next run's own report is taken."""
-        if not self.on:
-            return
+    def clear_reports(self):
+        """Removes the reports earlier runs left: disk only, a call's report is the one its Cargo named."""
         try:
             if stat.S_ISDIR(os.lstat(self.reports).st_mode):  # never into a link
                 with os.scandir(self.reports) as entries:
@@ -1229,13 +1337,16 @@ class PrebuildTimings:
             pass
         except Exception as error:
             self.fail("could not clear the old reports", error)
-        self.previous, self.started = self.report_identity(), time.time()
 
-    def keep_report(self, number):
-        """Copies the report this run wrote, a regular file of at most PREBUILD_TIMINGS_CAP, as cargo-NN.html."""
+    def keep_report(self, number, lines, started):
+        """Copies the report this run's stderr `lines` name, a regular file of at most PREBUILD_TIMINGS_CAP written
+        since `started`, as cargo-NN.html. Cargo's cargo-timing.html is whichever run ended last, so not used."""
+        named = [match.group(1) for _, line in lines if (match := TIMING_REPORT.search(ANSI_ESCAPE.sub("", line)))]
+        if not named:
+            raise ValueError("cargo named none")
         if not stat.S_ISDIR(os.lstat(self.reports).st_mode):
             raise ValueError(f"{self.reports} is not a folder")
-        source = self.reports / "cargo-timing.html"
+        source = self.reports / named[-1]
         found = os.lstat(source)
         if not stat.S_ISREG(found.st_mode):
             raise ValueError("not a regular file")
@@ -1248,7 +1359,7 @@ class PrebuildTimings:
             if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (found.st_dev, found.st_ino):
                 raise ValueError("replaced while it was opened")
             # Whole seconds: file systems with coarse times.
-            if self.identity(info) == self.previous or info.st_mtime < int(self.started):
+            if info.st_mtime < int(started):
                 raise ValueError("not written by this run")
             if info.st_size > PREBUILD_TIMINGS_CAP:
                 raise ValueError(f"over {PREBUILD_TIMINGS_CAP >> 20} MB")
@@ -1265,7 +1376,7 @@ class PrebuildTimings:
             part.unlink(missing_ok=True)
             raise
 
-    def after_call(self, number, total, line, keep=True):
+    def after_call(self, number, total, line, lines, started, keep=True):
         """Keeps run `number`'s report (with `keep`) and prints its compiler-cache line; both lines go to
         prebuild-calls.txt."""
         if not self.on:
@@ -1274,7 +1385,7 @@ class PrebuildTimings:
             self.calls.append(line)
         try:
             if keep:
-                self.keep_report(number)
+                self.keep_report(number, lines, started)
         except Exception as error:
             self.fail(f"no report kept for cargo {number}/{total}", error)
         # An unreadable server is not read again: each read can take its 10 s limit.
@@ -1757,8 +1868,9 @@ def keep_first_log(label):
 def run(selected, state, hasher, environment_digest, executors, reuse_oracles, rounds=None, known_flaky=None):
     """Run the selected harnesses on the executors. rounds: how many times each must run (default once); its runs
     must agree, and a harness that both passes and fails is reported as flaky and recorded as failing.
-    known_flaky ({name: reason}, tools/parity_hosts.json): a harness listed there that fails its single round runs
-    once more, from scratch; its record keeps `retried` (the first run's log is kept beside its own)."""
+    known_flaky ({name: reason}, the differences registry's known-flaky entries): such a harness that fails its
+    single round is recorded as failed at once and runs once more, from scratch, as a diagnostic; its record keeps
+    `retried` and `retry_status` (the first run's log is kept beside its own)."""
     records = state["harnesses"]
     rounds = rounds or {}
     known_flaky = known_flaky or {}
@@ -1767,6 +1879,7 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
     queue = sorted((name if index == 1 else f"{name}~{index}" for name in selected for index in range(1, rounds.get(name, 1) + 1)),
                    key=lambda label: (-records.get(harness_of(label), {}).get("seconds", 1e9), label))
     results, retried, busy, done = {}, set(), {}, {}
+    retry_status, cleared_reuse = {}, set()
     home = {}  # where a harness's first round ran: its later rounds run there too, reusing its oracle results
     started_all = time.monotonic()
     local = executors[-1]
@@ -1812,46 +1925,69 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
                 queue.insert(0, label)
                 continue
             passed = record["status"] == "pass"
+            where = "" if executor is local else f" on {executor.name}"
+            if label in retried:
+                # Diagnostic fresh rerun after an oracle-reuse failure: never replaces the failure with a pass.
+                print(f"fresh rerun {label}: {'passed' if passed else 'failed'} {record['seconds']:.0f}s{where}",
+                      flush=True)
+                retry_status[name] = "pass" if passed else "fail"
+                if passed:
+                    cleared_reuse.add(name)
+                if name in results:
+                    results[name]["retried"] = "reused oracle results"
+                    results[name]["retry_status"] = retry_status[name]
+                    if passed:
+                        results[name]["oracle_reuse"] = False
+                    save_state(state)
+                continue
+            if name in second_chance:
+                # Diagnostic second run for a known flaky harness: never replaces the failure with a pass.
+                print(f"flaky rerun {label}: {'passed' if passed else 'failed'} {record['seconds']:.0f}s{where}",
+                      flush=True)
+                retry_status[name] = "pass" if passed else "fail"
+                results[name]["retried"] = "known flaky"
+                results[name]["retry_status"] = retry_status[name]
+                save_state(state)
+                continue
+            prev_status = records.get(name, {}).get("status")
             flaky_retry = rounds.get(name, 1) == 1 and base_name(name) in known_flaky
-            if not passed and reused and label == name and records.get(name, {}).get("status") != "fail" \
-                    and not flaky_retry:
-                # A new failure might come from a reused oracle result: run it again from scratch. Later rounds reuse
+            record["oracle_reuse"] = records.get(name, {}).get("oracle_reuse", True) and name not in cleared_reuse
+            hashes = record.pop("hashes", None)
+            if record["dependencies"]:
+                record["key"] = key_from(record, hashes, environment_digest) if hashes is not None else \
+                    key(record, hasher, environment_digest)
+            tail = "" if passed else f"  ({STATE_DIR / 'logs' / (label + '.log')})"
+            print(f"{'PASS' if passed else 'FAIL'} {label} {record['seconds']:.0f}s{where}{tail}", flush=True)
+            done.setdefault(name, []).append(record)
+            if not passed and reused and label == name and prev_status != "fail" and not flaky_retry:
+                # A new failure might come from a reused oracle result: run it again from scratch as a diagnostic so a
+                # fresh pass clears oracle reuse for next time, while the failure itself stands. Later rounds reuse
                 # what the first just validated, so their failures count (a flaky harness). A known flaky harness
-                # gets its own retry below instead, which keeps reusing oracle results afterwards.
+                # gets its own diagnostic rerun below instead, which keeps reusing oracle results afterwards.
                 retried.add(label)
                 queue.insert(0, label)
                 if os.environ.get("PARITY_KEEP_FIRST_LOGS") == "1":
                     # A hosted runner (parity-hosted.yml) keeps nothing else: the first run's log is the only
                     # evidence of why it failed.
                     keep_first_log(label)
-                print(f"retry {label} without reused oracle results", flush=True)
-                continue
-            # A harness that only passes fresh no longer reuses oracle results.
-            record["oracle_reuse"] = records.get(name, {}).get("oracle_reuse", True) and not (passed and label in retried)
-            hashes = record.pop("hashes", None)
-            if record["dependencies"]:
-                record["key"] = key_from(record, hashes, environment_digest) if hashes is not None else \
-                    key(record, hasher, environment_digest)
-            where = "" if executor is local else f" on {executor.name}"
-            tail = "" if passed else f"  ({STATE_DIR / 'logs' / (label + '.log')})"
-            print(f"{'PASS' if passed else 'FAIL'} {label} {record['seconds']:.0f}s{where}{tail}", flush=True)
-            done.setdefault(name, []).append(record)
+                print(f"retry {label} without reused oracle results (diagnostic only; failure stands)", flush=True)
             if len(done[name]) < rounds.get(name, 1):
                 continue
             runs = done.pop(name)
-            if runs[0]["status"] != "pass" and flaky_retry and name not in second_chance:
+            record = dict(runs[0], status="pass" if all(run["status"] == "pass" for run in runs) else "fail",
+                          rounds=len(runs))
+            record["oracle_reuse"] = records.get(name, {}).get("oracle_reuse", True) and name not in cleared_reuse
+            if runs[0]["status"] != "pass" and flaky_retry:
                 second_chance.add(name)
                 first_log = keep_first_log(label)
                 print(f"RETRIED {name}: failed, and it is a known flaky harness ({known_flaky[base_name(name)]}): "
-                      f"running it once more (first run's log: {first_log})", flush=True)
+                      f"running it once more as a diagnostic (failure stands; first run's log: {first_log})", flush=True)
                 queue.insert(0, label)
-                continue
-            record = dict(runs[0], status="pass" if all(run["status"] == "pass" for run in runs) else "fail",
-                          rounds=len(runs))
-            if name in second_chance:
                 record["retried"] = "known flaky"
             elif any(harness_of(rl) == name for rl in retried):
                 record["retried"] = "reused oracle results"
+            if name in retry_status:
+                record["retry_status"] = retry_status[name]
             if len({run["status"] for run in runs}) > 1:
                 record["flaky"] = [run["status"] for run in runs]
                 print(f"FLAKY {name}: {', '.join(record['flaky'])} in {len(runs)} runs", flush=True)
@@ -2061,6 +2197,16 @@ def manifest_lines(text):
     return lines
 
 
+def manifest_targets(text):
+    """Explicit Cargo target settings keyed by kind and name, with one library per manifest."""
+    manifest = tomllib.loads(text)
+    targets = {("lib", None): manifest["lib"]} if "lib" in manifest else {}
+    for kind in ("bin", "example", "test", "bench"):
+        for target in manifest.get(kind, []):
+            targets[kind, target["name"]] = target
+    return targets
+
+
 def lock_packages(text):
     """Cargo.lock's packages from a registry or git (with their versions and checksums); workspace crates' entries
     only list what their manifests say."""
@@ -2069,18 +2215,45 @@ def lock_packages(text):
 
 def workspace_only_manifests(changed, base):
     """The changed Cargo.lock and Cargo.toml files whose changes only add, remove or move workspace crates (a crate
-    split): no external package, version, feature, or build setting changed across them. Their crates' code counts
-    through its own sources, so these files don't make every harness linking the crates rerun."""
+    split): no external package, version, feature, existing target, or build setting changed across them. Their
+    crates' code counts through its own sources, so these files don't make every harness linking the crates rerun."""
     manifests = sorted(path for path in changed if path == "Cargo.lock" or path.endswith("Cargo.toml"))
     if not manifests or base is None:
         return set()
     if "Cargo.lock" in manifests and \
             lock_packages(git_show(base, "Cargo.lock")) != lock_packages((ROOT / "Cargo.lock").read_text(encoding="utf-8")):
         return set()
-    tomls = [path for path in manifests if path != "Cargo.lock"]
-    before = set().union(*(manifest_lines(git_show(base, path)) for path in tomls)) if tomls else set()
-    after = set().union(*(manifest_lines((ROOT / path).read_text(encoding="utf-8") if (ROOT / path).exists() else None)
-                          for path in tomls)) if tomls else set()
+    before, after = set(), set()
+    added_targets, removed_targets = [], []
+    new_crate_targets, deleted_crate_targets = [], []
+    for path in manifests:
+        if path == "Cargo.lock":
+            continue
+        old = git_show(base, path)
+        manifest = ROOT / path
+        new = manifest.read_text(encoding="utf-8") if manifest.exists() else None
+        try:
+            old_targets, new_targets = manifest_targets(old or ""), manifest_targets(new or "")
+        except (tomllib.TOMLDecodeError, KeyError, TypeError):
+            return set()  # cannot establish that the target definitions are unchanged
+        if old is None:
+            new_crate_targets.extend(new_targets.items())
+        elif new is None:
+            deleted_crate_targets.extend(old_targets.items())
+        else:
+            if any(old_targets[key] != new_targets[key] for key in old_targets.keys() & new_targets.keys()):
+                return set()
+            added_targets.extend((key, new_targets[key]) for key in new_targets.keys() - old_targets.keys())
+            removed_targets.extend((key, old_targets[key]) for key in old_targets.keys() - new_targets.keys())
+        before.update(manifest_lines(old))
+        after.update(manifest_lines(new))
+    # A split can move an unchanged target into a new crate or out of a deleted one.
+    # Match each definition once so unrelated additions or removals still select affected harnesses.
+    for changes, split_targets in ((removed_targets, new_crate_targets), (added_targets, deleted_crate_targets)):
+        for target in changes:
+            if target not in split_targets:
+                return set()
+            split_targets.remove(target)
     # Workspace crates' features that a changed line defines or turns on: they change what compiles of that crate's
     # sources, which is fine only where every source naming them changed too (a split: the crate's files are new).
     gated = set()
@@ -2234,18 +2407,25 @@ def platform_skips(config, host=None):
     return skips
 
 
-def known_flaky(config):
-    """Harnesses tools/parity_hosts.json lists as failing now and then for a cause not fixed yet: one that fails runs
-    once more, and passing then counts, reported as RETRIED. {name: reason}"""
-    return dict(config.get("known_flaky", {}))
+def known_flaky(config=None):
+    """Harnesses with a known-flaky entry in the differences registry (tools/differences/) -- failing now and then
+    for a cause not fixed yet: one that fails stays failed and runs once more as a diagnostic, reported as RETRIED.
+    {name: reason}. A config still carrying the old "known_flaky" list (a caller's own, in tests) wins."""
+    if config is not None and "known_flaky" in config:
+        return dict(config["known_flaky"])
+    return parity_differences.harness_reasons("known-flaky")
 
 
-def known_failing(config):
-    """Harnesses tools/parity_hosts.json lists as failing on main until their issue is fixed ({name: "#issue: why"}):
-    they still run and report, but their failure doesn't fail the run, so main's parity-main and the Nightly it gates
-    stay held only by new failures. Without this, one regression on main kept every later parity-main red, each run
-    rechecked every merge since the last green one, and no Nightly shipped for days (2026-11-15 to 11-17)."""
-    return dict(config.get("known_failing", {}))
+def known_failing(config=None):
+    """Harnesses with a known-failing entry in the differences registry (tools/differences/) -- failing on main
+    until their issue is fixed ({name: "#issue: why"}): they still run and report, but their failure doesn't fail
+    the run, so main's parity-main and the Nightly it gates stay held only by new failures. Without this, one
+    regression on main kept every later parity-main red, each run rechecked every merge since the last green one,
+    and no Nightly shipped for days (2026-11-15 to 11-17). A config still carrying the old "known_failing" list
+    (a caller's own, in tests) wins."""
+    if config is not None and "known_failing" in config:
+        return dict(config["known_failing"])
+    return parity_differences.harness_reasons("known-failing")
 
 
 def known_entry(name, known):
@@ -2270,14 +2450,35 @@ def report_known_failing(again, passed, known):
     """Say which known failing harnesses failed again, and which passed here, here and in the CI job's summary."""
     lines = [f"KNOWN FAILING {name}: failed again, not counted ({known[known_entry(name, known)]})" for name in again]
     # A run of some shards only can pass an entry whose other shards still fail: parity-main's full run decides.
-    lines += [f"KNOWN FAILING {name} passed here: once parity-main passes it too, take it off "
-              f"tools/parity_hosts.json's known_failing ({known[name]})" for name in passed]
+    lines += [f"KNOWN FAILING {name} passed here: stale once parity-main passes it too, take its entry off "
+              f"the differences registry in tools/differences/ ({known[name]})" for name in passed]
     for line in lines:
         print(line, flush=True)
     if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write("### Known failing harnesses (tools/parity_hosts.json)\n" +
+            summary.write("### Known failing harnesses (the differences registry)\n" +
                           "".join(f"- {line}\n" for line in lines))
+
+
+def report_flaky_passed(results, flaky):
+    """Say which known-flaky harnesses passed here without needing their retry: stale candidates, here and in
+    the CI job's summary. A flaky harness passes without a retry now and then, so one pass here is not proof:
+    the line says to take the entry off only if it keeps passing (the scorer's stale rule for the kind)."""
+    passed = sorted({base_name(name) for name, record in results.items()
+                     if record["status"] == "pass" and not record.get("retried")
+                     and base_name(name) in flaky}
+                    - {base_name(name) for name, record in results.items()
+                       if (record["status"] != "pass" or record.get("retried"))
+                       and base_name(name) in flaky})
+    lines = [f"KNOWN FLAKY {name} passed here without a retry: stale if it keeps passing, take its entry off "
+             f"the differences registry in tools/differences/ ({flaky[name]})" for name in passed]
+    for line in lines:
+        print(line, flush=True)
+    if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write("### Known flaky harnesses that passed here (the differences registry)\n" +
+                          "".join(f"- {line}\n" for line in lines))
+    return passed
 
 
 def solo_harnesses(config):
@@ -2301,22 +2502,37 @@ def named_only(config):
     return dict(config.get("named_only", {}))
 
 
+def keep_deep(chosen, explicit, deep):
+    """Split a selection into what runs now and the deep-tier harnesses left out, as (kept, left).
+
+    A harness declaring PARITY_TIER = "deep" is too slow for the per-pull-request gate, so the default,
+    --changed, --failed and --flake-check selections leave it out: it runs when named (explicit), with
+    --deep (every deep harness) or with --all (the nightly audit)."""
+    if explicit or deep:
+        return chosen, []
+    kept, left = [], []
+    for name in chosen:
+        (left if TIERS.get(base_name(name)) == "deep" else kept).append(name)
+    return kept, left
+
+
 def report_retries(results, flaky):
-    """Say loudly which harnesses needed their one retry (a known flaky one, or one that failed with reused oracle
-    results), here and in the CI job's summary: a pass on the retry counts, so this is where flakes stay visible."""
+    """Say loudly which failed harnesses ran a diagnostic rerun (a known flaky one, or one that failed with reused
+    oracle results), here and in the CI job's summary: the failure still stands."""
     def why(name, record):
         if record["retried"] == "known flaky":
             return (f"known flaky: {flaky.get(base_name(name), '?')}; first run's log: "
                     f"{STATE_DIR / 'logs' / (name + '.first-run.log')}")
-        return "its first run reused oracle results; it no longer reuses them" if record["status"] == "pass" else \
-            "its first run reused oracle results"
-    lines = [f"RETRIED {name}: failed, then {'passed' if record['status'] == 'pass' else 'failed again'} on its one "
-             f"retry ({why(name, record)})" for name, record in sorted(results.items()) if record.get("retried")]
+        return "its first run reused oracle results; it no longer reuses them" \
+            if record.get("retry_status") == "pass" else "its first run reused oracle results"
+    lines = [f"RETRIED {name}: failed, then {'passed' if record.get('retry_status') == 'pass' else 'failed again'} on "
+             f"its diagnostic rerun (counts as failed; {why(name, record)})"
+             for name, record in sorted(results.items()) if record.get("retried")]
     for line in lines:
         print(line, flush=True)
     if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write("### Harnesses that failed once, then ran again\n" + "".join(f"- {line}\n" for line in lines))
+            summary.write("### Failed harnesses that ran a diagnostic rerun\n" + "".join(f"- {line}\n" for line in lines))
 
 
 def fresh_decisions():
@@ -2402,6 +2618,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("names", nargs="*", help="harness names, e.g. food or block_update")
     parser.add_argument("--all", action="store_true", help="run every harness from scratch, ignoring earlier passes")
+    parser.add_argument("--deep", action="store_true", help="run every deep-tier harness (PARITY_TIER = \"deep\" in the script), "
+                        "the slow exhaustive tests the per-pull-request gate leaves out")
     parser.add_argument("--exclude", action="append", default=[], help="exclude a harness and its shards")
     parser.add_argument("--fresh", action="store_true", help="run the vanilla oracles even if their inputs are unchanged")
     parser.add_argument("--failed", action="store_true", help="rerun the harnesses that failed last time")
@@ -2451,6 +2669,12 @@ def main():
         return 0
     if args.names:
         chosen = args.names
+    elif args.deep:
+        chosen = [name for name in found if TIERS.get(base_name(name)) == "deep"]
+        if not chosen:
+            print("No deep-tier harnesses.", flush=True)
+            finished_run([])
+            return 0
     elif args.all:
         chosen = list(found)
     elif args.failed:
@@ -2458,10 +2682,11 @@ def main():
     elif args.changed or args.changed_files:
         if args.changed_files:
             try:
-                text = Path(args.changed_files).read_text(encoding="utf-8")
+                text = Path(args.changed_files).read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError) as error:
                 parser.error(f"cannot read changed-files path {args.changed_files}: {error}")
-            changed, since = set(text.split("\n")) - {""}, ""
+            changed = {path.replace(os.sep, "/") for path in text.split("\n") if path}
+            since = ""
         else:
             changed, since = changed_files(args.changed), f" since the merge base with {args.changed}"
         if changed is None:
@@ -2481,6 +2706,9 @@ def main():
     else:
         chosen = [name for name in found if stale(name, state, hasher, environment)]
     chosen = [name for name in chosen if base_name(name) not in args.exclude]
+    chosen, deep_left = keep_deep(chosen, explicit=bool(args.names or args.all), deep=args.deep)
+    for name in deep_left:
+        print(f"not selected (deep tier: runs with --deep, when named, and nightly): {name}", flush=True)
     skips = platform_skips(host_config())
     for name in [name for name in chosen if base_name(name) in skips and not args.names]:
         print(f"skipped on {HOST} ({sys.platform}): {name}: {skips[base_name(name)]}", flush=True)
@@ -2492,7 +2720,8 @@ def main():
     rounds = {name: args.repeat for name in chosen} if args.repeat > 1 else {}
     if args.flake_check:
         changed = {name for name in changed_harnesses(found, records, args.flake_check)
-                   if base_name(name) not in manual and base_name(name) not in args.exclude}
+                   if base_name(name) not in manual and base_name(name) not in args.exclude
+                   and TIERS.get(base_name(name)) != "deep"}
         for name in sorted(changed):
             # A pass counts for a changed harness only if it held over enough runs.
             if name not in chosen and records.get(name, {}).get("rounds", 1) < args.flake_rounds:
@@ -2511,21 +2740,7 @@ def main():
             finished_run([])
         return 0
 
-    # The probes the selected harnesses built last time, here or (for those that never ran here) in another
-    # worktree. A harness with no record builds its own: building every probe for it would be ~275 binaries.
-    artifacts, built_by, tests = [], {}, []
-    for name in selected:
-        record = records.get(name) or {}
-        if "artifacts" not in record or "tests" not in record:
-            # A record from before `tests` was recorded takes another worktree's test selections meanwhile.
-            template = SHARED / "dependencies" / f"{name}.json"
-            shared = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
-            record = {**shared, **record} if "artifacts" in record else shared
-        built_by[name] = recorded_artifacts(record)
-        for artifact in built_by[name]:
-            if artifact not in artifacts:
-                artifacts.append(artifact)
-        tests += [selection for selection in record.get("tests", []) if selection not in tests]
+    artifacts, built_by, tests = recorded_builds(selected, records)
     config = host_config()
     hosts = [host for host in (config.get("default", []) if args.hosts is None else args.hosts.split(","))
              if host and host != HOST]
@@ -2576,13 +2791,15 @@ def main():
     finished_run(failed)
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed in {elapsed / 60:.1f} min.")
     report_retries(results, known_flaky(config))
+    report_flaky_passed(results, known_flaky(config))
     report_decisions(local.decisions if local else None)
     known = known_failing(config)
     blocking, again, passed = split_known_failing(results, known)
     report_known_failing(again, passed, known)
     # The new failures' logs first: they are what fails the run.
     for index, name in enumerate(blocking + again):
-        log = STATE_DIR / 'logs' / (name + '.log')
+        first_log = STATE_DIR / 'logs' / (name + '.first-run.log')
+        log = first_log if results[name].get("retried") and first_log.exists() else STATE_DIR / 'logs' / (name + '.log')
         print(f"  {name}: {log}")
         # The end of a harness's output says why it failed, and CI shows only this output.
         if index < FAILURE_TAILS:

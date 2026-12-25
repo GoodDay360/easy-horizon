@@ -1,0 +1,2 @@
+horizon-client game::mace::mace_dragon_smash_tests::a_smash_on_a_dragon_part_stops_the_fall_and_pushes_the_mobs_around_the_dragon lib daily resources
+horizon-client game::mace::mace_dragon_smash_tests::a_smash_on_the_dragon_is_mace_smash_damage lib daily resources

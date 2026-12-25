@@ -1,8 +1,8 @@
 diff --git a/launcher/src/lib.rs b/launcher/src/lib.rs
-index fa54f21608..2ad0dd775f 100644
+index 0f2620bfd5..21dd3983e9 100644
 --- a/launcher/src/lib.rs
 +++ b/launcher/src/lib.rs
-@@ -41,6 +41,7 @@ mod native_cache;
+@@ -44,6 +44,7 @@ mod native_cache;
  pub mod native_fit;
  pub mod native_mods;
  pub mod native_status;

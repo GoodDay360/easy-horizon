@@ -15,6 +15,10 @@
 //! correction a veto sends is not heard either.
 
 use super::{HostEvent, Hub};
+use crate::lan::{
+    guest::{GuestMove, MoveOrigin},
+    prediction::MoveBoundary,
+};
 
 /// How many ticks a report may stay pending, the tick it was held at the first of them: it can be
 /// ruled on up to the 20th tick, and the 21st finds it out of time, dropped with the correction and
@@ -67,6 +71,9 @@ pub struct Accepted {
     pub flags: u8,
     /// The box rests on something at `to`.
     pub stands: bool,
+    /// `(verticalCollision, verticalCollisionBelow)` when the move checked vertical motion (or
+    /// cleared both for `noPhysics`). `None` leaves the previous flags unchanged.
+    pub vertical_collision: Option<(bool, bool)>,
     /// `clientIsFloating`, from this report.
     pub floating: bool,
     /// It hovers, excused until a deadline (`Hub::hover_excused`).
@@ -90,7 +97,7 @@ pub struct PendingMove {
     pub since: u64,
     /// The guest's teleport counter and level then: a teleport or a level change since drops it.
     pub teleports: i32,
-    pub dimension: String,
+    pub dimension: horizon_core::LevelName,
     /// The last reported location when it was held: what the hook is told it moves from.
     pub from: ([f64; 3], [f32; 2]),
     /// The hub paused the guest's turn for the ruling already (once: a report nobody rules on does
@@ -140,7 +147,7 @@ impl Hub {
             let (since, conn) = (self.ticks, self.guests[i].conn);
             let (teleports, dimension) = {
                 let g = &self.guests[i];
-                (g.teleport_counter, g.dimension.clone())
+                (g.teleport_counter, g.dimension)
             };
             let held = PendingMove {
                 report: m,
@@ -159,7 +166,7 @@ impl Hub {
             events.push(HostEvent::PlayerMove(conn));
             return;
         }
-        self.commit_move(i, m, events);
+        self.commit_move(i, m, hearing, events);
         // Committed in place: the baseline follows it, except on a teleport's confirmation, which
         // leaves it at the teleport's destination.
         if hearing != Hearing::Confirmation {
@@ -219,42 +226,85 @@ impl Hub {
     }
 
     /// `handlePlayerPositionChange`'s commit: the report becomes the player's state.
-    fn commit_move(&mut self, i: usize, m: Accepted, events: &mut Vec<HostEvent>) {
+    fn commit_move(
+        &mut self,
+        i: usize,
+        m: Accepted,
+        hearing: Hearing,
+        events: &mut Vec<HostEvent>,
+    ) {
+        let recording = self.recording();
         let Accepted {
             to,
             yaw,
             pitch,
             flags,
             stands,
+            vertical_collision,
             floating,
             hover_excused,
             glide_support,
             ..
         } = m;
-        self.guests.update(i, |g| {
+        self.guests.update_nameless(i, |g| {
+            if g.moves.is_empty() {
+                g.moves_from_ground = g.on_ground;
+                g.moves_origin = MoveOrigin {
+                    boundary: g
+                        .movement_boundary
+                        .filter(|&(_, at)| at == g.position)
+                        .map(|(boundary, _)| boundary),
+                    teleport: g.teleport_counter,
+                    horizontal_collision: g.horizontal_collision,
+                    vertical_collision: g.vertical_collision,
+                    vertical_collision_below: g.vertical_collision_below,
+                    rests_on_ground: g.rests_on_ground,
+                };
+            }
+            let boundary = g
+                .record
+                .as_deref()
+                .filter(|_| recording)
+                .and_then(|r| match hearing {
+                    Hearing::Heard => r.report_boundary(to, m.has_position),
+                    Hearing::Confirmation => Some(MoveBoundary::Teleport(r.ended())),
+                    Hearing::Crossing => None,
+                });
+            g.movement_boundary = boundary.map(|boundary| (boundary, to));
             g.client_is_floating = floating;
             g.hover_excused = hover_excused;
             g.glide_support = glide_support;
             // Entity.move's verticalCollisionBelow, which the check above reads of the last move.
             g.rests_on_ground = stands;
+            let horizontal_collision = flags & 2 != 0;
+            g.horizontal_collision = horizontal_collision;
+            if let Some((vertical, below)) = vertical_collision {
+                g.vertical_collision = vertical;
+                g.vertical_collision_below = below;
+            }
             g.accept_move(to);
             // ServerChunkCache.move: its pairs are checked again.
             g.moved = true;
             let moved = [0, 1, 2].map(|k| g.position[k] - g.previous_position[k]);
-            if g.moves.is_empty() {
-                g.moves_from_ground = g.on_ground;
-            }
             let on_ground = flags & 1 != 0;
-            if g.on_ground && !on_ground && moved[1] > 0.0 && !g.spectator() {
+            if g.on_ground && !on_ground && moved[1] > 0.0 {
                 events.push(HostEvent::Jump {
                     conn: g.conn,
                     from: g.previous_position,
                     yaw: g.yaw,
                 });
             }
-            g.moves.push((moved, on_ground));
-            g.known_movement = moved;
-            g.movement_this_tick = true;
+            g.moves.push(GuestMove {
+                from: g.previous_position,
+                to,
+                on_ground,
+                horizontal_collision,
+                vertical_collision: g.vertical_collision,
+                vertical_collision_below: g.vertical_collision_below,
+                rests_on_ground: stands,
+                boundary,
+            });
+            g.set_known_movement(moved, true);
             g.yaw = yaw;
             g.pitch = pitch.clamp(-90.0, 90.0);
             g.head_yaw = g.yaw;
@@ -351,7 +401,7 @@ impl Hub {
             return;
         }
         let mut events = Vec::new();
-        self.commit_move(i, p.report, &mut events);
+        self.commit_move(i, p.report, Hearing::Heard, &mut events);
         self.pending_kicks.extend(events);
     }
 }

@@ -1,6 +1,8 @@
-# Benchmark: Horizon vs vanilla 26.3
+# Client benchmarks
 
-`tools/perf_bench.py` measures Horizon, the vanilla 26.3 client, and vanilla with performance mods on the same machine, world, and camera path, computing every number with the same code. This page says what it measures, how it keeps the comparison fair, what it can't control, and how to reproduce it. The results are in [Results](#results).
+The [Windows results quoted in the README](../benchmarks/perf/windows-9800x3d-5080-2026-10-29.md) compare Horizon v0.2.97 with Java Edition 26.3, with and without performance mods. The current checkout targets 26.4.1.
+
+`tools/perf_bench.py` measures each client on the same machine, world and camera path. You can [inspect the saved runs](#results) without installing the game or [run a new comparison](#reproduce-it) on your own machine.
 
 ## What is measured
 
@@ -20,7 +22,7 @@ One game is started per window size (1280x720 and 1920x1080 by default) and rend
 - **Same world and path.** Same seed and world type; same paths, yaw and pitch, same flight speed; the same steps in the same order. Vanilla is driven by a small dev-only Fabric mod (`mods/horizon/src/bench`), which only calls the game's own code: it creates the world with `WorldOpenFlows.createFreshLevel` as the Create World screen does, teleports with `/tp`, sets the time with `/time set`, and places the player on the path each frame as Horizon's `horizon-ctl fly` does.
 - **Warm-up excluded.** Each scene's flight starts only after its chunks are loaded and drawn and 2 seconds have passed; the load itself is reported separately. JIT warm-up of the JVM during the first scene is part of vanilla's real behaviour and is not removed.
 - **The same statistics code.** Horizon returns its raw frame times (`horizon-ctl fly ... raw`) and the vanilla mod writes its own; `stats()` in the driver computes every figure for both.
-- **Vanilla as players run it.** Your own 26.3 client jar and libraries (as the official launcher installs them for your OS), the official launcher's default JVM arguments (`-Xmx2G` and its G1 options) and the version manifest's JVM flags (`-XX:StackShadowPages=32`, without which vanilla crashes on about half its starts on Windows), Java 25. The game's assets index is not used, so neither game plays sound (Horizon runs with `HORIZON_NO_AUDIO=1`, vanilla with OpenAL's null device); textures, models and shaders come from the client jar as usual.
+- **Vanilla as players run it.** The driver uses your client jar and libraries from the official launcher, Java 25, the launcher's default JVM arguments (`-Xmx2G` and its G1 options) and the version manifest's JVM flags. On Windows, 26.3 needed `-XX:StackShadowPages=32` to avoid frequent crashes at startup. Both games run without sound (Horizon with `HORIZON_NO_AUDIO=1`, vanilla with OpenAL's null device). Textures, models and shaders come from the client jar as usual.
 - **Performance mods.** `--game vanilla-mods` adds the Fabric builds for 26.3 of Sodium, Lithium, FerriteCore and ImmediatelyFast, the versions pinned with their hashes in `tools/benchmark-deps/mods.lock.json` (downloaded from Modrinth, never committed), plus Fabric API if one of them needs it.
 
 ## Known caveats
@@ -41,6 +43,8 @@ horizon-client --benchmark standard --render-distance 16
 ```
 
 It starts at the title screen, creates the world `horizon-benchmark` (seed 1234, creative; the next run replaces it, and it never touches a world it didn't create), flies the four scenes as above, writes a report to `benchmarks/` in the game folder and quits. `--benchmark village` (or `forest`, `ocean`, `mountain`) flies one scene. For the run only, VSync is off, the frame rate unlimited and the game doesn't pause or slow down without focus; your options are not changed. Your other settings (render distance unless given, graphics, window size) are used as they are, and stored in the report, so compare reports with the same conditions.
+
+The benchmark ignores local keyboard, mouse and gamepad input. Close the game window to stop the run.
 
 ### A fixed trip
 
@@ -80,14 +84,15 @@ The report is the [benchmark report format](benchmark-report.md): startup to the
 
 ## Reproduce it
 
-You need Horizon built (`cargo build --release -p horizon-game -p horizon-client-lib --bins`) and its resources prepared from your own copy of 26.3 (which also provides `.local/minecraft/26.3`, the vanilla client the driver starts), Java 25 with `javac`, and Python 3.11 or newer.
+For a new run, use the Minecraft version pinned in [research-lock.json](../research-lock.json). Install Java 25 with `javac` and Python 3.11 or newer. Prepare the [vanilla client](parity-workflow.md#reading-vanilla) in `.local/minecraft/26.4.1` and [Horizon resources](native-client.md#run-from-a-checkout) in `.local/horizon-client/26.4.1` from your own copy. Build Horizon with `cargo build --release -p horizon-game -p horizon-ctl --bins`.
 
 ```sh
 python3 tools/perf_bench.py --game horizon --label horizon-mine
 python3 tools/perf_bench.py --game vanilla --label vanilla-mine
-python3 tools/perf_bench.py --game vanilla-mods --label mods-mine
-python3 tools/perf_bench.py --table horizon-mine vanilla-mine mods-mine
+python3 tools/perf_bench.py --table horizon-mine vanilla-mine
 ```
+
+For a third run with `--game vanilla-mods`, first check that [the locked Fabric mods](../tools/benchmark-deps/mods.lock.json) target the same Minecraft version as the vanilla client. They currently target 26.3, so leave this run out of a 26.4.1 comparison.
 
 Options: `--distances 8,16`, `--sizes 1920x1080`, `--scenes village,ocean`, `--seconds 20`, `--repeats 5`, `--heap 4G` (vanilla), `--offscreen` (Horizon, for locked or headless sessions). Results go to `benchmarks/perf/<label>-rd<N>.json` at 1280x720 and `<label>-1080p-rd<N>.json` at 1920x1080 (other sizes `<label>-<W>x<H>-rd<N>.json`; `--table` takes those labels), one [benchmark report](benchmark-report.md) per window size and render distance (the same format the game's `--benchmark` and the launcher write), with the load average before each game; each game's log, and the vanilla driver's event log, stay in `.local/perf-bench/`. Keep the machine otherwise idle, plugged in, and the window on a screen. `PERF_BENCH_TRACE=<file>` appends each load's timeline to that file, one JSON line per sample: Horizon's status every 50 ms after a line for each teleport (resident and generated chunks, chunks still pending, stage counts), and the vanilla driver's loaded chunk count and the chunks it holds within the render distance minus one; compare when the columns arrive with when the load ends.
 
@@ -103,7 +108,70 @@ python3 tools/perf_bench.py --table stress-horizon stress-vanilla
 
 Besides the FPS table, `--table` then gives each scene's median frame CPU time (Horizon), client tick time and resident memory. Chests stay closed: opening them needs a player, which neither driver has. The stress scenes use 26.3's command syntax, so they are not for `--game neoforge`.
 
-On Windows, run `python tools\perf_bench.py ...` the same way. Horizon's control endpoint there is a localhost TCP port, which the game writes to a `.json` file in the temporary folder. `--build` can point at an installed release (`%APPDATA%\horizon-launcher\versions\vX.Y.Z`, with `--resources` its `.local\horizon-client\26.3`), and the report then gives that release's version.
+On Windows, run `python tools\perf_bench.py ...` the same way. Horizon's control endpoint there is a localhost TCP port, which the game writes to a `.json` file in the temporary folder. For an installed release, point `--build` at `%APPDATA%\horizon-launcher\versions\vX.Y.Z` and `--resources` at that release's matching `.local\horizon-client\<Minecraft version>` folder. The report then gives that release's version.
+
+### Single-point TNT chain
+
+Run a fresh creative world per trial with prepared resources for the chosen binary.
+Start at side 10 (1,000 blocks). Double the side for eight times as many blocks.
+Large runs can exhaust memory. Keep the client, driver, presentation mode and
+window size fixed across trials unless that is what you are comparing.
+
+```sh
+python3 tools/tnt_chain_bench.py --client target/fast/horizon-client \
+    --resources .local/horizon-client/26.4.1 --side 10 --repeats 3 --out /tmp/chain-10
+```
+
+The tool runs offscreen by default. Add `--windowed` to measure presentation.
+It builds a floating cube near Y=200 at seed 42, watches from Z=96.5 with
+render and simulation distances of 12, then powers one face with a single
+redstone block. The temporary world is discarded. Choose a new output directory
+for each trial.
+
+Use `--repeats N` for N independent launches in sequence (default 1). Multiple
+trials get `run-001/`, `run-002/`, etc. A single trial writes directly to the
+output directory. Only a complete series produces the top-level
+[`report.json`](benchmark-report.md). The scenario includes the cube dimensions.
+Each local `summary.json` includes the one-minute load average before and after
+the trial where available. Keep busy runs out of published comparisons.
+The report summarizes trials with equal weight. One trial has no standard
+deviation or confidence interval. Do not combine windowed and offscreen data.
+
+- `tnt_trial` frame statistics cover the whole trial from baseline through
+  recovery. They use the client's individual frame durations, including the
+  fuse delay. The chain-only rate comes from the counters below.
+- `samples.csv` records cumulative frame and client tick counters and sampled
+  active TNT about every 200 ms. Each rate uses the elapsed time since the
+  previous reply, including stalls. Negative times cover the pre-ignition baseline.
+- `summary.json` reports the three-second baseline, peak observed active TNT,
+  and chain throughput from the sample before multiple TNT entities first appear
+  to the first zero of the final quiet period. Recovery spans at least 40 client
+  ticks with no active TNT observed. Client ticks/s do not measure server TPS.
+  An inactive entity count cannot prove every TNT block exploded.
+- A failed ignition, client exit, stalled reply (10 seconds during sampling) or
+  deadline (`--timeout`, default 60 seconds after ignition) gives a nonzero exit.
+  Check `complete` before comparing runs. Keep partial samples for diagnosing
+  stalls and inspect `client.log` for startup or renderer errors.
+
+#### Server tick sprint
+
+For the workload in [#26058](https://github.com/horizon-rust/horizon/issues/26058)
+and [#26109](https://github.com/horizon-rust/horizon/pull/26109), use:
+
+```sh
+python3 tools/tnt_chain_bench.py --client target/fast/horizon-client \
+    --resources .local/horizon-client/26.4.1 --mode tick-sprint --out /tmp/tnt-sprint
+```
+
+This mode defaults to a 22³ cube and one 400-tick sprint. It freezes the
+integrated server, counts the TNT, powers the center of the positive Z face,
+then runs `/tick sprint 400`. The server returns to its frozen state. A missing
+completion message, incorrect game-time delta or no secondary block removal
+invalidates the run. Inspect the remaining blocks and active entities for
+unfinished chains. The fixed tick budget measures server work, so this mode
+writes no frame samples. The scene and ignition location follow this tool's
+conventions. The upstream PR specifies the size and sprint, and alternated
+two builds for four rounds each. A single run cannot establish a speedup.
 
 ## Headless engine baselines
 
@@ -149,6 +217,40 @@ For a before/after comparison, use the same input, release profile, allocator
 and CPU affinity. Run the programs one at a time on an idle machine. Recheck
 their output counts; a faster run that did less work is not a baseline.
 
+### Mob tick microbenchmark
+
+Server benchmarks of mob ticking and natural spawning move by +-20% MSPT between runs: the mob count is whatever a live world rolled, and a shared VM drifts. `mob_tick_bench` instead builds one fixed world in-process — a flat stone floor with a grass patch and a pond, one player at the origin, and a seeded, fixed set of ~1500 persistent mobs (chickens, cows, sheep, pigs, zombies, skeletons, spiders, villagers, cod in the pond, bats) — and ticks the block, item and mob phases (`tick_blocks`, `tick_items`, `tick_mobs`, inside which `spawn_natural` runs). Each repeat resets the mob list, the level random, the game time and the entity-id counter to the same seed, so every repeat ticks an identical world: the program prints each repeat's entity count and state hash and fails (exit 2) if they differ. Phase times come from the tick spans (`creature_prepare`, `creature_loop`, the `creature_*` finish laps, `spawn_natural` and its `sn_*` laps, `tick_blocks`, `tick_items`), reported as ns/tick median, min and p90 over the repeats, plus the wall total. `--spawning off` sets the `spawn_mobs` gamerule off, which keeps the `spawn_natural` scan but makes no attempts.
+
+```sh
+cargo build --locked --release -p horizon-client --example mob_tick_bench --features mob-tick-bench
+./target/release/examples/mob_tick_bench --resources .local/horizon-client/26.4.1 \
+    [--mobs 1500] [--ticks 80] [--repeats 15] [--seed 1234] [--spawning on|off] [--json out.json]
+```
+
+On a Blacksmith testbox (the usual place for server numbers), copy the prepared resources over first, then build and run base and branch on the same box, alternately, with at least 10 repeats each, and compare medians:
+
+```sh
+cd "$(git rev-parse --show-toplevel)"
+blacksmith testbox warmup testbox.yml --ref testbox/agents --idle-timeout 15   # note the tbx_… id
+# copy .local/horizon-client/26.4.1 to ~/.local/horizon-client/26.4.1 on the box (see server benchmarks)
+blacksmith testbox run --id <id> "set -o pipefail; cargo build --locked --release -p horizon-client --example mob_tick_bench --features mob-tick-bench && ./target/release/examples/mob_tick_bench --resources ~/.local/horizon-client/26.3 --json ~/mob-base.json"
+# the same at the branch, then alternate base/branch runs a few times and take the medians
+blacksmith testbox stop --id <id>
+python3 tools/mob_tick_compare.py base.json branch.json   # per-phase median delta %
+```
+
+A phase whose median moves by more than the run-to-run spread of the same commit (check by running one build three times back to back) is VM noise, not a result. The harness lives in `crates/horizon-client/src/game/mobs/mob_tick_bench.rs` behind the `mob-tick-bench` feature, which no shipped build enables.
+
+### Structure reach microbenchmark
+
+Natural spawning asks which structures reach a position on every attempt (`structures::reaching`, reached from `reaches_in` via `mobs_at`), but neither bench above exercises it: `spawning_bench` stubs `structures_at` and `mob_tick_bench`'s fixture chunks carry no structure references. `structures_reach_bench` drives `reaching` directly over a fixed fixture (a 128-piece fortress, a bastion sharing its start chunk, an unwanted mineshaft and a settled shipwreck) at a fixed position sequence, hashing every reach result: the hash is the outcome gate for a change to the test (`--expect-hash` against a base run's hash), and `--small` (2000 probes, 1 repeat) is the callgrind mode for exact instruction counts. The harness lives in `crates/horizon-client/src/game/administration/structures_bench.rs` behind the `structures-reach-bench` feature, which no shipped build enables.
+
+```sh
+cargo build --locked --release -p horizon-client --example structures_reach_bench --features structures-reach-bench
+./target/release/examples/structures_reach_bench [--small] [--iters N] [--repeats N] [--expect-hash HASH] [--json]
+valgrind --tool=callgrind ./target/release/examples/structures_reach_bench --small
+```
+
 ## Frame pacing
 
 `tools/pacing_bench.py` measures smoothness rather than throughput: every frame of the sessions where players see
@@ -171,6 +273,10 @@ only the spans' CPU times mean anything.
 
 ## Results
 
-Saved runs go to `benchmarks/perf/`; `--table` prints them as Markdown.
+To print the October 2026 Windows comparison from the nine saved reports in [benchmarks/perf](../benchmarks/perf/), run this from the repository root. It reads the JSON files without starting either game.
+
+```sh
+python3 tools/perf_bench.py --table horizon-win-9800x3d-5080 vanilla-win-9800x3d-5080 vanilla-mods-win-9800x3d-5080
+```
 
 - [Horizon v0.2.97 vs vanilla 26.3 on Windows 11, Ryzen 7 9800X3D + RTX 5080](../benchmarks/perf/windows-9800x3d-5080-2026-10-29.md) (2026-10-29)

@@ -128,6 +128,8 @@ mod sweep_tests {
         movement_only: bool,
         wither: std::sync::Arc<std::sync::Mutex<Option<mod_api::EffectKey>>>,
         speed: std::sync::Arc<std::sync::Mutex<Option<mod_api::EffectKey>>>,
+        stuck: bool,
+        reset_fall_distance: bool,
         kill_after: Option<usize>,
         panic_after: Option<usize>,
     }
@@ -172,6 +174,20 @@ mod sweep_tests {
                 mod_api::InsideEffect::Freeze,
                 mod_api::EntityWrite::Push([0.5, 0.0, 0.0]),
             );
+            if self.reset_fall_distance {
+                event.run_after(
+                    mod_api::InsideEffect::Freeze,
+                    mod_api::EntityWrite::ResetFallDistance,
+                );
+            }
+            if self.stuck {
+                event.run_after(
+                    mod_api::InsideEffect::Freeze,
+                    mod_api::EntityWrite::StuckIn([0.5, 0.25, 0.5]),
+                );
+                event.apply(mod_api::InsideEffect::Freeze);
+                event.request(mod_api::InsideWrite::DestroyBlock { drop: false });
+            }
             if let Some(wither) = *self.wither.lock().unwrap() {
                 event.run_after(
                     mod_api::InsideEffect::Freeze,
@@ -260,42 +276,94 @@ mod sweep_tests {
         runs: impl FnOnce(&mut horizon_client::motion::MotionWorld) -> crate::Result<()>,
     ) -> (f64, f64, bool) {
         use horizon_client::motion::MotionWorld;
-        let before = game.player.as_ref().unwrap().velocity.x;
-        let crate::game::Game {
-            world,
-            pack,
-            motion,
-            health_resources,
-            damage_hooks,
-            loop_context,
-            collision,
-            player,
-            ..
-        } = game;
-        let entities: [horizon_core::geometry::Aabb; 0] = [];
-        horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+        let player = game.player.as_ref().unwrap();
+        let before = player.velocity.x;
+        let client_side = player.client_side;
+        let sweep = |game: &mut Game<'_>| {
             let mut w = MotionWorld {
                 tag_items: None,
-                block_registries: Some(&pack.block_registries),
-                loop_context,
-                damage_hooks,
-                entities: &entities,
-                player: player.as_mut().unwrap(),
-                scene: world,
-                assets: &pack.assets,
-                collision_binding: collision,
-                resources: motion,
-                health: health_resources,
+                block_registries: Some(&game.pack.block_registries),
+                loop_context: &game.loop_context,
+                damage_hooks: &game.damage_hooks,
+                entities: &[],
+                player: game.player.as_mut().unwrap(),
+                scene: &mut game.world,
+                assets: &game.pack.assets,
+                collision_binding: game.collision,
+                resources: game.motion,
+                health: &game.health_resources,
             };
             runs(&mut w).unwrap();
-        });
+        };
+        if client_side {
+            horizon_client::block_contact::in_client_level("minecraft:overworld", || {
+                game.with_client_motion_random(sweep)
+            });
+        } else {
+            horizon_client::block_contact::in_level(Some("minecraft:overworld"), || sweep(game));
+        }
         let player = game.player.as_ref().unwrap();
         (before, player.velocity.x, player.health.dead_or_dying())
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn local_player_predicts_part_movement_without_authoring_server_effects() {
+        let part = InsidePart {
+            stuck: true,
+            ..Default::default()
+        };
+        let mods = install_inside_mod("inside-client-movement", &part);
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                let mut player = horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(0.5, 100.0, 0.5),
+                )
+                .unwrap();
+                player.client_side = true;
+                game.player = Some(player);
+                use horizon_core::random::{LegacyRandom, RandomSource};
+                let mut expected = LegacyRandom::new(47);
+                *game.particles.level_random() = expected.clone();
+                let server = game.world.random.state();
+                let (before, after, died) = sweep_game_player(game);
+                // Each stone contact drew one long from its HitLevel.
+                expected.next_long();
+                expected.next_long();
+                assert_eq!(
+                    game.particles.level_random().next_long(),
+                    expected.next_long()
+                );
+                assert_eq!(game.world.random.state(), server);
+                let player = game.player.as_ref().unwrap();
+                assert!(!died);
+                assert_eq!(after - before, 1.0, "both client contacts push");
+                assert_eq!(
+                    player.stuck_multiplier,
+                    horizon_core::geometry::Vec3::new(0.5, 0.25, 0.5)
+                );
+                assert!(!player.in_powder_snow, "the part cannot freeze the client");
+                assert!(!player.events.iter().any(|event| matches!(
+                    event,
+                    horizon_client::motion::MotionEvent::InsideEffect { .. }
+                )));
+                game.drain_entity_inside();
+                for x in [1, 2] {
+                    let state = game.world.block(x, 100, 0);
+                    assert_eq!(
+                        game.pack.assets.registry.state(state).unwrap().name,
+                        "minecraft:stone"
+                    );
+                }
+            });
+        });
+    }
+
     /// A listening part is told mid-walk, in walk order, and its typed writes reach
-    /// the player in this tick: both pushes add, and the wither effect event lands
-    /// for the server's `give_player_effect`, which runs before this tick's effect
+    /// the player in this tick: both pushes add, and the effect event lands for
+    /// the server's `give_inside_effect`, which runs before this tick's effect
     /// tick.
     #[test]
     #[ignore = "daily"]
@@ -893,6 +961,106 @@ mod sweep_tests {
                     "a removed projectile is not walked"
                 );
                 assert!((arrow.velocity.x - before).abs() < 1e-9);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_projectile_contact_reset_keeps_the_current_descent() {
+        use crate::game::creatures::ProjWorld;
+        use crate::game::entity::Entity;
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        use horizon_core::geometry::Vec3;
+
+        let part = InsidePart {
+            reset_fall_distance: true,
+            ..InsidePart::default()
+        };
+        let mods = install_inside_mod("inside-shot-fall", &part);
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+                );
+                game.world.set(1, 100, 0, stone).unwrap();
+                for (x, post_reset, expected) in
+                    [(1.5, false, 1.0), (3.5, false, 5.0), (1.5, true, 0.0)]
+                {
+                    let mut shot =
+                        Projectile::new(ProjectileKind::Snowball, Vec3::new(x, 101.5, 0.5), None);
+                    shot.id = 9;
+                    shot.no_gravity = true;
+                    shot.velocity.y = -1.0 / f64::from(0.99_f32);
+                    shot.fall_distance = 4.0;
+                    shot.tick_through(&ProjWorld {
+                        w: &game.mob_world_base(&[]),
+                        targets: &[],
+                        border: None,
+                    });
+                    if post_reset {
+                        // The explicit reset used by an entity-tick Post hook.
+                        Entity::reset_fall_distance(&mut shot);
+                    }
+                    horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                        game.sweep_projectile_inside(&mut shot);
+                    });
+                    assert_eq!(shot.fall_distance, expected);
+                }
+
+                // The snowball's box grazes these blocks while its ray stays
+                // outside them. Honey resets the fall between the two parts.
+                let honey = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:honey_block")
+                    .unwrap();
+                for (y, block) in [(102, stone), (101, honey), (100, stone)] {
+                    game.world.set(5, y, 10, block).unwrap();
+                }
+                let mut shot =
+                    Projectile::new(ProjectileKind::Snowball, Vec3::new(6.1, 102.5, 10.5), None);
+                shot.id = 9;
+                shot.no_gravity = true;
+                shot.velocity.y = -2.0 / f64::from(0.99_f32);
+                shot.fall_distance = 4.0;
+                assert!(
+                    shot.tick(&ProjWorld {
+                        w: &game.mob_world_base(&[]),
+                        targets: &[],
+                        border: None,
+                    })
+                    .0
+                );
+                assert_eq!(
+                    shot.fall_distance, 2.0,
+                    "the honey slide reset the old fall"
+                );
+                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                    game.sweep_projectile_inside(&mut shot);
+                });
+                assert_eq!(shot.fall_distance, 2.0);
+                assert_eq!(
+                    *part.contacts.lock().unwrap(),
+                    [[1, 100, 0], [1, 100, 0], [5, 102, 10], [5, 100, 10]]
+                );
+                let falls: Vec<_> = part
+                    .swept
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|contact| contact.fall_distance)
+                    .collect();
+                assert_eq!(falls, [4.0, 0.0, 4.0, 0.0]);
             });
         });
     }

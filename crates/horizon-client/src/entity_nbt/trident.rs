@@ -1,7 +1,7 @@
 //! Thrown tridents: `AbstractArrow`, `Projectile` and `ThrownTrident` save data.
 use super::{
-    Base, Pickup, Tag, Vec3, flag, float, item_from_nbt, item_to_nbt, motion, number, owner_uuid,
-    position, put, rotation, string, text,
+    Base, Pickup, Tag, Vec3, flag, float, item_from_nbt, item_to_nbt, loaded_motion, number,
+    owner_uuid, position, put, rotation, string, text,
 };
 
 /// A thrown trident as `AbstractArrow` + `ThrownTrident` save it.
@@ -14,9 +14,17 @@ pub struct TridentSave<'a> {
     pub life: i32,
     pub shake: i32,
     pub dealt_damage: bool,
+    /// `AbstractArrow.isCritArrow`, saved as `crit`.
+    pub critical: bool,
+    /// `AbstractArrow.baseDamage`, saved as `damage`.
+    pub base_damage: f64,
+    /// `AbstractArrow.getPierceLevel`, saved as the byte `PierceLevel`.
+    pub pierce_level: i8,
     pub pickup: Pickup,
     pub left_owner: bool,
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: written only when set.
+    pub can_break: Option<&'a Tag>,
     pub owner: Option<[i32; 4]>,
     pub no_gravity: bool,
     /// `Entity.onGround`: a trident moves by `setPos`, so it keeps the loaded one.
@@ -48,6 +56,11 @@ pub fn trident_to_nbt(t: &TridentSave, uuid: [i32; 4], raw: Option<&Tag>) -> Tag
     if let Tag::Compound(map) = &mut tag {
         map.remove(&"LeftOwner".into());
         map.remove(&"Owner".into());
+        // `Projectile.addAdditionalSaveData`: can_break only when set.
+        map.remove(&"can_break".into());
+    }
+    if let Some(predicate) = t.can_break {
+        put(&mut tag, "can_break", predicate.clone());
     }
     if t.left_owner {
         put(&mut tag, "LeftOwner", Tag::Byte(1));
@@ -61,10 +74,10 @@ pub fn trident_to_nbt(t: &TridentSave, uuid: [i32; 4], raw: Option<&Tag>) -> Tag
         ("inGround", Tag::Byte(i8::from(t.in_ground))),
         // AbstractArrow.Pickup: 0 disallowed, 1 allowed, 2 creative only.
         ("pickup", Tag::Byte(t.pickup.byte())),
-        ("damage", Tag::Double(2.0_f64.to_bits())),
+        ("damage", Tag::Double(t.base_damage.to_bits())),
         ("HasBeenShot", Tag::Byte(i8::from(t.has_been_shot))),
-        ("crit", Tag::Byte(0)),
-        ("PierceLevel", Tag::Byte(0)),
+        ("crit", Tag::Byte(i8::from(t.critical))),
+        ("PierceLevel", Tag::Byte(t.pierce_level)),
         ("SoundEvent", string(t.sound_event)),
         ("item", item_to_nbt(t.item)),
         ("DealtDamage", Tag::Byte(i8::from(t.dealt_damage))),
@@ -90,9 +103,17 @@ pub struct TridentNbt {
     pub life: i32,
     pub shake: i32,
     pub dealt_damage: bool,
+    /// `crit`, or false when absent (`getBooleanOr("crit", false)`).
+    pub critical: bool,
+    /// `getDoubleOr("damage", 2.0)`.
+    pub base_damage: f64,
+    /// `getByteOr("PierceLevel", 0)`.
+    pub pierce_level: i8,
     pub pickup: Pickup,
     pub left_owner: bool,
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`, saved as the top-level `can_break` key.
+    pub can_break: Option<Tag>,
     pub owner: Option<[i32; 4]>,
     pub no_gravity: bool,
     pub on_ground: bool,
@@ -108,7 +129,7 @@ pub fn trident_from_nbt(tag: &Tag) -> Option<TridentNbt> {
     let [yaw, pitch] = rotation(tag);
     Some(TridentNbt {
         position: position(tag)?,
-        motion: motion(tag),
+        motion: loaded_motion(tag),
         yaw,
         pitch,
         in_ground: flag(tag, "inGround"),
@@ -117,9 +138,16 @@ pub fn trident_from_nbt(tag: &Tag) -> Option<TridentNbt> {
         life: number(tag.get("life")).unwrap_or(0) as i16 as i32,
         shake: (number(tag.get("shake")).unwrap_or(0) as i8 as u8).into(),
         dealt_damage: flag(tag, "DealtDamage"),
+        critical: flag(tag, "crit"),
+        base_damage: float(tag.get("damage")).unwrap_or(2.0),
+        pierce_level: number(tag.get("PierceLevel")).unwrap_or(0) as i8,
         pickup: Pickup::from_byte(number(tag.get("pickup")).unwrap_or(0)),
         left_owner: flag(tag, "LeftOwner"),
         has_been_shot: flag(tag, "HasBeenShot"),
+        // `Projectile.readAdditionalSaveData`'s can_break.
+        can_break: tag
+            .get("can_break")
+            .and_then(crate::projectiles::can_break_predicate),
         owner: owner_uuid(tag),
         no_gravity: flag(tag, "NoGravity"),
         on_ground: flag(tag, "OnGround"),

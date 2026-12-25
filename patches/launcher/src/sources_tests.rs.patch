@@ -1,10 +1,10 @@
 diff --git a/launcher/src/sources_tests.rs b/launcher/src/sources_tests.rs
-index 5857daffc7..97f526629d 100644
+index f467a90d9f..cb9696d19f 100644
 --- a/launcher/src/sources_tests.rs
 +++ b/launcher/src/sources_tests.rs
-@@ -936,3 +936,66 @@ fn a_partial_name_in_use_is_skipped_and_a_failed_rename_cleans_up() {
-     assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
-     assert_eq!(fs::read_dir(&s.0).unwrap().count(), 4);
+@@ -986,3 +986,67 @@ fn atlauncher_local_version_json_is_accepted_without_network() {
+     assert!(mojang.urls.lock().unwrap().is_empty());
+     assert_linked(&linked, &dir, jar);
  }
 +
 +/// easy-horizon: an open-source library the folder lacks (the Modrinth App's 26.3 lacked
@@ -37,13 +37,14 @@ index 5857daffc7..97f526629d 100644
 +        let folder = s.0.join(".minecraft");
 +        s.write(".minecraft/versions/26.3/26.3.jar", CLIENT);
 +        s.write(".minecraft/versions/26.3/26.3.json", manifest.as_bytes());
-+        let imported = s.0.join("version/.local/minecraft/26.3");
++        let linked = s.0.join("linked");
++        let imported = linked.join("imported/26.3");
 +        let mojang = Mojang::new(served);
 +        let resolved = resolve(
 +            &folder,
 +            &pins,
 +            &[],
-+            &s.0.join("linked"),
++            &linked,
 +            Some(&imported),
 +            &|u| mojang.fetch(u),
 +            &|_| {},

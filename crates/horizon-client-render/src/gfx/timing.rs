@@ -36,6 +36,8 @@ const FAILED: u8 = 5;
 struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// What the frame in it was marked with (`GpuTimer::mark`).
+    mark: Option<u32>,
 }
 
 pub struct GpuTimer {
@@ -50,6 +52,8 @@ pub struct GpuTimer {
     markers: Option<Markers>,
     /// Slots resolved in this frame's commands, read back once it is submitted.
     resolved: Vec<usize>,
+    /// The marked frames' marks and GPU milliseconds, for their reader to drain.
+    pub marked: Vec<(u32, f32)>,
 }
 
 /// The marker passes: the start's compute pipeline, and the end's shader and
@@ -62,7 +66,7 @@ struct Markers {
 
 /// The start's one thread; the end's triangle over the whole target (the
 /// pass's scissor keeps one pixel), shading nothing it writes.
-pub(super) const MARKER: &str =
+pub(in crate::gfx) const MARKER: &str =
     "@vertex fn cover(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }
@@ -77,6 +81,12 @@ impl GpuTimer {
     }
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let inside_encoders = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        if !inside_encoders && device.limits().max_compute_invocations_per_workgroup == 0 {
             return None;
         }
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -99,6 +109,7 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
+                mark: None,
             })
             .collect();
         Some(Self {
@@ -130,6 +141,7 @@ impl GpuTimer {
                 }
             }),
             resolved: Vec::new(),
+            marked: Vec::new(),
         })
     }
     pub fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -151,6 +163,7 @@ impl GpuTimer {
         let slot = self.next;
         self.current = (self.slots[slot].state.load(Ordering::Acquire) == FREE).then_some(slot);
         let Some(slot) = self.current else { return };
+        self.slots[slot].mark = None;
         let index = 2 * slot as u32;
         let Some(markers) = &self.markers else {
             encoder.write_timestamp(&self.queries, index);
@@ -166,6 +179,12 @@ impl GpuTimer {
         });
         pass.set_pipeline(&markers.start);
         pass.dispatch_workgroups(1, 1, 1);
+    }
+    /// Marks this frame, if it is timed: its time also goes to `marked`.
+    pub fn mark(&mut self, mark: Option<u32>) {
+        if let Some(slot) = self.current {
+            self.slots[slot].mark = mark;
+        }
     }
     /// After the frame's last pass into `target` (the frame's own, of `format`).
     pub fn end(
@@ -262,7 +281,9 @@ impl GpuTimer {
                 let stamps: [u64; 2] = bytemuck::pod_read_unaligned(&data[..16]);
                 // A start marker that ran late (rare on Metal) leaves the frame untimed.
                 if let Some(ticks) = stamps[1].checked_sub(stamps[0]) {
-                    out.push((ticks as f64 * f64::from(self.period_ns) / 1e6) as f32);
+                    let ms = (ticks as f64 * f64::from(self.period_ns) / 1e6) as f32;
+                    out.push(ms);
+                    self.marked.extend(slot.mark.map(|mark| (mark, ms)));
                 }
             }
             slot.buffer.unmap();
@@ -272,7 +293,7 @@ impl GpuTimer {
 }
 
 /// The end marker's pipeline for a `format` target, every write masked.
-pub(super) fn end_pipeline(
+pub(in crate::gfx) fn end_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
@@ -309,19 +330,20 @@ mod tests {
     use super::*;
 
     fn mapped_timer() -> Option<(wgpu::Device, wgpu::Queue, GpuTimer)> {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        // WGL can hang while creating a test instance on Windows (#5238).
-        descriptor.backends = wgpu::Backends::PRIMARY;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        // `test_gpu::adapter` opens Windows instances with PRIMARY backends only,
+        // avoiding WGL hangs while creating test instances (#5238).
+        let adapter = crate::gfx::test_gpu::adapter()?;
         if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks TIMESTAMP_QUERY");
             return None;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: GpuTimer::features(&adapter),
-            ..Default::default()
-        }))
-        .unwrap();
+        let (device, queue) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: GpuTimer::features(&adapter),
+                ..Default::default()
+            },
+        )?;
         let mut timer = GpuTimer::new(&device, &queue).unwrap();
         queue.write_buffer(
             &timer.slots[0].buffer,

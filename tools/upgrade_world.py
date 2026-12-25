@@ -23,10 +23,44 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVER = lab.GAME / 'jars' / 'server.jar'
 
 
+def is_native_store_dir(store):
+    """Whether a chunks.horizon folder holds native records. An empty one holds none: it may
+    be an Anvil dimension named like a store that has not saved yet."""
+    if not store.is_dir():
+        return True
+    entries = list(store.iterdir())
+    if any(entry.name == 'commit.sec' or entry.suffix.lower() == '.sr' for entry in entries):
+        return True
+    return bool(entries) and not any(entry.is_dir() for entry in entries)
+
+
+def uses_native_storage(source):
+    if (source / 'level.horizon.dat').exists() or any(
+        (root / 'chunks.horizon').exists()
+        for root in (source, source / 'DIM-1', source / 'DIM1')
+    ):
+        return True
+    for store in (source / 'dimensions').rglob('chunks.horizon'):
+        parents = store.relative_to(source).parts[:-1]
+        if len(parents) < 3 or any(
+            name == 'chunks.horizon.backup'
+            or name.startswith('.chunk-convert-staging-') for name in parents[3:]
+        ):
+            continue
+        if is_native_store_dir(store):
+            return True
+    return False
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     source, dest = Path(sys.argv[1]), Path(sys.argv[2])
+    journal = source / '.chunk-convert-world'
+    if journal.exists() or journal.is_symlink():
+        sys.exit(f'{source} has an unfinished chunk storage conversion; finish it before running vanilla')
+    if uses_native_storage(source):
+        sys.exit(f'{source} uses native Horizon chunk storage; vanilla cannot upgrade it')
     if not (source / 'level.dat').is_file():
         sys.exit(f'{source} is not a world (no level.dat)')
     if dest.exists():
@@ -42,13 +76,17 @@ def main():
         server = subprocess.Popen(
             ['java', '-jar', str(SERVER), '--nogui', '--forceUpgrade', '--eraseCache'],
             cwd=scratch, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        stop_requested = False
         for line in server.stdout:
             sys.stdout.write(line)
-            if 'Done (' in line:
+            if not stop_requested and 'Done (' in line:
                 server.stdin.write('stop\n')
                 server.stdin.flush()
+                stop_requested = True
         if server.wait():
             sys.exit('vanilla upgrade failed')
+        if not stop_requested:
+            sys.exit('vanilla exited before finishing world startup')
         shutil.move(str(scratch / 'world'), str(dest))
     print(f'upgraded world written to {dest}')
 

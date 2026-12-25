@@ -101,8 +101,8 @@ computed once at load; they are not per-tick work.
 cargo horizon-mod build --wasm
 ```
 
-The command builds your crate with the pinned Rust toolchain (installed through rustup the first time, with
-`rust-src`), writes `mod.wasm` beside `horizon-mod.toml`, records it in a `[wasm]` section, and
+The command builds your crate with the pinned Rust toolchain (rustup installs it, or the `rust-src` and wasm target
+it lacks, the first time), writes `mod.wasm` beside `horizon-mod.toml`, records it in a `[wasm]` section, and
 packs `target/horizon-mod/<id>.hmod`. Let the tool write `[wasm]`; do not edit it by hand:
 
 ```toml
@@ -120,7 +120,7 @@ from the commit in your `[package.metadata.horizon] sdk`, then rebuild the mod a
 mod it depends on. An existing `.hmod` keeps its old imports until it's rebuilt:
 
 ```sh
-cargo install --locked --git https://gitlab.com/horizon-rust/horizon --rev <sdk commit> cargo-horizon-mod
+cargo install --locked --git https://github.com/horizon-rust/horizon --rev <sdk commit> cargo-horizon-mod
 ```
 
 A mod carries native code or wasm code, not both. A wasm mod has no `[native]` table.
@@ -141,7 +141,7 @@ transport changed between the 2026-11-18 Nightly (`dd67b76`) and the 2026-11-19 
 on the 2026-11-20 game, and players of the 18 November Nightly needed a build of their own.
 
 `mod.wasm` is a build output and stays out of Git, so in the
-[horizon-mods](https://gitlab.com/horizon-rust/horizon-mods) registry a wasm mod's source sits under
+[horizon-mods](https://github.com/horizon-rust/horizon-mods) registry a wasm mod's source sits under
 `native/` beside the native mods. Its `horizon-mod.toml` has a `[wasm]` table and no `[native]` one,
 and its registry entry's kind is `mod`, not `native-mod`.
 
@@ -190,6 +190,10 @@ mod whose library is missing or another build than the one it was linked against
 the Mods page. An optional dependency is built in with the Cargo feature of its id, so its crate's
 entry in `Cargo.toml` is `optional = true` under that id; an absent one is left out of the group at
 load, and `if_installed!` keeps the mod from calling it.
+
+A native library is the exception: list it in `horizon-mod.toml` only, never its crate in
+`Cargo.toml`. It isn't linked into the group, and the mod reaches it only through the game
+([Native and wasm mods depending on each other](../concepts/dependencies.md#native-and-wasm-mods-depending-on-each-other)).
 
 Mixins are native-only: wasm cannot declare `[[internals]]` or native transformations.
 
@@ -260,8 +264,11 @@ Each dependency group uses shared memory and one copy of the standard library; i
 core wasm shared modules, not components. A layout mismatch or an unresolved dependency is refused
 and named on the Mods page.
 
-The game limits execution time, memory and table usage. A trap or limit hit disables the affected
-group. APIs marked `Not on wasm` in their Rust documentation cannot be used by wasm mods.
+The game limits execution time, memory and table usage. A hook call's time budget counts the
+thread's CPU time, not wall time, so a thread the OS leaves unscheduled does not spend the
+budget; a wall-clock backstop interrupts at the next guest epoch check after a host call returns
+and cannot end a synchronous host call while it is blocked. A trap or limit hit
+disables the affected group. APIs marked `Not on wasm` in their Rust documentation cannot be used by wasm mods.
 
 ### Memory
 

@@ -5,24 +5,35 @@
 //!
 //! - a game folder inside a modpack's profile: the pack pins its mods by SHA-256 and updates as a
 //!   whole, when the player asks;
-//! - code mods, which update only when the player asks;
+//! - code mods, which update only when the player asks: a newer version the game loads is named,
+//!   and nothing is said when the installed one is the newest it loads;
 //! - a data pack: it lives in a world, not in the browser's list;
-//! - a version for another Minecraft than the one installed, and anything older than what is installed.
+//! - a version for another Minecraft than the one installed, and anything older than what is installed;
+//! - a version that needs another mod installed, turned on or changed, or that a mod turned on here
+//!   doesn't work with: the notice says which.
+//!
+//! Play doesn't wait for updates: a folder with no registry project installed fetches nothing, one
+//! updated in the last ten minutes isn't updated again, and the start's run in progress is stopped
+//! between two mods, to run again once the game exits ([`at_play`]). A session can so start a few
+//! minutes behind the registry.
 //!
 //! A content mod (`.hmod`) whose new version drops a block, item, entity, effect, menu or
 //! creative tab the installed one has waits for the player (its blocks would vanish from their
 //! worlds): the notice says which. The file an update replaces is kept in
 //! `mod-browser/replaced/` until the next start: an update cut short (a crash between moving the
 //! file and saving the list) is rolled back from it then.
-use super::{install_version_guarded, Files, Index};
-use crate::browser::{installed, Kind, SourceId};
+use super::{install_version_guarded, Files, Index, InstallPlanner, Loaded};
+use crate::browser::{installed, java, Kind, SourceId};
 use crate::i18n::trf;
 use horizon_platform::mod_package::index;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Where replaced files wait for the next start, and their list.
 const KEPT_DIR: &str = "mod-browser/replaced";
@@ -71,14 +82,17 @@ pub fn in_pack(home: &Path) -> bool {
     home.ends_with("home") && home.parent().is_some_and(super::pack::is_pack)
 }
 
+/// Whether `entry` is one automatic updates may move, whatever the index says.
+fn updatable(entry: &installed::Entry, ctx: &Context) -> bool {
+    entry.source == SourceId::Horizon
+        && !ctx.in_pack
+        && !crate::native_status::is_native_file(&entry.file)
+        && entry.kind != Kind::DataPack
+}
+
 /// Whether `entry` updates automatically, and to what.
 pub fn decide<'a>(index: &'a Index, entry: &installed::Entry, ctx: &Context) -> Decision<'a> {
-    let skip_native = crate::native_status::is_native_file(&entry.file);
-    if entry.source != SourceId::Horizon
-        || ctx.in_pack
-        || skip_native
-        || entry.kind == Kind::DataPack
-    {
+    if !updatable(entry, ctx) {
         return Decision::Skip;
     }
     let Some(p) = index.project(&entry.project) else {
@@ -87,17 +101,22 @@ pub fn decide<'a>(index: &'a Index, entry: &installed::Entry, ctx: &Context) -> 
     let Some(target) = super::installable(index, p) else {
         return Decision::Skip;
     };
+    match moves(p, entry, target) {
+        true => Decision::Update(target),
+        false => Decision::Skip,
+    }
+}
+
+/// Whether automatic updates may move `entry` to `target`, a version of its project `p`: a newer
+/// one for the same Minecraft, never a native mod.
+fn moves(p: &index::Project, entry: &installed::Entry, target: &index::Version) -> bool {
     // Versions are newest first: only forward, from a version the index still lists.
     let at = |version: &str| p.versions.iter().position(|v| v.version == version);
     let (Some(now), Some(next)) = (at(&entry.version), at(&target.version)) else {
-        return Decision::Skip;
+        return false;
     };
     let same_game = p.versions[now].game == target.game;
-    let native_next = p.kind == index::Kind::NativeMod;
-    if next >= now || !same_game || native_next {
-        return Decision::Skip;
-    }
-    Decision::Update(target)
+    next < now && same_game && p.kind != index::Kind::NativeMod
 }
 
 /// The blocks, items, entities, effects, menus and creative tabs a content mod adds.
@@ -157,57 +176,58 @@ fn save_kept(home: &Path, list: &[Kept]) -> Result<(), String> {
         let _ = fs::remove_file(&path);
         return Ok(());
     }
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let part = home.join(format!(
-        "mod-browser/.replaced.{}-{id}.part",
-        std::process::id()
-    ));
     let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let res = fs::write(&part, text).and_then(|()| fs::rename(&part, &path));
-    if let Err(e) = res {
-        let _ = fs::remove_file(&part);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    Ok(())
+    let mut part = tempfile::Builder::new()
+        .prefix(".replaced.")
+        .suffix(".part")
+        .tempfile_in(path.parent().unwrap_or(home))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut part, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    part.persist(&path)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Whether the browser's list has `kept`'s project at a newer version whose file is in place.
-fn finished(home: &Path, kept: &Kept) -> bool {
-    let list = installed::Installed::load(home);
-    let Some(now) = list.find(SourceId::Horizon, &kept.entry.project) else {
-        return false;
-    };
-    let hash = now.checksum.strip_prefix("SHA-256:").unwrap_or_default();
-    now.version != kept.entry.version
-        && now
-            .path(home)
-            .and_then(|p| index::sha256_file(&p).ok())
-            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
-}
-
-/// Puts `kept` back: its file where it was and its entry in the browser's list.
+/// Older launchers could leave a half-written archive behind with its old entry.
+/// Never resurrect a removed project or overwrite a later manual install.
 fn restore(home: &Path, kept: &Kept) -> Result<(), String> {
-    let (Some(target), copy) = (kept.entry.path(home), home.join(&kept.copy)) else {
-        return Err(format!("{} is outside the game folder", kept.entry.file));
-    };
-    fs::copy(&copy, &target).map_err(|e| format!("{}: {e}", target.display()))?;
-    let mut list = installed::Installed::load(home);
-    let ours =
-        |e: &installed::Entry| e.source == SourceId::Horizon && e.project == kept.entry.project;
-    if let Some(now) = list.entries.iter().find(|e| ours(e)) {
-        if now.file != kept.entry.file {
-            if let Some(path) = now.path(home) {
-                let _ = fs::remove_file(path);
-            }
-        }
+    let list = installed::Installed::load(home)?;
+    if list.find(SourceId::Horizon, &kept.entry.project) != Some(&kept.entry) {
+        return Ok(());
     }
-    list.entries.retain(|e| !ours(e));
-    list.entries.push(kept.entry.clone());
-    list.save(home)
+    let hash = kept
+        .entry
+        .checksum
+        .strip_prefix("SHA-256:")
+        .unwrap_or_default();
+    let matches =
+        |path: &Path| index::sha256_file(path).is_ok_and(|h| h.eq_ignore_ascii_case(hash));
+    if matches(&home.join(&kept.entry.file)) {
+        return Ok(());
+    }
+    let stage = installed::staging(home)?;
+    let copy = stage.path().join("restore");
+    fs::copy(home.join(&kept.copy), &copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    if !matches(&copy) {
+        return Err(trf(
+            "Could not update {path}: {error}",
+            &[
+                ("path", &kept.entry.file),
+                ("error", &std::io::ErrorKind::InvalidData.to_string()),
+            ],
+        ));
+    }
+    list.publish(
+        home,
+        Some(&kept.entry.file),
+        Some((&kept.entry.file, &copy)),
+        None,
+        false,
+    )
 }
 
 /// At start: each file an earlier launcher replaced is dropped when its update finished, put back
@@ -220,16 +240,18 @@ pub fn recover(home: &Path) {
             return;
         }
     };
+    if let Err(e) = installed::Installed::load(home) {
+        eprintln!("{e}");
+        return;
+    }
     let me = std::process::id();
     let (mut mine, earlier): (Vec<Kept>, Vec<Kept>) =
         kept_list(home).into_iter().partition(|k| k.pid == me);
     for k in earlier {
-        if !finished(home, &k) {
-            if let Err(e) = restore(home, &k) {
-                eprintln!("Couldn't put {} back: {e}", k.entry.title);
-                mine.push(k);
-                continue;
-            }
+        if let Err(e) = restore(home, &k) {
+            eprintln!("Couldn't put {} back: {e}", k.entry.title);
+            mine.push(k);
+            continue;
         }
         let _ = fs::remove_file(home.join(&k.copy));
     }
@@ -260,31 +282,206 @@ fn keep(home: &Path, entry: &installed::Entry) -> Result<Kept, String> {
     Ok(kept)
 }
 
-/// Updates every installed registry project of game folder `home` that [`decide`] says, by the
-/// index (fetched at most every ten minutes); None when updates are disabled or it can't be read.
-/// An interrupted update is recovered first, even when updates are disabled or offline.
-pub fn run(
+/// The start's run and Play's never touch a folder at once.
+static ONE: Mutex<()> = Mutex::new(());
+/// The game folder a run is updating now.
+static RUNNING: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Clears [`RUNNING`] when a run ends, also on a panic through it.
+struct Running(PathBuf);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut current = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(self.0.as_path()) {
+            *current = None;
+        }
+    }
+}
+/// The batch of runs in progress ([`Batch`]): Play stops it ([`at_play`]).
+static BATCH: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// When a run last went through each game folder.
+static FINISHED: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
+/// Runs over several game folders, as the launcher's start makes: Play stops it between two
+/// mods ([`at_play`]).
+pub struct Batch(Arc<AtomicBool>);
+
+impl Batch {
+    pub fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        *BATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
+        Self(stop)
+    }
+
+    /// What its runs check between two mods.
+    pub fn stop(&self) -> &AtomicBool {
+        &self.0
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let mut current = BATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.0)) {
+            *current = None;
+        }
+    }
+}
+
+/// What a Play does about registry updates of game folder `home` before its game starts. A batch
+/// in progress is stopped (it finishes only the mod it is on, and Play waits for that one only
+/// when it is in `home`): the game starts with what is installed, and the caller runs the
+/// updates again once it exits (true). Else a folder a run went through in the last ten minutes
+/// is left as it is; else its run happens now.
+pub fn at_play(
     home: &Path,
     ctx: &Context,
     enabled: bool,
     progress: &dyn Fn(&str, f32),
+) -> (Option<Report>, bool) {
+    at_play_with(home, ctx, enabled, &super::loaded, progress)
+}
+
+/// The index for a run: [`super::loaded`], or a test's. The files it allows ride along: the
+/// verified registry list's bases, for the real registry.
+type IndexSource<'a> = &'a dyn Fn() -> Result<Loaded, String>;
+
+fn at_play_with(
+    home: &Path,
+    ctx: &Context,
+    enabled: bool,
+    index: IndexSource<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> (Option<Report>, bool) {
+    let stopped = BATCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(stop) = stopped {
+        stop.store(true, Ordering::Relaxed);
+        let here = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(home);
+        if here {
+            // The mod it is on in this folder finishes; the batch's other folders are not ours.
+            drop(ONE.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // The batch may not have reached this folder yet: an interrupted update a crash left
+        // here is recovered now, as at the start, before the game reads the folder.
+        recover(home);
+        return (None, true);
+    }
+    if went_through_lately(home) {
+        // The run that stamped this folder may have left an interrupted update unrecovered
+        // (its recovery failed, this run then skipped that project): retry it on every Play,
+        // even with updates disabled, before the game reads the folder. The shortcut still
+        // skips the index and the updates themselves.
+        recover(home);
+        return (None, false);
+    }
+    let no_stop = AtomicBool::new(false);
+    (
+        run_from(home, ctx, enabled, &no_stop, index, progress),
+        false,
+    )
+}
+
+fn went_through_lately(home: &Path) -> bool {
+    FINISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(home)
+        .is_some_and(|at| at.elapsed() < super::FRESH)
+}
+
+fn went_through(home: &Path) {
+    FINISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(home.to_path_buf(), Instant::now());
+}
+
+/// Updates every installed registry project of game folder `home` that [`decide`] says, by the
+/// index (fetched at most every ten minutes); None when updates are disabled, nothing installed
+/// can update (the index isn't fetched then), `stop` was set before it began, or the index can't
+/// be read. An interrupted update is recovered first, even when updates are disabled or offline.
+/// `stop` ends it between two mods.
+pub fn run(
+    home: &Path,
+    ctx: &Context,
+    enabled: bool,
+    stop: &AtomicBool,
+    progress: &dyn Fn(&str, f32),
 ) -> Option<Report> {
-    // The start's run and Play's never touch a folder at once.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    run_from(home, ctx, enabled, stop, &super::loaded, progress)
+}
+
+fn run_from(
+    home: &Path,
+    ctx: &Context,
+    enabled: bool,
+    stop: &AtomicBool,
+    index: IndexSource<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Option<Report> {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // Checking `stop` and publishing `RUNNING` under one lock: [`at_play_with`] sets `stop`
+    // before reading `RUNNING` under the same lock, so a run it stopped is either seen there
+    // (and waited out) or sees the stop here and never starts.
+    let running = {
+        let mut current = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let home = home.to_path_buf();
+        *current = Some(home.clone());
+        Running(home)
+    };
+    let report = run_locked(home, ctx, enabled, stop, index, progress);
+    drop(running);
+    report
+}
+
+fn run_locked(
+    home: &Path,
+    ctx: &Context,
+    enabled: bool,
+    stop: &AtomicBool,
+    index: IndexSource<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Option<Report> {
     recover(home);
     if !enabled {
         return None;
     }
-    let l = super::loaded().ok()?;
-    Some(run_with(&l.index, &l.files, home, ctx, progress))
+    let entries = installed::Installed::load(home).ok()?.entries;
+    if !entries.iter().any(|e| updatable(e, ctx)) {
+        // Nothing the registry could update here: the index isn't fetched for it.
+        went_through(home);
+        return None;
+    }
+    let l = index().ok()?;
+    let report = run_until(&l.index, &l.files, home, ctx, stop, progress);
+    if !stop.load(Ordering::Relaxed) {
+        went_through(home);
+    }
+    Some(report)
 }
 
+#[cfg(test)]
 pub(super) fn run_with(
     index: &Index,
     files: &Files,
     home: &Path,
     ctx: &Context,
+    progress: &dyn Fn(&str, f32),
+) -> Report {
+    run_until(index, files, home, ctx, &AtomicBool::new(false), progress)
+}
+
+/// [`run_with`], ending between two mods once `stop` is set.
+fn run_until(
+    index: &Index,
+    files: &Files,
+    home: &Path,
+    ctx: &Context,
+    stop: &AtomicBool,
     progress: &dyn Fn(&str, f32),
 ) -> Report {
     let _game = crate::game_shader_api::for_home(home);
@@ -304,7 +501,17 @@ pub(super) fn run_with(
         .map(|kept| kept.entry.project)
         .collect();
     let mut report = Report::default();
-    for entry in installed::Installed::load(home).entries {
+    let list = match installed::Installed::load(home) {
+        Ok(list) => list,
+        Err(e) => {
+            report.failed.push(e);
+            return report;
+        }
+    };
+    for entry in list.entries {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if pending.contains(&entry.project) {
             continue;
         }
@@ -312,6 +519,16 @@ pub(super) fn run_with(
             continue;
         };
         let p = index.project(&entry.project).expect("decide found it");
+        // Only a version with code, or made for another Minecraft, can turn out not to load: what
+        // loads is asked before anything is tried, so every failure after it is a real one.
+        let mut v = v;
+        if v.wasm.is_some() || v.game != super::GAME || runs_code(home, &entry) {
+            match better(index, files, p, &entry, home) {
+                Better::None => continue,
+                Better::Newer(next) => v = next,
+                Better::Unknown => {}
+            }
+        }
         match update(index, files, p, v, &entry, home, progress) {
             Ok(None) => {
                 report.updated.push(format!("{} {}", p.name, v.version));
@@ -326,6 +543,125 @@ pub(super) fn run_with(
     report
 }
 
+/// What there is to update an installed mod to, going by the files themselves.
+enum Better<'a> {
+    /// No newer version loads that automatic updates may take: nothing to do, nothing to say.
+    None,
+    /// The newest version that loads.
+    Newer(&'a index::Version),
+    /// The installed version doesn't load either, or that can't be told: trying says why.
+    Unknown,
+}
+
+fn better<'a>(
+    index: &Index,
+    files: &Files,
+    p: &'a index::Project,
+    entry: &installed::Entry,
+    home: &Path,
+) -> Better<'a> {
+    let Ok(next) = super::update_from(index, files, home, entry) else {
+        return Better::Unknown;
+    };
+    let Some(next) = next else {
+        return Better::None;
+    };
+    match p.versions.iter().find(|v| v.version == next.id) {
+        Some(v) if moves(p, entry, v) => Better::Newer(v),
+        // The installed version doesn't load, and only going back would help.
+        _ if super::goes_back(entry, &next.id) => Better::Unknown,
+        _ => Better::None,
+    }
+}
+
+/// Whether the installed `entry` is a mod with WebAssembly code.
+fn runs_code(home: &Path, entry: &installed::Entry) -> bool {
+    entry.file.ends_with(".hmod")
+        && entry
+            .path(home)
+            .filter(|path| path.is_file())
+            .and_then(|path| horizon_platform::mod_package::Package::read(&path).ok())
+            .is_some_and(|package| package.manifest.wasm.is_some())
+}
+
+/// The mods turned on in `home` that work with the installed `current` of `p`, by what their own
+/// file (and, for the registry's, the index) says, but not with `v`.
+fn broken_by(
+    index: &Index,
+    home: &Path,
+    list: &installed::Installed,
+    current: &installed::Entry,
+    p: &index::Project,
+    v: &index::Version,
+) -> Vec<String> {
+    use horizon_platform::mod_package::{dependencies, manifest::Side, Package};
+    if p.kind != index::Kind::Mod {
+        return Vec::new();
+    }
+    let (Ok(now), Ok(next)) = (
+        dependencies::parse_version(&current.version),
+        dependencies::parse_version(&v.version),
+    ) else {
+        return Vec::new();
+    };
+    let breaks = |req: &semver::VersionReq| req.matches(&now) && !req.matches(&next);
+    let enabled = java::mods_list(home);
+    let mut broken = BTreeSet::new();
+    let folders = [java::MODS_DIR, crate::native_mods::INSTALLED];
+    let files = folders
+        .iter()
+        .filter_map(|f| fs::read_dir(home.join(f)).ok());
+    for file in files.flatten().flatten() {
+        let Ok(manifest) = Package::read(&file.path()).map(|package| package.manifest) else {
+            continue;
+        };
+        // The game turns a mod on by its manifest's id, whatever its file is called.
+        if manifest.id == p.id || !java::is_enabled_in(&enabled, &manifest.id) {
+            continue;
+        }
+        // An optional dependency counts too: it is installed, and the game checks its version.
+        let needs = dependencies::from_manifest(&manifest.dependencies, Side::Both);
+        let refuses = dependencies::rules(&manifest, Side::Both);
+        if needs.iter().any(|d| d.id == p.id && breaks(&d.requirement))
+            || refuses.iter().any(|r| {
+                let incompatible = r.kind == dependencies::RuleKind::Incompatible && r.id == p.id;
+                incompatible && r.requirement.matches(&next) && !r.requirement.matches(&now)
+            })
+        {
+            broken.insert(manifest.name);
+        }
+    }
+    // An entry of the index can pin one file, which no manifest says.
+    for entry in list
+        .entries
+        .iter()
+        .filter(|e| e.source == SourceId::Horizon)
+    {
+        let on = java::is_enabled_in(&enabled, &entry.project);
+        let project = index.project(&entry.project).filter(|_| on);
+        let Some((other, version)) = project.and_then(|other| {
+            let installed = other.versions.iter().find(|v| v.version == entry.version)?;
+            Some((other, installed))
+        }) else {
+            continue;
+        };
+        let pinned = version.requirements().iter().any(|r| {
+            r.id == p.id
+                && match r.sha256.as_str() {
+                    "" => semver::VersionReq::parse(&r.version).is_ok_and(|req| breaks(&req)),
+                    pin => {
+                        current.checksum.strip_prefix("SHA-256:") == Some(pin)
+                            && v.file.sha256 != pin
+                    }
+                }
+        });
+        if pinned {
+            broken.insert(other.name.clone());
+        }
+    }
+    broken.into_iter().collect()
+}
+
 /// Updates `entry` to `v`; Some(why) when it waits for the player instead.
 fn update(
     index: &Index,
@@ -337,12 +673,44 @@ fn update(
     progress: &dyn Fn(&str, f32),
 ) -> Result<Option<String>, String> {
     let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
-    let list = installed::Installed::load(home);
+    let list = installed::Installed::load(home)?;
     let Some(current) = list.find(entry.source, &entry.project) else {
         return Ok(None);
     };
     if current.version != entry.version {
         return Ok(None);
+    }
+    // The list is read again for each mod, so this counts the updates made before it.
+    let broken = broken_by(index, home, &list, current, p, v);
+    if !broken.is_empty() {
+        return Ok(Some(trf(
+            "{title} {version} waits for you: {mods} can't use that version.",
+            &[
+                ("title", &p.name),
+                ("version", &v.version),
+                ("mods", &broken.join(", ")),
+            ],
+        )));
+    }
+    // Only this mod is updated: what the new version needs besides is the player's to install.
+    let mut planner = InstallPlanner::new(index, home, &list);
+    if let Err(e) = planner.add(p, v, false, 0) {
+        return Ok(Some(trf(
+            "{title} wasn't updated: {error}",
+            &[("title", &p.name), ("error", &e)],
+        )));
+    }
+    let needed = planner.steps.iter().filter(|s| s.dependency);
+    let needed: Vec<_> = needed.map(|s| s.project.name.as_str()).collect();
+    if !needed.is_empty() {
+        return Ok(Some(trf(
+            "{title} {version} waits for you: it also needs {mods}. Update it on the Mods page when you're ready.",
+            &[
+                ("title", &p.name),
+                ("version", &v.version),
+                ("mods", &needed.join(", ")),
+            ],
+        )));
     }
     let old: Option<PathBuf> = entry.path(home).filter(|p| p.is_file());
     let held = RefCell::new(None);
@@ -388,24 +756,19 @@ fn update(
         Some(_) => Some(keep(home, entry)?),
         None => None,
     };
-    match install_version_guarded(index, files, p, v, home, &guard, progress) {
+    match install_version_guarded(
+        index,
+        files,
+        p,
+        v,
+        home,
+        |path| guard(path).map(|()| None),
+        progress,
+    ) {
         Ok(_) => Ok(None),
         Err(e) => {
             if let Some(kept) = &kept {
-                // Leave the backup and journal intact if restoring it fails.
-                if !finished(home, kept) {
-                    if let Err(restore_error) = restore(home, kept) {
-                        let mut list = kept_list(home);
-                        if let Some(record) = list
-                            .iter_mut()
-                            .find(|k| k.entry.project == kept.entry.project)
-                        {
-                            record.pid = 0;
-                        }
-                        let _ = save_kept(home, &list);
-                        return Err(format!("{e}; restore failed: {restore_error}"));
-                    }
-                }
+                // The shared transaction has already rolled back or retained its journal.
                 let _ = fs::remove_file(home.join(&kept.copy));
                 let mut list = kept_list(home);
                 list.retain(|k| k.entry.project != kept.entry.project);

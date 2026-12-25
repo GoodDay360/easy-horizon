@@ -37,6 +37,11 @@ impl Game<'_> {
             // leave each hand's turn to its item: a crossbow aimed at it shoots.
             let is_painting = self.paintings.iter().any(|p| p.id as i32 == hit.id);
             let is_tnt = self.tnts.iter().any(|t| t.id as i32 == hit.id);
+            let is_falling = self.falling.iter().any(|f| f.id as i32 == hit.id);
+            let is_general = self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.general_entities.shown(hit.id).is_some());
             let held = self.with_hand(hand, |g| g.held().cloned());
             let frame_passes = self
                 .item_frames
@@ -82,6 +87,8 @@ impl Game<'_> {
                         .any(|m| m.extra.mount.is_some_and(|r| r as i32 == hit.id)));
             let passes = is_painting
                 || is_tnt
+                || is_falling
+                || is_general
                 || frame_passes.unwrap_or(false)
                 || boat_passes
                 || cart_passes
@@ -186,6 +193,46 @@ impl Game<'_> {
             }
         }?;
         Some(position.map(|v| v.floor() as i32))
+    }
+    /// A synthetic empty-hand click on the block at `pos` (the control
+    /// socket's `signedit` on a remote server): the server uses the block
+    /// as a real click would — for a sign it reserves the editor for this
+    /// player and answers with `OpenSignEditor`. The face is the one
+    /// toward the player's eyes; the server derives the sign's side from
+    /// the player's position.
+    pub(in crate::game) fn remote_click_block(&mut self, pos: [i32; 3]) {
+        let centre = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
+        let eye = self.eye_position().unwrap_or(centre);
+        let d = [eye[0] - centre[0], eye[1] - centre[1], eye[2] - centre[2]];
+        let axis = (0..3)
+            .max_by(|&a, &b| {
+                d[a].abs()
+                    .partial_cmp(&d[b].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(2);
+        let (face, cursor) = match axis {
+            0 if d[0] >= 0.0 => (5, [1.0, 0.5, 0.5]),
+            0 => (4, [0.0, 0.5, 0.5]),
+            1 if d[1] >= 0.0 => (1, [0.5, 1.0, 0.5]),
+            1 => (0, [0.5, 0.0, 0.5]),
+            _ if d[2] >= 0.0 => (3, [0.5, 0.5, 1.0]),
+            _ => (2, [0.5, 0.5, 0.0]),
+        };
+        let sequence = self.next_sequence();
+        self.send(S::UseItemOn(play::UseItemOn {
+            hand: hand_id(Hand::Main),
+            pos,
+            face,
+            cursor,
+            inside: false,
+            world_border: false,
+            sequence,
+        }));
     }
     /// MultiPlayerGameMode.useItemOn for `hand`: whether the click ends there
     /// (the block reacts, or a block item is placed).
@@ -318,6 +365,29 @@ impl Game<'_> {
             // or a lit candle cake (CandleCakeBlock.useItemOn).
             if !spectator && vanilla_block {
                 self.redstone_ore_particles(hit.pos);
+                // `RedStoneOreBlock.useItemOn` on the server: SUCCESS (this
+                // hand swings) whenever the held block cannot be placed in
+                // this click's context, however the dry template above
+                // answered (Pass). A placeable block still places below and
+                // swings there, so gate on `redstone_ore_can_place` alone and
+                // keep the dust and the placement path unchanged.
+                if held_block
+                    && !result.consumes_action()
+                    && matches!(
+                        &*self.block_name(hit.pos),
+                        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore"
+                    )
+                    && !self.redstone_ore_can_place(
+                        hit.pos,
+                        hit.face,
+                        hit.point,
+                        hit.inside,
+                        sneaking,
+                        held.as_ref(),
+                    )
+                {
+                    self.with_hand(hand, Game::swing_arm);
+                }
                 let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                 let name = self.block_name(hit.pos);
                 let lit =
@@ -416,7 +486,26 @@ impl Game<'_> {
                 return true;
             }
             if reacts {
+                // BeehiveBlock.useItemOn's glass-bottle branch runs on this
+                // client too: the bottle shrinks (unconditionally, creative
+                // included) and a honey bottle takes its place at once (the
+                // server's copy confirms it by inventory sync). Asked before
+                // `predict_use` applies the predicted honey reset. The shears
+                // branch is server-only and swaps nothing here. Overflow is
+                // not dropped locally: the server drops the honey bottle
+                // with its own entity id, and a local drop would stand
+                // beside it as a phantom second item.
+                let beehive_bottle = vanilla_block
+                    && held
+                        .as_ref()
+                        .is_some_and(|s| &*s.item == "minecraft:glass_bottle")
+                    && self
+                        .hive_state(hit.pos)
+                        .is_some_and(|(honey, _)| honey == Some(5));
                 self.predict_use(&changes, seq);
+                if beehive_bottle {
+                    self.with_hand(hand, Game::beehive_bottle_result);
+                }
                 // LeverBlock.useWithoutItem on the client: the predicted pull puffs.
                 if vanilla_block || block_answer == Some(Answer::TryWithEmptyHand) {
                     if &*self.block_name(hit.pos) == "minecraft:lever" {
@@ -450,17 +539,25 @@ impl Game<'_> {
                 // and the click ends.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if let Some(stack) = held
-                .as_ref()
-                .filter(|_| item_used)
-                .filter(|s| s.item.ends_with("_spawn_egg"))
-            {
+            } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
+                horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+            }) {
                 // SpawnEggItem.useOn on a client level: FAIL for a mob that
                 // cannot spawn (the click ends, no swing), else SUCCESS (swing).
                 // Either way no UseItem follows, so the server does not spawn
                 // a second mob from the fluid ray. ItemStack.useOn's adventure
                 // predicate was checked before selecting this phase.
                 if self.spawn_egg_allowed(stack) {
+                    self.with_hand(hand, Game::swing_arm);
+                }
+                return true;
+            } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
+                crate::game::minecarts::CartKind::from_id(&s.item).is_some()
+                    && self.rail(None, hit.pos[0], hit.pos[1], hit.pos[2]).is_some()
+            }) {
+                // MinecartItem.useOn on a client level's rail: SUCCESS (swing), or FAIL for
+                // an item that makes no cart. Either ends the click.
+                if self.cart_item_kind(stack).is_some() {
                     self.with_hand(hand, Game::swing_arm);
                 }
                 return true;
@@ -473,6 +570,18 @@ impl Game<'_> {
                 if self.predict_fire_starter(stack, &hit, hand, seq) {
                     self.with_hand(hand, Game::swing_arm);
                 }
+                return true;
+            } else if let Some(stack) = held
+                .as_ref()
+                .filter(|_| item_used)
+                .filter(|s| self.stack_fire_starter(s))
+                && self.predict_fire_starter(stack, &hit, hand, seq)
+            {
+                // A non-fire-starter stack granted `firestarter_light` ends the
+                // click only when it actually lights or primes; otherwise
+                // `use_tool` returns PASS and the click falls through to other
+                // item handlers, block placement, or the off hand.
+                self.with_hand(hand, Game::swing_arm);
                 return true;
             } else if let Some(stack) = held.as_ref().filter(|_| item_used)
                 && &*stack.item == "minecraft:potion"
@@ -520,10 +629,9 @@ impl Game<'_> {
                 return true;
             }
             if item_used && held_block {
-                let consumable = held
+                let info = held
                     .as_ref()
-                    .and_then(|stack| self.items().get(&stack.item).cloned())
-                    .filter(|info| info.consumable.is_some());
+                    .and_then(|stack| self.items().get(&stack.item).cloned());
                 let placed = if reacts {
                     None
                 } else {
@@ -533,11 +641,12 @@ impl Game<'_> {
                 // BlockItem.useOn: a consumable that could not be placed is used
                 // (Item.use), which the server does for this same packet. CONSUME
                 // does not swing, and a full player's FAIL still ends the click.
-                // Adventure's can_place_on leaves the placing to the server.
+                // `start_eating` asks the stack, so a head the server made edible is
+                // eaten too. Adventure's can_place_on leaves the placing to the server.
                 if !reacts
                     && placed.is_none()
                     && self.may_build()
-                    && let Some(info) = &consumable
+                    && let Some(info) = &info
                 {
                     self.with_hand(hand, |g| g.start_eating(info));
                 }
@@ -546,8 +655,10 @@ impl Game<'_> {
                     if let Some(stack) = &held {
                         let pos = placed.0;
                         self.apply_predicted_item([pos.x, pos.y, pos.z], stack);
+                        self.with_hand(hand, |g| {
+                            g.consume_placed_item(&*stack.item == "minecraft:powder_snow_bucket");
+                        });
                     }
-                    self.with_hand(hand, Game::consume_held);
                 } else if let Some(r) = self.remote.as_mut() {
                     // BlockItem.place plays its sound only once the block is set: the
                     // server's resend of the target it refused is no placement.

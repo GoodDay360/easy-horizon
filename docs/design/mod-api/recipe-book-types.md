@@ -231,7 +231,10 @@ are added; it does not make the default geometry suitable for your menu.
 let screen = mod_api::Screen {
     width: 176.0,
     height: 166.0,
-    slots: vec![Some([44.0, 35.0]), Some([116.0, 35.0])],
+    slots: vec![
+        Some([44.0, 35.0]),
+        Some([116.0, 35.0]),
+    ],
     inventory_x: 8.0,
     inventory_y: 84.0,
     ..mod_api::Screen::default()

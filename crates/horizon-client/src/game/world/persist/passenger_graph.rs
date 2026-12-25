@@ -1,6 +1,6 @@
 //! The ordered relationship shared by saved entity trees and live non-mob riders.
 //! Creation, boarding, joining the level and saving are separate decisions.
-use super::{Game, PassengerSlot, Tag, entity_nbt};
+use super::{Game, PassengerSlot, Tag, entity_nbt, write_attachments};
 use crate::game::{commands::Target, native_entities::target_id};
 
 impl Game<'_> {
@@ -25,22 +25,25 @@ pub(super) fn take_passengers(tag: &mut Tag) -> Option<Tag> {
 impl Game<'_> {
     pub(in crate::game) fn passenger_present(&self, id: u32) -> bool {
         self.level_entity(id as i32).is_some_and(|t| match t {
-            Target::Mob(id) => self
-                .mobs
-                .iter()
-                .any(|m| m.id == id && m.alive() && !m.removed),
+            Target::Mob(id) => match self.save_index() {
+                Some(index) => index.has_live_mob(id),
+                None => self
+                    .mobs
+                    .iter()
+                    .any(|m| m.id == id && m.alive() && !m.removed),
+            },
             _ => true,
         })
     }
 
-    pub(super) fn passenger_object_present(&self, id: u32) -> bool {
+    pub(in crate::game) fn passenger_object_present(&self, id: u32) -> bool {
         self.mob_object(id).is_some_and(|mob| !mob.removed)
             || self.boat_object(id).is_some()
             || self.cart_object(id).is_some()
             || self.passenger_present(id)
     }
 
-    pub(super) fn passenger_object_vehicle(&self, id: u32) -> Option<u32> {
+    pub(in crate::game) fn passenger_object_vehicle(&self, id: u32) -> Option<u32> {
         if let Some(mob) = self.mob_object(id) {
             return (!mob.removed)
                 .then_some(mob.extra.mount)
@@ -49,6 +52,21 @@ impl Game<'_> {
         }
         if !self.passenger_object_present(id) {
             return None;
+        }
+        if !self.resident_entities.general.rows.is_empty()
+            && matches!(self.level_entity(id as i32), Some(Target::General(_)))
+        {
+            return self
+                .general_row(id)?
+                .mount
+                .filter(|&v| self.passenger_object_present(v));
+        }
+        if let Some(index) = self.save_index() {
+            return index
+                .slot_vehicles(id)
+                .iter()
+                .copied()
+                .find(|&vehicle| self.passenger_object_present(vehicle));
         }
         // The slot test first: presence walks the level's mobs, boats and carts, so asking it of
         // every vehicle with riders made each lookup cost all vehicles times all entities.
@@ -71,6 +89,36 @@ impl Game<'_> {
             .flatten()
     }
 
+    /// The vehicle whose saved passenger slots hold `id`, with none of
+    /// `passenger_vehicle`'s residency gates: the slot is the link
+    /// `link_loaded_passenger` made, so a slot-linked boat, cart or primed
+    /// TNT rides that vehicle even before residency publishes it.
+    pub(in crate::game) fn slot_passenger_vehicle(&self, id: u32) -> Option<u32> {
+        self.persist
+            .passenger_slots
+            .iter()
+            .find_map(|(&vehicle, slots)| {
+                slots
+                    .iter()
+                    .any(|slot| matches!(slot, PassengerSlot::Live(rider) if *rider == id))
+                    .then_some(vehicle)
+            })
+    }
+
+    /// Merge fresh riders by boarding order only on mixed vehicles. The
+    /// normal mob-only save keeps its indexed object walk.
+    fn linked_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
+        if self.resident_entities.general.rows.is_empty()
+            || self.general_riders(vehicle).next().is_none()
+        {
+            return self.mob_passenger_ids(vehicle);
+        }
+        self.seated_passengers(vehicle)
+            .into_iter()
+            .filter_map(|(_, id, player)| (!player).then_some(id))
+            .collect()
+    }
+
     /// One ordered relation for saving, transfer and resident tracking. A mob's
     /// mount is authoritative; object-memory-only riders follow the saved slots.
     pub(in crate::game) fn ordered_passenger_slots(&self, vehicle: u32) -> Vec<PassengerSlot> {
@@ -90,12 +138,53 @@ impl Game<'_> {
                 }
             }
         }
-        for id in self.mob_passenger_ids(vehicle) {
+        for id in self.linked_passenger_ids(vehicle) {
             if seen.insert(id) {
                 slots.push(PassengerSlot::Live(id));
             }
         }
         slots
+    }
+
+    /// `put_mob_passengers` for a projectile whose hit lands after it has left
+    /// the level's list (`Projectile.onHit` runs before the discard). Its
+    /// vehicle no longer counts as present, so its riders are walked from the
+    /// saved slots in boarding order, then the ones only the mount indexes
+    /// know follow; each rider is written once.
+    pub(in crate::game) fn put_landed_projectile_passengers(&mut self, tag: &mut Tag, id: u32) {
+        if self.level_entity(id as i32).is_some() {
+            self.put_mob_passengers(tag, id);
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut slots = Vec::new();
+        for slot in self
+            .persist
+            .passenger_slots
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+        {
+            match slot {
+                PassengerSlot::Live(rider) => {
+                    let aboard = self
+                        .passenger_object_vehicle(rider)
+                        .is_none_or(|vehicle| vehicle == id);
+                    if aboard && seen.insert(rider) {
+                        slots.push(PassengerSlot::Live(rider));
+                    }
+                }
+                saved => slots.push(saved),
+            }
+        }
+        for slot in self.ordered_passenger_slots(id) {
+            if let PassengerSlot::Live(rider) = slot
+                && seen.insert(rider)
+            {
+                slots.push(PassengerSlot::Live(rider));
+            }
+        }
+        self.put_passenger_slots(tag, slots);
     }
 
     pub(in crate::game) fn ordered_live_passengers(&self, vehicle: u32) -> Vec<u32> {
@@ -110,7 +199,7 @@ impl Game<'_> {
                 }
             }
         }
-        for id in self.mob_passenger_ids(vehicle) {
+        for id in self.linked_passenger_ids(vehicle) {
             if self.passenger_present(id) && !ids.contains(&id) {
                 ids.push(id);
             }
@@ -129,14 +218,18 @@ impl Game<'_> {
 
     /// Pinned EntityType: player has a null factory; FishingHook has a real
     /// factory, but its type cannot serialize. Registry authority stays shared.
-    pub(super) fn passenger_creatable(&self, tag: &Tag) -> bool {
+    pub(in crate::game) fn passenger_creatable(&self, tag: &Tag) -> bool {
         entity_nbt::kind(tag).is_some_and(|kind| {
             kind != "minecraft:player"
-                && (self.entity_type_exists(&kind) || self.res.mob_types().contains_key(&kind))
+                && (self.entity_type_exists(&kind)
+                    || self.res.mob_types().contains_key(&kind)
+                    || crate::game::general::general_type_catalog()
+                        .slot(&kind)
+                        .is_some())
         })
     }
 
-    pub(super) fn saved_vehicle_accepts(&self, tag: &Tag) -> bool {
+    pub(in crate::game) fn saved_vehicle_accepts(&self, tag: &Tag) -> bool {
         entity_nbt::kind(tag).is_some_and(|kind| {
             kind != "minecraft:marker" && crate::game::spawner::entity_type_saves(&kind)
         })
@@ -162,11 +255,23 @@ impl Game<'_> {
         }
         self.load_entity_types();
         for mut tag in list {
+            let Some(kind) = entity_nbt::kind(&tag) else {
+                continue;
+            };
+            // A missing mod does not supply a factory. As for chunk roots,
+            // keep its entire record opaque, subject to the quarantine bounds.
             if !self.passenger_creatable(&tag) {
+                if crate::game::general::quarantined_kind(&kind)
+                    && let Some(at) = entity_nbt::position(&tag)
+                    && !self.uuid_admission_refused(entity_nbt::uuid(&tag))
+                    && self.general_quarantine_admits(&tag, &kind, at)
+                    && let Some(id) = self.load_other(tag, &kind)
+                {
+                    self.link_loaded_passenger(id, vehicle);
+                }
                 continue;
             }
-            let is_mob =
-                entity_nbt::kind(&tag).is_some_and(|kind| self.res.mob_types().contains_key(&kind));
+            let is_mob = self.res.mob_types().contains_key(&kind);
             if !is_mob && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
             {
                 // Non-mob disk duplicates retain their saved slot, not a new resident.
@@ -177,9 +282,6 @@ impl Game<'_> {
                     .push(PassengerSlot::Saved(tag));
                 continue;
             }
-            let Some(kind) = entity_nbt::kind(&tag) else {
-                continue;
-            };
             if tag.get("Pos").is_none()
                 && let Tag::Compound(c) = &mut tag
             {
@@ -188,9 +290,17 @@ impl Game<'_> {
             let Some(at) = entity_nbt::position(&tag) else {
                 continue;
             };
-            let children = take_passengers(&mut tag);
+            // The general codec validates and joins the entire subtree atomically.
+            let children = if crate::game::general::general_type_catalog()
+                .slot(&kind)
+                .is_some()
+            {
+                None
+            } else {
+                take_passengers(&mut tag)
+            };
             let before = self.next_entity;
-            let key = super::chunk_of(at);
+            let key = self.world.chunks.canonical(super::chunk_of(at));
             let uuid = entity_nbt::uuid(&tag);
             let unknown_before = self.persist.unknown.get(&key).map_or(0, Vec::len);
             if is_mob {
@@ -219,6 +329,11 @@ impl Game<'_> {
 
     pub(in crate::game) fn link_loaded_passenger(&mut self, id: u32, vehicle: u32) {
         self.unlink_passenger(id);
+        let general = !self.resident_entities.general.rows.is_empty()
+            && matches!(self.level_entity(id as i32), Some(Target::General(_)));
+        if general {
+            self.set_general_mount(id, vehicle, i64::from(id));
+        }
         if let Some(m) = self.mob_object_mut(id) {
             m.extra.mount = Some(vehicle);
             m.extra.passenger = true;
@@ -228,7 +343,11 @@ impl Game<'_> {
         if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
             a.vehicle = Some(vehicle);
         }
-        if let Some(m) = self.mob_object_mut(vehicle) {
+        // `extra.rider` caches a mob controller, not an arbitrary entity.
+        if self.mob_object(id).is_some()
+            && self.mob_can_lead_seats(vehicle, i64::from(id))
+            && let Some(m) = self.mob_object_mut(vehicle)
+        {
             m.extra.rider.get_or_insert(id);
         }
         self.persist
@@ -251,10 +370,21 @@ impl Game<'_> {
                 _ => None,
             })
             .collect();
+        if riders.is_empty() {
+            return;
+        }
         riders.sort_unstable();
         riders.dedup();
+        // The same freeze as `position_riders`, for the saved tree: a mob
+        // passenger of a lazy vehicle (or below one) keeps its place until
+        // the vehicle ticks again.
+        let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
+        let entity_ticking = self.entity_ticking_area();
         let mut depths = std::collections::HashMap::new();
         riders.retain(|id| {
+            if lazy.contains(id) {
+                return false;
+            }
             let mut path = vec![*id];
             let mut next = self.passenger_vehicle(*id);
             while let Some(parent) = next {
@@ -264,7 +394,11 @@ impl Game<'_> {
                 // ServerLevel.tickPassenger: only a ticked vehicle's riders
                 // ride-tick, and a retained off-level root never ticks, so
                 // nothing below it is seated again.
-                if self.persist.off_level.contains_key(&parent) {
+                if self.persist.off_level.contains_key(&parent)
+                    || self
+                        .mob_object(parent)
+                        .is_some_and(|mob| self.mob_vehicle_is_lazy(mob, &lazy, &entity_ticking))
+                {
                     return false;
                 }
                 path.push(parent);
@@ -294,6 +428,10 @@ impl Game<'_> {
             let Some(target) = self.level_entity(id as i32) else {
                 continue;
             };
+            if matches!(target, Target::General(_)) {
+                // The general ride tick owns mixed-family seat placement.
+                continue;
+            }
             let seat = self.passenger_riding_position(parent, None, None, &index);
             if let Some(at) = seat {
                 self.place_saved_passenger(
@@ -317,7 +455,10 @@ impl Game<'_> {
             with_entity_mut!(self, handle, entity => {
                 if entity.id() == id {
                     entity.set_position(at);
-                    *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    // A riding stand's tick starts from rest and leaves its motion.
+                    if !matches!(target, Target::Stand(_)) {
+                        *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    }
                 }
             });
         }
@@ -358,7 +499,7 @@ impl Game<'_> {
                 }
             }
             Target::Dragon(id) => {
-                if let Some(e) = self.dragon.as_mut().filter(|e| e.id == id) {
+                if let Some(e) = self.dragon.get_mut(id) {
                     e.position = at;
                 }
             }
@@ -397,7 +538,7 @@ impl Game<'_> {
                     }
                 }
             }
-            for id in self.mob_passenger_ids(vehicle) {
+            for id in self.linked_passenger_ids(vehicle) {
                 if !tree.contains(&id) {
                     tree.push(id);
                 }
@@ -427,8 +568,14 @@ impl Game<'_> {
         self.crystals.retain(|e| !gone.contains(&e.id));
         self.breath_clouds.retain(|e| !gone.contains(&e.id));
         self.ominous_spawners.retain(|e| !gone.contains(&e.id));
-        if self.dragon.as_ref().is_some_and(|e| gone.contains(&e.id)) {
-            self.dragon.discard();
+        let dragon_ids: Vec<_> = self
+            .dragon
+            .iter()
+            .filter(|dragon| gone.contains(&dragon.id))
+            .map(|dragon| dragon.id)
+            .collect();
+        for id in dragon_ids {
+            self.remove_resident_dragon(id);
         }
         for &id in gone {
             self.release_vehicle_container(id);
@@ -454,7 +601,15 @@ impl Game<'_> {
         {
             return None;
         }
-        self.command_target_nbt(target)
+        if matches!(target, Target::Other(_))
+            && let Some(raw) = self.persist.raw.get(&id)
+            && entity_nbt::kind(raw).is_some_and(|k| crate::game::general::quarantined_kind(&k))
+        {
+            return Some(raw.clone());
+        }
+        let mut tag = self.command_target_nbt(target)?;
+        write_attachments(&mut tag, id, &self.entity_attachments);
+        Some(tag)
     }
 
     pub(super) fn saved_entity_is_root(&self, tag: &Tag) -> bool {

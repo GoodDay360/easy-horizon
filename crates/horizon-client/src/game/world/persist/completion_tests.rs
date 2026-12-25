@@ -86,9 +86,14 @@ fn id(game: &Game<'_>, n: i32) -> Option<u32> {
         .iter()
         .find_map(|(&id, &u)| (u == [161, 26, 3, n] && game.passenger_present(id)).then_some(id))
 }
+/// The passengers' UUIDs; a missing mod's record is kept as it came, here without one.
 fn child_uuids(tag: &Tag) -> Vec<i32> {
     match tag.get("Passengers") {
-        Some(Tag::List(v)) => v.iter().map(|t| entity_nbt::uuid(t).unwrap()[3]).collect(),
+        Some(Tag::List(v)) => v
+            .iter()
+            .filter(|t| entity_nbt::kind(t).as_deref() != Some("missing:entity"))
+            .map(|t| entity_nbt::uuid(t).unwrap()[3])
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -271,14 +276,15 @@ fn nested_nonmob_tree_dismount_remove_and_root_vehicle() {
         assert_eq!(g.passenger_vehicle(item), Some(stand));
         let body = g.vehicle_tree_nbt(root).unwrap();
         assert_eq!(child_uuids(&body), vec![701, 703]);
+        let Some(Tag::List(children)) = body.get("Passengers") else {
+            panic!("children")
+        };
+        assert_eq!(child_uuids(&children[0]), vec![702]);
+        // The missing mod's rider keeps its place in the tree.
+        assert_eq!(children.len(), 3);
         assert_eq!(
-            child_uuids({
-                let Some(Tag::List(children)) = body.get("Passengers") else {
-                    panic!("children")
-                };
-                &children[0]
-            }),
-            vec![702]
+            entity_nbt::kind(&children[1]).as_deref(),
+            Some("missing:entity")
         );
         let (wrapper, parent, attach) = g.parent_vehicle_tag(Some(stand), &[]).unwrap();
         assert_eq!(parent, root);
@@ -300,9 +306,10 @@ fn nested_nonmob_tree_dismount_remove_and_root_vehicle() {
         g.remove_vehicle_tree(root);
         assert!(id(g, 700).is_none() && id(g, 701).is_none() && id(g, 702).is_none());
         let saved_player = Tag::compound([("RootVehicle", wrapper)]);
-        stand = g
-            .restore_saved_vehicle([161, 26, 3, 701], Some(&saved_player))
-            .unwrap();
+        stand = match g.restore_saved_vehicle([161, 26, 3, 701], Some(&saved_player)) {
+            crate::game::persist::SavedVehicle::Restored(id) => id,
+            other => panic!("the saved vehicle restores onto its attach: {other:?}"),
+        };
         root = id(g, 700).unwrap();
         item = id(g, 702).unwrap();
         assert_eq!(g.passenger_vehicle(stand), Some(root));
@@ -316,6 +323,153 @@ fn nested_nonmob_tree_dismount_remove_and_root_vehicle() {
         g.remove_vehicle_tree(root);
         assert!(!g.passenger_present(root));
         assert!(g.passenger_present(item));
+    });
+}
+
+/// `ServerPlayer.loadAndSpawnParentVehicle`: the saved tree spawns, its
+/// Attach UUID is in neither the root nor the tree, so the vehicle and
+/// its indirect passengers are discarded instead of left in the world.
+#[test]
+#[ignore = "daily"]
+fn a_saved_vehicle_without_its_attach_discards_the_spawned_tree() {
+    with_game(|g| {
+        assert!(g.run_command(r#"summon pig 4.5 200 4.5 {UUID:[I;161,26,3,700],NoAI:1b,NoGravity:1b,Passengers:[{id:"minecraft:armor_stand",UUID:[I;161,26,3,701],NoGravity:1b,Passengers:[{id:"minecraft:item",UUID:[I;161,26,3,702],Item:{id:"minecraft:stone",count:2}}]},{id:"missing:entity"},{id:"minecraft:pig",UUID:[I;161,26,3,703],NoAI:1b}]}"#));
+        let root = id(g, 700).unwrap();
+        let body = g.vehicle_tree_nbt(root).unwrap();
+        // Scores and a team on the root and an indirect passenger: unloading
+        // the tree for the setup below retains them (logout semantics), and
+        // the discard on restore must clear both, as vanilla's `discard()`
+        // destruction does.
+        let root_holder = uuid_text([161, 26, 3, 700]);
+        let item_holder = uuid_text([161, 26, 3, 702]);
+        assert!(g.run_command("scoreboard objectives add discard_tree dummy"));
+        assert!(g.run_command(&format!(
+            "scoreboard players set {root_holder} discard_tree 7"
+        )));
+        assert!(g.run_command(&format!(
+            "scoreboard players set {item_holder} discard_tree 3"
+        )));
+        assert!(g.run_command("team add discard_tree"));
+        assert!(g.run_command(&format!("team join discard_tree {root_holder}")));
+        assert!(g.run_command(&format!("team join discard_tree {item_holder}")));
+        g.remove_vehicle_tree(root);
+        assert!(id(g, 700).is_none() && id(g, 701).is_none());
+        assert_eq!(
+            g.score
+                .board
+                .score(&root_holder, "discard_tree")
+                .map(|score| score.value),
+            Some(7),
+            "unloading retains the root's score"
+        );
+        assert!(g.score.board.players_team(&root_holder).is_some());
+        // Attach 699 is in neither the root (700) nor its passengers.
+        let saved_player =
+            Tag::compound([("RootVehicle", root_vehicle_tag([161, 26, 3, 699], body))]);
+        match g.restore_saved_vehicle([161, 26, 3, 699], Some(&saved_player)) {
+            crate::game::persist::SavedVehicle::Discarded => {}
+            other => panic!("the attachless tree is discarded: {other:?}"),
+        }
+        for n in [700, 701, 702, 703] {
+            assert!(
+                id(g, n).is_none() && g.vehicle_by_uuid([161, 26, 3, n]).is_none(),
+                "passenger {n} of the discarded tree is gone"
+            );
+        }
+        for holder in [&root_holder, &item_holder] {
+            assert!(
+                g.score.board.score(holder, "discard_tree").is_none(),
+                "the discard clears {holder}'s score"
+            );
+            assert!(
+                g.score.board.players_team(holder).is_none(),
+                "the discard clears {holder}'s team"
+            );
+        }
+    });
+}
+
+/// The other half of `loadAndSpawnParentVehicle`'s attach search: a tree
+/// that was already in the world (not spawned by this restore) cannot be
+/// discarded — its Attach may still load with its passengers, so the
+/// restore stays retryable and the tree is left untouched.
+#[test]
+#[ignore = "daily"]
+fn a_saved_vehicle_already_in_the_world_without_its_attach_is_retried_not_discarded() {
+    with_game(|g| {
+        assert!(g.run_command(r#"summon pig 4.5 200 4.5 {UUID:[I;161,26,3,710],NoAI:1b,NoGravity:1b,Passengers:[{id:"minecraft:armor_stand",UUID:[I;161,26,3,711],NoGravity:1b}]}"#));
+        let root = id(g, 710).unwrap();
+        let body = g.vehicle_tree_nbt(root).unwrap();
+        // Attach 709 is in neither the root (710) nor its passenger, and
+        // the tree stays in the world: this restore spawned nothing.
+        let saved_player =
+            Tag::compound([("RootVehicle", root_vehicle_tag([161, 26, 3, 709], body))]);
+        match g.restore_saved_vehicle([161, 26, 3, 709], Some(&saved_player)) {
+            crate::game::persist::SavedVehicle::Retry => {}
+            other => panic!("the pre-existing attachless tree is retried: {other:?}"),
+        }
+        for n in [710, 711] {
+            assert!(
+                id(g, n).is_some() && g.vehicle_by_uuid([161, 26, 3, n]).is_some(),
+                "passenger {n} of the pre-existing tree is left in the world"
+            );
+        }
+    });
+}
+
+/// A non-mob, non-boat, non-cart root vehicle (such as an armor stand) and any
+/// such passenger in a ridden vehicle tree keep their saved `horizon:attachments`
+/// across `RootVehicle` save and restore.
+#[test]
+#[ignore = "daily"]
+fn a_ridden_armor_stand_and_passenger_keep_their_attachments() {
+    use horizon_mod_runtime::attachments::{
+        ATTACHMENTS_KEY, AttachmentCodec, AttachmentError, AttachmentType, Attachments, Holder,
+    };
+    static MARK: AttachmentType<i32> = AttachmentType {
+        namespace: "test",
+        name: "mark",
+        default: || 0,
+        codec: Some(AttachmentCodec {
+            encode: |n: &i32| Ok([("n".into(), Tag::Int(*n))].into()),
+            decode: |c| match c.get(&"n".into()) {
+                Some(Tag::Int(n)) => Ok(*n),
+                _ => Err(AttachmentError::Decode),
+            },
+        }),
+        copy_on_death: false,
+        sync: false,
+    };
+    with_game(|g| {
+        assert!(g.run_command(r#"summon armor_stand 4.5 200 4.5 {UUID:[I;161,26,3,720],NoGravity:1b,Passengers:[{id:"minecraft:armor_stand",UUID:[I;161,26,3,721],NoGravity:1b}]}"#));
+        let stand = id(g, 720).unwrap();
+        let rider = id(g, 721).unwrap();
+        let mut stand_data = Attachments::default();
+        MARK.set(&mut stand_data, Holder::Level, 42).unwrap();
+        g.entity_attachments.insert(stand, stand_data);
+        let mut rider_data = Attachments::default();
+        MARK.set(&mut rider_data, Holder::Level, 99).unwrap();
+        g.entity_attachments.insert(rider, rider_data);
+
+        let (wrapper, root, attach) = g.parent_vehicle_tag(Some(stand), &[]).unwrap();
+        assert_eq!(root, stand);
+        assert_eq!(attach, [161, 26, 3, 720]);
+        let entity_tag = wrapper.get("Entity").unwrap();
+        assert!(entity_tag.get(ATTACHMENTS_KEY).is_some());
+
+        g.remove_vehicle_tree(root);
+        assert!(id(g, 720).is_none() && id(g, 721).is_none());
+
+        let saved_player = Tag::compound([("RootVehicle", wrapper)]);
+        let restored_stand = match g.restore_saved_vehicle(attach, Some(&saved_player)) {
+            crate::game::persist::SavedVehicle::Restored(id) => id,
+            other => panic!("the saved armor stand vehicle restores: {other:?}"),
+        };
+        let restored_rider = id(g, 721).unwrap();
+        let stand_map = g.entity_attachments.get_mut(&restored_stand).unwrap();
+        assert_eq!(MARK.get(stand_map, Holder::Level), Ok(42));
+        let rider_map = g.entity_attachments.get_mut(&restored_rider).unwrap();
+        assert_eq!(MARK.get(rider_map, Holder::Level), Ok(99));
     });
 }
 
@@ -354,7 +508,14 @@ fn registered_nosave_riders_are_live_but_not_serialized_or_vehicles() {
             assert_eq!(g.passenger_vehicle(child), Some(parent));
             assert!(child_uuids(&g.vehicle_tree_nbt(parent).unwrap()).is_empty());
             assert!(g.run_command(&format!("summon {kind} 7 200 7 {{UUID:[I;161,26,3,{}],Passengers:[{{id:\"minecraft:pig\",UUID:[I;161,26,3,{}]}}]}}",n+2,n+3)));
-            assert!(id(g, n + 2).is_some());
+            if *kind == "lightning_bolt" {
+                // `SummonCommand` with NBT spawns the transient bolt its
+                // factory makes, not a loaded entity: live under its UUID
+                // for its flashes, with no command target standing for it.
+                assert!(g.bolts.iter().any(|b| b.uuid == Some([161, 26, 3, n + 2])));
+            } else {
+                assert!(id(g, n + 2).is_some());
+            }
             assert!(id(g, n + 3).is_none());
         }
         let chunks = g.entity_chunks(&HashSet::from([(0, 0)]), true);
@@ -443,23 +604,32 @@ fn nosave_riders_transfer_live_without_becoming_saved() {
                 "summon {kind} 6.5 200 6.5 {{UUID:[I;161,26,3,{}]}}",
                 n + 2
             )));
-            let root = id(g, n + 2).unwrap();
-            let target = g.level_entity(root as i32).unwrap();
-            assert!(
-                g.teleport_vehicle_across(
-                    target,
-                    crate::game::Dim::Nether,
-                    [9.5, 200.0, 9.5],
-                    None,
-                    false,
-                    crate::game::vehicle_teleport::TeleportMotion::Stop,
-                )
-                .unwrap()
-            );
-            g.enter_level(crate::game::Dim::Nether).unwrap();
-            assert!(id(g, n + 2).is_some());
-            g.enter_level(crate::game::Dim::Overworld).unwrap();
-            assert!(id(g, n + 2).is_none());
+            if *kind == "lightning_bolt" {
+                // A summoned bolt is the transient entity vanilla spawns:
+                // no command target stands for it, so there is no tree to
+                // transfer. It is live under its UUID until its flashes
+                // expire it, and never saved (the save side is
+                // `registered_nosave_riders_are_live_but_not_serialized_or_vehicles`).
+                assert!(g.bolts.iter().any(|b| b.uuid == Some([161, 26, 3, n + 2])));
+            } else {
+                let root = id(g, n + 2).unwrap();
+                let target = g.level_entity(root as i32).unwrap();
+                assert!(
+                    g.teleport_vehicle_across(
+                        target,
+                        crate::game::Dim::Nether,
+                        [9.5, 200.0, 9.5],
+                        None,
+                        false,
+                        crate::game::vehicle_teleport::TeleportMotion::Stop,
+                    )
+                    .unwrap()
+                );
+                g.enter_level(crate::game::Dim::Nether).unwrap();
+                assert!(id(g, n + 2).is_some());
+                g.enter_level(crate::game::Dim::Overworld).unwrap();
+                assert!(id(g, n + 2).is_none());
+            }
         }
     });
 }
@@ -764,3 +934,186 @@ fn saved_nonmob_slot_takes_destination_admission_without_moving_its_uuid_owner()
 
 #[path = "completion_tests/generic_seating_tests.rs"]
 mod generic_seating_tests;
+
+/// Every entity family an unload sweep removes is reported as unloading to its chunk.
+#[test]
+#[ignore = "daily"]
+fn chunk_unload_reports_unloaded_to_chunk_for_every_removed_family() {
+    use std::sync::{Arc, Mutex};
+    struct Observer(Arc<Mutex<Vec<(u32, mod_api::LeaveReason)>>>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Observer {
+        fn entity_leave_level(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::EntityLeaveLevelEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push((event.entity, event.reason));
+        }
+    }
+    let heard: Arc<Mutex<Vec<(u32, mod_api::LeaveReason)>>> = Arc::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "leave-observer",
+        Box::new(Observer(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|g| {
+            g.native_joins_skip();
+            let chunk = (0, 0);
+            let saved = |kind: &str, n: i32, at: [f64; 3], extra: Vec<(&str, Tag)>| {
+                let mut fields = vec![
+                    ("id", Tag::String(kind.into())),
+                    ("UUID", Tag::IntArray(vec![2703, 0, 0, n])),
+                    (
+                        "Pos",
+                        Tag::List(at.into_iter().map(|v| Tag::Double(v.to_bits())).collect()),
+                    ),
+                ];
+                fields.extend(extra);
+                Tag::compound(fields)
+            };
+            g.world.chunks.insert(chunk, Arc::new(Chunk::empty(0, 0)));
+            g.world.queue_entity_nbt(
+                chunk,
+                vec![
+                    saved(
+                        "minecraft:experience_orb",
+                        1,
+                        [1.5, 70.0, 1.5],
+                        vec![("Value", Tag::Short(5)), ("Count", Tag::Int(1))],
+                    ),
+                    saved("minecraft:end_crystal", 2, [2.5, 70.0, 2.5], vec![]),
+                    saved("minecraft:tnt", 3, [3.5, 70.0, 3.5], vec![]),
+                ],
+            );
+            g.spawn_loaded_entities();
+            g.native_joins_flush(false, 0);
+            assert_eq!(g.orbs.len(), 1);
+            assert_eq!(g.crystals.len(), 1);
+            assert_eq!(g.tnts.len(), 1);
+            let ids = [g.orbs[0].id, g.crystals[0].id, g.tnts[0].id];
+            heard.lock().unwrap().clear();
+            g.entity_chunks(&HashSet::from([chunk]), true);
+            g.native_leaves_flush();
+            let heard = heard.lock().unwrap().clone();
+            for id in ids {
+                assert_eq!(
+                    heard.iter().find(|(heard_id, _)| *heard_id == id),
+                    Some(&(id, mod_api::LeaveReason::UnloadedToChunk))
+                );
+            }
+        });
+    });
+}
+
+/// A restored vehicle tree discarded for want of its attach leaves as discarded, not unloaded.
+#[test]
+#[ignore = "daily"]
+fn a_discarded_spawned_tree_reports_discarded_leave_reason() {
+    use std::sync::{Arc, Mutex};
+    struct Observer(Arc<Mutex<Vec<(u32, mod_api::LeaveReason)>>>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Observer {
+        fn entity_leave_level(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::EntityLeaveLevelEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push((event.entity, event.reason));
+        }
+    }
+    let heard: Arc<Mutex<Vec<(u32, mod_api::LeaveReason)>>> = Arc::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "leave-observer",
+        Box::new(Observer(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|g| {
+            g.native_joins_skip();
+            assert!(g.run_command(r#"summon pig 4.5 200 4.5 {UUID:[I;161,26,3,700],NoAI:1b,NoGravity:1b,Passengers:[{id:"minecraft:armor_stand",UUID:[I;161,26,3,701],NoGravity:1b,Passengers:[{id:"minecraft:item",UUID:[I;161,26,3,702],Item:{id:"minecraft:stone",count:2}}]},{id:"missing:entity"},{id:"minecraft:pig",UUID:[I;161,26,3,703],NoAI:1b}]}"#));
+            let root = id(g, 700).unwrap();
+            let body = g.vehicle_tree_nbt(root).unwrap();
+            g.native_joins_flush(false, 0);
+            g.remove_vehicle_tree(root);
+            g.native_leaves_flush();
+            heard.lock().unwrap().clear();
+            let saved_player =
+                Tag::compound([("RootVehicle", root_vehicle_tag([161, 26, 3, 699], body))]);
+            match g.restore_saved_vehicle([161, 26, 3, 699], Some(&saved_player)) {
+                crate::game::persist::SavedVehicle::Discarded => {}
+                other => panic!("the attachless tree is discarded: {other:?}"),
+            }
+            g.native_leaves_flush();
+            let heard = heard.lock().unwrap().clone();
+            assert!(!heard.is_empty());
+            assert!(
+                heard
+                    .iter()
+                    .all(|(_, reason)| *reason == mod_api::LeaveReason::Discarded),
+                "{heard:?}"
+            );
+        });
+    });
+}
+
+/// ServerPlayer.saveParentVehicle and loadAndSpawnParentVehicle round-trip
+/// AbstractBoat's leash, with a block position for a knot or a holder UUID.
+#[test]
+#[ignore = "daily"]
+fn ridden_boat_leash_survives_player_save_and_return() {
+    use horizon_client::mobs::leash::Holder;
+
+    with_game(|g| {
+        g.level.player_uuid = Some([161, 26, 3, 1]);
+        assert!(g.run_command("setblock 3 200 3 oak_fence"));
+        assert!(g.run_command("summon pig 4 200 4 {UUID:[I;161,26,3,2],NoAI:1b}"));
+        assert!(g.run_command("summon oak_boat 5 200 4 {UUID:[I;161,26,3,3]}"));
+        let pig = g.mob_by_uuid([161, 26, 3, 2]).unwrap();
+        let boat = g.boat_by_uuid([161, 26, 3, 3]).unwrap();
+        let uuid = |n| Tag::compound([("UUID", Tag::IntArray(vec![161, 26, 3, n]))]);
+        for (holder, expected) in [
+            (Holder::Knot([3, 200, 3]), Tag::IntArray(vec![3, 200, 3])),
+            (Holder::Player, uuid(1)),
+            (Holder::Mob(pig), uuid(2)),
+            (Holder::Boat(boat), uuid(3)),
+        ] {
+            assert!(g.run_command("summon oak_boat 4 200 3"));
+            let index = g.boats.len() - 1;
+            let root = g.boats[index].id;
+            g.boats.update(index, |b| b.leash = Some(holder));
+            let (vehicle, _, attach) = g.parent_vehicle_tag(Some(root), &[]).unwrap();
+            assert_eq!(vehicle.get("Entity").unwrap().get("leash"), Some(&expected));
+            let player = Tag::compound([("RootVehicle", vehicle)]);
+            g.remove_vehicle_tree(root);
+            let SavedVehicle::Restored(id) = g.restore_saved_vehicle(attach, Some(&player)) else {
+                panic!("could not restore boat with {holder:?}");
+            };
+            let mut restored = g.boat_object(id).unwrap().clone();
+            g.tick_boat_leash(&mut restored);
+            assert_eq!(restored.leash, Some(holder));
+            assert_eq!(restored.leash_pending, None);
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn off_level_boat_keeps_pending_leash_in_saves_and_transfers() {
+    use horizon_client::mobs::leash::Pending;
+
+    with_game(|g| {
+        g.next_entity += 1;
+        let id = g.next_entity;
+        let mut boat =
+            crate::game::boats::Boat::new(id, "oak".into(), Vec3::new(4.0, 200.0, 3.0), 0.0);
+        boat.leash_pending = Some(Pending::Uuid([161, 26, 3, 4]));
+        g.persist.off_level.insert(id, OffLevel::Boat(boat));
+        let expected = Tag::compound([("UUID", Tag::IntArray(vec![161, 26, 3, 4]))]);
+        let saved = g.vehicle_tree_nbt(id).unwrap();
+        let (transferred, _) = g.take_vehicle_tree_transfer(id).unwrap();
+        assert_eq!(transferred.get("leash"), Some(&expected));
+        assert_eq!(saved.get("leash"), Some(&expected));
+    });
+}

@@ -23,7 +23,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 TITLE = "CI: self-hosted runners are not taking jobs"
-GUIDE = "https://gitlab.com/horizon-rust/horizon/-/blob/main/docs/operations.md#self-hosted-runners-are-offline"
+GUIDE = "https://github.com/horizon-rust/horizon/blob/main/docs/operations.md#self-hosted-runners-are-offline"
 
 # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
 # labels; the first of these it asks for names it.
@@ -35,16 +35,20 @@ EFFECTS = [
                        "requests can't merge.",
      "An organisation owner sets `SELF_HOSTED_CI` to `off` (or `light`), then the authors push again or a Team "
      "member re-runs the checks. Forks' pull requests see no repository variable: they wait for the runners."),
-    ("horizon-parity-main", "parity-main doesn't run, so no newer commit of main is green for the Nightly: Nightlies "
-                            "keep shipping the last green commit or nothing.",
+    ("horizon-parity-main", "The nightly parity-main, a second look at the vanilla harnesses, doesn't run. Nightlies "
+                            "go on: they wait for hosted parity.",
      "Nothing to do on GitHub: the harnesses need the maintainer's Minecraft. Merge on `verify` as usual; label "
      "risky pull requests `needs-proof`."),
-    ("horizon-nightly", "The Nightly's macOS builds wait, so no Nightly is published.",
-     "Players keep the last Nightly. Nothing to do on GitHub until a Mac runner is back."),
+    ("horizon-nightly", "A job still asks for the old Mac Nightly runner (the Nightly's macOS builds run on GitHub's "
+                        "macos-15 now).",
+     "Point the job at a hosted runner or cancel it."),
     ("horizon-release", "The launcher's macOS builds wait, so no launcher release is published.",
      "Players keep their launcher. Nothing to do on GitHub until a Mac runner is back."),
-    ("horizon-game", "A pull request's own parity job waits (it isn't required: merging still works).",
-     "Merge on `verify` after reading the diff; label pull requests that touch gameplay `needs-proof`."),
+    ("horizon-game", "A deliberately requested job waits for a runner: a parity job (a `run-parity` label, or a "
+                      "hand-started nightly or JFR run). Automatic pull-request parity no longer queues, since no "
+                      "repository runner advertises this label (it isn't required: merging still works).",
+     "Merge on `verify` after reading the diff, cancel the waiting labelled run, and label pull requests that "
+     "touch gameplay `needs-proof`."),
 ]
 
 
@@ -53,14 +57,16 @@ def parse_time(text):
 
 
 def waiting_jobs(jobs, now, hours):
-    """The jobs queued for a self-hosted runner for at least `hours`, in pools where no job runs at all (a busy
-    pool works through its queue; an idle one with jobs waiting is offline): [{name, labels, waited_h, url}]."""
+    """Return old queued self-hosted jobs with no running job that covers their required labels."""
     hosted = [job for job in jobs if "self-hosted" in (job.get("labels") or [])]
-    running = {pool(job["labels"]) for job in hosted if job.get("status") == "in_progress"}
+    running = [{label.casefold() for label in job["labels"]} for job in hosted if job.get("status") == "in_progress"]
     out = []
     for job in hosted:
+        if job.get("status") != "queued" or not job.get("created_at"):
+            continue
         labels = job["labels"]
-        if job.get("status") != "queued" or pool(labels) in running or not job.get("created_at"):
+        required = {label.casefold() for label in labels}
+        if any(required <= active for active in running):
             continue
         waited = (now - parse_time(job["created_at"])).total_seconds() / 3600
         if waited >= hours:

@@ -17,6 +17,44 @@ pub trait ClientInputClientHost {
     #[access(ClientSetup)]
     fn cursor(&self) -> [f32; 2];
     /// Side: client.
+    /// `GLFW.glfwSetCursorPos` from a screen (Create's `ValueSettingsScreen.setCursor`): moves the
+    /// pointer to `at`, in GUI pixels as `cursor` reads them, while a screen is open and the
+    /// pointer is free. `cursor` reads `at` at once. The move itself comes after the running
+    /// hook, before the next input or frame, as the cursor-position callback vanilla's
+    /// `MouseHandler` then gets: until then the screens' `screen.mouse` is where the pointer was,
+    /// then the next screen mouse events (a drag, if a button is held) and
+    /// `screen_render_post`'s `screen.mouse` are at `at`. The window's pointer goes to `at` times
+    /// the GUI scale in window pixels, while the window has the focus (as GLFW's), and not in an
+    /// agent's run (`--offscreen`, a window no one has clicked), which moves the game's pointer
+    /// only. False, with nothing moved, when no screen is open, while a mod screen grabs the
+    /// pointer (`mod_screen_grab_pointer`), for a splitscreen player without the mouse, and for a
+    /// coordinate that is not finite. Going back to the world before the move is made (it grabs
+    /// the pointer) cancels it; a screen that replaced the screen gets it, as vanilla's free
+    /// pointer stays where it is from screen to screen.
+    #[access(ClientSetup)]
+    fn set_pointer(&self, at: [f32; 2]) -> bool;
+    /// Whether the mouse pointer is grabbed (`MouseHandler.mouseGrabbed`):
+    /// held and hidden in the window, turning the player in the world or read
+    /// by a grabbing mod screen, as opposed to free over a screen or after
+    /// `set_mouse_grabbed(false)`.
+    #[access(ClientSetup)]
+    fn mouse_grabbed(&self) -> bool;
+    /// Side: client.
+    /// Grabs (`grabbed`) or releases the pointer in the world, as vanilla's
+    /// `MouseHandler.grabMouse` and `releaseMouse` do when a screen closes or
+    /// opens: hidden and held in the window, or free and visible, with the
+    /// game's cursor put at the window's centre either way. Grabbing needs
+    /// no screen open (a mod's own screen keeps `mod_screen_grab_pointer`),
+    /// a player, and the window's focus here and now, and it asks the
+    /// `mouse_grab_pre` hook first: a grab the window cannot take now or the
+    /// hook keeps free is asked again when the focus returns. Releasing also
+    /// ends a grabbing mod screen's grab and cancels the regrab owed on the
+    /// focus's return. True when the pointer is grabbed after the call:
+    /// false when releasing, when a screen is open or the title is up, for a
+    /// splitscreen player without the mouse, and when the grab did not take.
+    #[access(WorldOnly)]
+    fn set_mouse_grabbed(&mut self, grabbed: bool) -> bool;
+    /// Side: client.
     /// The saved key and modifiers for an owner-bound registration, or its declared default.
     #[access(ClientSetup)]
     fn mod_key(&self, mod_id: &str, name: &str) -> Option<(String, ClientModifiers)>;
@@ -35,6 +73,28 @@ pub trait ClientInputClientHost {
     #[access(ClientSetup)]
     fn consume_click(&mut self, mod_id: &str, id: &str) -> bool;
     /// Side: client.
+    /// Whether a screen's key event is mod `mod_id`'s registered mapping `id` (`KeyMapping.matches`,
+    /// NeoForge's `isActiveAndMatches`): pass the `key` and `modifiers` of the event, such as
+    /// `screen_key_pressed_post`'s. True when the mapping is bound to `key`, its conflict context is
+    /// active (`Gui` while a screen is open, `InGame` while none is, `Universal` always) and the
+    /// modifiers it is bound with are held; a `Gui` mapping bound with none wants no shift, control
+    /// or alt held. This is how a `Gui` mapping is read: `consume_click` and `is_down` answer only
+    /// with no screen open. False for an unbound mapping and an unregistered id.
+    #[access(ClientSetup)]
+    fn key_mapping_matches(&self, mod_id: &str, id: &str, key: &str, modifiers: u32) -> bool;
+    /// Side: client.
+    /// `key_mapping_matches` for a mouse event (`KeyMapping.matchesMouse`): pass the `button`
+    /// (GLFW's index: 0 left, 1 right, 2 middle) and `modifiers` of the event, such as
+    /// `screen_mouse_button_pressed_pre`'s.
+    #[access(ClientSetup)]
+    fn key_mapping_matches_mouse(
+        &self,
+        mod_id: &str,
+        id: &str,
+        button: i32,
+        modifiers: u32,
+    ) -> bool;
+    /// Side: client.
     /// Playing, with nothing over the world: keys and zoom apply.
     #[access(ClientSetup)]
     fn playing(&self) -> bool;
@@ -46,6 +106,17 @@ pub trait ClientInputClientHost {
     #[access(ClientSetup)]
     fn mapping(&self, name: &str) -> Result<Option<KeyMapping>, TextFormError>;
     /// Side: client.
+    /// Whether the key or mouse button a vanilla mapping (`key.forward`, `key.jump`,
+    /// `key.attack`…) is currently bound to is physically held down. Follows the
+    /// player's current binding and ignores the toggle option, conflict context,
+    /// modifiers, and any [`ClientHost::set_mapping_down`] write. `Ok(None)` for a
+    /// mapping [`ClientHost::mapping`] does not answer for (a mod's own mappings are
+    /// read with [`ClientHost::is_down`]); `Ok(Some(false))` when bound to no key.
+    /// Returns [`LevelReadError::Unavailable`] when called in a phase where client
+    /// input is unavailable.
+    #[access(ClientSetup)]
+    fn mapping_physical_down(&self, name: &str) -> Result<Option<bool>, LevelReadError>;
+    /// Side: client.
     /// Every registered key mapping across Minecraft vanilla controls, Horizon built-ins,
     /// and loaded mods, with translated labels, current/default keys, modifiers, and conflict scenes.
     #[access(ClientSetup)]
@@ -56,6 +127,18 @@ pub trait ClientInputClientHost {
     /// Returns `false` if `owner`/`id` is unknown or `key` is not a valid key/mouse name.
     #[access(ClientSetup)]
     fn set_keybind(&mut self, owner: &str, id: &str, key: &str, modifiers: u32) -> bool;
+    /// Side: client.
+    /// The touch layout mode the player saved; the game always loads one,
+    /// defaulting when no file exists.
+    #[access(ClientSetup)]
+    fn touch_mode(&self) -> Option<TouchMode>;
+    /// Side: client.
+    /// The calling mod's touch buttons as the game merged them into the layout, with
+    /// effective placements for the current mode. A button whose key is unassigned
+    /// reads back as not visible; a button the merge dropped (a duplicate key, over
+    /// the 32-button cap, or a token the layout does not know) is not listed.
+    #[access(ClientSetup)]
+    fn touch_buttons(&self, mod_id: &str) -> Vec<TouchButtonView>;
     /// Side: client.
     /// Holds the vanilla gameplay mapping `key` down or lets it go (`KeyMapping.setDown`): the
     /// held state its key gives it, without the click a press adds. `key` is a mapping of the

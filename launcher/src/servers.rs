@@ -70,50 +70,75 @@ fn list_file() -> PathBuf {
 
 /// The servers, in the order they were added; folders on this computer that are gone are left out.
 pub fn list() -> Vec<Entry> {
-    let entries: Vec<Entry> = fs::read_to_string(list_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    list_in(&list_file())
+}
+
+fn list_in(file: &Path) -> Vec<Entry> {
+    let mut entries = entries_at(file).unwrap_or_default();
+    entries.retain(|e| e.host.is_some() || e.dir.is_dir());
     entries
-        .into_iter()
-        .filter(|e| e.host.is_some() || e.dir.is_dir())
-        .collect()
+}
+
+/// Every entry the file holds, readable now or not: a mutation writes this
+/// back, or an unplugged drive's server would be forgotten for good. A file
+/// that is there but cannot be read or parsed is an error rather than an empty
+/// list: rewriting from nothing would drop every server it still holds.
+fn entries_at(file: &Path) -> Result<Vec<Entry>, String> {
+    match fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
 }
 
 fn save_list(entries: &[Entry]) -> Result<(), String> {
-    let path = list_file();
-    fs::create_dir_all(backend::data_dir()).map_err(|e| e.to_string())?;
+    save_list_at(&list_file(), entries)
+}
+
+fn save_list_at(path: &Path, entries: &[Entry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     let text = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-    // A torn write would drop every server from the sidebar: write beside
-    // the list, flush it, and rename it into place. Without the flush a
-    // power cut can leave a file of the right length full of zeros.
-    let partial = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&partial).map_err(|e| e.to_string())?;
+    // A torn write would drop every server from the sidebar: write beside the
+    // list, flush it, and rename it into place. Without the flush a power cut
+    // can leave a file of the right length full of zeros; without a private
+    // temporary file (a second window or the CLI saving at the same time), one
+    // writer renames the other's half-written file into place.
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+        .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&partial, &path).map_err(|e| e.to_string())
+    file.persist(path).map(drop).map_err(|e| e.to_string())
 }
 
 /// Adds a server folder to the list (once).
 pub fn add(entry: Entry) -> Result<(), String> {
-    let mut all = list();
+    add_in(&list_file(), entry)
+}
+
+fn add_in(file: &Path, entry: Entry) -> Result<(), String> {
+    let mut all = entries_at(file)?;
     all.retain(|e| (&e.host, &e.dir) != (&entry.host, &entry.dir));
     all.push(entry);
-    save_list(&all)
+    save_list_at(file, &all)
 }
 
 /// Takes a server on this computer off the list; its folder stays.
 pub fn forget(dir: &Path) -> Result<(), String> {
-    let mut all = list();
+    forget_in(&list_file(), dir)
+}
+
+fn forget_in(file: &Path, dir: &Path) -> Result<(), String> {
+    let mut all = entries_at(file)?;
     all.retain(|e| e.host.is_some() || e.dir != dir);
-    save_list(&all)
+    save_list_at(file, &all)
 }
 
 /// Takes a server on another computer off the list; nothing there changes.
 pub fn forget_remote(host: &str, dir: &Path) -> Result<(), String> {
-    let mut all = list();
+    let mut all = entries_at(&list_file())?;
     all.retain(|e| e.host.as_deref() != Some(host) || e.dir != dir);
     save_list(&all)
 }
@@ -176,11 +201,30 @@ pub fn slug(name: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "server".into()
+    let out = if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    };
+    if device_slug(&out) {
+        format!("{out}-1")
     } else {
         out
     }
+}
+
+/// Whether a finished slug is a Windows device name (`CON`, `NUL`, `COM1`, …):
+/// Windows opens a device for those whatever the folder, so a slug must not be
+/// one (see `browser::safe_name` for file names). Slugs are lowercase ASCII
+/// with `-` separators and no dots, so the whole slug is the device stem.
+pub(crate) fn device_slug(slug: &str) -> bool {
+    let upper = slug.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|port| {
+            upper
+                .strip_prefix(port)
+                .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// A new folder for a server called `name`, under `servers/` in the data folder.
@@ -516,89 +560,20 @@ pub fn runtime_release() -> Option<String> {
     Some(target.file_name()?.to_string_lossy().into_owned())
 }
 
-/// Where `horizon-server` finds the game files: the folder install.sh keeps across updates.
-pub fn game_files(root: &Path, game_version: &str) -> PathBuf {
-    root.join("game-files/horizon-client").join(game_version)
-}
+mod runtime_setup;
+pub use runtime_setup::{can_host, game_files, game_files_ready, set_up, set_up_in};
+#[cfg(test)]
+pub(crate) use runtime_setup::{game_files_ready_in, set_up_from_versions};
 
-/// Whether the servers' game files are there.
-pub fn game_files_ready() -> bool {
-    game_files(&runtime_root(), "26.3")
-        .join("horizon-resources.json")
-        .is_file()
-}
-
-/// Whether an installed version can host: it ships `horizon-server` and is prepared.
-pub fn can_host(tag: &str) -> Result<(), String> {
-    if !backend::version_dir(tag).join(PROGRAM).is_file() {
-        return Err(format!(
-            "Horizon {tag} has no server program. Install a newer version on the Versions page."
-        ));
-    }
-    if !backend::check_prepared(tag) {
-        return Err(format!(
-            "Horizon {tag} isn't prepared yet: press Prepare on the Play page (it uses your own Minecraft {})",
-            backend::game_version(tag)
-        ));
-    }
-    Ok(())
-}
-
-/// Sets up the servers' programs from the installed version `tag` (if none are yet) and copies its
-/// prepared game files for them. Safe to run again: it only refreshes the game files.
-pub fn set_up(tag: &str) -> Result<(), String> {
-    can_host(tag)?;
-    // The data generator's reports the game reads at run time, as Play checks them.
-    backend::need_prepared(tag)?;
-    set_up_in(
-        &runtime_root(),
-        &backend::version_dir(tag),
-        tag,
-        &backend::game_version(tag),
-    )
-}
-
-/// [`set_up`] with its folders given (for tests).
-pub fn set_up_in(root: &Path, version: &Path, tag: &str, game_version: &str) -> Result<(), String> {
-    let releases = root.join("releases");
-    fs::create_dir_all(&releases).map_err(|e| format!("{}: {e}", releases.display()))?;
-    let release = releases.join(tag);
-    if !root.join("current").exists() {
-        if !release.join(PROGRAM).is_file() {
-            let scratch = releases.join(format!(".{tag}.copying"));
-            let _ = fs::remove_dir_all(&scratch);
-            copy_release(version, &scratch).map_err(|e| format!("copying {tag}: {e}"))?;
-            let _ = fs::remove_dir_all(&release);
-            fs::rename(&scratch, &release).map_err(|e| e.to_string())?;
-        }
-        let local = release.join(".local");
-        fs::create_dir_all(&local).map_err(|e| e.to_string())?;
-        let link = local.join("horizon-client");
-        if link.symlink_metadata().is_err() {
-            fs::create_dir_all(root.join("game-files/horizon-client"))
-                .map_err(|e| e.to_string())?;
-            point(&link, &root.join("game-files/horizon-client")).map_err(|e| e.to_string())?;
-        }
-        point(&root.join("current"), &release).map_err(|e| e.to_string())?;
-    }
-    // The game leases the folder it is started from and opens its completion marker there. A copy
-    // of a release is an installation, as install.sh lays one out, so it needs the marker too.
-    let running = fs::canonicalize(root.join("current")).unwrap_or(release);
-    complete(&running)?;
-    // The game files: a copy (preparing again rewrites files in place), swapped in whole.
-    let from = version.join(".local/horizon-client").join(game_version);
-    let to = game_files(root, game_version);
-    let fresh = to.with_extension("copying");
-    let _ = fs::remove_dir_all(&fresh);
-    copy_dir(&from, &fresh).map_err(|e| format!("copying the game files: {e}"))?;
-    let old = to.with_extension("old");
-    let _ = fs::remove_dir_all(&old);
-    if to.exists() {
-        fs::rename(&to, &old).map_err(|e| e.to_string())?;
-    }
-    fs::rename(&fresh, &to).map_err(|e| e.to_string())?;
-    let _ = fs::remove_dir_all(&old);
-    Ok(())
+/// A sibling staging path that keeps the whole folder name: `26.3.copying`, not
+/// `26.copying`, which `with_extension` makes of a dotted version name and
+/// which another version would then share.
+fn staging(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.{suffix}"))
 }
 
 /// The completion marker the game opens in the folder it runs from: an empty ordinary file, as the
@@ -665,6 +640,7 @@ fn point(link: &Path, target: &Path) -> std::io::Result<()> {
 
 /// `horizon-server --dir <dir> <args>`.
 pub fn command(dir: &Path, args: &[&str]) -> Result<Command, String> {
+    crate::instances::refuse_server_path_structural(dir)?;
     let program = program().ok_or(
         "The server programs aren't set up yet: create a server, or press Prepare on its page.",
     )?;
@@ -711,29 +687,72 @@ pub fn run_managed(
     line: &dyn Fn(String),
     permission: crate::jars::Permission<'_>,
 ) -> Result<(), Problem> {
+    let root = runtime_root();
     let supervisor = command(dir, args).map_err(Problem::plain)?;
-    let mut engine =
-        horizon_server_launch::engine_command(Path::new(supervisor.get_program()), dir).map_err(
-            |error| {
-                let mut problem = Problem::plain(error.to_string());
-                if matches!(
-                    error,
-                    horizon_server_launch::EngineCommandError::Resources(_)
-                ) {
-                    problem.fix = Some(Fix::Prepare);
-                }
-                problem
-            },
-        )?;
-    crate::jars::prepare_launch(&mut engine, &crate::launch::Launch::default(), permission)
-        .map_err(|error| Problem::plain(error.to_string()))?;
+    let (release, mut engine) = managed_engine_command(&root, dir)?;
+    let prepared =
+        crate::jars::prepare_launch(&mut engine, &crate::launch::Launch::default(), permission);
+    // Preparation can take time (including waiting for consent). Do not use its result for
+    // another release if an update or rollback switched the shared runtime meanwhile.
+    check_current_release(&root, &release)?;
+    prepared.map_err(|error| Problem::plain(error.to_string()))?;
     // Windows has no holder for a supervisor-hosted engine: the game only leases units that are
     // already registered, so the launcher registers and holds the ones it computes, after the
     // release folder is published and before the supervisor starts the engine. The supervisor does
     // the same before every start, which covers a release an update switches to.
     #[cfg(windows)]
-    let _leases = lease_engine(&engine, &backend::data_dir())?;
+    let _leases = {
+        let leases = lease_engine(&engine, &backend::data_dir());
+        check_current_release(&root, &release)?;
+        leases?
+    };
     stream(dir, supervisor, line)
+}
+
+fn runtime_changed() -> Problem {
+    Problem::plain(crate::i18n::tr(
+        "The server runtime changed while preparing to start. Try again.",
+    ))
+}
+
+fn check_current_release(root: &Path, release: &Path) -> Result<(), Problem> {
+    if fs::canonicalize(root.join("current")).is_ok_and(|current| current.as_path() == release) {
+        Ok(())
+    } else {
+        Err(runtime_changed())
+    }
+}
+
+/// Read from one resolved release and refuse even a preflight error if it described a runtime
+/// that is no longer current. An ordinary Start retry then describes the newly selected release.
+fn with_current_release<T>(
+    root: &Path,
+    describe: impl FnOnce(&Path) -> Result<T, Problem>,
+) -> Result<(PathBuf, T), Problem> {
+    let release = fs::canonicalize(root.join("current")).map_err(|_| runtime_changed())?;
+    let described = describe(&release);
+    check_current_release(root, &release)?;
+    Ok((release, described?))
+}
+
+/// The preflight must agree with the installed runtime's readiness check, not the launcher build.
+fn managed_engine_command(root: &Path, dir: &Path) -> Result<(PathBuf, Command), Problem> {
+    with_current_release(root, |release| describe_managed_engine(release, dir))
+}
+
+fn describe_managed_engine(release: &Path, dir: &Path) -> Result<Command, Problem> {
+    let game_version = runtime_setup::validated_game_version(release).map_err(Problem::plain)?;
+    let command = horizon_server_launch::engine_command(&release.join(PROGRAM), dir, &game_version);
+    command.map_err(|error| {
+        let mut problem = Problem::plain(error.to_string());
+        if matches!(
+            error,
+            horizon_server_launch::EngineCommandError::Resources(_)
+        ) {
+            problem.fix = Some(Fix::Prepare);
+        }
+        problem
+    })
 }
 
 /// Marks the engine's own folder complete and holds the leases of every unit the game it runs
@@ -756,7 +775,6 @@ fn lease_engine(engine: &Command, data: &Path) -> Result<Vec<crate::run_leases::
 }
 
 fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(), Problem> {
-    use std::io::{BufRead, BufReader, Read};
     let since = log_length(dir);
     let mut child = command
         .stdin(Stdio::null())
@@ -765,18 +783,15 @@ fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(),
         .spawn()
         .map_err(|e| Problem::plain(format!("Couldn't run horizon-server: {e}")))?;
     let (tx_err, rx_err) = std::sync::mpsc::channel();
-    let mut err = child.stderr.take();
+    let err = child.stderr.take();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(e) = &mut err {
-            let _ = e.read_to_string(&mut text);
-        }
+        let text = err.map(crate::process::output_text).unwrap_or_default();
         let _ = tx_err.send(text);
     });
     let (tx_line, rx_line) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for l in crate::process::output_lines(stdout) {
                 if tx_line.send(l).is_err() {
                     break;
                 }
@@ -880,7 +895,10 @@ impl Problem {
                     "Port {port} is already used by another program (maybe another server). Use a free \
                      port instead: friends then add it to the address."
                 ),
-                fix: Some(Fix::UsePort(free_port(port + 1, &[]))),
+                // No verified free port (every candidate taken/unbindable): offer no
+                // suggestion rather than presenting an unverified port as free.
+                fix: free_port(port.checked_add(1).unwrap_or(1024), &ports_taken())
+                    .map(Fix::UsePort),
             };
         }
         if has("no prepared game files") || has("not found next to the resources") {
@@ -977,17 +995,53 @@ impl Default for NewServer {
     }
 }
 
-/// A port nobody listens on, from `from` up, and not one of `taken`.
-pub fn free_port(from: u16, taken: &[u16]) -> u16 {
+/// A port nobody listens on, from `from` up, and not one of `taken`; `None` when
+/// no candidate in the searched range is verified free.
+pub fn free_port(from: u16, taken: &[u16]) -> Option<u16> {
     let bind = if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1")
     {
         "127.0.0.1"
     } else {
         "0.0.0.0"
     };
-    (from..u16::MAX)
-        .find(|p| !taken.contains(p) && std::net::TcpListener::bind((bind, *p)).is_ok())
-        .unwrap_or(from)
+    free_port_by(from, taken, &|p| {
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+/// The search `free_port` runs, with availability asked of `available` (so tests need
+/// no real sockets): from `from` to the top of the range, then from 1024.
+fn free_port_by(from: u16, taken: &[u16], available: &dyn Fn(u16) -> bool) -> Option<u16> {
+    (from..=u16::MAX)
+        .chain(1024..from)
+        .find(|p| !taken.contains(p) && available(*p))
+}
+
+/// The game and panel ports for a new server: distinct — the panel pick
+/// counts the just-chosen game port as taken (a panel scan that reaches it
+/// must not select it: `free_port` only probes by binding and dropping).
+fn create_ports(taken: &[u16]) -> (u16, u16) {
+    create_ports_with(taken, |p| {
+        let bind =
+            if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1") {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            };
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+fn create_ports_with(taken: &[u16], bindable: impl Fn(u16) -> bool) -> (u16, u16) {
+    let pick = |from: u16, taken: &[u16]| {
+        (from..u16::MAX)
+            .find(|p| !taken.contains(p) && bindable(*p))
+            .unwrap_or(from)
+    };
+    let port = pick(25565, taken);
+    let mut taken = taken.to_vec();
+    taken.push(port);
+    (port, pick(8130, &taken))
 }
 
 /// The ports the launcher's other servers use: their game port and their web panel.
@@ -1119,9 +1173,7 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
             world
         }
     };
-    let taken = ports_taken();
-    let port = free_port(25565, &taken);
-    let panel = free_port(8130, &taken);
+    let (port, panel) = create_ports(&ports_taken());
     let undo = |p: Problem| {
         let _ = fs::remove_dir_all(&dir);
         p
@@ -1137,15 +1189,21 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     .map_err(undo)?;
     let entry = Entry {
         name,
-        dir,
+        dir: dir.clone(),
         host: None,
     };
-    add(entry.clone()).map_err(Problem::plain)?;
+    add(entry.clone()).map_err(|e| undo(Problem::plain(e)))?;
     Ok(entry)
 }
 
-/// A copy of a world folder, without the lock a running game holds.
-fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A copy of a world folder, holding its `session.lock` so the game cannot
+/// write it while it is read; the lock file itself stays out of the copy.
+fn copy_world(from: &Path, to: &Path) -> Result<(), String> {
+    let _lock = crate::worlds::lock_world(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    copy_tree(from, to).map_err(|e| e.to_string())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -1155,7 +1213,7 @@ fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let target = to.join(&name);
         if entry.file_type()?.is_dir() {
-            copy_world(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
         }
@@ -1173,6 +1231,32 @@ pub fn config(dir: &Path) -> Option<Value> {
     }
     let out = run(dir, &["config", "--json"]).ok()?;
     serde_json::from_str(out.trim()).ok()
+}
+
+/// The port the running server in `dir` was started with: `horizon-server` writes server.properties
+/// before every start, while server.toml may already hold the next start's port. None when it can't
+/// be read, or names only this computer: behind `[proxy]` that is the game's own port, not the one
+/// players join.
+pub fn started_port(dir: &Path) -> Option<u16> {
+    let text = fs::read_to_string(dir.join("server.properties")).ok()?;
+    let value = |key: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim())
+    };
+    if value("server-ip").is_some_and(|ip| ip.starts_with("127.")) {
+        return None;
+    }
+    value("server-port")?.parse().ok().filter(|p| *p != 0)
+}
+
+/// Whether the running server in `dir`, found on `port` a while (`held`) ago, may still listen on
+/// it: false only when it started again since and is known to have been started with another one.
+/// server.properties edited by hand under a running server says nothing about its port.
+pub fn may_listen_on(dir: &Path, port: u16, status: &Status, held: Duration) -> bool {
+    let same_run = status.uptime.is_some_and(|up| up >= held.as_secs());
+    same_run || started_port(dir).is_none_or(|started| started == port)
 }
 
 /// What `config set` did: the settings applied now, and those waiting for a restart.
@@ -1416,6 +1500,20 @@ impl Status {
             phase: "stopped".into(),
             ..Self::default()
         }
+    }
+
+    /// Whether the server started between `before` (none: not seen yet) and this answer: it runs
+    /// now and did not then, or it runs again, with a younger engine or another crash behind it.
+    pub fn started_since(&self, before: Option<&Self>) -> bool {
+        self.phase == "running"
+            && before.is_none_or(|old| {
+                old.phase != "running"
+                    || old
+                        .uptime
+                        .zip(self.uptime)
+                        .is_some_and(|(before, after)| after < before)
+                    || self.crashes > old.crashes
+            })
     }
 
     pub fn parse(v: &Value) -> Self {

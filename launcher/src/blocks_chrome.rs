@@ -1,5 +1,6 @@
 //! The blocky look's top bar, sidebar and instance picker.
 use super::*;
+use crate::a11y::A11yName;
 
 impl Launcher {
     /// The top bar: the mark and name over the sidebar (in the title bar on Windows and Linux
@@ -31,7 +32,7 @@ impl Launcher {
         let face = self.playing_key(); // easy-horizon: an offline name too.
         let picture = match face {
             Some(uuid) => (self.profile_heads)
-                .draw(Some(&uuid), 28., self.scale, &t)
+                .draw(Some(&uuid), 28., 0., self.scale, &t)
                 .into_any_element(),
             None => div()
                 .flex()
@@ -84,6 +85,7 @@ impl Launcher {
             .children(self.account_menu(cx));
         let settings = shell::icon_button(
             "nav-Settings",
+            tr("Settings"),
             "sliders",
             40.,
             self.page == Page::Settings,
@@ -93,8 +95,104 @@ impl Launcher {
             this.go(Page::Settings);
             cx.notify();
         }));
+        // Direct-launch button for Official Horizon SMP (hidden when official_server is empty).
+        let has_build_log = self.native_log.available;
+        let has_sponsor = !self.links.sponsor.is_empty();
+        let signed_out = self.accounts.selected().is_none();
+        let smp = self.official_smp_address().map(|addr| {
+            let addr = addr.to_owned();
+            let players = self.official_smp_players();
+            let action = self.official_smp_action();
+            let layout = crate::glass_smp::BlockySmpLayout::for_window(
+                self.window_width,
+                has_build_log,
+                has_sponsor,
+                signed_out,
+            );
+            let play_icon =
+                div()
+                    .relative()
+                    .child(blocks::icon("play", 14., shell::c(n.accent_hi)));
+            let el = if layout.is_icon_only(players) {
+                shell::action("topbar-smp", shell::Action::Quiet, &t)
+                    .w(px(theme::CONTROL))
+                    .px(px(0.))
+                    .a11y_name(tr("Horizon SMP"))
+                    .child(play_icon)
+            } else {
+                let count_only = matches!(layout, crate::glass_smp::BlockySmpLayout::CountOnly);
+                let mut el = shell::action("topbar-smp", shell::Action::Quiet, &t)
+                    .px(px(if count_only { 10. } else { 12. }))
+                    .gap(px(if count_only { 6. } else { 7. }))
+                    .a11y_name(tr("Horizon SMP"))
+                    .child(play_icon);
+                match layout {
+                    crate::glass_smp::BlockySmpLayout::Full => {
+                        el = el
+                            .child(shell::label(tr("Horizon SMP")).whitespace_nowrap())
+                            .children(players.map(|count| {
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().text_color(shell::c(n.muted)).child("·"))
+                                    .child(
+                                        crate::glass_ui::tabular(shell::label(thousands(count)))
+                                            .text_color(shell::c(n.ink))
+                                            .whitespace_nowrap(),
+                                    )
+                            }));
+                    }
+                    crate::glass_smp::BlockySmpLayout::Compact => {
+                        el = el
+                            .child(shell::label(tr("SMP")).whitespace_nowrap())
+                            .children(players.map(|count| {
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(div().text_color(shell::c(n.muted)).child("·"))
+                                    .child(
+                                        crate::glass_ui::tabular(shell::label(thousands(count)))
+                                            .text_color(shell::c(n.ink))
+                                            .whitespace_nowrap(),
+                                    )
+                            }));
+                    }
+                    crate::glass_smp::BlockySmpLayout::CountOnly => {
+                        if let Some(count) = players {
+                            el = el.child(
+                                crate::glass_ui::tabular(shell::label(thousands(count)))
+                                    .text_color(shell::c(n.ink))
+                                    .whitespace_nowrap(),
+                            );
+                        }
+                    }
+                    crate::glass_smp::BlockySmpLayout::IconOnly => {}
+                }
+                el
+            };
+            self.apply_smp_click(el, action, &addr, players, cx)
+        });
+        // Subtle Sponsor link in the top bar so Versions stays focused on builds.
+        let sponsor = has_sponsor.then(|| {
+            let url = self.links.sponsor.clone();
+            shell::action("topbar-sponsor", shell::Action::Quiet, &t)
+                .px(px(12.))
+                .gap(px(7.))
+                .child(
+                    div()
+                        .relative()
+                        .child(blocks::icon("heart", 15., shell::c(n.ink_soft))),
+                )
+                .a11y_name(tr("Sponsor"))
+                .child(shell::label(tr("Sponsor")))
+                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
+        });
         // The last native build's log, when there is one (`native_log_page`).
-        let build_log = self.native_log.available.then(|| {
+        let build_log = has_build_log.then(|| {
             tab_action("topbar-native-log", "Build log", &t).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.native_log_open();
@@ -112,17 +210,20 @@ impl Launcher {
             .min_w_0()
             .pl(px(theme::PAGE_GUTTER - 14.))
             .pr(px(12.))
-            .border_b_1()
-            .border_color(plate::alpha(n.stroke, n.rule_alpha))
             .child(nav)
             .child(
                 div()
                     .ml_auto()
                     .flex()
-                    .flex_none()
+                    .flex_wrap()
+                    .justify_end()
+                    .min_w_0()
+                    .max_w_full()
                     .items_center()
                     .gap(px(8.))
                     .children(build_log)
+                    .children(smp)
+                    .children(sponsor)
                     .child(account)
                     .child(settings),
             )
@@ -130,19 +231,17 @@ impl Launcher {
 
     /// The sidebar, from the top of the window: the wordmark, Horizon and the imported modpacks,
     /// the player's servers, then the launcher's own update, the community links and its version.
-    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let n = t.night;
         self.load_packs();
         let heading = |label: String| shell::heading(label, &t);
-        let add = shell::icon_button("add-instance", "plus", 24., false, &t).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
+        let add = shell::icon_button("add-instance", tr("Add instance"), "plus", 24., false, &t)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_instance_dialog(None);
                 cx.notify();
-            },
-        ));
+            }));
         let items = self.instance_items(heading, cx);
-        let mut rows = items.len();
         let list = div()
             .flex()
             .flex_col()
@@ -158,8 +257,6 @@ impl Launcher {
         if !servers.is_empty() {
             list = list.child(heading(tr("SERVERS").into()));
         }
-        rows += servers.len();
-        let headings = 1 + usize::from(!servers.is_empty());
         for e in servers {
             let up = self.servers.is_up(&e.dir);
             let open = self.page == Page::Servers && self.servers.open.as_ref() == Some(&e.dir);
@@ -234,13 +331,13 @@ impl Launcher {
         match &self.self_update {
             SelfUpdate::Downloading(version, f) => {
                 foot = foot.child(
-                    update(trf(
+                    crate::glass_ui::tabular(update(trf(
                         "Launcher {version}  {percent}%",
                         &[
                             ("version", version),
                             ("percent", &format!("{:.0}", f * 100.)),
                         ],
-                    ))
+                    )))
                     .child(
                         div()
                             .relative()
@@ -306,42 +403,6 @@ impl Launcher {
             }
             _ => {}
         }
-        // Sculk's card above the links: seen without scrolling, on every page but Servers, which shows
-        // its wide banner. Tall where the sidebar has the height for it besides the wordmark, its rows
-        // (52 high each, under headings of 40) and the links, compact otherwise. After a while on
-        // screen a "Hide" beside its label puts it away for good.
-        if self.page != Page::Servers && !self.settings.partner_hidden {
-            let free = f32::from(window.viewport_size().height)
-                - theme::TOPBAR
-                - 40. * headings as f32
-                - 52. * rows as f32
-                - 110.;
-            let mut side = div().relative().mb(px(8.)).child(partner::card(
-                "partner-side",
-                theme::SIDEBAR - 20.,
-                free < partner::TALL_HEIGHT,
-                &t,
-            ));
-            if self.settings.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
-                let hide = partner::hide_button("partner-hide", &t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.settings.partner_hidden = true;
-                        this.save_settings();
-                        cx.notify();
-                    },
-                ));
-                side = side.child(hide);
-            }
-            foot = foot.child(side);
-        }
-        if !self.links.sponsor.is_empty() {
-            foot = foot.child(link(
-                "sponsor",
-                tr("Sponsor"),
-                "heart",
-                self.links.sponsor.clone(),
-            ));
-        }
         if !self.links.discord.is_empty() {
             foot = foot.child(link(
                 "discord",
@@ -397,19 +458,21 @@ impl Launcher {
                         .child(tr("Horizon Launcher")),
                 )
         });
-        shell::sidebar_plate(&t)
-            .id("sidebar")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(theme::SIDEBAR))
-            .h_full()
-            .px(px(10.))
-            .pb(px(12.))
-            .overflow_y_scroll()
-            .children(brand)
-            .child(list)
-            .child(foot)
+        crate::pad_nav::viewport_scope(
+            shell::sidebar_plate(&t)
+                .id("sidebar")
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(theme::SIDEBAR))
+                .h_full()
+                .px(px(10.))
+                .pb(px(12.))
+                .overflow_y_scroll()
+                .children(brand)
+                .child(list)
+                .child(foot),
+        )
     }
 
     /// Whether `event` is the press that just closed a menu from outside it (on the menu's
@@ -436,10 +499,7 @@ impl Launcher {
                 .pr(px(12.))
                 .rounded(px(theme::night::RADIUS_CONTROL))
                 .bg(plate::alpha(n.card_hi, n.card_hi_alpha))
-                .border_1()
-                .border_color(plate::alpha(n.stroke, n.stroke_alpha))
                 .cursor_pointer()
-                .hover(move |s| s.border_color(plate::alpha(n.stroke, 3. * n.stroke_alpha)))
                 .child(
                     div()
                         .flex()
@@ -468,8 +528,6 @@ impl Launcher {
                 .w(px(340.))
                 .p(px(6.))
                 .rounded(px(theme::night::RADIUS_CONTROL))
-                .border_1()
-                .border_color(plate::alpha(n.stroke, 2. * n.stroke_alpha))
                 .bg(t.surface)
                 .flex()
                 .flex_col()

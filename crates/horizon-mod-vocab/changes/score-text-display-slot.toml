@@ -1,0 +1,3 @@
+ids = ["handle:PlayerRef::set_score_text", "handle:TeamColor::name", "type:DisplaySlot"]
+why = "PlayerRef::set_score_text shows a text in place of a score's number like set_display_score_text, but takes a DisplaySlot, so a slot that does not exist no longer compiles. set_display_score_text stays and is marked deprecated."
+migrate = "Additive. Write DisplaySlot::Sidebar for \"sidebar\", DisplaySlot::TeamSidebar(TeamColor::Red) for \"sidebar.team.red\"."
