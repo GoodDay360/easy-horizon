@@ -8,7 +8,7 @@
 //! this only fetches the version the server is already pinned to at runtime.
 
 use crate::import_resources;
-use horizon_server_launch::{self as launch, Install, config::Config};
+use horizon_server_launch::{self as launch, config::Config};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ use std::time::Duration;
 const OBJECTS: &str = "https://resources.download.minecraft.net";
 const VERSION_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const JAVA_RUNTIMES: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
-const MAX_METADATA: u64 = 16 << 20;
+const MAX_METADATA: u64 = 64 << 20;
 const MAX_FILE: u64 = 1 << 30;
 
 /// Ensures the server in `dir` has complete prepared game files. When they are missing or
@@ -46,7 +46,10 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
             lock.version
         ));
     }
-    let cache = cache_dir(dir, &lock.version);
+    let program_dir = program
+        .parent()
+        .ok_or_else(|| format!("{} has no parent folder", program.display()))?;
+    let cache = cache_dir(program_dir, &lock.version);
     fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
     println!(
         "Game files need preparing: downloading Minecraft {} from Mojang (one time)…",
@@ -60,7 +63,7 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
         java_home = ensure_java(&manifest, &lock, &cache)?;
     }
 
-    let destination = import_resources::destination(dir);
+    let destination = destination_for(&config, dir, &program, &lock.version)?;
     let parent = destination
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", destination.display()))?;
@@ -69,6 +72,11 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
         || "resources".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
+    let _destination_lock = lock_path(
+        &parent.join(format!(".{name}.auto.lock")),
+        "Waiting for another horizon-server process to finish preparing the game files…",
+    )?;
+    cleanup_before_prepare(&destination, parent, &name);
     let staging = parent.join(format!(".{name}.auto-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
     let result = run_prepare(
@@ -170,23 +178,22 @@ fn prepared(dir: &Path) -> Result<Option<(Config, PathBuf)>, String> {
     let config = Config::load(dir)?;
     let program = launch::program(&config, dir)?;
     if let Ok(resources) = launch::resources(&config, dir, Some(&program))
-        && crate::engine::check_prepared(&resources).is_ok()
+        && import_resources::problems(&resources).is_empty()
     {
         return Ok(None);
     }
     Ok(Some((config, program)))
 }
 
-/// One preparation at a time per server folder: a double-clicked `start` doesn't prepare twice.
-fn lock_prepare(dir: &Path) -> Result<fs::File, String> {
-    let state = dir.join(".horizon");
-    fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
-    let path = state.join("auto-resources.lock");
+fn lock_path(path: &Path, waiting: &str) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let file = fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
+        .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut announced = false;
     loop {
@@ -194,9 +201,7 @@ fn lock_prepare(dir: &Path) -> Result<fs::File, String> {
             Ok(()) => return Ok(file),
             Err(fs::TryLockError::WouldBlock) => {
                 if !announced {
-                    println!(
-                        "Waiting for another horizon-server process to finish preparing the game files…"
-                    );
+                    println!("{waiting}");
                     let _ = std::io::stdout().flush();
                     announced = true;
                 }
@@ -209,33 +214,103 @@ fn lock_prepare(dir: &Path) -> Result<fs::File, String> {
     }
 }
 
+/// One preparation at a time per server folder: a double-clicked `start` doesn't prepare twice.
+fn lock_prepare(dir: &Path) -> Result<fs::File, String> {
+    lock_path(
+        &dir.join(".horizon/auto-resources.lock"),
+        "Waiting for another horizon-server process to finish preparing the game files…",
+    )
+}
+
 /// One download at a time per Minecraft cache: two servers starting together share it.
 fn lock_cache(cache: &Path) -> Result<fs::File, String> {
-    let path = cache.join(".download.lock");
-    let file = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut announced = false;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) => {
-                if !announced {
-                    println!(
-                        "Waiting for another Horizon server to finish downloading Mojang's files…"
-                    );
-                    let _ = std::io::stdout().flush();
-                    announced = true;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(fs::TryLockError::Error(e)) => {
-                return Err(format!("{}: {e}", path.display()));
-            }
+    lock_path(
+        &cache.join(".download.lock"),
+        "Waiting for another Horizon server to finish downloading Mojang's files…",
+    )
+}
+
+/// Where automatic setup puts prepared resources: beside the game program (with the same
+/// `[engine] resources` and existing `resources/` overrides `launch::resources` checks).
+fn destination_for(
+    config: &Config,
+    dir: &Path,
+    program: &Path,
+    version: &str,
+) -> Result<PathBuf, String> {
+    if !config.engine.resources.is_empty() {
+        return Ok(dir.join(&config.engine.resources));
+    }
+    let server_resources = dir.join("resources");
+    if server_resources.join("horizon-resources.json").is_file() {
+        return Ok(server_resources);
+    }
+    let program_dir = program
+        .parent()
+        .ok_or_else(|| format!("{} has no parent folder", program.display()))?;
+    Ok(program_dir.join(".local/horizon-client").join(version))
+}
+
+fn remove_path(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            let _ = fs::remove_dir_all(path);
         }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Recovers an interrupted swap, and removes stale staging folders left by killed preparations.
+fn cleanup_before_prepare(destination: &Path, parent: &Path, name: &str) {
+    let previous_prefix = format!(".{name}.previous-");
+    let auto_prefix = format!(".{name}.auto-");
+    let entries = || {
+        fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    let mut previous: Vec<PathBuf> = entries()
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&previous_prefix))
+        })
+        .collect();
+    previous.sort();
+    if destination.symlink_metadata().is_err()
+        && let Some(last) = previous.pop()
+    {
+        let _ = fs::rename(last, destination);
+    }
+    for path in previous {
+        remove_path(&path);
+    }
+    for path in entries() {
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(&auto_prefix))
+        {
+            remove_path(&path);
+        }
+    }
+}
+
+fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
     }
 }
 
@@ -256,27 +331,20 @@ fn find_preparer(program: &Path) -> Result<(PathBuf, PathBuf), String> {
     let mut candidates = Vec::new();
     for dir in &dirs {
         let candidate = dir.join(&prepare_name);
-        if candidate.is_file() && !candidates.contains(&candidate) {
+        if executable_file(&candidate) && !candidates.contains(&candidate) {
             candidates.push(candidate);
         }
     }
     for candidate in &candidates {
-        let mut roots = Vec::new();
-        if let Some(parent) = candidate.parent() {
-            roots.extend(parent.ancestors().take(5).map(Path::to_path_buf));
-        }
-        if let Some(parent) = exe.parent() {
-            roots.extend(parent.ancestors().take(5).map(Path::to_path_buf));
-        }
-        if let Some(parent) = program.parent() {
-            roots.extend(parent.ancestors().take(5).map(Path::to_path_buf));
-        }
-        for root in roots {
+        let Some(parent) = candidate.parent() else {
+            continue;
+        };
+        for root in parent.ancestors().take(5) {
             if root.join("research-lock.json").is_file()
                 && root.join("mods/horizon/src/test/java").is_dir()
                 && root.join("crates/horizon-prepare").is_dir()
             {
-                return Ok((candidate.clone(), root));
+                return Ok((candidate.clone(), root.to_path_buf()));
             }
         }
     }
@@ -286,16 +354,13 @@ fn find_preparer(program: &Path) -> Result<(PathBuf, PathBuf), String> {
     ))
 }
 
-fn cache_dir(dir: &Path, version: &str) -> PathBuf {
+fn cache_dir(program_dir: &Path, version: &str) -> PathBuf {
     if let Some(cache) =
         std::env::var_os("HORIZON_SERVER_MINECRAFT_CACHE").filter(|v| !v.is_empty())
     {
         return PathBuf::from(cache).join(version);
     }
-    if let Some(install) = Install::find() {
-        return install.root.join("game-files/minecraft").join(version);
-    }
-    dir.join(".horizon/minecraft").join(version)
+    program_dir.join(".local/minecraft-cache").join(version)
 }
 
 fn agent() -> ureq::Agent {
@@ -309,40 +374,56 @@ fn agent() -> ureq::Agent {
 fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let mut last = String::new();
     for attempt in 0..3 {
-        match agent.get(url).call() {
-            Ok(response) => {
-                let mut body = Vec::new();
-                response
-                    .into_reader()
-                    .take(MAX_METADATA + 1)
-                    .read_to_end(&mut body)
-                    .map_err(|e| format!("{url}: {e}"))?;
-                if body.len() as u64 > MAX_METADATA {
-                    return Err(format!(
-                        "{url}: metadata is larger than {} MiB",
-                        MAX_METADATA >> 20
-                    ));
-                }
-                return Ok(body);
+        let result = (|| -> Result<Vec<u8>, String> {
+            let response = agent
+                .get(url)
+                .call()
+                .map_err(|error| format!("{url}: {error}"))?;
+            let mut body = Vec::new();
+            response
+                .into_reader()
+                .take(MAX_METADATA + 1)
+                .read_to_end(&mut body)
+                .map_err(|error| format!("{url}: {error}"))?;
+            if body.len() as u64 > MAX_METADATA {
+                return Err(format!(
+                    "{url}: metadata is larger than {} MiB",
+                    MAX_METADATA >> 20
+                ));
             }
+            Ok(body)
+        })();
+        match result {
+            Ok(body) => return Ok(body),
             Err(error) => {
-                last = error.to_string();
+                last = error;
                 if attempt < 2 {
                     std::thread::sleep(Duration::from_millis(500 * (attempt + 1) as u64));
                 }
             }
         }
     }
-    Err(format!("{url}: {last}"))
+    Err(last)
 }
 
 fn fetch_checked(agent: &ureq::Agent, url: &str, sha1: &str) -> Result<Vec<u8>, String> {
-    let body = fetch_bytes(agent, url)?;
-    let actual = sha1_hex(&body);
-    if actual != sha1 {
-        return Err(format!("{url}: checksum is {actual}, expected {sha1}"));
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match fetch_bytes(agent, url) {
+            Ok(body) => {
+                let actual = sha1_hex(&body);
+                if actual == sha1 {
+                    return Ok(body);
+                }
+                last = format!("{url}: checksum is {actual}, expected {sha1}");
+            }
+            Err(error) => last = error,
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(500 * (attempt + 1) as u64));
+        }
     }
-    Ok(body)
+    Err(last)
 }
 
 fn sha1_hex(data: &[u8]) -> String {
@@ -719,8 +800,23 @@ fn java_platform() -> Option<&'static str> {
     })
 }
 
+fn java_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    for var in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+        command.env_remove(var);
+    }
+    command.stdin(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn java_major_of(java: &Path) -> Option<u32> {
-    let output = Command::new(java).arg("-version").output().ok()?;
+    let output = java_command(java).arg("-version").output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -739,25 +835,104 @@ fn java_major_of(java: &Path) -> Option<u32> {
     })
 }
 
+/// The folders JDK installers put Java in, one home below, matching `horizon-prepare`'s search.
+fn jdk_parents() -> Vec<PathBuf> {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let mut parents = Vec::new();
+    if cfg!(windows) {
+        let vendors = [
+            "Eclipse Adoptium",
+            "Java",
+            "Microsoft",
+            "Zulu",
+            "BellSoft",
+            "Amazon Corretto",
+            "Semeru",
+            "OpenJDK",
+        ];
+        for base in ["ProgramFiles", "ProgramW6432"].into_iter().filter_map(var) {
+            parents.extend(vendors.iter().map(|vendor| base.join(vendor)));
+        }
+    } else if cfg!(target_os = "macos") {
+        parents.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
+        parents.extend(
+            home.iter()
+                .map(|h| h.join("Library/Java/JavaVirtualMachines")),
+        );
+    } else {
+        parents.extend(["/usr/lib/jvm", "/usr/java", "/usr/local/lib/jvm"].map(PathBuf::from));
+    }
+    parents.extend(
+        home.iter()
+            .flat_map(|h| [h.join(".jdks"), h.join(".sdkman/candidates/java")]),
+    );
+    parents
+}
+
+fn installed_java_homes(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    let mut homes: Vec<PathBuf> = parents
+        .iter()
+        .filter_map(|parent| fs::read_dir(parent).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let bundle = entry.path().join("Contents/Home");
+            if bundle.is_dir() {
+                bundle
+            } else {
+                entry.path()
+            }
+        })
+        .filter(|home| home.join("bin").join(exe).is_file())
+        .collect();
+    homes.sort();
+    homes.dedup();
+    homes
+}
+
 fn system_java(major: i64) -> Option<PathBuf> {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
-    let mut candidates = Vec::new();
+    let mut homes = Vec::new();
     if let Some(home) = std::env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(home).join("bin").join(exe));
+        homes.push(PathBuf::from(home));
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join(exe));
+            if dir.file_name().is_none_or(|name| name != "bin")
+                || (cfg!(target_os = "macos") && dir == Path::new("/usr/bin"))
+            {
+                continue;
+            }
+            if let Some(home) = dir.parent() {
+                homes.push(home.to_path_buf());
+            }
         }
     }
-    for candidate in candidates {
-        if candidate.is_file()
-            && java_major_of(&candidate).is_some_and(|found| i64::from(found) >= major)
+    if cfg!(target_os = "macos") {
+        let mut command = java_command(Path::new("/usr/libexec/java_home"));
+        command
+            .args(["-v", &major.to_string()])
+            .stderr(Stdio::null());
+        if let Ok(output) = command.output()
+            && output.status.success()
         {
-            return candidate
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf);
+            let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !home.is_empty() {
+                homes.push(PathBuf::from(home));
+            }
+        }
+    }
+    homes.extend(installed_java_homes(&jdk_parents()));
+    for home in homes {
+        let java = home.join("bin").join(exe);
+        if java.is_file() && java_major_of(&java).is_some_and(|found| i64::from(found) >= major) {
+            return Some(home);
         }
     }
     None
@@ -777,17 +952,23 @@ fn ensure_java(manifest: &Value, lock: &Lock, cache: &Path) -> Result<Option<Pat
     else {
         return Ok(None);
     };
-    let platform = java_platform().ok_or("Mojang has no Java runtime for this computer")?;
+    let platform = java_platform().ok_or(
+        "Mojang has no Java runtime download for this computer; install Java 25 in JAVA_HOME or PATH, \
+         or copy prepared game files with `horizon-server import-resources`",
+    )?;
     let runtime = cache.join("runtime");
     let home = runtime.join(component).join(platform).join(component);
+    let marker = runtime.join(format!("{component}-{platform}.ready"));
     let java_name = if cfg!(windows) { "java.exe" } else { "java" };
     let candidates = [home.join("jre.bundle/Contents/Home"), home.clone()];
-    for candidate in &candidates {
-        let java = candidate.join("bin").join(java_name);
-        if java.is_file()
-            && java_major_of(&java).is_some_and(|found| i64::from(found) >= lock.java_major)
-        {
-            return Ok(Some(candidate.clone()));
+    if marker.is_file() {
+        for candidate in &candidates {
+            let java = candidate.join("bin").join(java_name);
+            if java.is_file()
+                && java_major_of(&java).is_some_and(|found| i64::from(found) >= lock.java_major)
+            {
+                return Ok(Some(candidate.clone()));
+            }
         }
     }
     let agent = agent();
@@ -865,6 +1046,10 @@ fn ensure_java(manifest: &Value, lock: &Lock, cache: &Path) -> Result<Option<Pat
     }
     #[cfg(not(unix))]
     let _ = (executables, links);
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::write(&marker, b"ready").map_err(|e| format!("{}: {e}", marker.display()))?;
     for candidate in &candidates {
         let java = candidate.join("bin").join(java_name);
         if java.is_file()
@@ -947,7 +1132,7 @@ fn swap_in(staging: &Path, dest: &Path) -> Result<(), String> {
         |n| n.to_string_lossy().into_owned(),
     );
     let old = parent.join(format!(".{name}.previous-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&old);
+    remove_path(&old);
     let had_old = dest.symlink_metadata().is_ok();
     if had_old {
         fs::rename(dest, &old).map_err(|e| {
@@ -958,13 +1143,17 @@ fn swap_in(staging: &Path, dest: &Path) -> Result<(), String> {
         })?;
     }
     if let Err(error) = fs::rename(staging, dest) {
-        if had_old {
-            let _ = fs::rename(&old, dest);
+        if had_old && let Err(restore) = fs::rename(&old, dest) {
+            return Err(format!(
+                "{}: {error}; restoring the previous game files from {} also failed: {restore}",
+                dest.display(),
+                old.display()
+            ));
         }
         return Err(format!("{}: {error}", dest.display()));
     }
     if had_old {
-        let _ = fs::remove_dir_all(&old);
+        remove_path(&old);
     }
     Ok(())
 }
@@ -1057,6 +1246,29 @@ mod tests {
         let missing = root.join("missing");
         assert!(swap_in(&missing, &destination).is_err());
         assert_eq!(fs::read(destination.join("new")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_resources_go_beside_the_server_binary() {
+        let root = scratch("place");
+        let server_dir = root.join("server");
+        let program = root.join("bin/horizon-client");
+        let destination =
+            destination_for(&Config::default(), &server_dir, &program, "26.4.1").unwrap();
+        assert_eq!(destination, root.join("bin/.local/horizon-client/26.4.1"));
+        let mut configured = Config::default();
+        configured.engine.resources = "custom/resources".into();
+        assert_eq!(
+            destination_for(&configured, &server_dir, &program, "26.4.1").unwrap(),
+            server_dir.join("custom/resources")
+        );
+        fs::create_dir_all(server_dir.join("resources")).unwrap();
+        fs::write(server_dir.join("resources/horizon-resources.json"), b"{}").unwrap();
+        assert_eq!(
+            destination_for(&Config::default(), &server_dir, &program, "26.4.1").unwrap(),
+            server_dir.join("resources")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
