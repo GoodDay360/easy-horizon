@@ -1,16 +1,11 @@
 diff --git a/README.md b/README.md
-index 48809b0afa..7a4491d92d 100644
+index 48809b0afa..116a594d0b 100644
 --- a/README.md
 +++ b/README.md
-@@ -5,14 +5,54 @@
-   </picture>
- </p>
- 
+@@ -1,3 +1,50 @@
 +<h1 align="center">Easy Horizon</h1>
 +
- <p align="center">
--  <b>Minecraft 26.4.1, rewritten from scratch in Rust.</b><br>
--  Play on existing worlds and servers.
++<p align="center">
 +  <b>The Horizon launcher, offline accounts only.</b><br>
 +  Play Horizon under an offline name: no Microsoft sign-in.
 +</p>
@@ -18,8 +13,8 @@ index 48809b0afa..7a4491d92d 100644
 +<p align="center">
 +  <a href="https://github.com/GoodDay360/easy-horizon/releases/latest"><img src="docs/media/readme/download-button.png" alt="Download Easy Horizon for Windows, macOS and Linux" width="400"></a><br>
 +  <sub>Windows: <code>easy-horizon-setup.exe</code> · Linux: <code>easy-horizon-linux-x86_64.AppImage</code> · macOS: <code>easy-horizon-macos-arm64.dmg</code></sub>
- </p>
- 
++</p>
++
 +**Linux, in one command** (installs for your user, adds it to your applications menu, and keeps it
 +updated; no sudo):
 +
@@ -35,14 +30,16 @@ index 48809b0afa..7a4491d92d 100644
 +> Microsoft account, so they aren't here, and online-mode servers won't let an offline name join.
 +>
 +> **The game files download for you.** On first Play, Easy Horizon downloads the Minecraft: Java
-+> Edition 26.4.1 files it needs (the client jar, libraries and assets) directly from Mojang's
-+> public servers and prepares them, with no Microsoft sign-in and no Minecraft install needed.
++> Edition files it needs (the client jar, libraries and assets) directly from Mojang's public
++> servers and prepares them, with no Microsoft sign-in and no Minecraft install needed. It reads
++> the game version from the installed Horizon build, so newer Minecraft releases work as soon as
++> Horizon supports them.
 +
 +What Easy Horizon changes from upstream Horizon:
 +
 +- **Offline names** instead of Microsoft accounts.
-+- **Direct game download:** Minecraft 26.4.1 files come straight from Mojang; no existing install
-+  or copying from another launcher.
++- **Direct game download:** the Minecraft files come straight from Mojang; no existing install or
++  copying from another launcher.
 +- **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and
 +  Nightly adds upstream's mirror builds too.
 +- **Updates itself** from this repository's releases, signed with this project's own key.
@@ -54,10 +51,5 @@ index 48809b0afa..7a4491d92d 100644
 +---
 +
  <p align="center">
--  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
--  <sub>You need your own copy of Minecraft: Java Edition. Download Horizon only from playhorizon.dev or this repository's <a href="https://github.com/horizon-rust/horizon/releases">Releases</a>. Other sources are not Horizon. See <a href="docs/security.md#official-download-sources">official download sources</a>.</sub>
-+  <b>Minecraft 26.4.1, rewritten from scratch in Rust.</b><br>
-+  Play on existing worlds and servers.
- </p>
- 
- <p align="center">
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">

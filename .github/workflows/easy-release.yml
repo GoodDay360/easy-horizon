@@ -123,7 +123,7 @@ jobs:
               ../packaging/macos/Info.plist
           elif [[ "$RUNNER_OS" == "Linux" ]]; then
             sed -i -e 's|^Name=Horizon$|Name=Easy Horizon|' \
-              -e 's|^Comment=.*|Comment=Play Horizon, Minecraft: Java Edition 26.3 rewritten in Rust, with an offline name|' \
+              -e 's|^Comment=.*|Comment=Play Horizon, Minecraft: Java Edition rewritten in Rust, with an offline name|' \
               -e '/^Comment=/a Keywords=minecraft;horizon;offline;launcher;game;java;' \
               ../packaging/linux/horizon-launcher.desktop
           fi
