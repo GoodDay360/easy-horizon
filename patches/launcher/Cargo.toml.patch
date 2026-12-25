@@ -1,8 +1,17 @@
 diff --git a/launcher/Cargo.toml b/launcher/Cargo.toml
-index d24071d79a..97fa7c0d1c 100644
+index d24071d79a..80d5991fc5 100644
 --- a/launcher/Cargo.toml
 +++ b/launcher/Cargo.toml
-@@ -150,6 +150,9 @@ libmimalloc-sys = { path = "../third_party/libmimalloc-sys" }
+@@ -32,6 +32,8 @@ quote = "1"
+ # Checks the client jar and the version file found in other launchers' folders (sources.rs).
+ sha1 = "0.10"
+ tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros", "net"] }
++# easy-horizon: the Cloudflare Tunnel bridge forwards the local Minecraft connection over WebSocket.
++tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "socks", "stream"] }
+ futures-util = "0.3"
+ # A controller drives the launcher (`gamepad.rs`): the gilrs the game reads controllers with, and
+@@ -150,6 +152,9 @@ libmimalloc-sys = { path = "../third_party/libmimalloc-sys" }
  
  [profile.release]
  strip = true

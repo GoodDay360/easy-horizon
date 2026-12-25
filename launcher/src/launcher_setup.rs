@@ -274,6 +274,7 @@ impl Launcher {
             offline_focused: false,
             offline_focus: cx.focus_handle(),
             offline_error: None,
+            cloudflare: cloudflare_tunnel_page::CloudflareTunnelUi::new(cx),
             settings,
             settings_save_error: migration_error,
             links: backend::Links::default(),

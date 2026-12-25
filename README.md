@@ -35,6 +35,8 @@ What Easy Horizon changes from upstream Horizon:
 - **Offline names** instead of Microsoft accounts.
 - **Direct game download:** the Minecraft files come straight from Mojang; no existing install or
   copying from another launcher.
+- **Cloudflare Tunnel:** join servers shared through a Cloudflare Tunnel from a built-in bridge;
+  no cloudflared install, and the bridge stays up after the launcher closes.
 - **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and
   Nightly adds upstream's mirror builds too.
 - **Updates itself** from this repository's releases, signed with this project's own key.

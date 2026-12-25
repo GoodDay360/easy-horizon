@@ -58,6 +58,9 @@ impl Render for Launcher {
         self.proxy_focused = self.proxy_focus.is_focused(window);
         self.cert_focused = self.cert_focus.is_focused(window);
         self.offline_focused = self.offline_focus.is_focused(window);
+        self.cloudflare.host_focused = self.cloudflare.host_focus.is_focused(window);
+        self.cloudflare.port_focused = self.cloudflare.port_focus.is_focused(window);
+        self.cloudflare_tick();
         self.settings_query_focused = self.settings_query_focus.is_focused(window);
         let size = window.viewport_size();
         self.window_width = f32::from(size.width);
@@ -73,6 +76,7 @@ impl Render for Launcher {
             Page::Versions => self.versions_page(cx),
             Page::Mods => self.mods_page(cx),
             Page::Servers => self.servers_page(cx),
+            Page::CloudflareTunnel => self.cloudflare_tunnel_page(cx),
             Page::Wardrobe => self.wardrobe_page(cx),
             Page::Shop => self.shop_page(cx),
             Page::Settings => self.settings_page(cx),

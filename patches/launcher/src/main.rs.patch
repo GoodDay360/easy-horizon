@@ -1,16 +1,47 @@
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 671d133c0e..63fefec7a6 100644
+index 671d133c0e..983818a925 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
-@@ -33,6 +33,7 @@ mod gamepad;
+@@ -33,6 +33,8 @@ mod gamepad;
  mod gamescope;
  mod github_mods_page;
  mod glass_account;
 +mod offline_names;
++mod cloudflare_tunnel_page;
  mod glass_home;
  mod glass_home_lists;
  mod glass_home_mods;
-@@ -616,6 +617,11 @@ struct Launcher {
+@@ -144,6 +146,8 @@ enum Page {
+     /// Mods, resource packs and modpacks (imported ones and the browser's).
+     Mods,
+     Servers,
++    /// Cloudflare Tunnel bridge: saved hostnames and the local Minecraft address.
++    CloudflareTunnel,
+     /// What the player wears (`wardrobe_page.rs`), with the cosmetics flag on.
+     Wardrobe,
+     /// Cosmetics to try on and buy (`wardrobe_page/shop.rs`), beside the Wardrobe and under the
+@@ -162,6 +166,7 @@ impl Page {
+         let page = match std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() {
+             Ok("mods" | "modpacks" | "resourcepacks" | "shaders" | "datapacks") => Page::Mods,
+             Ok("servers") => Page::Servers,
++            Ok("cloudflare-tunnel" | "tunnel") => Page::CloudflareTunnel,
+             Ok("wardrobe") if horizon_cosmetics::forced() => Page::Wardrobe,
+             Ok("shop") if horizon_cosmetics::forced() => Page::Shop,
+             Ok("versions") => Page::Versions,
+@@ -178,10 +183,11 @@ impl Page {
+ 
+     /// Every page, with its name and icon: the top bar shows all but Settings, which has its
+     /// own button.
+-    const ALL: [(Page, &'static str, &'static str); 7] = [
++    const ALL: [(Page, &'static str, &'static str); 8] = [
+         (Page::Play, "Home", "home"),
+         (Page::Mods, "Mods", "package"),
+         (Page::Servers, "Servers", "server"),
++        (Page::CloudflareTunnel, "Cloudflare Tunnel", "globe"),
+         (Page::Wardrobe, "Wardrobe", "user"),
+         (Page::Shop, "Shop", "bag"),
+         (Page::Versions, "Versions", "archive"),
+@@ -616,6 +622,13 @@ struct Launcher {
      cert_focused: bool,
      cert_error: Option<String>,
      cert_focus: FocusHandle,
@@ -19,10 +50,12 @@ index 671d133c0e..63fefec7a6 100644
 +    offline_focused: bool,
 +    offline_focus: FocusHandle,
 +    offline_error: Option<String>,
++    /// easy-horizon: the Cloudflare Tunnel page's fields, saved tunnels and helper status.
++    cloudflare: cloudflare_tunnel_page::CloudflareTunnelUi,
      /// Opt-in data collection: the player's answer and Settings' section (`collection`).
      collection: collection::Collection,
      /// Settings' "Connect an AI agent" (`agents_page`).
-@@ -843,7 +849,7 @@ fn page_after_startup(page: Page, data_folder_failed: bool) -> Page {
+@@ -843,7 +856,7 @@ fn page_after_startup(page: Page, data_folder_failed: bool) -> Page {
  fn menus() -> Vec<Menu> {
      vec![
          Menu {

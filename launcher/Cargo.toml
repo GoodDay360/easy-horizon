@@ -32,6 +32,8 @@ quote = "1"
 # Checks the client jar and the version file found in other launchers' folders (sources.rs).
 sha1 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros", "net"] }
+# easy-horizon: the Cloudflare Tunnel bridge forwards the local Minecraft connection over WebSocket.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "socks", "stream"] }
 futures-util = "0.3"
 # A controller drives the launcher (`gamepad.rs`): the gilrs the game reads controllers with, and

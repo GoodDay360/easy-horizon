@@ -75,6 +75,9 @@ fn run_launcher() {
     if let Some(code) = backend::prepare_job::worker() {
         std::process::exit(code);
     }
+    if let Some(code) = horizon_launcher::easy::tunnel::daemon_worker() {
+        std::process::exit(code);
+    }
     horizon_platform::mod_package::holder::retain_capability();
     if let Some(code) = native_mods::internals_rustc_wrapper() {
         std::process::exit(code);

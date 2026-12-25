@@ -34,6 +34,7 @@ mod gamescope;
 mod github_mods_page;
 mod glass_account;
 mod offline_names;
+mod cloudflare_tunnel_page;
 mod glass_home;
 mod glass_home_lists;
 mod glass_home_mods;
@@ -145,6 +146,8 @@ enum Page {
     /// Mods, resource packs and modpacks (imported ones and the browser's).
     Mods,
     Servers,
+    /// Cloudflare Tunnel bridge: saved hostnames and the local Minecraft address.
+    CloudflareTunnel,
     /// What the player wears (`wardrobe_page.rs`), with the cosmetics flag on.
     Wardrobe,
     /// Cosmetics to try on and buy (`wardrobe_page/shop.rs`), beside the Wardrobe and under the
@@ -163,6 +166,7 @@ impl Page {
         let page = match std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() {
             Ok("mods" | "modpacks" | "resourcepacks" | "shaders" | "datapacks") => Page::Mods,
             Ok("servers") => Page::Servers,
+            Ok("cloudflare-tunnel" | "tunnel") => Page::CloudflareTunnel,
             Ok("wardrobe") if horizon_cosmetics::forced() => Page::Wardrobe,
             Ok("shop") if horizon_cosmetics::forced() => Page::Shop,
             Ok("versions") => Page::Versions,
@@ -179,10 +183,11 @@ impl Page {
 
     /// Every page, with its name and icon: the top bar shows all but Settings, which has its
     /// own button.
-    const ALL: [(Page, &'static str, &'static str); 7] = [
+    const ALL: [(Page, &'static str, &'static str); 8] = [
         (Page::Play, "Home", "home"),
         (Page::Mods, "Mods", "package"),
         (Page::Servers, "Servers", "server"),
+        (Page::CloudflareTunnel, "Cloudflare Tunnel", "globe"),
         (Page::Wardrobe, "Wardrobe", "user"),
         (Page::Shop, "Shop", "bag"),
         (Page::Versions, "Versions", "archive"),
@@ -622,6 +627,8 @@ struct Launcher {
     offline_focused: bool,
     offline_focus: FocusHandle,
     offline_error: Option<String>,
+    /// easy-horizon: the Cloudflare Tunnel page's fields, saved tunnels and helper status.
+    cloudflare: cloudflare_tunnel_page::CloudflareTunnelUi,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).
