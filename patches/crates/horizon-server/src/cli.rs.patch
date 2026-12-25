@@ -1,0 +1,13 @@
+diff --git a/crates/horizon-server/src/cli.rs b/crates/horizon-server/src/cli.rs
+index f27d06225e..e806553967 100644
+--- a/crates/horizon-server/src/cli.rs
++++ b/crates/horizon-server/src/cli.rs
+@@ -45,6 +45,8 @@ pub fn start(dir: &Path) -> Result<(), String> {
+         return Ok(());
+     }
+     config::Config::load(dir)?;
++    // easy-horizon: prepare missing game files here so the first start shows its progress.
++    crate::auto_resources::ensure(dir)?;
+     // Left by a supervisor that was killed: the new one writes its own.
+     let endpoint = dir.join(".horizon/api.json");
+     let _ = std::fs::remove_file(&endpoint);

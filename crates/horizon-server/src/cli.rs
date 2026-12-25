@@ -45,6 +45,8 @@ pub fn start(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     config::Config::load(dir)?;
+    // easy-horizon: prepare missing game files here so the first start shows its progress.
+    crate::auto_resources::ensure(dir)?;
     // Left by a supervisor that was killed: the new one writes its own.
     let endpoint = dir.join(".horizon/api.json");
     let _ = std::fs::remove_file(&endpoint);

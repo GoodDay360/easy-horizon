@@ -252,8 +252,10 @@ struct Watch {
 }
 
 pub fn run(dir: &Path) -> Result<(), String> {
-    signals::install();
     let config = Config::load(dir)?;
+    // easy-horizon: fetch Mojang's files and prepare the game files on first start.
+    crate::auto_resources::ensure(dir)?;
+    signals::install();
     let program = launch::program(&config, dir)?;
     let resources = launch::resources(&config, dir, Some(&program))?;
     // Half-copied game files would only crash the engine again at every restart: name what is missing.
