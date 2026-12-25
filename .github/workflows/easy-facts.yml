@@ -3,7 +3,7 @@ name: easy-facts
 # easy-horizon: publishes the computed Minecraft tables `horizon-server` uses for Java-free
 # setup. Runs when the `build` branch changes (so a new Minecraft version or preparer output
 # gets its archive prepared before the release is published), and can be started by hand.
-# The archive holds only computed tables, on a prerelease tag `minecraft-<version>-o<output>`;
+# The archive holds only computed tables, on a prerelease tag `minecraft-facts-<version>`;
 # it never touches the `launcher@X.Y.Z` release version or its signing.
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
           version = lock["version"]
           print(f"version={version}")
           print(f"output_version={output}")
-          print(f"tag=minecraft-{version}-o{output}")
+          print(f"tag=minecraft-facts-{version}")
           PY
       - id: exists
         env:

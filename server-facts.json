@@ -2,12 +2,13 @@
   "schema": 1,
   "versions": {
     "26.4.1": {
-      "url": "https://github.com/GoodDay360/easy-horizon/releases/download/minecraft-26.4.1/horizon-facts-26.4.1.zip",
-      "sha256": "e0a12569b3e7156a1fd86634d1abf5822c390519bdab81364d63c222904168ba",
-      "sha1": "0b842d36e9e6fe1ed0806a0f1c5f390e8b9ca45c",
-      "size": 4456197,
+      "client_sha1": "c51ee711a01fe08367403248f57ab6be85b372ac",
       "manifest_sha1": "2e78ccd27d8b41f8450ba452a9d47689ee544578",
-      "client_sha1": "c51ee711a01fe08367403248f57ab6be85b372ac"
+      "output_version": "6",
+      "sha1": "129a1431f30aeb3e20e16ce7a71a5c16e1bd12e9",
+      "sha256": "1a44bc71fc26159ad55390c2cf3280f4efa73b9755f34a6991f5eda18bce982f",
+      "size": 4456598,
+      "url": "https://github.com/GoodDay360/easy-horizon/releases/download/minecraft-facts-26.4.1/horizon-facts-26.4.1.zip"
     }
   }
 }
