@@ -13,8 +13,11 @@ use super::{
 };
 use crate::blocks::Fluid;
 use crate::health::DamageLevel;
-use horizon_core::{geometry::Vec3, random::RandomSource};
-use horizon_world::move_gate::MoveGate;
+use horizon_core::{
+    geometry::{Vec3, trig::Mth},
+    random::RandomSource,
+};
+use horizon_world::{move_gate::MoveGate, view_direction::view_vector};
 use std::collections::HashMap;
 
 // Nautilus state: `tame`/`owner`, the saddle, `head` the body armour,
@@ -163,8 +166,11 @@ pub fn saddle_sound(m: &Mob) -> &'static str {
         "item.nautilus_saddle_equip"
     }
 }
+/// `Entity.playSound` (through `makeSound`): nothing from a silent nautilus.
 fn sound(m: &Mob, name: &'static str, events: &mut Vec<MobEvent>) {
-    events.push(MobEvent::Sound(name, m.center(), 1.0, 1.0));
+    if !m.silent {
+        events.push(MobEvent::Sound(name, m.center(), 1.0, 1.0));
+    }
 }
 /// `AbstractNautilus.travelInWater`: its own speed, no fluid drag but 0.9.
 pub fn travel(
@@ -185,7 +191,7 @@ pub fn travel(
 }
 /// `tickRidden` and `getRiddenInput`: turn half way to the rider, swim along
 /// their look, faster in water (`getRiddenSpeed`), and dash on the jump.
-pub fn ridden(m: &mut Mob) {
+pub fn ridden(m: &mut Mob, w: Option<&MobWorld>) {
     let Some(r) = m.rider else { return };
     let diff = super::living::wrap(r.yaw - m.yaw);
     m.yaw += diff * 0.5;
@@ -196,8 +202,8 @@ pub fn ridden(m: &mut Mob) {
     m.ai.mov.operation = Operation::Wait;
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
-        let mut f = r.pitch.to_radians().cos();
-        let mut u = -r.pitch.to_radians().sin();
+        let mut f = r.pitch.to_radians().mcos();
+        let mut u = -r.pitch.to_radians().msin();
         if r.forward < 0.0 {
             f *= -0.5;
             u *= -0.5;
@@ -212,7 +218,7 @@ pub fn ridden(m: &mut Mob) {
     m.ai.zza = forward;
     if r.jump > 0.0 {
         if m.extra.anim_ticks <= 0 && !m.extra.flag2 {
-            dash(m, r.jump);
+            dash(m, r.jump, w);
         }
         if let Some(rider) = m.rider.as_mut() {
             rider.jump = 0.0;
@@ -235,17 +241,14 @@ pub fn on_player_jump(m: &mut Mob, data: i32) -> bool {
     true
 }
 /// `executeRidersJump` (with `handleStartJump`'s sound): along the rider's
-/// look, 1.2 in water and 0.5 on land.
-fn dash(m: &mut Mob, amount: f32) {
+/// look, 1.2 in water and 0.5 on land, times the blocks' speed factor (honey
+/// and soul sand slow it to 0.4).
+fn dash(m: &mut Mob, amount: f32, w: Option<&MobWorld>) {
     let Some(r) = m.rider else { return };
-    let (yaw, pitch) = (r.yaw.to_radians(), r.pitch.to_radians());
-    let look = Vec3::new(
-        f64::from(-yaw.sin() * pitch.cos()),
-        f64::from(-pitch.sin()),
-        f64::from(yaw.cos() * pitch.cos()),
-    );
+    let speed_factor = super::equine::block_speed_factor(m, w);
+    let look = view_vector(r.pitch, r.yaw);
     let power = if m.fluids.in_water { 1.2 } else { 0.5 };
-    let k = f64::from(power * amount) * m.movement_speed();
+    let k = f64::from(power * amount) * m.movement_speed() * f64::from(speed_factor);
     m.velocity = Vec3::new(
         m.velocity.x + look.x * k,
         m.velocity.y + look.y * k,
@@ -380,15 +383,7 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if f64::from(m.random.next_float()) >= chance {
         return;
     }
-    let (yaw, pitch) = (
-        m.yaw.to_radians(),
-        m.head_pitch.clamp(-10.0, 10.0).to_radians(),
-    );
-    let dir = [
-        f64::from(-yaw.sin() * pitch.cos()),
-        f64::from(-pitch.sin()),
-        f64::from(yaw.cos() * pitch.cos()),
-    ];
+    let dir = view_vector(m.head_pitch.clamp(-10.0, 10.0), m.yaw);
     let spread = m.random.next_double() * 0.8 * (1.0 + speed);
     let velocity = [
         (f64::from(m.random.next_float()) - 0.5) * spread,
@@ -398,9 +393,9 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
     events.push(MobEvent::ParticleAt {
         kind: "bubble",
         at: [
-            m.position.x - dir[0] * 1.1,
-            m.position.y - dir[1] + 0.25,
-            m.position.z - dir[2] * 1.1,
+            m.position.x - dir.x * 1.1,
+            m.position.y - dir.y + 0.25,
+            m.position.z - dir.z * 1.1,
         ],
         velocity,
     });
@@ -453,7 +448,7 @@ fn find_target(
         && let Some(who) = m.ai.last_hurt_by
         && let Some(t) = w.target_info(who)
         && t.alive
-        && !(t.is_player && t.creative)
+        && !(t.is_player && (t.creative || !t.can_be_seen_as_enemy))
         && in_water_at(w, t.position)
     {
         return Some(who);
@@ -470,18 +465,14 @@ fn find_target(
     // NEAREST_VISIBLE_LIVING_ENTITIES.findClosest(isHostileTarget): the
     // nearest #nautilus_hostiles in water that the nautilus can see
     // (`Sensor.isEntityTargetable`: line of sight).
-    let mut near: Vec<(f64, u32)> = w
-        .nearby(m.position, 16.0, |s| {
-            s.species == Species::Pufferfish && in_water_at(w, s.position)
-        })
-        .map(|s| (s.position.distance_squared(m.position), s.id))
-        // TargetingConditions.range(16): feet to feet.
-        .filter(|&(d, _)| d <= 16.0 * 16.0)
-        .collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
-    near.into_iter()
-        .map(|(_, id)| Who::Mob(id))
-        .find(|&who| m.sees(w, who))
+    w.nearest(m.position, 16.0, |s| {
+        s.species == Species::Pufferfish
+            && in_water_at(w, s.position)
+            // TargetingConditions.range(16): feet to feet.
+            && s.position.distance_squared(m.position) <= 16.0 * 16.0
+            && m.sees(w, Who::Mob(s.id))
+    })
+    .map(|s| Who::Mob(s.id))
 }
 /// `hurtServer`: `NautilusAi.setAngerTarget` for 400 ticks.
 pub fn after_hurt(m: &mut Mob, source: &super::Damage) {
@@ -509,7 +500,11 @@ impl Charge {
         let Some(t) = m.ai.target.and_then(|who| cx.w.target_info(who)) else {
             return false;
         };
-        if !t.alive || t.is_player && t.creative || m.extra.tame || m.extra.counter2 > 0 {
+        if !t.alive
+            || (t.is_player && (t.creative || !t.can_be_seen_as_enemy))
+            || m.extra.tame
+            || m.extra.counter2 > 0
+        {
             return false;
         }
         if m.position.distance_squared(self.start) >= 12.0 * 12.0
@@ -587,12 +582,13 @@ impl Goal for Charge {
         let amount = m.attrs.attack_damage;
         cx.events.push(match who {
             Who::Player => {
-                cx.w.route_player_event(MobEvent::AttackPlayer(amount, from))
+                cx.w.route_player_event(MobEvent::AttackPlayer(amount, from, m.id, None))
             }
             Who::Mob(id) => MobEvent::AttackMob {
                 target: id,
                 amount,
                 source: super::Damage::mob(m.id, from),
+                motion: None,
             },
         });
         let level = |e: &str| {
@@ -632,6 +628,12 @@ impl Goal for Charge {
 }
 /// The body texture: the baby's, the adult's, or the zombie's variant.
 pub fn texture(m: &Mob) -> &'static str {
+    // ZombieNautilusRenderer.getTextureLocation: the entry's `asset_id`.
+    if zombie(m)
+        && let Some(look) = super::finalize::variant_look(m)
+    {
+        return look.texture(false, 0);
+    }
     match (zombie(m), m.is_baby(), m.extra.variant) {
         (true, _, 1) => "entity/nautilus/zombie_nautilus_coral",
         (true, _, _) => "entity/nautilus/zombie_nautilus",
@@ -642,26 +644,22 @@ pub fn texture(m: &Mob) -> &'static str {
 /// The body model: `ZombieNautilusRenderer` picks the coral model for the
 /// warm variant.
 pub fn model(m: &Mob) -> &'static str {
+    // ZombieNautilusVariant.ModelType: `warm` is the coral model.
+    if zombie(m)
+        && let Some(look) = super::finalize::variant_look(m)
+    {
+        return if look.model == "warm" {
+            "zombie_nautilus_coral#main"
+        } else {
+            "zombie_nautilus#main"
+        };
+    }
     match (zombie(m), m.is_baby(), m.extra.variant) {
         (true, _, 1) => "zombie_nautilus_coral#main",
         (true, _, _) => "zombie_nautilus#main",
         (false, true, _) if m.kind.layer("nautilus_baby#main").is_some() => "nautilus_baby#main",
         _ => "nautilus#main",
     }
-}
-/// The `NAUTILUS_BODY` equipment texture of a nautilus armour item.
-pub fn armor_texture(item: &str) -> Option<std::borrow::Cow<'static, str>> {
-    let material = item
-        .strip_prefix("minecraft:")?
-        .strip_suffix("_nautilus_armor")?;
-    Some(match material {
-        "copper" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/copper"),
-        "iron" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/iron"),
-        "golden" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/gold"),
-        "diamond" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/diamond"),
-        "netherite" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/netherite"),
-        other => std::borrow::Cow::Owned(format!("entity/equipment/nautilus_body/{other}")),
-    })
 }
 /// `NautilusModel.setupAnim` (and `ZombieNautilusCoralModel`'s corals,
 /// hidden under armour).
@@ -679,7 +677,9 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
     }
 }
 /// `TamableAnimal.addAdditionalSaveData`: owner and ordered Sitting, plus
-/// the saddle, the zombie's variant and the brain's attack cooldown.
+/// the saddle and the brain's attack cooldown. The zombie's variant is not
+/// written here: `VariantUtils.writeVariant` in `entity_nbt` owns it, so a
+/// pack's `zombie_nautilus_variant` entry keeps its full id.
 pub fn to_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
     use horizon_core::nbt::Tag;
     if let Some(owner) = m.extra.owner {
@@ -688,13 +688,6 @@ pub fn to_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
         map.remove(&"Owner".into());
     }
     map.insert("Sitting".into(), Tag::Byte(i8::from(m.extra.sitting)));
-    if zombie(m) {
-        let v = VARIANTS[usize::from(m.extra.variant).min(1)];
-        map.insert(
-            "variant".into(),
-            Tag::String(format!("minecraft:{v}").as_str().into()),
-        );
-    }
     let memory = m.extra.nautilus_attack_cooldown_ttl.map(|ttl| {
         let mut fields = vec![("value", Tag::Int(m.extra.counter))];
         if ttl != i64::MAX {
@@ -710,13 +703,12 @@ pub fn to_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
 /// `TamableAnimal.readAdditionalSaveData`: Sitting is independent of Owner.
 pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     use horizon_core::nbt::Tag;
-    m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+    m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
     m.extra.tame = m.extra.owner.is_some();
     crate::mobs::tame::restore_sitting(m, crate::entity_nbt::flag(tag, "Sitting"));
-    if let Some(Tag::String(v)) = tag.get("variant") {
-        let v = v.to_string().unwrap_or_default();
-        m.extra.variant = u8::from(v.trim_start_matches("minecraft:") == "warm");
-    }
+    // The zombie's variant is read by `VariantUtils.readVariant` in
+    // `entity_nbt`, against the open world's `zombie_nautilus_variant`
+    // registry (a pack entry included), not here.
     let memory = tag
         .get("Brain")
         .and_then(|b| b.get("memories"))
@@ -775,6 +767,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A pack's `zombie_nautilus_variant` entry saves and loads by its full
+    /// id: the generic `VariantUtils` handling in `entity_nbt` owns the
+    /// `variant` tag, and this module's save/load must not overwrite it with
+    /// a built-in name.
+    #[test]
+    fn a_pack_zombie_nautilus_variant_survives_a_save_round_trip() {
+        use horizon_core::nbt::Tag;
+        use std::collections::{HashMap, HashSet};
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = "minecraft:zombie_nautilus".into();
+        kind.species = Species::ZombieNautilus;
+        let types = HashMap::from([(kind.id.clone(), Arc::new(kind.clone()))]);
+        let mut m = Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
+        let index = crate::mobs::finalize::add_variant(Species::ZombieNautilus, "mypack:coral");
+        crate::mobs::pack_variants::install_world_names(
+            "zombie_nautilus_variant",
+            HashSet::from([
+                "temperate".to_owned(),
+                "warm".to_owned(),
+                "mypack:coral".to_owned(),
+            ]),
+        );
+        m.extra.variant = index;
+        let saved = crate::entity_nbt::mob_to_nbt(&m, [5, 6, 7, 8], None, None, |_| None);
+        assert_eq!(
+            saved.get("variant"),
+            Some(&Tag::String("mypack:coral".into())),
+            "{saved:?}"
+        );
+        let loaded =
+            crate::entity_nbt::mob_from_nbt(&saved, &types, 7, None).expect("actual class decode");
+        assert_eq!(loaded.extra.variant, index);
     }
 
     /// `NautilusAi` and `ZombieNautilusAi` have no `LookAtPlayerGoal`: the
@@ -864,6 +890,17 @@ mod tests {
         m
     }
 
+    /// `AbstractNautilus.getRiddenInput` takes its sine and cosine from `Mth`'s table, a little off the real ones.
+    #[test]
+    fn a_rider_steers_by_the_games_sine_table() {
+        let mut m = ridden();
+        let rider = m.rider.as_mut().expect("the rider");
+        (rider.pitch, rider.forward) = (35.0, 1.0);
+        super::ridden(&mut m, None);
+        // `Mth.cos` and `-Mth.sin` of 35 degrees, printed by the game's own class.
+        assert_eq!([m.ai.zza, m.ai.yya], [0.8191276, -0.5736113]);
+    }
+
     /// `AbstractNautilus.onPlayerJump` keeps the released bar's scale (0.4 to
     /// 1.0, none while the dash clock runs) and `tickRidden` spends it:
     /// `executeRidersJump` pushes along the rider's look at 0.5 on land,
@@ -873,7 +910,11 @@ mod tests {
         let mut m = ridden();
         assert!(on_player_jump(&mut m, 100));
         assert_eq!(m.rider.expect("the rider stays on").jump, 1.0);
-        super::super::equine::ridden_step(&mut m, crate::test_resources::server_loop_context());
+        super::super::equine::ridden_step(
+            &mut m,
+            crate::test_resources::server_loop_context(),
+            None,
+        );
         assert_eq!(
             m.rider.expect("the rider stays on").jump,
             0.0,
@@ -1250,5 +1291,34 @@ mod feed_heal_tests {
     #[test]
     fn item_without_food_component_heals_one() {
         assert_eq!(feed_heal(None), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod silent_sound_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The eat/dash/dash-ready sounds go through `makeSound` →
+    /// `Entity.playSound` (#20950): a silent nautilus makes none of them.
+    #[test]
+    fn a_silent_nautilus_makes_no_action_sound() {
+        for silent in [false, true] {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let ty = Arc::make_mut(&mut kind);
+            ty.id = "minecraft:nautilus".into();
+            ty.species = Species::Nautilus;
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.silent = silent;
+            let mut events = Vec::new();
+            sound(&m, "entity.nautilus.eat", &mut events);
+            assert_eq!(events.len(), usize::from(!silent), "silent: {silent}");
+            if !silent {
+                assert!(
+                    matches!(events[0], MobEvent::Sound("entity.nautilus.eat", ..)),
+                    "a non-silent nautilus still eats audibly"
+                );
+            }
+        }
     }
 }

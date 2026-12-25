@@ -23,7 +23,7 @@ impl Game<'_> {
             if let S::Attack(_) | S::Interact(_) | S::UseItem(_) | S::UseItemOn(_) = &packet {
                 self.remote_send_carried();
             } else if let S::PlayerAction(a) = &packet
-                && matches!(a.action, 4 | 5 | 6 | 8)
+                && matches!(a.action, 4 | 5 | 6 | 9)
             {
                 self.remote_send_carried();
             }
@@ -206,7 +206,7 @@ impl Game<'_> {
             }
             log::warn!("Cannot send cached custom components to this peer");
         }
-        horizon_client::lan::guest::stack_to_network(
+        horizon_client::lan::guest::stack_with_blocks(
             |name| self.item_id(name),
             // Built-in first, as a hub's `SyncData::id` does: potions are one.
             |registry, name| {
@@ -222,6 +222,7 @@ impl Game<'_> {
                     })
             },
             s,
+            Some(self.pack.assets.registry),
         )
     }
     /// `HashedStack.create` with the connection's registries (the client's

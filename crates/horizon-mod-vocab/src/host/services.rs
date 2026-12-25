@@ -68,6 +68,41 @@ pub trait ClientSession {
         )
     }
     /// Side: client.
+    /// The level this client shows, as a handle for the block reads (`block_state`, `block`,
+    /// `block_property`, `is_loaded`, `height`, the fluid reads built on `block_state`) of the
+    /// chunks the server sent it. The same handle `level(dimension())` gives, without naming the
+    /// dimension; it loads no chunk and answers no chunk the client does not hold. None outside a
+    /// logged-in client world, while reconfiguring, and on a server.
+    fn client_level(&self) -> Option<LevelRef> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_level",
+            "client_level",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: client.
+    /// `line` (without its slash) parsed against this client's command tree, as the chat box
+    /// reads it, when it is a command a client mod registered with `register_client_commands`:
+    /// the invocation the `command` hook can act on, with the local player as its source.
+    /// `literals` is the command's literal path, `arguments` are the named, typed values in parse
+    /// order, `dimension` and `position` are where the player is, `rotation` is its yaw and
+    /// pitch, and `player` is the local player. Coordinates resolve against the player;
+    /// `player`/`entity` arguments resolve only when they select the local player; a
+    /// `dimension` argument only for the dimension shown. None without a logged-in client
+    /// world, for a vanilla or unknown command, a malformed usage, a usage above the player's
+    /// permission level, and an argument kind the client cannot resolve (no partial list is
+    /// given). The client reads the world with the level handle (`level(dimension)` and its
+    /// block reads) and changes it only through the server or the player's own actions
+    /// (`send_chat`, `click_mapping`, `set_mapping_down`, `select_hotbar_slot`), never by a
+    /// direct block write.
+    fn client_command_invocation(&self, line: &str) -> Option<CommandInvocation> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_command_invocation",
+            "client_command_invocation",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: client.
     /// The applied language code, not a pending options selection. None outside
     /// a logged-in client world. Read is_paused for the applied pause state.
     fn client_language(&self) -> Option<String> {
@@ -90,14 +125,39 @@ pub trait ClientSession {
         )
     }
     /// Side: client.
+    /// The connected server's brand as it sent it on `minecraft:brand`
+    /// (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so on, its
+    /// integrated server's in single player. None outside a logged-in client world or before
+    /// the server sends one. Sends nothing.
+    fn client_server_brand(&self) -> Option<String> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_server_brand",
+            "client_server_brand",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
     /// The player list as the Tab overlay draws it: each listed player's drawn name, profile
     /// name, UUID, game mode and latency in drawn order, at most the 80 it draws, with the
     /// header and footer. What this client has been sent; None outside a logged-in client
-    /// world. Sends nothing.
+    /// world. Sends nothing. It is vanilla's list: what `tab_list_players` listeners reorder or
+    /// take out of the overlay does not show here.
     fn client_tab_list(&self) -> Option<ClientTabList> {
         crate::world::phase::unprovided(
             "ClientSession::client_tab_list",
             "client_tab_list",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The scoreboard sidebar as the HUD draws it: the objective's title and its lines top to
+    /// bottom (at most the 15 drawn), each with its drawn name, its formatted score and its
+    /// value. What this client has been sent; None when no objective is in the sidebar or
+    /// outside a logged-in client world. Sends nothing.
+    fn client_sidebar(&self) -> Option<ClientSidebar> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_sidebar",
+            "client_sidebar",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -109,6 +169,16 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_waypoints",
             "client_waypoints",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// The listed players' skins as the Tab overlay draws them: each player's skin texture path
+    /// and whether it uses the slim model. What this client has been sent; None outside a
+    /// logged-in client world. Sends nothing.
+    fn client_player_skins(&self) -> Option<ClientPlayerSkins> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_player_skins",
+            "client_player_skins",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -143,6 +213,46 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_fishing_hook",
             "client_fishing_hook",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The lectern block entity this client tracks at `pos`: its book and
+    /// current page, read without opening the lectern screen. What this
+    /// client has been sent; None outside a logged-in client world or when
+    /// no lectern is tracked there. Sends nothing.
+    fn client_lectern(&self, pos: BlockPos) -> Option<ClientLectern> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_lectern",
+            "client_lectern",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The server dialog open now: title, body text, input keys, labels and
+    /// kinds, and button labels. Read-only, sends nothing; None when no
+    /// dialog is open. Dialogs can open during configuration, before a
+    /// logged-in world exists.
+    fn client_dialog_view(&self) -> Option<ClientDialogView> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_dialog_view",
+            "client_dialog_view",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The last multiplayer disconnect: the reason as shown to the player, the
+    /// last server address, and a coarse kind (`UserQuit`, `Kicked`,
+    /// `ServerClosed`, `NetworkError` or `Other`). Readable on the disconnected
+    /// screen, where no logged-in world exists; None before any disconnect and
+    /// once a new connection starts. Sends nothing. Reconnect timing and caps
+    /// are mod policy; a mod must not retry a kick or a ban, and reconnect
+    /// automation can violate some servers' rules, so it belongs behind a
+    /// user setting that defaults off.
+    fn client_last_disconnect(&self) -> Option<ClientDisconnect> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_last_disconnect",
+            "client_last_disconnect",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -185,13 +295,41 @@ pub trait Commands {
         )
     }
     /// Side: server.
+    /// A command's success feedback, routed to its originating source and broadcast
+    /// to other operators and the server log (`CommandSourceStack.sendSuccess(..., true)`),
+    /// honouring silent sources, `sendCommandFeedback`, `logAdminCommands`,
+    /// `commandBlockOutput`, and operator permissions.
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn feedback_broadcast(&mut self, line: Text) -> Result<(), TextFormError> {
+        crate::world::phase::unprovided(
+            "Commands::feedback_broadcast",
+            "feedback_broadcast",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// A command's failure line (`CommandSourceStack.sendFailure`), formatted in red and routed
+    /// to its originating source using vanilla's silence and block/cart track-output rules,
+    /// independent of `send_command_feedback`. Unlike returning `Err` from a command executor,
+    /// the executor keeps control of its return value (for example `Ok(0)`).
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn failure(&mut self, line: Text) -> Result<(), TextFormError> {
+        crate::world::phase::unprovided(
+            "Commands::failure",
+            "failure",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
     /// Runs `line` (no slash) as the server's console does: permission
     /// level 4, from the overworld's spawn, with no output. A teleport to
     /// another level (`execute in minecraft:the_nether run tp Alex 0 70 0`)
     /// happens at the next tick's start, as the console's. Whether it ran
     /// without failing. During a guest's turn, live players (including the
     /// acting player) are reachable; displaced outer players are excluded
-    /// from name, UUID and selector resolution on this path only.
+    /// from name, UUID and selector resolution on this path only. With
+    /// regions on, what the command works on in another region is done
+    /// there at that region's next tick: true then, whatever it does there.
     fn run_command(&mut self, line: &str) -> bool {
         crate::world::phase::unprovided(
             "Commands::run_command",
@@ -215,8 +353,8 @@ pub trait Commands {
     /// dropped, runs nothing and is `success: false` with no feedback, exactly as
     /// `run_command` answers `false` for it; no refusal type tells those
     /// apart from a failed command, as `run_command` has none either. The
-    /// dedicated console's own commands (`stop`, `op`, `whitelist`, `ban`...)
-    /// are not reached: they answer as an unknown command.
+    /// dedicated console's own commands (`restart`, `horizon-report`, `say`...)
+    /// are not reached: they answer as an unknown command (`run_console_command` reaches them).
     fn run_command_with_output(&mut self, line: &str) -> CommandResult {
         crate::world::phase::unprovided(
             "Commands::run_command_with_output",
@@ -225,6 +363,26 @@ pub trait Commands {
         )
     }
     /// Side: server.
+    /// `run_command_with_output` for the commands only the dedicated server's console has
+    /// (`restart`, `say`, `ban-ip`, `pardon-ip`, a single-name `kick`; `stop`, `op`,
+    /// `whitelist`, `ban`, `save-all` and the rest are the game's own
+    /// and `run_command_with_output` runs them): the line (one leading
+    /// slash dropped) is run as the console runs it, with what it answered as `feedback`
+    /// (Paper's `Bukkit.dispatchCommand(Bukkit.getConsoleSender(), line)`). Any other line is
+    /// `run_command_with_output`'s, the game's own commands and a mod's. `success` of a
+    /// console-only command says the console took the line; a refusal (`op` of an unknown
+    /// player) is in its feedback, as it is on the console. These commands are not reached
+    /// by `run_command`, so a mod that may run them is a deliberate grant: `stop` ends the server
+    /// after the tick. On a server that is not a dedicated one these lines run as
+    /// `run_command_with_output` runs them (an unknown command). `horizon-report` and
+    /// `horizon-trace` are not run from here.
+    fn run_console_command(&mut self, line: &str) -> CommandResult {
+        crate::world::phase::unprovided(
+            "Commands::run_console_command",
+            "run_console_command",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
     /// Side: server.
     /// Keeps the source of the mod command whose `run_mod_command` listener is running, so the
     /// mod can answer it after the command has returned (`reply_later`): a long job's result, an
@@ -299,9 +457,10 @@ pub trait Levels {
 /// The messages service, reached through its host.
 pub trait Messages {
     /// Side: server.
-    /// Whether the server's chat filter (`server.toml` `[chat_filter]`)
-    /// lets `text` through: true without a filter, None inside a player's
-    /// hook (where the server is out of reach).
+    /// Whether the server's word list (`server.toml` `[chat_filter]`, on by
+    /// default on a dedicated server) lets `text` through: true without one,
+    /// None inside a player's hook (where the server is out of reach). Horizon
+    /// filters no chat with it: the chat-guard server mod filters chat.
     fn text_allowed(&self, text: &str) -> Option<bool> {
         crate::world::phase::unprovided(
             "Messages::text_allowed",
@@ -373,6 +532,18 @@ pub trait Players {
         crate::world::phase::unprovided(
             "Players::acting_player",
             "acting_player",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// `IntegratedServer.getSingleplayerProfile`: the profile the integrated
+    /// server launched with (its name, UUID and the account's properties once
+    /// fetched). Available before the owner joins and after they leave.
+    /// `None` on a dedicated server or a client.
+    fn singleplayer_profile(&self) -> Option<GameProfile> {
+        crate::world::phase::unprovided(
+            "Players::singleplayer_profile",
+            "singleplayer_profile",
             crate::world::phase::LoadAccess::WorldOnly,
         )
     }
@@ -493,6 +664,27 @@ pub trait RuntimeLevels {
             crate::world::phase::LoadAccess::WorldOnly,
         )
     }
+    /// Side: server.
+    /// Save and close a level the open world had at startup (the Overworld, the Nether, the End, a
+    /// dimension registered at startup or a data pack's), keeping its files, once this server tick's
+    /// levels have ticked: `level_unload` fires then and the level is dropped from memory. It is
+    /// not disabled: anything that enters it opens it again from its files (`level_load` fires).
+    /// Refused with [`LevelUnloadError::NotPermitted`] unless the mod's manifest declares
+    /// `[native] level_unload`, with [`LevelUnloadError::NotWorldLevel`] for any other id (runtime
+    /// levels use `unload`), with [`LevelUnloadError::NoHoldingLevel`] when the mod has no runtime
+    /// level open to hold the server's active level meanwhile, and with
+    /// [`LevelUnloadError::PlayersInside`] while a player or an arrival not yet landed is in the
+    /// level, now and again when the request is applied. A level that is not loaded is already
+    /// unloaded and the request changes nothing. Calling it again while a request for the same
+    /// level is queued is [`LevelUnloadError::Busy`]. Deleting a vanilla or startup level's files
+    /// stays out of the mod API: use `reset_vanilla` to regenerate them.
+    fn unload_world(&mut self, id: &str) -> Result<(), LevelUnloadError> {
+        crate::world::phase::unprovided(
+            "RuntimeLevels::unload_world",
+            "unload_world",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
 }
 /// The render_assets service, reached through its host.
 pub trait RenderAssets {
@@ -505,6 +697,19 @@ pub trait RenderAssets {
         crate::world::phase::unprovided(
             "RenderAssets::model",
             "model",
+            crate::world::phase::LoadAccess::PublishedResources,
+        )
+    }
+    /// Side: client.
+    /// Published asset/data read: available in Setup, Reloading and World.
+    /// Resolve any block state as one drawable [`ModelRef`]: the parts its blockstate file
+    /// selects, weighted alternatives at seed 42, with default tints baked into the faces.
+    /// Draws through [`WorldDrawContext::draw_model_instances`], instance groups and
+    /// [`BlockEntityDrawContext::terrain_model`].
+    fn block_state_model(&self, state: BlockStateId) -> Result<ModelRef, ModelError> {
+        crate::world::phase::unprovided(
+            "RenderAssets::block_state_model",
+            "block_state_model",
             crate::world::phase::LoadAccess::PublishedResources,
         )
     }
@@ -532,6 +737,42 @@ pub trait RenderAssets {
         crate::world::phase::unprovided(
             "RenderAssets::animation",
             "animation",
+            crate::world::phase::LoadAccess::PublishedResources,
+        )
+    }
+    /// Side: client.
+    /// Published asset/data read: available in Setup, Reloading and World.
+    /// Vanilla's `RenderTypes.entitySolid(Identifier)` for a client mod's dynamic texture id:
+    /// back-face culled, depth-writing, drawn with [`BlockEntityDrawContext::textured_quad`].
+    /// Memoized per kind and texture id. Give it an opaque texture (alpha below 0.1 is discarded).
+    fn entity_solid(&self, texture: &Identifier) -> RenderTypeRef {
+        crate::world::phase::unprovided(
+            "RenderAssets::entity_solid",
+            "entity_solid",
+            crate::world::phase::LoadAccess::PublishedResources,
+        )
+    }
+    /// Side: client.
+    /// Published asset/data read: available in Setup, Reloading and World.
+    /// Vanilla's `RenderTypes.entityCutout(Identifier)` for a client mod's dynamic texture id:
+    /// back-face culled, alpha-tested at 0.1, depth-writing, drawn with
+    /// [`BlockEntityDrawContext::textured_quad`]. Memoized per kind and texture id.
+    fn entity_cutout(&self, texture: &Identifier) -> RenderTypeRef {
+        crate::world::phase::unprovided(
+            "RenderAssets::entity_cutout",
+            "entity_cutout",
+            crate::world::phase::LoadAccess::PublishedResources,
+        )
+    }
+    /// Side: client.
+    /// Published asset/data read: available in Setup, Reloading and World.
+    /// Vanilla's `RenderTypes.entityTranslucent(Identifier)` for a client mod's dynamic texture
+    /// id: two-sided, alpha-blended and sorted far to near, drawn with
+    /// [`BlockEntityDrawContext::textured_quad`]. Memoized per kind and texture id.
+    fn entity_translucent(&self, texture: &Identifier) -> RenderTypeRef {
+        crate::world::phase::unprovided(
+            "RenderAssets::entity_translucent",
+            "entity_translucent",
             crate::world::phase::LoadAccess::PublishedResources,
         )
     }

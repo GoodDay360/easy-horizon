@@ -7,41 +7,16 @@ use crate::game::*;
 use horizon_client::gfx::Frustum;
 use horizon_client::gfx::native_entity::{EntityKind, EntityRuns};
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        )),
-        None,
-    )
-    .unwrap();
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
+        crate::game::execution_role::ExecutionRole::IntegratedServer,
+    );
     game.build_registries();
     game.set_allow_commands(true);
     game
@@ -74,7 +49,8 @@ fn bytes(v: &[Vertex]) -> Vec<u8> {
 #[ignore = "daily"]
 fn what_the_camera_drops_within_reach_goes_to_the_layer_and_nothing_else_changes() {
     use super::{EntityCullDecision as D, Sight};
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     // The camera's view: everything toward -z. A box in front, one behind, one far behind.
     game.view_frustum =
         Some(Frustum::boxed(glam::Vec3::splat(-64.0), glam::Vec3::new(64.0, 64.0, 0.0)).into());
@@ -158,10 +134,12 @@ fn what_the_camera_drops_within_reach_goes_to_the_layer_and_nothing_else_changes
     assert_eq!(bytes(&out), bytes(&model(-9.0)));
     assert_eq!(bytes(&item), bytes(&model(-9.0)));
     assert!(!game.native_shaders.ray_keeps.get());
-    // The layer's list: the two models it took, one entity's run each, merged.
+    // The layer's list: the two models it took, one entity's run each. The runs merge, but each
+    // starts with a mark of its own.
     let ray = std::mem::take(game.native_shaders.ray_only.get_mut());
     assert_eq!(bytes(&ray), bytes(&[model(5.0), model(-5.0)].concat()));
     let mut runs = EntityRuns::default();
-    runs.push(0..8, EntityKind::Entity);
+    runs.push(0..4, EntityKind::Entity);
+    runs.push(4..8, EntityKind::Entity);
     assert_eq!(*game.native_shaders.ray_runs.get_mut(), runs);
 }

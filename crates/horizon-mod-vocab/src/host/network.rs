@@ -5,6 +5,15 @@ use crate::*;
 #[horizon_mod_api_macros::host_area]
 pub trait NetworkServerHost {
     /// Side: server.
+    /// The body of a `ClientboundSetPlayerTeamPacket` for `team`, ready for
+    /// `player_send_packet` with the packet name `minecraft:set_player_team`: a mod that shows
+    /// one viewer a team colour (a glow outline only teammates see) builds it here instead of
+    /// encoding the packet's text components and layout itself. Nothing is sent and nothing on the
+    /// server changes. Refuses with `TeamPacketError`: `Client`, `InvalidName` (a name or entry over
+    /// 32 767 characters) and `InvalidText` (a text the boundary refuses).
+    #[access(WorldOnly)]
+    fn team_packet_body(&mut self, team: TeamPacketSpec) -> Result<Vec<u8>, TeamPacketError>;
+    /// Side: server.
     /// Sends `packet` to that player's client as it is (`ServerPlayer.connection.send`), as a
     /// Paper plugin sends a packet through ProtocolLib or PacketEvents: a team, an objective, a
     /// score, a Tab-list entry the server doesn't keep. Only that player gets it, at once, or
@@ -21,6 +30,26 @@ pub trait NetworkServerHost {
         player: PlayerRef,
         packet: ClientboundPlayPacket,
     ) -> Result<(), SendPacketError>;
+    /// Side: server.
+    /// Sends `packets` to that player's client in order, validating the whole list before
+    /// anything is sent: if any packet is refused, none is sent. Only presentation packets
+    /// are allowed: entities, sounds, particles, text and titles, Tab-list, teams,
+    /// objectives and scores, boss bars, time, maps, waypoints, and block updates/events.
+    /// Disconnect, keep-alive, respawn, start-configuration, bundle-delimiter and
+    /// custom-payload packets, and any other unlisted packet, are refused as
+    /// `Packet { error: UnknownPacket }`. When `bundle` is true, a list of two or more
+    /// packets is wrapped in bundle delimiters (empty and single lists need none), and a
+    /// list over 4096 packets is refused as `BundleTooLong` before per-packet validation.
+    /// There is no same-frame delivery promise; how the client handles the delimiters is the
+    /// client's. Nothing on the server changes. `NotConnected` for a stale, offline or fake
+    /// player and on a client.
+    #[access(WorldOnly)]
+    fn player_send_packets(
+        &mut self,
+        player: PlayerRef,
+        packets: Vec<ClientboundPlayPacket>,
+        bundle: bool,
+    ) -> Result<(), SendPacketsError>;
 }
 /// The client host's methods of the `network` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -42,6 +71,30 @@ pub trait NetworkClientHost {
     /// nesting limits; rejected text is not added.
     #[access(WorldOnly)]
     fn chat_line(&mut self, line: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Adds `line` to this client's chat HUD and history under `tag`, scoped to
+    /// the calling mod. If this mod already has a line under `tag` in chat, its
+    /// text is replaced in place (keeping its position, refreshing its fade tick,
+    /// and rewrapping). Otherwise it is added as `chat_line` adds it. Outside a
+    /// mod call it falls back to `chat_line`. Returns an error if the text
+    /// exceeds the boundary's size or nesting limits; rejected text is not added
+    /// or applied.
+    #[access(WorldOnly)]
+    fn chat_line_tagged(&mut self, tag: &str, line: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Removes the calling mod's lines under `tag` from the HUD and its scrollback,
+    /// returning the number removed (0 if none or outside a mod call). Lines added
+    /// with `chat_line` and other mods' lines are never removed. Replacement and
+    /// removal do not erase earlier receipts from logs or control events.
+    #[access(WorldOnly)]
+    fn chat_remove_tagged(&mut self, tag: &str) -> usize;
+    /// Side: client.
+    /// Clears this client's chat HUD (vanilla's `ChatComponent.clearMessages`),
+    /// every mod's lines included. `clear_sent` also clears the list of sent
+    /// messages the up arrow walks; commands stay in it. Nothing is sent to
+    /// the server, and `client_chat_clear` is not asked.
+    #[access(WorldOnly)]
+    fn clear_chat(&mut self, clear_sent: bool);
     /// Side: client.
     /// A mod's chat line or command (`/` first), sent as `send_chat` sends
     /// it (ClientPacketListener.sendChat / sendCommand), to any server: no
@@ -74,4 +127,16 @@ pub trait NetworkClientHost {
     #[access(WorldOnly)]
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn disconnect(&mut self, reason: Option<Text>) -> Result<(), DisconnectError>;
+    /// Side: client.
+    /// Opens a UDP datagram socket bound to an ephemeral local port, for a voice-chat style
+    /// transport beside the game connection. Needs the calling mod's own `[native] udp_socket`
+    /// declaration; another mod's declaration does not count. The returned handle sends
+    /// datagrams of at most `MAX_UDP_DATAGRAM` bytes to a `host:port` destination and polls
+    /// waiting datagrams with their source addresses without blocking, at most
+    /// `MAX_UDP_POLL` per call. At most `MAX_UDP_SOCKETS_PER_MOD` sockets per mod. Sockets
+    /// close when the mod unloads, when the client disconnects, and when the last handle is
+    /// dropped. Refused with `UdpRefusal` without the declaration, at the socket limit, when
+    /// the bind fails, or outside a calling mod.
+    #[access(ClientSetup)]
+    fn open_udp_socket(&self) -> Result<std::sync::Arc<dyn UdpDatagramSocket>, UdpRefusal>;
 }

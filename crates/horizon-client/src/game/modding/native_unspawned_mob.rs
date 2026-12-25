@@ -14,7 +14,7 @@ use super::Game;
 use super::api_values::TryIntoEngine;
 use super::living_attributes::{AttributeWrite, collect_equipment, write_unspawned_attribute};
 use horizon_client::mobs::finalize::{Ageable, Group};
-use horizon_client::mobs::{Mob, equine, llama, render, tame};
+use horizon_client::mobs::{Mob, Species, equine, llama, render};
 use horizon_client::text::Text;
 use horizon_world::attribute_map::ValueKind;
 use horizon_world::attributes::Operation;
@@ -337,7 +337,10 @@ pub(in crate::game) fn native_spawn_group(group: &Group, epoch: WorldEpoch) -> O
         },
         Group::Wolf(a, v) => SpawnGroup::Wolf {
             ageable: native_ageable(a),
-            variant: Identifier::parse(tame::WOLF_VARIANTS.get(usize::from(*v))?.0).ok()?,
+            variant: Identifier::parse(&horizon_client::mobs::pack_variants::qualified(
+                horizon_client::mobs::finalize::variant_name(Species::Wolf, *v),
+            ))
+            .ok()?,
         },
         Group::School(leader, look) => SpawnGroup::School {
             leader: EntityRef::new(epoch, *leader),
@@ -408,12 +411,9 @@ pub(in crate::game) fn spawn_group(group: &SpawnGroup) -> Option<Group> {
             ageable: a,
             variant,
         } => {
-            if variant.namespace() != "minecraft" {
-                return None;
-            }
-            let name = variant.path();
-            let i = tame::WOLF_VARIANTS.iter().position(|(n, _)| *n == name)?;
-            Group::Wolf(ageable(a), i as u8)
+            let name = format!("{}:{}", variant.namespace(), variant.path());
+            let i = horizon_client::mobs::finalize::find_variant_index(Species::Wolf, &name)?;
+            Group::Wolf(ageable(a), i)
         }
         SpawnGroup::School { leader, tropical } => Group::School(
             leader.id(),
@@ -658,9 +658,12 @@ mod tests {
         let seen: Arc<Mutex<Option<Seen>>> = Arc::new(Mutex::new(None));
         let saw = seen.clone();
         let max_health = id("minecraft:max_health");
+        let made = Arc::new(Mutex::new(None));
+        let kept = made.clone();
         listening(
             move |host, event| {
                 let (mob, edits) = (event.mob, event.edits);
+                *kept.lock().unwrap() = Some(pumpkin());
                 edits
                     .set_equipment(mob, EquipmentSlot::Head, Some(pumpkin()))
                     .unwrap();
@@ -709,7 +712,7 @@ mod tests {
         let (kind, base, head) = seen.lock().unwrap().take().expect("the hook ran");
         assert_eq!(kind, Ok(id("minecraft:pig")));
         assert_eq!(base, Ok(20.0));
-        assert_eq!(head, Ok(Some(pumpkin())));
+        assert_eq!(head, Ok(made.lock().unwrap().take()));
     }
 
     /// A handle kept past its hook reads `Expired`, and the next call's

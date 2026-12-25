@@ -13,7 +13,7 @@ All of it lives in this repo. Single player's integrated server, LAN, `--dedicat
 download home, for people who want a standalone server.
 
 Contents: the measured baseline (section 1), the targets (2), where the work goes (3), the design of each part
-with the measured cost it removes (4 to 8), the plan (9), and what each open MR on the theme brings
+with the measured cost it removes (4 to 8), the plan (9), and what each open PR on the theme brings
 (appendix A).
 
 What [server.md](server.md) and [hosting.md](hosting.md) already decide and mostly build is not repeated here:
@@ -127,7 +127,7 @@ machine), with `mixed` bots, view distance 10, and a pre-generated world plus a 
 | Bandwidth, walking Horizon client | — | **−50 %** against vanilla clients on the same server | the fast path (8) |
 | Join to spawn, p99 | 43 ms p50, 494 ms max (4.1 s at 50) | **< 300 ms** on loopback, **< 2 s** for a full view | 5.2 |
 | Start to ready (status ping answered) | 0.1–0.2 s | **< 0.1 s**, fresh or existing world | nothing heavy before the listener opens (7) |
-| Vanilla parity | not checked | **every harness that covers server code passes** on every server MR | 4.3 |
+| Vanilla parity | not checked | **every harness that covers server code passes** on every server PR | 4.3 |
 
 The 200-player target fits within one tick: at 100 bots, the tick thread's CPU time per tick was 31 ms
 (with #3815 and #3834). That leaves 8 cores × 50 ms = 400 core-ms per tick for 200 players,
@@ -337,7 +337,7 @@ allow = "any"        # "any" (vanilla Java and Horizon) or "horizon" (Horizon cl
 Today Horizon idles at 760 MB, and a fresh world is ready in 9–14 s. Pumpkin idles at 32 MB and is ready in
 0.1–0.2 s. The targets are **idle RSS < 32 MB** and **ready < 0.1 s**, on a fresh world and on an existing one.
 
-Each step below is one or more MRs. Each one is measured with the bench on three numbers:
+Each step below is one or more PRs. Each one is measured with the bench on three numbers:
 - RSS 10 s after ready, with nobody on;
 - the time from exec to the first answered status ping, timed the same way for Pumpkin;
 - a per-component memory table: `vmmap` summary, plus the engine's own counters for chunks, registries and
@@ -373,7 +373,7 @@ Each step below is one or more MRs. Each one is measured with the bench on three
      and pages the allocator can't return while a few small allocations still use them (about 75 MB).
 7. **Start < 0.1 s.** With steps 1 to 4, nothing heavy runs before the listener opens: read `server.properties`
    and the lists, map `server.pack`, read `level.dat`, bind. A startup span log times each step, and the bench
-   fails an MR that makes any of them slower.
+   fails a PR that makes any of them slower.
 
 With players on, the target is **< 1 GB at 100 players** (Pumpkin: 1.42 GB). Every per-player and per-chunk
 structure gets a measured size in the bench report: bytes per loaded chunk, per tracked entity, per player.
@@ -398,6 +398,21 @@ in configuration:
 | `far-terrain` | the server sends LOD tiles beyond view distance from the saved world, at low priority under the send budget. The client's `lod.rs` draws them today from its own generator | the client generating far terrain itself. Players see the server's real world, builds included |
 | `entity-batch` | one packet per tick with every tracked entity's change, quantized as vanilla's deltas are | per-packet overhead: dozens of small moves per tick per player |
 | `server-stats` | TPS, MSPT and the player's own ping, for the client's debug overlay | none (a feature) |
+| `horizon:chunk_cache` | the client keeps the chunks it was sent; one it still holds comes as a short reference | about 3.6 KB a chunk on every rejoin, portal and walk home |
+
+**Chunk cache** (#26733, `lan/chunk_ref.rs`, `chunk_ref_net.rs`). In configuration the server names its
+world to each player by an id made of a random secret kept in the world folder (`horizon_chunk_cache.id`)
+and their UUID, which says nothing about the seed and which another server cannot work out, and the client answers with the low 32 bits of up to 4 000 hashes of chunks it holds of it. A hash is over a chunk
+packet without its block entity list, which each reference carries again. The server keeps it in memory
+while the column's sections and neighbour mask are the same, or, after the column was unloaded and read
+back, while a fingerprint of its blocks, biomes and light is, so it is computed once per version and
+shared. It is not saved with the chunk: after a restart the server encodes a chunk once to learn its hash, and
+still neither compresses nor sends it. A client that lost an entry asks for the chunk again, once for each reference,
+as does one whose entry does not have the digest the reference gives. Each configuration closes the client's
+store until the server asks again, so that the next server behind a proxy cannot write to it. The cache is
+`chunk-cache/<version>/<server>/<world>/<dimension>/` in the game folder, at most 256 MiB and 32 768 files, least recently
+used first out; chunks that come faster than the disk takes them are not kept. No references for a player under terrain (anti-xray) rules, with a mod that rewrites or
+rules on chunk packets, on an older release, or for the integrated host; nor for the far ring.
 
 Each capability has its own harness. A Horizon client with the capability, and one without, must end up with
 identical client state (`horizon-ctl state` digests). The client half lands in horizon behind the same
@@ -405,7 +420,7 @@ negotiation, so a Horizon client still plays on every vanilla server.
 
 ## 9. Plan
 
-### 9.1 Workstreams (in order; each is a few MRs under ~500 lines, with its target and bench)
+### 9.1 Workstreams (in order; each is a few PRs under ~500 lines, with its target and bench)
 
 | # | Workstream | Target | Proof |
 |---|---|---|---|
@@ -420,7 +435,7 @@ negotiation, so a Horizon client still plays on every vanilla server.
 | W8 | **Downloads**: a workflow in horizon-rust/horizon-server repacks the engine and supervisor from this repo's release tags | one archive per OS, the same checksums as horizon's release | the release |
 | W9 | **Plugin API**: server-side mods on `horizon-mods`, with events, commands, permissions and a scheduler, on the server hooks (#3706, #3878). Led by levzzz5154, who leads modding; roadmap item `server-mods` | a plugin can do what bunchy7s asks for, measured per-tick cost under 0.1 ms with no plugin loaded | mod harness on the integrated server and `--dedicated` |
 
-W0 comes first: without a bench that repeats within 5 %, no tick MR can show its gain. W1, W2 and W4 can run
+W0 comes first: without a bench that repeats within 5 %, no tick PR can show its gain. W1, W2 and W4 can run
 side by side. W3 waits for W0. W9 follows levzzz5154's plan.
 
 ### 9.2 The official server
@@ -435,4 +450,4 @@ the supervisor (a missing feature, or no need), so that the supervisor covers wh
 
 ### 9.3 Issues anyone can take
 
-Open issues on the server's theme: `glab issue list --search server --in title --assignee=@none`.
+Open issues on the server's theme: `gh issue list --search 'is:open server in:title no:assignee'`.

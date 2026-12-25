@@ -543,7 +543,7 @@ fn data_merge_preserves_two_distinct_other_joins_for_every_runtime_kind() {
 
 #[test]
 #[ignore = "daily"]
-fn mob_tick_restores_spawn_buffer_before_multiple_survivors_without_renumbering() {
+fn mob_tick_restores_multiple_survivors_before_spawn_buffer_without_renumbering() {
     fn seed(game: &mut Game<'_>, ids: std::ops::RangeInclusive<u32>, x: f64) {
         for (index, id) in ids.enumerate() {
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -571,19 +571,19 @@ fn mob_tick_restores_spawn_buffer_before_multiple_survivors_without_renumbering(
         );
         assert_eq!(
             game.mobs.iter().map(|m| m.id).collect::<Vec<_>>(),
-            [81, 82, 71, 72, 73]
+            [71, 72, 73, 81, 82]
         );
         assert_eq!(
             game.mobs
                 .iter()
-                .skip(2)
+                .take(3)
                 .map(|m| (m.id, m.join))
                 .collect::<Vec<_>>(),
             original
         );
         assert_eq!(
             game.mobs.iter().map(|m| m.age).collect::<Vec<_>>(),
-            [0, 0, 1, 1, 1]
+            [1, 1, 1, 0, 0]
         );
         let all: Vec<_> = game.mobs.iter().map(|m| (m.id, m.join)).collect();
         game.tick_creature_entities().unwrap();
@@ -593,7 +593,7 @@ fn mob_tick_restores_spawn_buffer_before_multiple_survivors_without_renumbering(
         );
         assert_eq!(
             game.mobs.iter().map(|m| m.age).collect::<Vec<_>>(),
-            [1, 1, 2, 2, 2]
+            [2, 2, 2, 1, 1]
         );
     });
 }

@@ -114,6 +114,10 @@ def game_env(base=None, **extra):
     # Local fixtures use real TCP, but need no inbound access from other machines.
     # Network/discovery suites can explicitly set HORIZON_TEST_LOOPBACK=0.
     env.setdefault("HORIZON_TEST_LOOPBACK", "1")
+    # Large server fixtures overflow the default spawned-thread stack; the parity
+    # harnesses already pass 16 MiB explicitly, so tool-driven runs default to it
+    # here (a caller's own RUST_MIN_STACK, in base or extra, still wins).
+    env.setdefault("RUST_MIN_STACK", "16777216")
     for key, prefix in (("HORIZON_HOME", "horizon-home-"), ("HORIZON_LAUNCHER_HOME", "horizon-launcher-home-"),
                         ("XDG_DATA_HOME", "horizon-xdg-data-"), ("XDG_CONFIG_HOME", "horizon-xdg-config-")):
         if not env.get(key):
@@ -441,16 +445,6 @@ def launcher_assets(manifest, minecraft=None):
         print(f"{index} is an asset index Horizon does not know yet (sha1 {checksum}); "
               "using it, every file is still checked against its own SHA-1", file=sys.stderr)
     return assets, index
-
-
-def launcher_object(assets, checksum):
-    """One verified object from the launcher's asset store."""
-    path = assets / "objects" / checksum[:2] / checksum
-    if not path.is_file():
-        raise FileNotFoundError(f"Missing asset object {path}. Play the pinned version once in the official launcher.")
-    if digest(path, "sha1") != checksum:
-        raise ValueError(f"Corrupt asset object {path}; let the launcher repair it")
-    return path
 
 
 def config():

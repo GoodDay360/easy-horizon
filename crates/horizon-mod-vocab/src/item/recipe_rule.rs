@@ -41,23 +41,6 @@ impl FireworkShape {
         }
     }
 }
-#[cfg(test)]
-mod shape_tests {
-    use super::FireworkShape::*;
-    #[test]
-    fn firework_shape_case_order() {
-        assert_eq!(
-            [
-                SmallBall as u8,
-                LargeBall as u8,
-                Star as u8,
-                Creeper as u8,
-                Burst as u8
-            ],
-            [0, 1, 2, 3, 4]
-        );
-    }
-}
 
 /// An `ItemStackTemplate` in a crafting rule, not an assembled result.
 /// The rule decides which input supplies inherited components and, when
@@ -121,9 +104,31 @@ pub enum RecipeTrimPattern {
     },
 }
 
-/// The parsed rule of a stonecutting, smithing or special crafting recipe.
+/// A `PotionIngredient`: an item ingredient plus, when present, the potion
+/// ids its stacks' contents must be among (`PotionsPredicate.potions`).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct PotionIngredient {
+    /// Accepted items.
+    pub ingredient: Ingredient,
+    /// Potion ids a matching stack's contents must be one of; `None` accepts
+    /// any contents.
+    pub potions: Option<Vec<String>>,
+}
+impl PotionIngredient {
+    /// A parsed potion ingredient.
+    pub fn new(ingredient: Ingredient, potions: Option<Vec<String>>) -> Self {
+        Self {
+            ingredient,
+            potions,
+        }
+    }
+}
+
+/// The parsed rule of a stonecutting, smithing, brewing or special crafting recipe.
 /// These are the same resolved ingredients and rules the game uses, not a
-/// second recipe implementation. Only `Stonecutting` has a fixed output;
+/// second recipe implementation. Only `Stonecutting` and `Brewing` have fixed outputs;
 /// every other variant depends on the grid or smithing inputs (components,
 /// counts, dyes, trim material, damage or map state). Special crafting
 /// results are assembled by [`crate::LevelRef::recipe_for`], not by treating the
@@ -284,6 +289,17 @@ pub enum RecipeRule {
     /// Repair two damaged items of the same kind; eligibility, damage and
     /// retained curses depend on the input stacks, not a fixed ingredient list.
     RepairItem,
+    /// Brew an input with a reagent (`BrewingRecipe`): the result is the
+    /// recipe's fixed output stack, whatever the input bottle was.
+    #[wire(since = 3)]
+    Brewing {
+        /// Bottle slot.
+        input: PotionIngredient,
+        /// Reagent slot.
+        reagent: PotionIngredient,
+        /// Exact output stack.
+        result: ItemStack,
+    },
 }
 
 /// Refusal when decoding a recipe-file field.
@@ -299,5 +315,22 @@ pub enum RecipeJsonError {
 impl From<crate::StackWriteError> for RecipeJsonError {
     fn from(error: crate::StackWriteError) -> Self {
         Self::InvalidStack(error)
+    }
+}
+#[cfg(test)]
+mod shape_tests {
+    use super::FireworkShape::*;
+    #[test]
+    fn firework_shape_case_order() {
+        assert_eq!(
+            [
+                SmallBall as u8,
+                LargeBall as u8,
+                Star as u8,
+                Creeper as u8,
+                Burst as u8
+            ],
+            [0, 1, 2, 3, 4]
+        );
     }
 }

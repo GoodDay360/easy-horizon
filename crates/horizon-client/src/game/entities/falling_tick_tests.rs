@@ -22,8 +22,9 @@ fn a_falling_part_hears_each_airborne_tick_and_not_the_landing() {
         game.world.set(0, 60, 0, stone).unwrap();
         let sand = registry.default_state("minecraft:sand").unwrap();
         let at = Vec3::new(0.5, 70.0, 0.5);
-        game.falling.push(FallingBlock {
+        game.falling.push(Box::new(FallingBlock {
             on_ground: false,
+            support: Default::default(),
             attachment_lifetime: Default::default(),
             rotation: [0.0; 2],
             join: Default::default(),
@@ -39,9 +40,11 @@ fn a_falling_part_hears_each_airborne_tick_and_not_the_landing() {
             drop_item: false,
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
+            touched_water: false,
             damage: Default::default(),
             saved: None,
-        });
+            size_answer: None,
+        }));
         let mut ticks = 0;
         while !game.falling.is_empty() {
             assert!(ticks < 200, "the sand never landed");
@@ -80,6 +83,35 @@ impl BlockPart for Recorder {
     }
 }
 
+/// A falling block never updates its fluids again, so water it touched once keeps its fall at 0
+/// (`EntityFluidInteraction.getFallDistanceMultiplier`).
+#[test]
+#[ignore = "daily"]
+fn a_block_that_fell_through_water_falls_on_without_a_fall() {
+    with_game(|game| {
+        for (name, falls) in [("minecraft:air", true), ("minecraft:water", false)] {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let state = game.pack.assets.registry.default_state(name).unwrap();
+            game.world.set(0, 68, 0, state).unwrap();
+            sand_at(game, 71);
+            game.falling.update(0, |f| {
+                (f.velocity.y, f.fall_distance) = (-3.0, 10.0);
+            });
+            for _ in 0..2 {
+                game.tick_one_falling(0, &[]).unwrap();
+            }
+            let f = &game.falling[0];
+            assert!(f.position.y < 65.0);
+            let fell = 10.0 + 70.0 - f.position.y;
+            let expected = if falls { fell } else { 0.0 };
+            assert!((f.fall_distance - expected).abs() < 1.0e-9, "{name}");
+            game.falling.clear();
+        }
+    });
+}
+
 fn sand_at(game: &mut crate::game::Game<'_>, id: u32) {
     let sand = game
         .pack
@@ -88,8 +120,9 @@ fn sand_at(game: &mut crate::game::Game<'_>, id: u32) {
         .default_state("minecraft:sand")
         .unwrap();
     let at = Vec3::new(0.5, 70.0, 0.5);
-    game.falling.push(FallingBlock {
+    game.falling.push(Box::new(FallingBlock {
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         join: Default::default(),
@@ -105,9 +138,11 @@ fn sand_at(game: &mut crate::game::Game<'_>, id: u32) {
         drop_item: false,
         fall_distance: 0.0,
         stuck: Vec3::ZERO,
+        touched_water: false,
         damage: Default::default(),
         saved: None,
-    });
+        size_answer: None,
+    }));
 }
 
 fn with_recorder(check: impl FnOnce(&mut crate::game::Game<'_>, &Heard)) {

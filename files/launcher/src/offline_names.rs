@@ -37,7 +37,7 @@ impl Launcher {
                 ),
             );
             rows = rows.child(account_row(
-                Some(self.profile_heads.draw(None, 32., self.scale, &t)),
+                Some(self.profile_heads.draw(None, 32., 8., self.scale, &t)),
                 name,
                 Some(
                     div()
@@ -69,9 +69,11 @@ impl Launcher {
             .h(px(30.))
             .px(px(12.))
             .overflow_hidden()
-            .border_2()
-            .border_color(if focused { t.accent } else { t.outline })
-            .bg(t.well)
+            .bg(if focused {
+                t.accent.opacity(0.12)
+            } else {
+                t.well
+            })
             .font_family(theme::MONO)
             .text_size(px(12.))
             .cursor_text()

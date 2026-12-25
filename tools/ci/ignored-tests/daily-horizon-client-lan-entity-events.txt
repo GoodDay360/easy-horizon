@@ -1,0 +1,7 @@
+horizon-client game::lan::entity_event_tests::a_fresh_cows_event_follows_its_spawn lib daily resources
+horizon-client game::lan::entity_event_tests::a_joining_guest_misses_earlier_events_and_sees_the_last_one_before_removal lib daily resources
+horizon-client game::lan::entity_event_tests::a_late_pair_gets_the_event_before_unpairing_in_the_same_pass lib daily resources
+horizon-client game::lan::entity_event_tests::a_region_shows_a_snowball_that_breaks_in_its_first_tick lib daily resources
+horizon-client game::lan::entity_event_tests::only_the_committed_transaction_reaches_the_viewer lib daily resources
+horizon-client game::lan::entity_event_tests::what_ends_in_its_first_tick_is_shown_and_removed_in_vanillas_order lib daily resources
+horizon-client game::lan::entity_event_tests::what_outlives_its_first_tick_is_told_of_once lib daily resources

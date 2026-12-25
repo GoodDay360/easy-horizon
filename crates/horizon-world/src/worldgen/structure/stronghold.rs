@@ -108,7 +108,10 @@ impl RingSearch {
 }
 
 /// The ring chunks and search randoms of generateRingPositions, in order:
-/// the serial part, cheap; the searches can then run anywhere.
+/// the serial part, cheap; the searches can then run anywhere. Generation
+/// and the stronghold lookups take their ring positions from here
+/// (`StructureRegistry::ring_searches`), so a replacement moves them.
+#[horizon_mod_api_macros::replaceable]
 pub fn ring_searches(seed: i64, distance: i32, spread: i32, count: i32) -> Vec<RingSearch> {
     let mut random = LegacyRandom::new(seed);
     let mut angle = random.next_double() * PI * 2.0;
@@ -193,7 +196,6 @@ fn int(r: &mut impl RandomSource, bound: i32) -> i32 {
     r.next_int_bound(bound).unwrap_or(0)
 }
 /// BoundingBox.orientBox.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn orient_box(
     [x, y, z]: [i32; 3],
     [ox, oy, oz]: [i32; 3],

@@ -2,7 +2,7 @@
 //! (smooth light and ambient occlusion, including the partial-face weights)
 //! and `ModelBlockRenderer`'s integer colour arithmetic (`ARGB.gray`,
 //! `scaleRGB`, `multiply`).
-use super::{Info, Padded, pi};
+use super::{Info, InfoTable, Padded, pi};
 use crate::models::catalog::QuadShape;
 use horizon_assets::model::Direction as D;
 
@@ -105,7 +105,7 @@ impl AoInfo {
 }
 
 /// `CardinalLighting.DEFAULT`/`NETHER` by face.
-pub(super) fn cardinal(nether: bool, face: D) -> f32 {
+pub(super) const fn cardinal(nether: bool, face: D) -> f32 {
     match face {
         D::Down if nether => 0.9,
         D::Up if nether => 0.9,
@@ -118,7 +118,7 @@ pub(super) fn cardinal(nether: bool, face: D) -> f32 {
 /// A face's brightness when a shader pack lights the faces (`Mesher::shader_pack_lighting`): no
 /// directional shading, every face at the dimension's up-face value (1.0, the Nether's 0.9).
 /// Our probe pack's Iris 1.11.7 values fit this: 0.9 on every Nether face, 1.0 in the overworld.
-pub(super) fn pack_flat(nether: bool) -> f32 {
+pub(super) const fn pack_flat(nether: bool) -> f32 {
     cardinal(nether, D::Up)
 }
 /// The normals of `D`'s variants, in the order [`ADJACENCY`] is indexed by.
@@ -139,7 +139,7 @@ pub(super) fn step(p: [i32; 3], face: D) -> [i32; 3] {
 }
 /// The block state of the padded cell at index `i` (see `pi`, `step_index`).
 #[inline]
-pub(super) fn state_at<'a>(pad: &Padded, info: &'a [Info], i: usize) -> &'a Info {
+pub(super) fn state_at<'a>(pad: &Padded, info: &'a InfoTable, i: usize) -> &'a Info {
     &info[pad.blocks[i] as usize]
 }
 /// `LightCoordsUtil.getLightCoords`: light at `p` as seen through `state`
@@ -343,9 +343,6 @@ const ADJACENCY: [Adjacency; 6] = [
     adjacency(D::West),
     adjacency(D::East),
 ];
-fn shape(positions: &[[f32; 3]; 4], face: D, full: bool) -> QuadShape {
-    QuadShape::new(positions, face, full)
-}
 /// `prepareQuadFlat` for a quad without a cull face: light from the
 /// neighbour when the quad is flush with the face (cubic), else from the block
 /// itself. `shape` is the quad's baked [`QuadShape`].
@@ -356,7 +353,11 @@ pub(super) fn flat_shaped(
     face: D,
     shape: &QuadShape,
 ) -> u32 {
-    let at = if shape.cubic { step(pos, face) } else { pos };
+    let at = if shape.cubic(own.full) {
+        step(pos, face)
+    } else {
+        pos
+    };
     coords(pad, own, at)
 }
 /// Where `tesselateFlat` reads the light of a quad of a block at `pos`: the
@@ -372,7 +373,7 @@ pub(super) fn flat_position(
 ) -> [i32; 3] {
     match cull {
         Some(d) => step(pos, d),
-        None if shape(positions, face, full).cubic => step(pos, face),
+        None if QuadShape::new(positions, face).cubic(full) => step(pos, face),
         None => pos,
     }
 }
@@ -459,7 +460,7 @@ impl AoTable for &[AoInfo] {
     }
 }
 
-impl<'a> AoTable for &'a [Info] {
+impl<'a> AoTable for &'a InfoTable {
     type Entry = &'a Info;
 
     #[inline]
@@ -496,16 +497,14 @@ fn compute_ao<T: AoTable>(
     pos: [i32; 3],
     shape: &QuadShape,
     face: D,
+    full: bool,
 ) -> ([f32; 4], [u32; 4]) {
     let samples = &SAMPLES[face as usize];
+    let cubic = shape.cubic(full);
     // The block's own cell and the sample base (the neighbour when the quad is
     // cubic): every corner and diagonal is a constant step from it.
     let cell = pi(pos[0], pos[1], pos[2]) as isize;
-    let base = if shape.cubic {
-        cell + samples.step
-    } else {
-        cell
-    };
+    let base = if cubic { cell + samples.step } else { cell };
     let adjacency = &ADJACENCY[face as usize];
     let corner = |i: usize| base + samples.corners[i];
     let sample = |i: isize| {
@@ -532,14 +531,13 @@ fn compute_ao<T: AoTable>(
     let (light13, shade13) = diagonal(1, 3, p3 || p1);
     let next = (cell + samples.step) as usize;
     let next_state = table.state_at(pad, next);
-    let light_center = if shape.cubic || !T::solid(next_state) {
+    let light_center = if cubic || !T::solid(next_state) {
         T::coords(next_state, pad.light[next])
     } else {
         T::coords(own, pad.light[cell as usize])
     };
-    // When `shape.cubic` is true, `base == cell + samples.step == next`, so
-    // `next_state` is already the state at `base`.
-    let shade_center = if shape.cubic {
+    // For a cubic quad `next_state` is already the state at `base`.
+    let shade_center = if cubic {
         T::shade(next_state)
     } else {
         T::shade(own)
@@ -583,21 +581,22 @@ pub(super) fn ambient_occlusion(
     pos: [i32; 3],
     shape: &QuadShape,
     face: D,
+    full: bool,
 ) -> ([f32; 4], [u32; 4]) {
-    compute_ao(pad, ao_info, own, pos, shape, face)
+    compute_ao(pad, ao_info, own, pos, shape, face, full)
 }
 
 /// Fallback [`ambient_occlusion`] reading full [`Info`] when any block state
 /// has a `shade` outside `{0.2, 1.0}` or `emission > 15`.
 pub(super) fn ambient_occlusion_full(
     pad: &Padded,
-    info: &[Info],
+    info: &InfoTable,
     own: &Info,
     pos: [i32; 3],
     shape: &QuadShape,
     face: D,
 ) -> ([f32; 4], [u32; 4]) {
-    compute_ao(pad, info, own, pos, shape, face)
+    compute_ao(pad, info, own, pos, shape, face, own.full)
 }
 
 #[cfg(test)]
@@ -764,17 +763,48 @@ mod tests {
             [1.0, 1.0, 1.0],
             [1.0, 1.0, 0.0],
         ];
-        let s = shape(&full_top, D::Up, false);
-        assert!(s.cubic && !s.partial);
+        let s = QuadShape::new(&full_top, D::Up);
+        assert!(s.cubic(false) && !s.partial);
         let slab_top = full_top.map(|[x, _, z]| [x, 0.5, z]);
-        let s = shape(&slab_top, D::Up, false);
-        assert!(!s.cubic && !s.partial);
-        assert!(shape(&slab_top, D::Up, true).cubic);
+        let s = QuadShape::new(&slab_top, D::Up);
+        assert!(!s.cubic(false) && !s.partial);
+        assert!(s.cubic(true));
         let small = slab_top.map(|[x, y, z]| [x * 0.5, y, z]);
-        let s = shape(&small, D::Up, false);
+        let s = QuadShape::new(&small, D::Up);
         assert!(s.partial);
         assert_eq!(s.bounds[EAST as usize], 0.5);
         assert_eq!(s.bounds[FLIP_EAST as usize], 0.5);
+    }
+
+    #[test]
+    fn flat_light_requires_a_plane_even_on_a_full_block() {
+        let pos = [5, 6, 7];
+        for (face, axis, edge, threshold, neighbour) in [
+            (D::Down, 1, 0.0, 0.0001, [5, 5, 7]),
+            (D::Up, 1, 1.0, 0.9999, [5, 7, 7]),
+            (D::North, 2, 0.0, 0.0001, [5, 6, 6]),
+            (D::South, 2, 1.0, 0.9999, [5, 6, 8]),
+            (D::West, 0, 0.0, 0.0001, [4, 6, 7]),
+            (D::East, 0, 1.0, 0.9999, [6, 6, 7]),
+        ] {
+            let plane = |depth| {
+                [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[a, b]| {
+                    let mut p = [depth, a, b];
+                    p.swap(0, axis);
+                    p
+                })
+            };
+            let flush = plane(edge);
+            let inset = plane(threshold);
+            let mut sloped = flush;
+            sloped[0][axis] = 0.5;
+            for full in [false, true] {
+                let light = |quad| flat_position(pos, quad, face, None, full);
+                assert_eq!(light(&flush), neighbour);
+                assert_eq!(light(&inset), if full { neighbour } else { pos });
+                assert_eq!(light(&sloped), pos);
+            }
+        }
     }
 
     fn test_info(emission: u8, shade: f32, permeable: bool, solid: bool, emissive: bool) -> Info {
@@ -801,6 +831,8 @@ mod tests {
             blocks_flow: false,
             ice: false,
             opaque_ice: false,
+            small_plant: false,
+            roots: false,
             sturdy: 0,
             face: [0; 6],
             cover: [0.0; 6],
@@ -1006,8 +1038,9 @@ mod tests {
             let own_id = pad.blocks[pi(pos[0], pos[1], pos[2])] as usize;
             for (face, full_quad, partial_quad) in face_quads {
                 for quad in [full_quad, partial_quad] {
+                    let quad_shape = QuadShape::new(&quad, face);
                     for full in [false, true] {
-                        let quad_shape = shape(&quad, face, full);
+                        infos[own_id].full = full;
                         let (fast_b, fast_l) = ambient_occlusion(
                             &pad,
                             &ao_table,
@@ -1015,10 +1048,11 @@ mod tests {
                             pos,
                             &quad_shape,
                             face,
+                            full,
                         );
                         let (full_b, full_l) = ambient_occlusion_full(
                             &pad,
-                            &infos,
+                            &InfoTable::from(infos.clone()),
                             &infos[own_id],
                             pos,
                             &quad_shape,
@@ -1060,9 +1094,15 @@ mod tests {
             [1.0, 1.0, 1.0],
             [1.0, 1.0, 0.0],
         ];
-        let quad_shape = shape(&full_top, D::Up, true);
-        let (brightness, _) =
-            ambient_occlusion_full(&pad, &infos, &infos[0], [4, 4, 4], &quad_shape, D::Up);
+        let quad_shape = QuadShape::new(&full_top, D::Up);
+        let (brightness, _) = ambient_occlusion_full(
+            &pad,
+            &InfoTable::from(infos.to_vec()),
+            &infos[0],
+            [4, 4, 4],
+            &quad_shape,
+            D::Up,
+        );
         // The two East vertices average (1.0 + 0.5 + 1.0 + 1.0) * 0.25 = 0.875;
         // the two West vertices stay 1.0.
         assert_eq!(brightness, [1.0, 1.0, 0.875, 0.875]);

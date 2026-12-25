@@ -2,9 +2,9 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
-        VarVec3i, Vec3d, Writer,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, ListN, Long, LpVec3,
+        Nbt, Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid,
+        VarInt, VarLong, VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -23,13 +23,21 @@ use horizon_core::nbt::Tag;
 
 mod advancements;
 mod commands;
+mod debug;
 mod hud;
 mod maps;
 mod merchant;
 mod player_info;
 mod waypoints;
 pub use advancements::{Advancement, AdvancementDisplay, SeenAdvancements, UpdateAdvancements};
-pub use commands::{ARGUMENT_TYPES, ArgumentProperties, CommandNode, Commands, MAX_COMMAND_NODES};
+pub use commands::{
+    ARGUMENT_TYPES, ArgumentProperties, CommandNode, Commands, MAX_COMMAND_NODES, NodeSuggestions,
+    SUGGESTION_TYPES,
+};
+pub use debug::{
+    DebugBlockValue, DebugChunkValue, DebugEntityValue, DebugEvent, DebugEventPacket, DebugSample,
+    DebugSubscriptionRequest, DebugUpdate, debug_subscription, remote_debug_sample_type,
+};
 pub use hud::{
     BossAction, BossEvent, NumberFormat, ResetScore, SetDisplayObjective, SetObjective,
     SetPlayerTeam, SetScore, TeamParameters,
@@ -46,14 +54,13 @@ packet!(
     GlobalPos { dimension: String => Ident, pos: [i32; 3] => Pos }
 );
 packet!(
-    /// CommonPlayerSpawnInfo.
+    /// CommonPlayerSpawnInfo. 26.4 dropped the hashed biome seed (biomes come zoomed in the chunks) and
+    /// `isDebug`; the adapters keep both for older servers and clients.
     SpawnInfo {
         dimension_type: i32 => VarInt,
         dimension: String => Ident,
-        seed: i64 => Long,
         game_type: i32 => VarInt,
         previous_game_type: Option<i32> => OptVarInt,
-        debug: bool => Bool,
         flat: bool => Bool,
         last_death: Option<GlobalPos> => Opt<GlobalPos>,
         portal_cooldown: i32 => VarInt,
@@ -87,6 +94,10 @@ packet!(AddEntity {
     head_yaw: i8 => Byte,
     data: i32 => VarInt,
 });
+packet!(
+    /// ClientboundAddEntityMotionPacket: an impulse applied to an entity that already exists.
+    AddEntityMotion { id: i32 => VarInt, impulse: [f64; 3] => LpVec3 }
+);
 packet!(Animate { id: i32 => VarInt, action: u8 => UByte });
 packet!(BlockChangedAck { sequence: i32 => VarInt });
 packet!(
@@ -96,7 +107,7 @@ packet!(
     SelectAdvancementsTab { tab: Option<String> => Opt<Ident> }
 );
 packet!(BlockDestruction { id: i32 => VarInt, pos: [i32; 3] => Pos, progress: u8 => UByte });
-packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => Nbt });
+packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => TrustedNbt });
 packet!(BlockUpdate { pos: [i32; 3] => Pos, state: i32 => VarInt });
 // ClientboundAddTransientBlockPacket: a block the client shows for a moment
 // while its section mesh catches up (a falling block that landed).
@@ -154,7 +165,7 @@ pub enum DialogHolder {
 impl Codec<DialogHolder> for DialogHolder {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            0 => Self::Direct(r.nbt()?),
+            0 => Self::Direct(r.nbt_trusted()?),
             id => Self::Registry(id.wrapping_sub(1)),
         })
     }
@@ -172,37 +183,147 @@ packet!(
     /// ClientboundShowDialogPacket.
     ShowDialog { dialog: DialogHolder => DialogHolder }
 );
+/// `ChatTypeDecoration` (`translation_key`, `parameters`, `style`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatTypeDecoration {
+    pub translation_key: String,
+    pub parameters: Vec<i32>,
+    pub style: Tag,
+}
+impl Codec<ChatTypeDecoration> for ChatTypeDecoration {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            translation_key: Str::read(r)?,
+            parameters: List::<VarInt>::read(r)?,
+            style: r.nbt_trusted()?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        Str::write(&v.translation_key, w);
+        List::<VarInt>::write(&v.parameters, w);
+        Nbt::write(&v.style, w);
+    }
+}
+impl ChatTypeDecoration {
+    fn to_tag(&self) -> Tag {
+        use horizon_core::nbt::JavaString;
+        let params: Vec<Tag> = self
+            .parameters
+            .iter()
+            .filter_map(|p| match p {
+                0 => Some(Tag::String(JavaString::from("sender"))),
+                1 => Some(Tag::String(JavaString::from("target"))),
+                2 => Some(Tag::String(JavaString::from("content"))),
+                _ => None,
+            })
+            .collect();
+        Tag::Compound(
+            [
+                (
+                    JavaString::from("translation_key"),
+                    Tag::String(JavaString::from(self.translation_key.as_str())),
+                ),
+                (JavaString::from("parameters"), Tag::List(params)),
+                (JavaString::from("style"), self.style.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
+/// Inline `ChatType` (`chat` and `narration` decorations).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineChatType {
+    pub chat: ChatTypeDecoration,
+    pub narration: ChatTypeDecoration,
+}
+impl Codec<InlineChatType> for InlineChatType {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            chat: ChatTypeDecoration::read(r)?,
+            narration: ChatTypeDecoration::read(r)?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        ChatTypeDecoration::write(&v.chat, w);
+        ChatTypeDecoration::write(&v.narration, w);
+    }
+}
+impl InlineChatType {
+    pub fn to_tag(&self) -> Tag {
+        use horizon_core::nbt::JavaString;
+        Tag::Compound(
+            [
+                (JavaString::from("chat"), self.chat.to_tag()),
+                (JavaString::from("narration"), self.narration.to_tag()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
+/// `Holder<ChatType>` as `ChatType.STREAM_CODEC` sends it: a `minecraft:chat_type`
+/// registry entry, or an inline `ChatType` (`0` followed by `chat` and `narration`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatTypeHolder {
+    Registry(i32),
+    Direct(InlineChatType),
+}
+impl ChatTypeHolder {
+    pub fn registry_id(&self) -> i32 {
+        match self {
+            Self::Registry(id) => *id,
+            Self::Direct(_) => 0,
+        }
+    }
+}
+impl Codec<ChatTypeHolder> for ChatTypeHolder {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(match r.varint()? {
+            0 => Self::Direct(InlineChatType::read(r)?),
+            id => Self::Registry(id.wrapping_sub(1)),
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        match v {
+            Self::Registry(id) => w.varint(id + 1),
+            Self::Direct(inline) => {
+                w.varint(0);
+                InlineChatType::write(inline, w);
+            }
+        }
+    }
+}
+
 packet!(
     /// ChatType.Bound.
-    ChatTypeBound { chat_type: i32 => HolderId, name: Tag => Nbt, target: Option<Tag> => Opt<Nbt> }
+    ChatTypeBound { chat_type: ChatTypeHolder => ChatTypeHolder, name: Tag => TrustedNbt, target: Option<Tag> => Opt<TrustedNbt> }
 );
-packet!(DisguisedChat { message: Tag => Nbt, chat_type: ChatTypeBound => ChatTypeBound });
+packet!(DisguisedChat { message: Tag => TrustedNbt, chat_type: ChatTypeBound => ChatTypeBound });
 packet!(EntityEvent { id: i32 => Int, event: i8 => Byte });
 /// PositionPath: Linear(end position) or Stepped(list of (position, tick offset)).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PositionPath {
     Linear([f64; 3]),
-    Stepped(Vec<([f64; 3], i32)>),
+    Stepped(Vec<([f64; 3], i32)>, bool),
 }
 impl PositionPath {
     pub fn end(&self) -> [f64; 3] {
         match self {
             Self::Linear(p) => *p,
-            Self::Stepped(steps) => steps.last().map_or([0.0; 3], |s| s.0),
+            Self::Stepped(steps, _) => steps.last().map_or([0.0; 3], |s| s.0),
         }
     }
 }
 impl Codec<PositionPath> for PositionPath {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            1 => {
-                let n = r.count(r.remaining() / 25)?;
-                Self::Stepped(
-                    (0..n)
-                        .map(|_| Ok((Vec3d::read(r)?, r.varint()?)))
-                        .collect::<Result<_>>()?,
-                )
-            }
+            1 => Self::Stepped(
+                r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+                r.bool()?,
+            ),
             _ => Self::Linear(Vec3d::read(r)?),
         })
     }
@@ -212,18 +333,19 @@ impl Codec<PositionPath> for PositionPath {
                 w.varint(0);
                 Vec3d::write(p, w);
             }
-            Self::Stepped(steps) => {
+            Self::Stepped(steps, start_immediately) => {
                 w.varint(1);
                 w.varint(steps.len() as i32);
                 for (p, t) in steps {
                     Vec3d::write(p, w);
                     w.varint(*t);
                 }
+                w.bool(*start_immediately);
             }
         }
     }
 }
-packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
+packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, head_yaw: f32 => Float, on_ground: bool => Bool });
 packet!(ForgetLevelChunk { pos: [i32; 2] => ChunkPos });
 packet!(
     /// ClientboundChunksBiomesPacket.ChunkBiomeData: a column and its
@@ -232,13 +354,27 @@ packet!(
 );
 impl ChunkBiomeData {
     /// `LevelChunk.replaceBiomes`' read: `count` sections' biome
-    /// containers, one after another.
+    /// containers, one after another, a biome per block.
     pub fn biomes(&self, count: usize, biome_bits: u8) -> Result<Vec<crate::chunk::Paletted>> {
+        self.biomes_with(count, crate::chunk::Strategy::BlockBiomes, biome_bits)
+    }
+    /// The same from a server through 26.3, a biome per quart cell.
+    pub fn noise_biomes(
+        &self,
+        count: usize,
+        biome_bits: u8,
+    ) -> Result<Vec<crate::chunk::Paletted>> {
+        self.biomes_with(count, crate::chunk::Strategy::Biomes, biome_bits)
+    }
+    fn biomes_with(
+        &self,
+        count: usize,
+        strategy: crate::chunk::Strategy,
+        biome_bits: u8,
+    ) -> Result<Vec<crate::chunk::Paletted>> {
         let mut r = Reader::new(&self.buffer);
         (0..count)
-            .map(|_| {
-                crate::chunk::Paletted::read(&mut r, crate::chunk::Strategy::Biomes, biome_bits)
-            })
+            .map(|_| crate::chunk::Paletted::read(&mut r, strategy, biome_bits))
             .collect()
     }
     /// `extractChunkData`: the sections' biome containers, in order.
@@ -293,7 +429,7 @@ packet!(Login {
 #[derive(Clone, Debug, PartialEq)]
 pub enum VecDelta {
     Linear([i16; 3]),
-    Stepped(Vec<([i16; 3], i32)>),
+    Stepped(Vec<([i16; 3], i32)>, bool),
 }
 impl VecDelta {
     /// VecDeltaCodec.decode against a base position: zero deltas keep the
@@ -313,13 +449,14 @@ impl VecDelta {
     pub fn end(&self, base: [f64; 3]) -> [f64; 3] {
         match self {
             Self::Linear(d) => Self::apply(base, *d),
-            Self::Stepped(steps) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
+            Self::Stepped(steps, _) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
         }
     }
     fn read(r: &mut Reader, steps: usize) -> Result<Self> {
         if steps == 0 {
             return Ok(Self::Linear([r.i16()?, r.i16()?, r.i16()?]));
         }
+        let start_immediately = r.bool()?;
         if steps > r.remaining() / 7 {
             return Err(Error::new("VecDelta with too many steps"));
         }
@@ -330,18 +467,20 @@ impl VecDelta {
                     Ok(([r.i16()?, r.i16()?, r.i16()?], ticks))
                 })
                 .collect::<Result<_>>()?,
+            start_immediately,
         ))
     }
     fn steps(&self) -> usize {
         match self {
             Self::Linear(_) => 0,
-            Self::Stepped(s) => s.len(),
+            Self::Stepped(s, _) => s.len(),
         }
     }
     fn write(&self, w: &mut Writer) {
         match self {
             Self::Linear(d) => d.iter().for_each(|v| w.i16(*v)),
-            Self::Stepped(steps) => {
+            Self::Stepped(steps, start_immediately) => {
+                w.bool(*start_immediately);
                 for (d, ticks) in steps {
                     w.varint(*ticks);
                     d.iter().for_each(|v| w.i16(*v));
@@ -418,7 +557,7 @@ macro_rules! move_entity {
 move_entity!(MoveEntityPos, pos: true, rot: false);
 move_entity!(MoveEntityPosRot, pos: true, rot: true);
 move_entity!(MoveEntityRot, pos: false, rot: true);
-packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => Nbt });
+packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => TrustedNbt });
 // ClientboundMountScreenOpenPacket: a horse's or llama's inventory, with its
 // chest's columns (`getInventoryColumns`).
 packet!(MountScreenOpen { container: i32 => VarInt, columns: i32 => VarInt, entity: i32 => Int });
@@ -505,7 +644,7 @@ packet!(PlayerChat {
     timestamp: i64 => Long,
     salt: i64 => Long,
     last_seen: Vec<(i32, Option<Vec<u8>>)> => List<PackedSignature>,
-    unsigned_content: Option<Tag> => Opt<Nbt>,
+    unsigned_content: Option<Tag> => Opt<TrustedNbt>,
     filter: (i32, Vec<i64>) => FilterMask,
     chat_type: ChatTypeBound => ChatTypeBound,
 });
@@ -514,7 +653,12 @@ packet!(
     /// named by its packed signature.
     DeleteChat { signature: (i32, Option<Vec<u8>>) => PackedSignature }
 );
-packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => Nbt });
+packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => TrustedNbt });
+packet!(
+    /// ClientboundPlayerCombatEndPacket: how long the fight it ends lasted,
+    /// in ticks (`CombatTracker.getCombatDuration`), one VarInt.
+    PlayerCombatEnd { duration: i32 => VarInt }
+);
 packet!(PlayerPosition {
     teleport: i32 => VarInt,
     position: [f64; 3] => Vec3d,
@@ -554,7 +698,7 @@ packet!(
     /// Each change is `state << 12 | x << 8 | z << 4 | y` within the section.
     SectionBlocksUpdate { section: [i32; 3] => SectionPos, changes: Vec<i64> => List<VarLong> }
 );
-packet!(Text { text: Tag => Nbt });
+packet!(Text { text: Tag => TrustedNbt });
 packet!(SetChunkCacheCenter { x: i32 => VarInt, z: i32 => VarInt });
 packet!(
     /// ClientboundTickingStatePacket: the tick rate and whether the level is frozen.
@@ -657,7 +801,14 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
     }
     fn write(v: &(i32, Option<(String, Option<f32>)>), w: &mut Writer) {
         match &v.1 {
-            None => w.varint(v.0 + 1),
+            None if v.0 >= 0 => w.varint(v.0 + 1),
+            // A sound the other side's registry lacks (26.4 dropped `intentionally_empty`): the
+            // silent location inline, not a bare 0 with no location after it.
+            None => {
+                w.varint(0);
+                w.string("minecraft:intentionally_empty");
+                w.bool(false);
+            }
             Some((location, range)) => {
                 w.varint(0);
                 w.string(location);
@@ -676,7 +827,7 @@ packet!(Sound {
     pitch: f32 => Float,
     seed: i64 => Long,
 });
-packet!(SystemChat { content: Tag => Nbt, overlay: bool => Bool });
+packet!(SystemChat { content: Tag => TrustedNbt, overlay: bool => Bool });
 packet!(
     /// ClientboundTagQueryPacket: the answer to a debug NBT query (F3+I), with
     /// the transaction it answers; `Tag::End` when there was no block entity.
@@ -707,7 +858,7 @@ packet!(
         warning_time: i32 => VarInt,
     }
 );
-packet!(TabList { header: Tag => Nbt, footer: Tag => Nbt });
+packet!(TabList { header: Tag => TrustedNbt, footer: Tag => TrustedNbt });
 packet!(
     /// ClientboundSetBorderCenterPacket.
     SetBorderCenter { x: f64 => Double, z: f64 => Double }
@@ -779,28 +930,31 @@ pub struct ExplosionParticle {
     pub speed: f32,
     pub weight: i32,
 }
-/// ClientboundExplodePacket: the centre, radius and blocks destroyed, the
-/// push the receiving player takes, the particle at the centre, the sound,
-/// the particles the blast scatters, and whether the sound plays.
+/// ClientboundExplodePacket (26.4): the centre, radius and blocks destroyed,
+/// the particle at the centre and the sound (each absent when the blast has
+/// none: a silent source's sound is empty), and the particles the blast
+/// scatters. The push a player takes is no longer carried here: 26.4 sends
+/// it as a ClientboundAddEntityMotionPacket (`ServerExplosion.hurtEntities`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Explode {
     pub center: [f64; 3],
     pub radius: f32,
     pub block_count: i32,
-    pub knockback: Option<[f64; 3]>,
-    pub particle: Particle,
-    pub sound: (i32, Option<(String, Option<f32>)>),
+    pub particle: Option<Particle>,
+    pub sound: Option<(i32, Option<(String, Option<f32>)>)>,
     pub block_particles: Vec<ExplosionParticle>,
-    pub play_sound: bool,
 }
 impl Codec<Explode> for Explode {
     fn read(r: &mut Reader) -> Result<Self> {
         let center = Vec3d::read(r)?;
         let radius = r.f32()?;
         let block_count = r.i32()?;
-        let knockback = <Opt<Vec3d>>::read(r)?;
-        let particle = Particle::read(r)?;
-        let sound = SoundHolder::read(r)?;
+        let particle = if r.bool()? {
+            Some(Particle::read(r)?)
+        } else {
+            None
+        };
+        let sound = <Opt<SoundHolder>>::read(r)?;
         let n = r.varint()?;
         let mut block_particles = Vec::new();
         for _ in 0..n {
@@ -815,20 +969,20 @@ impl Codec<Explode> for Explode {
             center,
             radius,
             block_count,
-            knockback,
             particle,
             sound,
             block_particles,
-            play_sound: r.bool()?,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
         Vec3d::write(&v.center, w);
         w.f32(v.radius);
         w.i32(v.block_count);
-        <Opt<Vec3d>>::write(&v.knockback, w);
-        v.particle.write(w);
-        SoundHolder::write(&v.sound, w);
+        w.bool(v.particle.is_some());
+        if let Some(particle) = &v.particle {
+            particle.write(w);
+        }
+        <Opt<SoundHolder>>::write(&v.sound, w);
         w.varint(v.block_particles.len() as i32);
         for b in &v.block_particles {
             b.particle.write(w);
@@ -836,10 +990,9 @@ impl Codec<Explode> for Explode {
             w.f32(b.speed);
             w.varint(b.weight);
         }
-        w.bool(v.play_sound);
     }
 }
-packet!(ServerData { motd: Tag => Nbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
+packet!(ServerData { motd: Tag => TrustedNbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
 packet!(
     /// ClientboundUpdateMobEffectPacket; flags: 1 ambient, 2 visible, 4 icon, 8 blend.
     UpdateMobEffect { id: i32 => VarInt, effect: i32 => VarInt, amplifier: i32 => VarInt, duration: i32 => VarInt, flags: i8 => Byte }
@@ -920,10 +1073,41 @@ packet!(
 pub struct StatList;
 impl Codec<Vec<(i32, i32, i32)>> for StatList {
     fn read(r: &mut Reader) -> Result<Vec<(i32, i32, i32)>> {
-        let n = r.count(r.remaining())?;
-        (0..n)
-            .map(|_| Ok((r.varint()?, r.varint()?, r.varint()?)))
-            .collect()
+        let raw: Vec<(i32, i32, i32)> = r.collect(r.remaining(), |r| {
+            Ok((r.varint()?, r.varint()?, r.varint()?))
+        })?;
+        // While an older server's packet is decoded, its stat type and
+        // value ids are its own numbering: renumber them to the pinned
+        // version's, as the 26.2 down-conversion in `layout_26_2` does in
+        // the other direction. A stat with no pinned counterpart is
+        // dropped, as there. The value's registry follows the stat type:
+        // mined blocks are blocks, kills are entity types, custom stats
+        // are custom stats, and the rest are items.
+        if !matches!(
+            crate::adapter::ids::active(),
+            Some((_, crate::adapter::ids::Way::Up))
+        ) {
+            return Ok(raw);
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (kind, value, count) in raw {
+            let kind = crate::adapter::ids::stat_type(kind);
+            if kind < 0 {
+                continue;
+            }
+            let value = match kind {
+                crate::adapter::ids::STAT_MINED => crate::adapter::ids::block(value),
+                crate::adapter::ids::STAT_KILLED | crate::adapter::ids::STAT_KILLED_BY => {
+                    crate::adapter::ids::entity_type(value)
+                }
+                crate::adapter::ids::STAT_CUSTOM => crate::adapter::ids::custom_stat(value),
+                _ => crate::adapter::ids::item(value),
+            };
+            if value >= 0 {
+                out.push((kind, value, count));
+            }
+        }
+        Ok(out)
     }
     fn write(v: &Vec<(i32, i32, i32)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -938,6 +1122,7 @@ impl Codec<Vec<(i32, i32, i32)>> for StatList {
 packet_enum!(Clientbound, crate::ids::play::clientbound {
     BundleDelimiter(Empty) = BUNDLE_DELIMITER,
     AddEntity(AddEntity) = ADD_ENTITY,
+    AddEntityMotion(AddEntityMotion) = ADD_ENTITY_MOTION,
     Animate(Animate) = ANIMATE,
     AwardStats(AwardStats) = AWARD_STATS,
     BlockChangedAck(BlockChangedAck) = BLOCK_CHANGED_ACK,
@@ -977,6 +1162,11 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     GameRuleValues(GameRuleValues) = GAME_RULE_VALUES,
     HurtAnimation(HurtAnimation) = HURT_ANIMATION,
     DamageEvent(DamageEvent) = DAMAGE_EVENT,
+    DebugBlockValue(DebugBlockValue) = DEBUG_BLOCK_VALUE,
+    DebugChunkValue(DebugChunkValue) = DEBUG_CHUNK_VALUE,
+    DebugEntityValue(DebugEntityValue) = DEBUG_ENTITY_VALUE,
+    DebugEvent(DebugEventPacket) = DEBUG_EVENT,
+    DebugSample(DebugSample) = DEBUG_SAMPLE,
     KeepAlive(KeepAlive) = KEEP_ALIVE,
     InitializeBorder(InitializeBorder) = INITIALIZE_BORDER,
     LevelChunkWithLight(LevelChunkWithLight) = LEVEL_CHUNK_WITH_LIGHT,
@@ -996,6 +1186,9 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     PongResponse(crate::packets::status::Ping) = PONG_RESPONSE,
     PlayerAbilities(PlayerAbilities) = PLAYER_ABILITIES,
     PlayerChat(PlayerChat) = PLAYER_CHAT,
+    // ClientboundPlayerCombatEnterPacket: a unit codec (`StreamCodec.unit`).
+    PlayerCombatEnter(Empty) = PLAYER_COMBAT_ENTER,
+    PlayerCombatEnd(PlayerCombatEnd) = PLAYER_COMBAT_END,
     PlayerCombatKill(PlayerCombatKill) = PLAYER_COMBAT_KILL,
     PlayerInfoRemove(PlayerInfoRemove) = PLAYER_INFO_REMOVE,
     PlayerInfoUpdate(PlayerInfoUpdate) = PLAYER_INFO_UPDATE,
@@ -1118,10 +1311,7 @@ packet!(ChatAck { offset: i32 => VarInt });
 pub struct ArgumentSignatures;
 impl Codec<Vec<(String, Vec<u8>)>> for ArgumentSignatures {
     fn read(r: &mut Reader) -> Result<Vec<(String, Vec<u8>)>> {
-        let n = r.count(8)?;
-        (0..n)
-            .map(|_| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
-            .collect()
+        r.collect(8, |r| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
     }
     fn write(v: &Vec<(String, Vec<u8>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1152,7 +1342,102 @@ packet!(ChangeDifficultyRequest { difficulty: i32 => VarInt });
 packet!(LockDifficulty { locked: bool => Bool });
 // ServerboundPlayerAbilitiesPacket: only whether the player flies (2).
 packet!(PlayerAbilitiesRequest { flags: i8 => Byte });
-packet!(SetGameRule { entries: Vec<GameRuleEntry> => List<GameRuleEntry> });
+/// Maximum entries in a serverbound `SetGameRule` packet: `ByteBufCodecs.list(256)` in 26.4.1.
+pub const MAX_SET_GAME_RULE_ENTRIES: usize = 256;
+/// The `minecraft:game_rule` registry in id order (registries.json of 26.4.1): 26.4.1's
+/// `ServerboundSetGameRulePacket.Entry` names a rule by `ByteBufCodecs.holderRegistry`, a VarInt id.
+pub const GAME_RULES: [&str; 59] = [
+    "minecraft:advance_time",
+    "minecraft:advance_weather",
+    "minecraft:allow_entering_nether_using_portals",
+    "minecraft:block_drops",
+    "minecraft:block_explosion_drop_decay",
+    "minecraft:command_blocks_work",
+    "minecraft:command_block_output",
+    "minecraft:drowning_damage",
+    "minecraft:elytra_movement_check",
+    "minecraft:ender_pearls_vanish_on_death",
+    "minecraft:entity_drops",
+    "minecraft:fall_damage",
+    "minecraft:fire_damage",
+    "minecraft:fire_spread_radius_around_player",
+    "minecraft:forgive_dead_players",
+    "minecraft:freeze_damage",
+    "minecraft:global_sound_events",
+    "minecraft:immediate_respawn",
+    "minecraft:keep_inventory",
+    "minecraft:lava_source_conversion",
+    "minecraft:limited_crafting",
+    "minecraft:locator_bar",
+    "minecraft:log_admin_commands",
+    "minecraft:max_block_modifications",
+    "minecraft:max_command_forks",
+    "minecraft:max_command_sequence_length",
+    "minecraft:max_entity_cramming",
+    "minecraft:max_minecart_speed",
+    "minecraft:max_snow_accumulation_height",
+    "minecraft:mob_drops",
+    "minecraft:mob_explosion_drop_decay",
+    "minecraft:mob_griefing",
+    "minecraft:natural_health_regeneration",
+    "minecraft:player_movement_check",
+    "minecraft:players_nether_portal_creative_delay",
+    "minecraft:players_nether_portal_default_delay",
+    "minecraft:players_sleeping_percentage",
+    "minecraft:projectiles_can_break_blocks",
+    "minecraft:pvp",
+    "minecraft:raids",
+    "minecraft:random_tick_speed",
+    "minecraft:reduced_debug_info",
+    "minecraft:respawn_radius",
+    "minecraft:send_command_feedback",
+    "minecraft:show_advancement_messages",
+    "minecraft:show_death_messages",
+    "minecraft:spawner_blocks_work",
+    "minecraft:spawn_mobs",
+    "minecraft:spawn_monsters",
+    "minecraft:spawn_patrols",
+    "minecraft:spawn_phantoms",
+    "minecraft:spawn_wandering_traders",
+    "minecraft:spawn_wardens",
+    "minecraft:spectators_generate_chunks",
+    "minecraft:spread_vines",
+    "minecraft:tnt_explodes",
+    "minecraft:tnt_explosion_drop_decay",
+    "minecraft:universal_anger",
+    "minecraft:water_source_conversion",
+];
+/// A game rule by its registry id. `GAME_RULES` must follow the registry: when vanilla adds a rule, the escape id
+/// (`GAME_RULES.len()`) moves up one. A rule outside the vanilla registry (a mod's) goes as the id one past it
+/// followed by its identifier, which a vanilla server refuses like any id it lacks.
+pub struct GameRuleId;
+impl Codec<String> for GameRuleId {
+    fn read(r: &mut Reader) -> Result<String> {
+        let id = r.varint()?;
+        match usize::try_from(id) {
+            Ok(i) if i < GAME_RULES.len() => Ok(GAME_RULES[i].to_owned()),
+            Ok(i) if i == GAME_RULES.len() => Ident::read(r),
+            _ => Err(Error::new(format!("game rule id {id}"))),
+        }
+    }
+    fn write(v: &String, w: &mut Writer) {
+        let name = if v.contains(':') {
+            v.clone()
+        } else {
+            format!("minecraft:{v}")
+        };
+        match GAME_RULES.iter().position(|&n| n == name) {
+            Some(i) => w.varint(i as i32),
+            None => {
+                w.varint(GAME_RULES.len() as i32);
+                Ident::write(&name, w);
+            }
+        }
+    }
+}
+// ServerboundSetGameRulePacket.Entry: the rule's registry id, then its value (at most 64 characters).
+packet!(SetGameRuleEntry { name: String => GameRuleId, value: String => StrN<64> });
+packet!(SetGameRule { entries: Vec<SetGameRuleEntry> => ListN<SetGameRuleEntry, MAX_SET_GAME_RULE_ENTRIES> });
 packet!(ChunkBatchReceived { chunks_per_tick: f32 => Float });
 packet!(
     /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.
@@ -1164,10 +1449,7 @@ pub const MAX_CHANGED_SLOTS: usize = 128;
 pub struct ChangedSlots;
 impl Codec<Vec<(i16, Option<Hashed>)>> for ChangedSlots {
     fn read(r: &mut Reader) -> Result<Vec<(i16, Option<Hashed>)>> {
-        let n = r.count(MAX_CHANGED_SLOTS)?;
-        (0..n)
-            .map(|_| Ok((r.i16()?, HashedSlot::read(r)?)))
-            .collect()
+        r.collect(MAX_CHANGED_SLOTS, |r| Ok((r.i16()?, HashedSlot::read(r)?)))
     }
     fn write(v: &Vec<(i16, Option<Hashed>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1307,8 +1589,12 @@ impl SetStructureBlock {
     const FLAG_STRICT: i8 = 8;
 }
 impl Codec<SetStructureBlock> for SetStructureBlock {
-    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets,
-    /// sizes and integrity are clamped as they are read.
+    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets are
+    /// read raw and only the sizes are clamped from below (negative sizes are
+    /// nonsense and the vanilla `Mth.clamp(size, 0, 48)` lower bound), so the
+    /// upper bound is left for the `structure_block_size_limit` hook to enforce
+    /// — Horizon intentionally reads sizes beyond 48 to let that hook widen the
+    /// vanilla limit. `integrity` is clamped as it is read.
     fn read(r: &mut Reader) -> Result<Self> {
         let pos = Pos::read(r)?;
         let update_type = r.varint()?;
@@ -1316,11 +1602,11 @@ impl Codec<SetStructureBlock> for SetStructureBlock {
         let name = r.string(32767)?;
         let mut offset = [0; 3];
         for v in &mut offset {
-            *v = i32::from(r.i8()?).clamp(-48, 48);
+            *v = i32::from(r.i8()?);
         }
         let mut size = [0; 3];
         for v in &mut size {
-            *v = i32::from(r.i8()?).clamp(0, 48);
+            *v = i32::from(r.i8()?).max(0);
         }
         let mirror = r.varint()?;
         let rotation = r.varint()?;
@@ -1456,7 +1742,7 @@ packet!(PickItemFromEntity { id: i32 => VarInt, include_data: bool => Bool });
 packet!(
     /// ServerboundPlayerActionPacket.Action: 0 start destroy, 1 change destroy
     /// direction, 2 abort, 3 stop destroy, 4 drop all, 5 drop item, 6 release
-    /// use item, 7 swap offhand, 8 stab. Direction is the 3D data value.
+    /// use item, 7 cancel use item, 8 swap offhand, 9 stab. Direction is the 3D data value.
     PlayerAction { action: i32 => VarInt, pos: [i32; 3] => Pos, direction: u8 => UByte, sequence: i32 => VarInt }
 );
 packet!(
@@ -1526,6 +1812,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     CookieResponse(CookieResponse) = COOKIE_RESPONSE,
     CustomPayload(CustomPayload) = CUSTOM_PAYLOAD => super::custom_payload::ServerboundPlayPayload,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
+    DebugSubscriptionRequest(DebugSubscriptionRequest) = DEBUG_SUBSCRIPTION_REQUEST,
     EditBook(EditBook) = EDIT_BOOK,
     Interact(Interact) = INTERACT,
     KeepAlive(KeepAlive) = KEEP_ALIVE,
@@ -1585,13 +1872,46 @@ impl crate::retained::OwnedHeap for DialogHolder {
         }
     }
 }
+impl crate::retained::OwnedHeap for ChatTypeDecoration {
+    fn owned_heap_bytes(&self) -> usize {
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.translation_key,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.parameters,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.style))
+    }
+}
+impl crate::retained::OwnedHeap for InlineChatType {
+    fn owned_heap_bytes(&self) -> usize {
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.chat))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.narration,
+            ))
+    }
+}
+impl crate::retained::OwnedHeap for ChatTypeHolder {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Registry(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Direct(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
 impl crate::retained::OwnedHeap for PositionPath {
     fn owned_heap_bytes(&self) -> usize {
         match self {
             Self::Linear(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
-            Self::Stepped(field_0) => {
+            Self::Stepped(field_0, _) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
         }
@@ -1603,7 +1923,7 @@ impl crate::retained::OwnedHeap for VecDelta {
             Self::Linear(field_0) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
-            Self::Stepped(field_0) => {
+            Self::Stepped(field_0, _) => {
                 0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
             }
         }
@@ -1700,23 +2020,19 @@ impl crate::retained::OwnedHeap for Explode {
             center,
             radius,
             block_count,
-            knockback,
             particle,
             sound,
             block_particles,
-            play_sound,
         } = self;
         0usize
             .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(center))
             .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(radius))
             .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(block_count))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(knockback))
             .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
             .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(sound))
             .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
                 block_particles,
             ))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(play_sound))
     }
 }
 impl crate::retained::OwnedHeap for StopSound {

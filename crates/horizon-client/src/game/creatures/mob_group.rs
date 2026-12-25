@@ -15,7 +15,7 @@ pub(super) struct Shared<'a> {
     pub uuid: Option<[i32; 4]>,
     pub level_id: &'static str,
     /// The blocks whose collision changed since the last tick: mobs re-path around them.
-    pub path_changes: &'a [[i32; 3]],
+    pub path_changes: &'a [([i32; 3], i64)],
     /// The guests' entity ids by connection, for the shulker bullets fired at the guest a mob
     /// sees.
     pub guest_ids: &'a [(u32, u32)],
@@ -99,6 +99,12 @@ pub(super) struct Turns<'t, 'w> {
     pub difficulty: &'t (dyn Fn([f64; 3]) -> LocalDifficulty + Sync),
     /// The last chunk's difficulty: mobs come in runs of one chunk.
     pub cached_difficulty: Option<((i32, i32), LocalDifficulty)>,
+    /// The doses of the clouds that joined between the mobs, given before the turn of the first
+    /// mob that joined after each (`potions/cloud_tick.rs`): only a serial loop has them.
+    pub doses: Option<(
+        &'t mut super::super::potions::CloudDoses,
+        &'t super::super::potions::EntityTags,
+    )>,
 }
 
 /// What a group starts from besides its mobs and their snapshot.
@@ -185,6 +191,8 @@ impl<M: MobSlot> Group<M> {
     ) {
         // A panic in a turn still lets the other groups finish (the threads' join passes it on).
         let _done = self.random.lane_done();
+        // A cloud that joined before a mob keeps the tick serial (`Islands::plan`), and the
+        // serial loop gives its doses (`Game::run_cloud_doses`); no group has one to give.
         for i in 0..self.mobs.len() {
             let at = self.at(i);
             self.random.begin_item(at);
@@ -258,12 +266,13 @@ impl<M: MobSlot> Group<M> {
 
     /// The guest mob `i` sees now, kept in the bindings: none while no guest is on.
     pub(super) fn bind_guest(&mut self, i: usize) -> Option<u32> {
-        if self.guests.is_empty() {
+        if self.guests.is_empty() && self.bindings.is_empty() {
             return None;
         }
         let m = self.mobs[i].mob();
         let bound = self.bindings.get(&m.id).copied();
-        let conn = super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
+        let (conn, _) =
+            super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
         match conn {
             Some(conn) => self.bindings.insert(m.id, conn),
             None => self.bindings.remove(&m.id),
@@ -314,7 +323,6 @@ impl<M: MobSlot> Group<M> {
     ) {
         let m = self.mobs[i].mob_mut();
         horizon_client::mobs::apply_mob_pushes(m, &mut self.pushes);
-        horizon_client::mobs::blocks_changed(m, shared.path_changes);
         let from = self.events.len();
         // The guest's view is lent to the mob for its tick, not copied:
         // the tick only reads it (`&MobWorld`), and it goes back to the
@@ -328,6 +336,9 @@ impl<M: MobSlot> Group<M> {
                 .map(|stand_in| std::mem::replace(&mut self.guests[k].1, stand_in)),
             (Some(_), None) => None,
         };
+        if let (Some(conn), Some(view)) = (seen_guest, &active_player) {
+            m.ai.guest_identity = Some((conn, view.uuid));
+        }
         let mut w = MobWorld {
             others: &self.snapshot,
             others_grid: Some(&self.grid),
@@ -344,8 +355,10 @@ impl<M: MobSlot> Group<M> {
             ..*base
         };
         w.controlling_player_movement = controlling_player_movement;
+        horizon_client::mobs::blocks_changed(m, &w, shared.path_changes);
         self.ticked.insert(self.mobs[i].mob().id);
-        let sampled = super::super::tick_profile::start_mob(&self.mobs[i].mob().kind);
+        let mob = self.mobs[i].mob();
+        let sampled = super::super::tick_profile::start_mob(&mob.kind, mob.position);
         // The level's stream is one for every lane: a turn that draws from it waits for the
         // turns before it. On its own stream it waits for none.
         let mut own = self.own_random.then(|| {
@@ -409,29 +422,14 @@ impl<M: MobSlot> Group<M> {
             };
             self.gone.push((m.id, m.position, width, height, split));
         }
-        if let Some(conn) = seen_guest {
-            // ShulkerBullet.finalTarget is the guest's entity: the
-            // bullet homes on it while the projectiles tick, where
-            // `Who::Player` is the host's own player.
-            if let Some(&(_, id)) = shared.guest_ids.iter().find(|g| g.0 == conn) {
-                for e in &mut self.events[from..] {
-                    if let MobEvent::Projectile(p) = e
-                        && let ProjectileKind::ShulkerBullet { target, .. } = &mut p.kind
-                        && *target == Some(Who::Player)
-                    {
-                        *target = Some(Who::Mob(id));
-                    }
-                }
-            }
-            let mut k = from;
-            while k < self.events.len() {
-                if super::super::lan_mobs::acts_on_player(&self.events[k]) {
-                    self.guest_events.push((conn, m.id, self.events.remove(k)));
-                } else {
-                    k += 1;
-                }
-            }
-        }
+        super::borrowed_tick::route_player_events(
+            &mut self.events,
+            from,
+            seen_guest,
+            shared.guest_ids,
+            &mut self.guest_events,
+            m.id,
+        );
         // Killed during its own tick (drowning, burning, falling...).
         if !m.alive() && !m.removed && self.died.insert(m.id) {
             self.dead.push(m.clone());

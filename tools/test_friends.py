@@ -29,7 +29,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.request
@@ -40,8 +39,6 @@ try:
 except ImportError:
     import lab
     from integration_env import game_environment, require_server_reports
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def command(endpoint, line, check=True):
@@ -254,7 +251,13 @@ def full(args, work):
         # (a) The code alone: no relay anywhere.
         code = host_world(host)
         status = host('friends status')
-        assert status['short'] is None and len(code) > 30, status
+        # With loopback on, the invite holds at least one IPv4 endpoint
+        # (127.0.0.1, guaranteed even when interface enumeration fails), so
+        # it is at least 20 bytes (15 base bytes: version, secret, port and
+        # checksum, plus >=5 endpoint bytes, in invite.rs) = >=32 symbols;
+        # a relay's short code is 8. Failing here is faster than a guest
+        # timing out on a zero-endpoint code 60s later.
+        assert status['short'] is None and len(code.replace('-', '')) >= 32, status
         print(f'host shares the world: a {len(code.replace("-", ""))}-symbol code, no relay; {status["summary"]}')
         if args.baseline:
             # The same checks over plain LAN, without the tunnel: the behaviour

@@ -8,9 +8,9 @@ use horizon_theme::glass::{ink, radius};
 
 impl Launcher {
     /// Whether the welcome covers the window: a first run (the data question not answered yet),
-    /// not welcomed before, and the opening over.
+    /// and not welcomed before.
     pub(crate) fn welcoming(&self) -> bool {
-        self.opening.is_none() && !self.settings.welcomed && self.collection.consent.needs_asking()
+        !self.settings.welcomed && self.collection.consent.needs_asking()
     }
 
     /// Escape answers the welcome as Continue does: the look as it is now stays.
@@ -127,8 +127,6 @@ impl Launcher {
             .overflow_hidden()
             .px(px(16.))
             .py(px(8.))
-            .border_t_1()
-            .border_color(white(0.1))
             .child(ping);
         let foot = div()
             .flex()
@@ -137,8 +135,6 @@ impl Launcher {
             .gap(px(12.))
             .px(px(28.))
             .py(px(18.))
-            .border_t_1()
-            .border_color(white(0.1))
             .child(
                 div()
                     .flex()
@@ -148,7 +144,7 @@ impl Launcher {
                     .justify_center()
                     .gap(px(2.))
                     .children(self.installing.as_ref().map(|(_, p)| {
-                        ui::text(13., FontWeight::NORMAL, ink::BODY).child(trf(
+                        ui::tabular(ui::text(13., FontWeight::NORMAL, ink::BODY)).child(trf(
                             "Installing Horizon… {percent}%",
                             &[(
                                 "percent",

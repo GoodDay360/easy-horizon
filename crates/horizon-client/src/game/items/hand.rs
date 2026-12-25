@@ -12,17 +12,47 @@ use horizon_client::{
     interaction_input::{Button, click_queue},
     items::ItemStack,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// Nesting depth of `can_harvest_block`, `player_harvest_check`, and `player_break_speed`
+    /// hook dispatches on this thread. `PlayerRef::destroy_progress` returns `None` while nonzero
+    /// so a listener cannot re-enter itself without bound.
+    static DESTROY_PROGRESS_HOOK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct DestroyProgressHookGuard;
+
+impl DestroyProgressHookGuard {
+    fn enter() -> Self {
+        DESTROY_PROGRESS_HOOK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DestroyProgressHookGuard {
+    fn drop(&mut self) {
+        DESTROY_PROGRESS_HOOK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
 
 /// The local player's empty attack and use click queues, bounded as a server's client's are
 /// (`CLICK_QUEUES`).
 pub(super) const ATTACK_CLICKS: ClickQueue = click_queue(Button::Attack);
 pub(super) const USE_CLICKS: ClickQueue = click_queue(Button::Use);
-/// The bounds of `Game::hotbar_presses`: each selection from the queue takes 64 number keys, oldest
-/// first, and 1024 wait at most. A player presses a few a tick.
+/// The bounds of `Game::hotbar_presses` (mod `ClientHost::click_mapping`): each drain takes 64
+/// number keys, FIFO, and 1024 wait at most.
 pub(super) const HOTBAR_PRESSES: QueueLimits = QueueLimits {
     name: "number keys",
     max_len: 1024,
     per_tick: 64,
+};
+/// The bounds of each slot in `Game::physical_hotbar_presses`: each tick consumes at most one
+/// click per key in ascending slot order (`0..9`), and each slot holds 1024 clicks at most.
+pub(super) const PHYSICAL_HOTBAR_PRESSES: QueueLimits = QueueLimits {
+    name: "number keys",
+    max_len: 1024,
+    per_tick: 1,
 };
 use horizon_core::geometry::{Aabb, Vec3};
 
@@ -38,7 +68,7 @@ const OFFHAND: usize = usize::MAX;
 
 /// `AttackRange.effectiveMinRange`, `effectiveMaxRange` (for a player) and
 /// `hitboxMargin` of an `attack_range` component.
-fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
+pub(super) fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
     let value = |key: &str, default: f32| range[key].as_f64().map_or(default, |v| v as f32);
     let (min, max) = if creative {
         (
@@ -49,6 +79,21 @@ fn attack_reach(range: &serde_json::Value, creative: bool) -> (f32, f32, f32) {
         (value("min_reach", 0.0), value("max_reach", 3.0))
     };
     (min, max, value("hitbox_margin", 0.3))
+}
+
+/// `AttackRange.effectiveMinRange` and `effectiveMaxRange` for the ray's source.
+fn attack_reach_for_actor(
+    range: &serde_json::Value,
+    player: bool,
+    creative: bool,
+) -> (f32, f32, f32) {
+    let (mut min, mut max, margin) = attack_reach(range, creative);
+    if !player {
+        let factor = range["mob_factor"].as_f64().unwrap_or(1.0) as f32;
+        min *= factor;
+        max *= factor;
+    }
+    (min, max, margin)
 }
 
 fn v3(v: [f64; 3]) -> Vec3 {
@@ -81,10 +126,11 @@ fn attack_range_contains(range: &serde_json::Value, distance: f64, creative: boo
 
 /// `FirstPersonHandsAndItems.shouldInstantlyReplaceVisibleItem`'s
 /// `ItemStack.matchesIgnoringComponents(visible, held,
-/// DataComponentType::ignoreSwapAnimation)` for one hand (every item plays
-/// the swap animation, `ItemModelResolver.shouldPlaySwapAnimation`): the same
+/// DataComponentType::ignoreSwapAnimation)` for one hand: the same
 /// stack object, or an equal one, whose damage (the one component built
-/// with `ignoreSwapAnimation`) may differ.
+/// with `ignoreSwapAnimation`) may differ. The caller's other half of
+/// vanilla's test — a held stack whose model plays no swap animation
+/// (`ItemModelResolver.shouldPlaySwapAnimation`) — is shown at once too.
 ///
 /// A stack that stays in its slot with the same item is the same object,
 /// whatever its count or damage (vanilla shrinks, grows and damages it in
@@ -114,6 +160,12 @@ pub(super) fn matches_for_swap(a: Option<&ItemStack>, b: Option<&ItemStack>) -> 
     }
 }
 
+/// Whether a living hit at `living` is the crosshair's target: before any block
+/// and no non-living entity at the same or a nearer distance.
+fn crosshair_living_visible(living: f64, block: Option<f64>, other: Option<f64>) -> bool {
+    block.is_none_or(|b| b > living) && !other.is_some_and(|o| o <= living)
+}
+
 /// `AttackRange.isInRange(attacker, box, buffer)` with the reach of
 /// `attack_reach` (or `AttackRange.defaultFor`'s, from the entity interaction
 /// range): the eye's distance to the box, inclusive.
@@ -130,29 +182,29 @@ impl Game<'_> {
     /// `getAttributeValue` of an interaction range of the player in place (a
     /// guest swapped in on a server): creative's modifiers are on it
     /// (`update_player_attributes`), as are `/attribute`'s and the items'.
-    pub(super) fn interaction_range(
-        &mut self,
-        attribute: &str,
-        survival: f64,
-        creative: f64,
-    ) -> f64 {
+    pub(super) fn interaction_range(&self, attribute: &str, survival: f64, creative: f64) -> f64 {
         let otherwise = if self.creative { creative } else { survival };
         self.player
-            .as_mut()
-            .and_then(|p| p.attribute(attribute).ok())
+            .as_ref()
+            .and_then(|p| p.attribute_value(attribute))
             .unwrap_or(otherwise)
     }
 
-    /// `Player.entityInteractionRange`/`blockInteractionRange` for the tick's picks:
-    /// the attribute carries creative's and a server's modifiers.
-    pub(super) fn update_interaction_ranges(&mut self) {
-        self.entity_reach = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
-        self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
+    /// Live `Player.entityInteractionRange` (3.0 in survival, 5.0 in creative).
+    pub(super) fn entity_interaction_range(&self) -> f64 {
+        self.entity_reach_override.get().unwrap_or_else(|| {
+            self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0)
+        })
+    }
+
+    /// Live `Player.blockInteractionRange` (4.5 in survival, 5.0 in creative).
+    pub(super) fn block_interaction_range(&self) -> f64 {
+        self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0)
     }
 
     /// A stack's `minecraft:attack_range` component, falling back to the spear's
     /// default reach (`spear::REACH`) for spear items unless explicitly removed.
-    fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
+    pub(super) fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
         let view_stack = horizon_client::item_render::stack_view_shared(stack);
         let view = self.pack.item_renderer.models.components_view(&view_stack);
         if let Some(val) = view.get("minecraft:attack_range") {
@@ -171,6 +223,7 @@ impl Game<'_> {
                 "min_creative_reach": horizon_client::spear::REACH.min_creative,
                 "max_creative_reach": horizon_client::spear::REACH.max_creative,
                 "hitbox_margin": horizon_client::spear::REACH.hitbox_margin,
+                "mob_factor": horizon_client::spear::REACH.mob_factor,
             })
         })
     }
@@ -180,14 +233,13 @@ impl Game<'_> {
     /// place: the held item's `attack_range`, else `AttackRange.defaultFor`
     /// (0 to the entity interaction range, no margin). Out of range, vanilla
     /// drops the attack without a word.
-    pub(super) fn within_attack_range(&mut self, target: &Aabb) -> bool {
+    pub(super) fn within_attack_range(&self, target: &Aabb) -> bool {
         let Some(eye) = self.eye_position() else {
             return false;
         };
-        let stack = self.held().cloned();
-        let default = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0);
-        let reach = self.stack_attack_range(stack.as_ref(), true, self.creative, default);
-        let distance = target.distance_squared_to_point(v3(eye)).sqrt();
+        let default = self.entity_interaction_range();
+        let reach = self.stack_attack_range(self.held(), true, self.creative, default);
+        let distance = horizon_client::lan::guest::eye_to_aabb_distance_squared(eye, target).sqrt();
         reach.contains(distance, 3.0)
     }
 
@@ -207,14 +259,9 @@ impl Game<'_> {
                 .get("minecraft:attack_range")
                 .cloned()
         });
-        let (mut min, mut max, hitbox_margin) = range
-            .as_ref()
-            .map_or((0.0, default as f32, 0.0), |r| attack_reach(r, creative));
-        if !player && let Some(range) = &range {
-            let factor = range["mob_factor"].as_f64().unwrap_or(1.0) as f32;
-            min *= factor;
-            max *= factor;
-        }
+        let (min, max, hitbox_margin) = range.as_ref().map_or((0.0, default as f32, 0.0), |r| {
+            attack_reach_for_actor(r, player, creative)
+        });
         mod_api::ItemAttackRange {
             min,
             max,
@@ -224,12 +271,12 @@ impl Game<'_> {
 
     /// `Player.isWithinEntityInteractionRange(box, buffer)` for the player in
     /// place (ServerGamePacketListenerImpl.handleInteract, with 3).
-    pub(super) fn within_entity_interaction_range(&mut self, target: &Aabb, buffer: f64) -> bool {
+    pub(super) fn within_entity_interaction_range(&self, target: &Aabb, buffer: f64) -> bool {
         let Some(eye) = self.eye_position() else {
             return false;
         };
-        let range = self.interaction_range("minecraft:entity_interaction_range", 3.0, 5.0) + buffer;
-        target.distance_squared_to_point(v3(eye)) < range * range
+        let range = self.entity_interaction_range() + buffer;
+        horizon_client::lan::guest::eye_to_aabb_distance_squared(eye, target) < range * range
     }
 
     /// A slot of the inventory (`OFFHAND_SLOT` for the off hand) was set to
@@ -261,6 +308,21 @@ impl Game<'_> {
         self.request_remote_mining_stop();
         self.mining = None;
     }
+    /// Mirror the local swing onto the player model, so a frame drawn before
+    /// the next `tick_player_model` reads the live swing state: set the moment
+    /// a swing starts, and cleared the moment `tick_hand` expires it, even on
+    /// a tick whose model update is skipped.
+    fn sync_swing_mirror(&mut self) {
+        let swing_right_arm = self
+            .swing
+            .swinging()
+            .then(|| (self.swing.attack_hand() == Hand::Main) != self.settings.main_hand_left);
+        let swing_stab = self.swing.current.is_some_and(|c| c.animation.kind == 2);
+        if let Some(m) = self.player_model.as_mut() {
+            m.extra.swing_right_arm = swing_right_arm;
+            m.extra.swing_stab = swing_stab;
+        }
+    }
     /// `LivingEntity.swing` with `getModifiedSwingDuration`: the item's
     /// `on_entity_swing` Part first, which may keep the swing from starting.
     pub(super) fn swing_hand(&mut self, hand: Hand, animation: SwingAnimation) {
@@ -285,6 +347,7 @@ impl Game<'_> {
         let fatigue = effects.amplifier("mining_fatigue");
         let duration = swing_duration(animation, dig_speed, fatigue);
         if self.swing.start_if_able(hand, animation, duration) {
+            self.sync_swing_mirror();
             self.swings_started += 1;
             if let Some(r) = self.remote.as_ref()
                 && r.session.is_recording()
@@ -304,6 +367,9 @@ impl Game<'_> {
     }
     /// `swing(hand)` for the hand that acts, with the default animation.
     pub(super) fn swing_arm(&mut self) {
+        if self.fake_action.suppress_swing() {
+            return;
+        }
         self.swing_hand(self.hand, SwingAnimation::DEFAULT);
     }
     /// `swing_arm` for a use whose result is `SwingSource.PREDICTED`: the
@@ -332,16 +398,17 @@ impl Game<'_> {
         // filterHitResult turns an entity past the entity range into a miss. An entity between
         // the crosshair and a block in reach but out of reach itself hides that block: the
         // click neither uses nor mines it.
-        if hit.is_some() && self.block_reach > self.entity_reach {
-            let reach = self.entity_reach;
-            self.entity_reach = self.block_reach;
+        let block_reach = self.block_interaction_range();
+        let entity_reach = self.entity_interaction_range();
+        if hit.is_some() && block_reach > entity_reach {
+            self.entity_reach_override.set(Some(block_reach));
             let far = [true, false]
                 .into_iter()
                 .filter_map(|attacking| self.crosshair_entity(attacking))
                 .map(|p| p.distance)
                 .reduce(f64::min);
-            self.entity_reach = reach;
-            if far.is_some_and(|d| d > reach) {
+            self.entity_reach_override.set(None);
+            if far.is_some_and(|d| d > entity_reach) {
                 self.tick_hit.set(Some(None));
             }
         }
@@ -353,15 +420,35 @@ impl Game<'_> {
         self.select_queued_hotbar();
     }
     /// `handleKeybinds`' number keys (`keyHotbarSlots[i].consumeClick`).
+    ///
+    /// Keep the arrival positions of physical presses among FIFO mod clicks, but
+    /// assign physical slots in ascending order. Only the final selection is observable.
     pub(super) fn select_queued_hotbar(&mut self) {
-        for slot in self.hotbar_presses.take_tick() {
+        let physical = self.physical_hotbar_presses.take_tick();
+        let mods = self.hotbar_presses.take_tick();
+        let physical_at = physical
+            .iter()
+            .filter_map(|&slot| self.physical_hotbar_stamps[slot].pop_front())
+            .max();
+        let next = if let Some(&(stamp, slot)) = mods.last()
+            && Some(stamp) > physical_at
+        {
+            Some(slot)
+        } else {
+            physical.last().copied()
+        };
+        if let Some(slot) = next
+            && slot != self.selected
+        {
             self.selected = slot;
+            self.legacy_block_suppressed = None;
         }
     }
     /// The tick's clicks are done: later picks follow the crosshair again.
     pub(super) fn release_tick_targets(&mut self) {
         self.tick_hit.set(None);
         self.tick_mob = None;
+        self.physical_hotbar_presses.end_tick();
     }
     /// `Minecraft.startAttack` on an entity: a main-hand item with an
     /// `attack_range` attacks only a hit inside it.
@@ -393,11 +480,46 @@ impl Game<'_> {
         let eye = v3(self.eye_position()?);
         let look = v3(super::view_vector(self.yaw, self.pitch));
         let reach = attack_reach(range, self.creative);
-        let camera = self.remote_camera_id();
-        let boxes: Vec<(usize, Aabb)> = (self.mobs.iter().enumerate())
-            .filter(|(_, m)| !m.removed && Some(m.id) != self.riding && Some(m.id) != camera)
-            .map(|(i, m)| (i, m.bounds()))
-            .collect();
+        let boxes: Vec<_> = self.pickable_mobs().map(|(i, m)| (i, m.bounds())).collect();
+        let hit =
+            self.attack_range_pick_from(&boxes, eye, look, self.known_player_movement(), reach)?;
+        Some(hit.map(|(i, at)| {
+            (
+                i,
+                eye.distance_squared(at).sqrt(),
+                interact_location(at, self.mobs[i].position),
+            )
+        }))
+    }
+
+    /// The mob part of `EntitySelector.CAN_BE_PICKED`, excluding the
+    /// camera entity and anything riding the same root vehicle.
+    fn pickable_mobs(&self) -> impl Iterator<Item = (usize, &horizon_client::mobs::Mob)> {
+        // The camera root vehicle and the passenger links are resolved once
+        // for the whole filter, not once per mob.
+        let parents = self.vehicle_parents();
+        let camera_root = self.camera_root_vehicle();
+        self.mobs.iter().enumerate().filter(move |(_, m)| {
+            !m.removed
+                && !m.extra.spectator
+                && !camera_root.is_some_and(|root| {
+                    super::pick_entity::root_with_parents(m.id, &|id| parents.get(&id).copied())
+                        == root
+                })
+        })
+    }
+
+    /// `AttackRange.getClosesetHit` compares squared distances from the eye.
+    /// Keep the caller's key and the world point, distinguishing a blocking
+    /// surface from a miss so only the latter falls back to a plain pick.
+    fn attack_range_pick_from(
+        &self,
+        boxes: &[(usize, Aabb)],
+        eye: Vec3,
+        look: Vec3,
+        movement: Vec3,
+        reach: (f32, f32, f32),
+    ) -> Option<Option<(usize, Vec3)>> {
         let clip = |from: Vec3, to: Vec3| {
             let length = from.distance_squared(to).sqrt();
             let d = to.subtract(from).scale(1.0 / length);
@@ -406,24 +528,23 @@ impl Game<'_> {
                 .flatten()
                 .map(|hit| Vec3::new(hit.point[0], hit.point[1], hit.point[2]))
         };
-        let movement = self.known_player_movement();
-        let nearest = super::spear::hits_in_reach(&boxes, eye, look, movement, reach, clip)
+        let nearest = super::spear::hits_in_reach(boxes, eye, look, movement, reach, clip)
             .into_iter()
-            .map(|(i, at)| {
-                let feet = self.mobs[i].position;
-                (
-                    i,
-                    eye.distance_squared(at).sqrt(),
-                    interact_location(at, feet),
-                )
-            })
-            .reduce(|a, b| if b.1 < a.1 { b } else { a });
+            .reduce(|a, b| {
+                if eye.distance_squared(b.1) < eye.distance_squared(a.1) {
+                    b
+                } else {
+                    a
+                }
+            });
         if nearest.is_some() {
             return Some(nearest);
         }
         let to = eye.add_vector(look.scale(f64::from(reach.1) + movement.dot(look).max(0.0)));
         clip(eye, to)
-            .is_some_and(|block| eye.distance_squared(block) <= self.block_reach.powi(2))
+            .is_some_and(|block| {
+                eye.distance_squared(block) <= self.block_interaction_range().powi(2)
+            })
             .then_some(None)
     }
     /// The attack and use part of `Minecraft.tick` for the local player:
@@ -431,17 +552,50 @@ impl Game<'_> {
     pub(super) fn tick_local_hand(&mut self) -> Result<()> {
         if self.screen == Screen::Playing && self.title.is_none() && self.sleeping.is_none() {
             // Up to each queue's bound; the rest act on the next ticks.
-            let attack_clicks = self.attack_clicks.take_tick();
-            let use_clicks = self.use_clicks.take_tick();
             let mut clicks = std::mem::take(&mut self.clicks);
             // keyAttack.isDown(); playing implies the grabbed mouse here
             // (scripts under --control hold buttons without grabbing it).
-            let down = self.left;
+            let mut down = self.left;
             let ticks = self.clicks.destroying.ticks;
             // Minecraft.hitResult is picked once per tick, before the number
             // keys: a creative break does not move the use that follows it
             // past the broken block.
             self.pick_tick_targets();
+            // A native mod may inspect or replace this tick's click input
+            // (delays, queued clicks, held attack button) before it is consumed;
+            // held use repeats are handled in phase 2 (`held_repeat = true`)
+            // in `Game::tick`.
+            let vanilla = mod_api::ClickInput {
+                miss_time: clicks.miss_time,
+                right_click_delay: clicks.right_click_delay,
+                use_delay: self.use_delay,
+                attack_clicks: self.attack_clicks.count(),
+                use_clicks: self.use_clicks.count(),
+                attack_down: down,
+                use_down: self.right,
+            };
+            let mut input = None;
+            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+                held_repeat: false,
+                vanilla,
+                input: &mut input,
+            });
+            if let Some(input) = input {
+                let (miss_time, use_delay, right_click_delay) =
+                    crate::game::resolve_click_delays(vanilla, input);
+                clicks.miss_time = miss_time;
+                self.use_delay = use_delay;
+                clicks.right_click_delay = right_click_delay;
+                if input.attack_clicks != vanilla.attack_clicks {
+                    self.attack_clicks.set_count(input.attack_clicks);
+                }
+                if input.use_clicks != vanilla.use_clicks {
+                    self.use_clicks.set_count(input.use_clicks);
+                }
+                down = input.attack_down;
+            }
+            let attack_clicks = self.attack_clicks.take_tick();
+            let use_clicks = self.use_clicks.take_tick();
             let mut world = GameHands {
                 game: self,
                 error: None,
@@ -455,6 +609,9 @@ impl Game<'_> {
             }
             // Use clicks follow the attack clicks within the tick, against
             // the block the attack may just have broken.
+            if !self.right {
+                self.legacy_block_suppressed = None;
+            }
             let mut used = Ok(());
             for _ in 0..use_clicks {
                 if self.using.is_some() {
@@ -489,6 +646,10 @@ impl Game<'_> {
             self.attack_clicks.clear();
             self.use_clicks.clear();
             self.hotbar_presses.clear();
+            self.physical_hotbar_presses.clear();
+            self.physical_hotbar_stamps
+                .iter_mut()
+                .for_each(std::collections::VecDeque::clear);
         }
         let d = &self.clicks.destroying;
         self.mining = d.active.then_some(Mining {
@@ -515,31 +676,142 @@ impl Game<'_> {
         state: horizon_world::registry::BlockStateId,
         harvest: &mut bool,
     ) {
+        let _guard = DestroyProgressHookGuard::enter();
         let player = self.own_entity_id() as u32;
         self.native_can_harvest_block(player, pos, state, harvest);
         if mod_api::__private::listened(mod_api::HookId::PlayerHarvestCheck) {
             self.native_player_harvest_check(player, pos, state.0, harvest);
         }
     }
+    /// Whether this thread is currently inside `can_harvest_block`, `player_harvest_check`, or
+    /// `player_break_speed`, so `PlayerRef::destroy_progress` refuses to re-enter them.
+    pub(in crate::game) fn in_destroy_progress_hook() -> bool {
+        DESTROY_PROGRESS_HOOK_DEPTH.with(|depth| depth.get() > 0)
+    }
     /// `BlockBehaviour.getDestroyProgress` with `Player.getDestroySpeed`, whose
     /// end asks the mods' `native_player_break_speed`. Every dig's progress comes from
-    /// here: single player's, a host's for each guest, a remote client's own.
+    /// here: single player's, a host's for each guest, a remote client's own. A block's
+    /// part may answer first (`native_destroy_progress`), as a block overriding
+    /// `getDestroyProgress` replaces the whole rule; it is told vanilla's answer, the
+    /// override's `super.getDestroyProgress(...)`.
     pub(super) fn destroy_progress(&mut self, pos: [i32; 3]) -> f32 {
+        self.destroy_progress_parts(pos).0
+    }
+    /// The part's answer alone, when it answers: `tick_mining` must tell an answered
+    /// dig on an unbreakable block (the answer replaces the whole rule, hardness
+    /// included) from an unanswered one, whose ticks it still counts without a swing.
+    /// A state with no `destroy_progress` part answers nothing here and vanilla's
+    /// rule is not worked out, so no hook fires for it on this path.
+    pub(super) fn destroy_progress_answered(&mut self, pos: [i32; 3]) -> Option<f32> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let facts = self.res.facts().get(state);
-        if facts.hardness == -1.0 {
-            return 0.0;
+        if !crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::DestroyProgress,
+            state,
+        ) {
+            return None;
         }
-        let mut harvest =
-            !facts.requires_tool || self.items().correct_for_drops(self.held(), &facts.name);
+        let (progress, answered) = self.destroy_progress_parts(pos);
+        answered.then_some(progress)
+    }
+    /// `destroy_progress` as (progress, whether a block part answered it): an answered
+    /// `0.0` differs from vanilla's unanswered `0.0` only in this flag.
+    fn destroy_progress_parts(&mut self, pos: [i32; 3]) -> (f32, bool) {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        if !crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::DestroyProgress,
+            state,
+        ) {
+            return (self.vanilla_destroy_progress(pos, state), false);
+        }
+        let mut answered = None;
+        let player = self.own_entity_id() as u32;
+        // The part scales the real block's progress. Declining the override
+        // leaves the guest digging the block shown by the adapter.
+        let (vanilla, baseline) = if let Some(shown) = self.shown_mining_state(state) {
+            self.mining_progress(pos, state, shown)
+        } else {
+            let rate = self.vanilla_destroy_progress(pos, state);
+            (rate, rate)
+        };
+        self.native_destroy_progress(player, pos, state, baseline, &mut answered);
+        match answered {
+            Some(progress) if progress.is_finite() => (progress.max(0.0), true),
+            Some(_) => (0.0, true),
+            None => (vanilla, false),
+        }
+    }
+    /// `BlockBehaviour.getDestroyProgress`'s own rule, before any block part.
+    /// Only a substituted block with a listening part asks mining_progress
+    /// directly for both the displayed rate and the real block's baseline.
+    fn vanilla_destroy_progress(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+    ) -> f32 {
+        let shown = self.shown_mining_state(state);
+        // An older client sends only START when the displayed block breaks
+        // instantly. Use its hardness and tool rules throughout the dig, but
+        // keep the real state for hooks and the eventual break.
+        self.mining_progress(pos, state, shown.unwrap_or(state)).0
+    }
+
+    fn shown_mining_state(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Option<horizon_world::registry::BlockStateId> {
+        self.lan_acting
+            .and_then(|conn| self.lan.as_ref()?.hub.guest(conn)?.sender.older_client)
+            .and_then(|version| shown_instead(version, state))
+    }
+
+    /// `BlockBehaviour.getDestroyProgress`'s own rule (before any block part) for a supplied
+    /// `state` at `pos`, using the acting player's selected hotbar slot (never the offhand),
+    /// efficiency, effects, mining modifiers, and harvest / break-speed hooks.
+    pub(in crate::game) fn destroy_progress_for_state(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+    ) -> f32 {
+        self.mining_progress(pos, state, state).0
+    }
+
+    fn mining_progress(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+        shown: horizon_world::registry::BlockStateId,
+    ) -> (f32, f32) {
+        use horizon_items::mining::{destroy_progress, destroy_speed};
+        let facts = self.res.facts().get(state);
         let hardness = facts.hardness;
+        let shown_hardness = self.res.facts().get(shown).hardness;
+        if hardness == -1.0 || shown_hardness == -1.0 {
+            return (0.0, 0.0);
+        }
+        let selected = self.stack_in(self.selected);
+        let original =
+            !facts.requires_tool || self.items().correct_for_drops(selected, &facts.name);
+        let mut harvest = original;
         self.mod_harvest_check(pos, state, &mut harvest);
         let block_break_speed = self.block_break_speed();
-        let facts = self.res.facts().get(state);
-        let tool_speed = self.items().mining_speed(self.held(), &facts.name);
+        let selected = self.stack_in(self.selected);
+        let tool_speed = self
+            .items()
+            .mining_speed(selected, &self.res.facts().get(state).name);
+        let visible = self.res.facts().get(shown);
+        let shown_harvest = if state != shown && harvest == original {
+            !visible.requires_tool || self.items().correct_for_drops(selected, &visible.name)
+        } else {
+            harvest
+        };
+        let shown_tool = if state == shown {
+            tool_speed
+        } else {
+            self.items().mining_speed(selected, &visible.name)
+        };
         let player = horizon_items::mining::DestroySpeedModifiers {
             // Vanilla reads the attribute (recomputing a dirty one) only then.
-            mining_efficiency: if tool_speed > 1.0 {
+            mining_efficiency: if tool_speed > 1.0 || shown_tool > 1.0 {
                 self.mining_efficiency()
             } else {
                 0.0
@@ -552,9 +824,11 @@ impl Game<'_> {
                 .then(|| self.submerged_mining_speed()),
             on_ground: self.player.as_ref().is_none_or(|p| p.ground.on_ground),
         };
-        let mut speed = horizon_items::mining::destroy_speed(tool_speed, &player);
+        let original_speed = destroy_speed(tool_speed, &player);
+        let mut speed = original_speed;
         let mut canceled = false;
         if mod_api::__private::listened(mod_api::HookId::PlayerBreakSpeed) {
+            let _guard = DestroyProgressHookGuard::enter();
             self.native_player_break_speed(
                 self.own_entity_id() as u32,
                 pos,
@@ -565,9 +839,23 @@ impl Game<'_> {
             );
         }
         if canceled {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        horizon_items::mining::destroy_progress(hardness, harvest, speed)
+        let real = destroy_progress(hardness, harvest, speed);
+        if state == shown {
+            return (real, real);
+        }
+        // A mod's override applies to both rates. Otherwise each block keeps
+        // its own tool speed and harvest requirement.
+        let shown_speed = if speed == original_speed {
+            destroy_speed(shown_tool, &player)
+        } else {
+            speed
+        };
+        (
+            destroy_progress(shown_hardness, shown_harvest, shown_speed),
+            real,
+        )
     }
     /// `EntityFluidInteraction`: compare the eyes with the camera fluid surface.
     fn mining_eyes_in_water(&self) -> bool {
@@ -600,14 +888,14 @@ impl Game<'_> {
     }
     /// `MultiPlayerGameMode.sameDestroyTarget`'s item half for the stack
     /// `began` a break began with: `ItemStack.isSameItemSameComponents` with
-    /// the main hand now (count and damage left out, as vanilla's kept
-    /// reference sees an in-place change), which the parts of `began`'s item
-    /// may overturn (`IItemExtension.shouldCauseBlockBreakReset`).
+    /// the main hand now (a replacement stack's damage matters, its count
+    /// does not). The item's parts may overturn the comparison
+    /// (`IItemExtension.shouldCauseBlockBreakReset`).
     pub(super) fn same_destroying_item(&self, began: &Option<ItemStack>) -> bool {
         let held = self.held();
         let same = match (began, held) {
             (None, None) => true,
-            (Some(a), Some(b)) => a.item == b.item && a.extra == b.extra,
+            (Some(a), Some(b)) => a.same_item_same_components(b),
             _ => false,
         };
         let Some(began) = began else {
@@ -631,12 +919,15 @@ impl Game<'_> {
         }
         // An entity out of entity reach but in front of the block hides it too
         // (`GameRenderer.pick`'s ray runs to the block hit at the larger range).
-        let far = self.block_reach.max(self.entity_reach);
+        let far = self
+            .block_interaction_range()
+            .max(self.entity_interaction_range());
         let before = |d: Option<f64>| d.is_some_and(|d| self.before_block(d));
         self.crosshair_entity(true).is_some()
             // The local world's dragon (`dragon_hit`) is not among the server's entities.
             || before(self.dragon_hit().map(|h| h.1))
             || before(self.primed_tnt_hit(far).map(|(_, d)| d))
+            || before(self.falling_block_hit(far).map(|(_, d)| d))
             || before(self.mob_hit_within(far).map(|h| h.1))
     }
     /// `LocalPlayer.isHandsBusy`: paddling a boat this player controls
@@ -668,6 +959,9 @@ impl Game<'_> {
         let Some(hand) = self.use_item()? else {
             return Ok(());
         };
+        if !self.is_using_offhand_shield() {
+            self.suppress_legacy_block();
+        }
         let (before, after) = match hand {
             Hand::Main => (&before[0], self.stack_in(self.selected).cloned()),
             Hand::Off => (&before[1], self.offhand.clone()),
@@ -686,11 +980,20 @@ impl Game<'_> {
     /// strength and item swap tickers (`Player.tick`), then
     /// `FirstPersonHandsAndItems.tick`.
     pub(super) fn tick_hand(&mut self) {
-        // LocalPlayer.applyInput (the camera is the player's own).
-        if self.player.is_some() {
+        // LocalPlayer.applyInput: while the view is the player's own
+        // (`isControlledCamera`) the hands ease toward it; the branch for a
+        // server-attached camera skips the ease.
+        if self.player.is_some() && self.controls_camera() {
             self.sway.tick_wrapped(self.pitch, self.yaw);
         }
         self.swing.tick();
+        self.sync_swing_mirror();
+        if self
+            .legacy_block_suppressed
+            .is_some_and(|slot| slot != self.selected)
+        {
+            self.legacy_block_suppressed = None;
+        }
         let main = self.inventory[self.selected].clone();
         // Player.tick: a different item resets the attack strength; any change
         // of the stack (`!ItemStack.matches`, e.g. another Efficiency level on
@@ -708,11 +1011,25 @@ impl Game<'_> {
             self.apply_equipment();
         }
         self.attack_item = main.as_ref().map(|s| s.item.clone());
+        self.attack_item_broken = main.as_ref().is_some_and(|s| self.stack_broken(s));
         let next = [(self.selected, main), (OFFHAND, self.offhand.clone())];
         let mut changed = [false; 2];
         for h in 0..2 {
             let replaced = self.hands_replaced[h];
             let mut same = shows_held_stack(&self.visible_hands[h], &next[h], replaced);
+            // `shouldInstantlyReplaceVisibleItem`'s other half: a held stack
+            // whose model plays no swap animation is shown at once.
+            if !same
+                && next[h].1.as_ref().is_some_and(|s| {
+                    !self
+                        .pack
+                        .item_renderer
+                        .models
+                        .hand_animation_on_swap(&horizon_client::item_render::stack_view(s))
+                })
+            {
+                same = true;
+            }
             self.reequip_part(h, &next[h], &mut same);
             if same {
                 self.visible_hands[h] = next[h].clone();
@@ -791,9 +1108,59 @@ impl Game<'_> {
         self.sway = Default::default();
     }
 
+    /// `LocalPlayer.raycastHitResult` with a server camera. The active stack
+    /// belongs to the player, but the pick starts at the camera entity.
+    fn camera_range_hit(&self, id: u32, range: &serde_json::Value) -> Option<Vec3> {
+        use super::entity::EntityHandle;
+
+        let (eye, look) = self.aim()?;
+        let remote = self.remote.as_ref()?;
+        let player = remote.player_uuid(id);
+        let creative = player.is_some_and(|uuid| remote.player_is_creative(uuid));
+        let reach = attack_reach_for_actor(range, player.is_some(), creative);
+        let movement = self.camera_pick_movement(id);
+        let (eye, look) = (v3(eye), v3(look));
+        // Use entity ids as keys so a nearer non-living object also wins.
+        let mut boxes: Vec<_> = self
+            .pickable_mobs()
+            .map(|(_, m)| (m.id as usize, m.bounds()))
+            .collect();
+        self.camera_object_boxes(&mut boxes);
+        let (target, point) = match self.attack_range_pick_from(&boxes, eye, look, movement, reach)
+        {
+            Some(pick) => {
+                let (key, at) = pick?;
+                (key as u32, at)
+            }
+            None => {
+                // A cached tick mob can still be on the local player's ray.
+                let hit = self.crosshair_entity_with_mob(true, || {
+                    self.mob_hit_within(self.entity_interaction_range())
+                })?;
+                (hit.id as u32, eye.add_vector(look.scale(hit.distance)))
+            }
+        };
+        let alive = match self.native_walk_entity(target)? {
+            EntityHandle::Mob(i) => self.mobs[i].alive(),
+            EntityHandle::ArmorStand(i) => self.armor_stands[i].health > 0.0,
+            _ => false,
+        };
+        alive.then_some(point)
+    }
+
     /// `Minecraft.crosshairPickEntity` when it is a `LivingEntity`: whether
     /// it is alive (the nearest entity under the crosshair, before any block).
     pub(super) fn crosshair_living(&self) -> Option<bool> {
+        let range = self.active_attack_range();
+        if let Some(id) = self.remote_camera_id()
+            && let Some(range) = &range
+        {
+            // Hud.extractCrosshair measures the selected point from the local
+            // player. Occlusion is still measured from the camera.
+            let point = self.camera_range_hit(id, range)?;
+            let local = v3(self.eye_position()?).distance_squared(point).sqrt();
+            return attack_range_contains(range, local, self.creative).then_some(true);
+        }
         let nearest = |hits: &[Option<f64>]| hits.iter().flatten().copied().reduce(f64::min);
         let other = nearest(&[
             self.painting_hit().map(|h| h.1),
@@ -801,13 +1168,11 @@ impl Game<'_> {
             self.boat_hit().map(|h| h.1),
             self.cart_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
-            self.primed_tnt_hit(self.entity_reach).map(|(_, d)| d),
+            self.primed_tnt_hit(self.entity_interaction_range())
+                .map(|(_, d)| d),
+            self.falling_block_hit(self.entity_interaction_range())
+                .map(|(_, d)| d),
         ]);
-        let active = self
-            .using
-            .and_then(|(slot, _)| self.inventory.get(slot).and_then(Option::as_ref))
-            .or_else(|| self.held());
-        let range = active.and_then(|stack| self.attack_range_component(stack));
         let spear = range.as_ref().and_then(|r| {
             let eye = self.eye_position()?;
             let look = super::view_vector(self.yaw, self.pitch);
@@ -831,7 +1196,7 @@ impl Game<'_> {
                 self.armor_stand_hit().map(|h| h.1),
             ])?,
         };
-        if (spear.is_none() && !self.before_block(living)) || other.is_some_and(|o| o <= living) {
+        if !crosshair_living_visible(living, self.block_distance(), other) {
             return None;
         }
         // Hud.extractCrosshair: with an attack range, the hit must be in it.
@@ -842,6 +1207,15 @@ impl Game<'_> {
         }
         // Only alive mobs are hit, so a picked living entity is alive.
         Some(true)
+    }
+
+    /// Host-API forwarding for `ClientViewClientHost::crosshair_living`.
+    /// Outside a logged-in client world it is `false`.
+    pub(in crate::game) fn native_crosshair_living(&self) -> bool {
+        if !self.native_window() || self.title.is_some() || self.player.is_none() {
+            return false;
+        }
+        self.crosshair_living() == Some(true)
     }
     /// `Hud.canRenderCrosshairForSpectator` for the nearest hit in reach: an
     /// entity that is a `MenuProvider` (a chest or hopper minecart, a chest
@@ -859,10 +1233,18 @@ impl Game<'_> {
             self.painting_hit().map(|h| h.1),
             self.frame_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
-            // A nearer TNT outside the entity reach becomes a miss after
-            // `LocalPlayer.pick` filters it, hiding a block menu behind it too.
-            self.primed_tnt_hit(self.block_reach.max(self.entity_reach))
-                .map(|(_, d)| d),
+            // A nearer TNT or falling block outside the entity reach becomes a miss
+            // after `LocalPlayer.pick` filters it, hiding a block menu behind it too.
+            self.primed_tnt_hit(
+                self.block_interaction_range()
+                    .max(self.entity_interaction_range()),
+            )
+            .map(|(_, d)| d),
+            self.falling_block_hit(
+                self.block_interaction_range()
+                    .max(self.entity_interaction_range()),
+            )
+            .map(|(_, d)| d),
         ];
         let nearest = cart
             .into_iter()
@@ -885,9 +1267,25 @@ impl Game<'_> {
             "minecraft:nether_portal" | "minecraft:end_portal" | "minecraft:end_gateway"
         ) || self.block_opens_menu(hit)
     }
+    /// `GameRenderer.shouldRenderBlockOutline` for the aimed block: a spectator gets an
+    /// outline only over a block that shows as interactable in spectator mode (a menu
+    /// block or a portal); anyone else over a block they may build at, or act on with
+    /// the adventure `can_break`/`can_place_on` predicates.
+    pub(super) fn block_outline_allowed(&self, hit: &super::Hit) -> bool {
+        if self.spectator() {
+            self.block_interactable_for_spectator(hit)
+        } else {
+            self.may_build()
+                || !self.block_action_restricted(hit.pos)
+                || self.can_place_on_in_adventure(hit.pos)
+        }
+    }
     /// A lectern with no book (`LecternBlock.useWithoutItem` consumes the click and does nothing).
     pub(super) fn block_is_empty_lectern(&self, hit: &super::Hit) -> bool {
-        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        self.block_is_empty_lectern_at(hit.pos)
+    }
+    fn block_is_empty_lectern_at(&self, pos: [i32; 3]) -> bool {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
         &*self.res.facts().get(state).name == "minecraft:lectern"
             && self
                 .pack
@@ -899,13 +1297,18 @@ impl Game<'_> {
     }
     /// `BlockState.getMenuProvider`: the block's use opens a screen.
     pub(super) fn block_opens_menu(&self, hit: &super::Hit) -> bool {
-        if self.block_is_empty_lectern(hit) {
+        self.block_opens_menu_at(hit.pos)
+    }
+    /// `BlockState.getMenuProvider` at `pos`, for a caller that has the
+    /// block but no hit (a spectator's click names its block).
+    pub(super) fn block_opens_menu_at(&self, pos: [i32; 3]) -> bool {
+        if self.block_is_empty_lectern_at(pos) {
             return false;
         }
         let id = &*self
             .res
             .facts()
-            .get(self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
+            .get(self.world.block(pos[0], pos[1], pos[2]))
             .name;
         let name = id.trim_start_matches("minecraft:");
         match name {
@@ -918,7 +1321,7 @@ impl Game<'_> {
             // sits on top of either half (a sitting cat aside). Copper
             // chests are `ChestBlock`s too.
             _ if horizon_client::containers::is_chest_block(id) => {
-                let key = (hit.pos[0], hit.pos[1], hit.pos[2]);
+                let key = (pos[0], pos[1], pos[2]);
                 let blocked = |p: (i32, i32, i32)| {
                     let above = self.world.block(p.0, p.1 + 1, p.2);
                     self.res.behaviours().facts(above).flags
@@ -927,7 +1330,16 @@ impl Game<'_> {
                 };
                 !blocked(key) && self.chest_other_half(key).is_none_or(|o| !blocked(o))
             }
-            _ => name.ends_with("shulker_box"),
+            // A templated barrel, hopper, furnace and kin: stock container
+            // behaviour from its declared vanilla template.
+            _ if horizon_client::containers::default_name_key(id).is_some() => true,
+            // A content block declaring a mod menu opens it on use, whatever
+            // its template: `BaseEntityBlock.useWithoutItem` opens the
+            // container's menu for any block that has one.
+            _ => {
+                self.mod_menu_at((pos[0], pos[1], pos[2])).is_some()
+                    || horizon_client::containers::is_shulker_block(id)
+            }
         }
     }
     /// `Attributes.ATTACK_SPEED` with the main-hand item's modifier and the
@@ -939,6 +1351,7 @@ impl Game<'_> {
                 .computed_value_of("minecraft:attack_speed")
                 .ok()
         }) && (self.remote.is_some()
+            || self.equipment_modifiers_applied
             || !self.applied_modifiers.is_empty()
             || !self.potions.applied.is_empty())
         {
@@ -1022,7 +1435,7 @@ struct GameHands<'g, 'a> {
     error: Option<Box<dyn std::error::Error>>,
 }
 impl GameHands<'_, '_> {
-    /// The main-hand item's `kinetic_weapon` and `piercing_weapon`, a spear's.
+    /// The main-hand spear's `kinetic_weapon`.
     fn attack_kinetic(&self) -> Option<horizon_client::spear::Kinetic> {
         self.game
             .held()
@@ -1100,7 +1513,11 @@ impl HandWorld for GameHands<'_, '_> {
         self.game.cannot_attack_with_item(ticker, 0)
     }
     fn piercing_weapon(&mut self) -> bool {
-        self.attack_kinetic().is_some()
+        // `getItemInHand(MAIN_HAND).has(PIERCING_WEAPON)`: the held stack's
+        // component, its item's defaults included — a spear that lost the
+        // component (or another stack that gained it) through /item takes
+        // the other path, as vanilla re-reads it.
+        self.game.holds_piercing_weapon()
     }
     fn attack_animation(&mut self) -> SwingAnimation {
         self.attack_kinetic()
@@ -1186,6 +1603,26 @@ impl HandWorld for GameHands<'_, '_> {
     fn release_using(&mut self) {}
 }
 
+fn shown_instead(
+    version: horizon_protocol::adapter::ServerVersion,
+    state: horizon_world::registry::BlockStateId,
+) -> Option<horizon_world::registry::BlockStateId> {
+    let ids = version.ids()?;
+    let id = i32::try_from(state.0).ok()?;
+    if ids.block_state.down(id).is_some() {
+        return None;
+    }
+    let old = horizon_protocol::adapter::ids::down_or_substitute(
+        ids.block_state,
+        ids.substitutes.block_state,
+        id,
+    )?;
+    let shown = ids.block_state.up(old)?;
+    Some(horizon_world::registry::BlockStateId(
+        shown.try_into().ok()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,6 +1659,19 @@ mod tests {
         // A block nearer than the minimum reach takes the pick.
         let wall = |from: Vec3, _: Vec3| Some(from.add_vector(Vec3::new(0.0, 0.0, 1.0)));
         assert_eq!(reach_pick(&boxes, eye, look, Vec3::ZERO, reach, wall), None);
+    }
+
+    #[test]
+    fn a_living_hit_behind_a_closer_block_is_not_the_crosshair_target() {
+        // A spear's hitbox margin can put its ray hit just past a block's face;
+        // the nearer block stays the crosshair target (no full indicator with outline).
+        assert!(!crosshair_living_visible(4.1, Some(4.0), None));
+        assert!(!crosshair_living_visible(4.0, Some(4.0), None));
+        assert!(crosshair_living_visible(3.9, Some(4.0), None));
+        assert!(crosshair_living_visible(4.1, None, None));
+        // A non-living entity at the same or a nearer distance wins.
+        assert!(!crosshair_living_visible(3.9, Some(4.0), Some(3.9)));
+        assert!(crosshair_living_visible(3.9, Some(4.0), Some(4.0)));
     }
 
     #[test]
@@ -1268,6 +1718,7 @@ mod tests {
 
     fn stack(item: &str, count: u32, damage: u32) -> Option<ItemStack> {
         Some(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count,
             damage,
@@ -1291,12 +1742,11 @@ mod tests {
         // DataComponents.DAMAGE ignores the swap animation: a sword with
         // other damage swapped in shows at once.
         let sword = (OFFHAND, stack("minecraft:iron_sword", 1, 3));
-        let worn = (OFFHAND, stack("minecraft:iron_sword", 1, 40));
+        let mut worn = (OFFHAND, stack("minecraft:iron_sword", 1, 40));
         assert!(shows_held_stack(&sword, &worn, true));
         // Another component (an anvil's repair cost) differs.
-        let mut named = worn.clone();
-        named.1.as_mut().unwrap().data_mut().repair_cost = 1;
-        assert!(!shows_held_stack(&sword, &named, true));
+        worn.1.as_mut().unwrap().data_mut().repair_cost = 1;
+        assert!(!shows_held_stack(&sword, &worn, true));
         // The main hand changing hotbar slot to an equal stack: instant; to
         // a different count: animation.
         let (a, b) = (
@@ -1307,6 +1757,50 @@ mod tests {
         let c = (1, stack("minecraft:torch", 5, 0));
         assert!(!shows_held_stack(&a, &c, false));
         assert!(shows_held_stack(&(0, None), &(OFFHAND, None), true));
+    }
+
+    /// `Minecraft.startAttack`/`continueAttack`: the guard is the held
+    /// stack's `piercing_weapon` component, not the spear item table — a
+    /// spear that lost the component attacks normally, and a stick that
+    /// gained it through /item takes the piercing path.
+    #[test]
+    #[ignore = "daily"]
+    fn piercing_follows_the_component_not_the_spear_table() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let piercing = |game: &mut Game<'_>| {
+            let mut hands = GameHands { game, error: None };
+            hands.piercing_weapon()
+        };
+        let hold = |game: &mut Game<'_>, stack: ItemStack| {
+            game.inventory[game.selected] = Some(stack);
+        };
+        // A spear carries the component by default.
+        hold(&mut game, ItemStack::new("minecraft:iron_spear", 1));
+        assert!(piercing(&mut game), "a plain spear pierces");
+        // The same spear with the component removed does not.
+        let mut removed = ItemStack::new("minecraft:iron_spear", 1);
+        removed.data_mut().set_other(
+            "!minecraft:piercing_weapon",
+            Some(Tag::Compound(Default::default())),
+        );
+        hold(&mut game, removed);
+        assert!(
+            !piercing(&mut game),
+            "a spear without the component does not"
+        );
+        // A stick has neither the component nor a spear's kinetic weapon.
+        hold(&mut game, ItemStack::new("minecraft:stick", 1));
+        assert!(!piercing(&mut game), "a plain stick does not");
+        // The stick with the component patched on pierces.
+        let mut added = ItemStack::new("minecraft:stick", 1);
+        added.data_mut().set_other(
+            "minecraft:piercing_weapon",
+            Some(Tag::Compound(Default::default())),
+        );
+        hold(&mut game, added);
+        assert!(piercing(&mut game), "a stick with the component pierces");
     }
 
     #[test]

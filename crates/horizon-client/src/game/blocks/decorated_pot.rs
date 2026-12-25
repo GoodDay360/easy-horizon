@@ -27,6 +27,7 @@ pub(super) fn unpack_loot(
     random: &mut LegacyRandom,
     sequences: &mut RandomSequences,
     world_seed: i64,
+    mint: impl FnOnce(&mut ItemStack),
 ) {
     let Tag::Compound(map) = tag else {
         return;
@@ -52,8 +53,13 @@ pub(super) fn unpack_loot(
         loot.fill_with(&table, random, 1, None)
     };
     if let Some(stack) = slots.into_iter().next().flatten() {
-        let item = horizon_client::structure_blocks::loot_item_with_components(&stack);
-        map.insert("item".into(), save::item_to_nbt(&item));
+        let mut item = horizon_client::structure_blocks::loot_item_with_components(&stack);
+        mint(&mut item);
+        let saved =
+            horizon_client::lan::provenance::maybe_disk_codec(item.stack_id.is_tracked(), || {
+                save::item_to_nbt(&item)
+            });
+        map.insert("item".into(), saved);
     }
 }
 
@@ -74,6 +80,8 @@ impl Game<'_> {
             ])
         });
         tag = horizon_client::block_entity_nbt::canonical(&tag)?;
+        // A pot from a loaded chunk keeps its compound as saved until it is used.
+        self.clean_saved_stack(&mut tag, "item");
         if let Tag::Compound(map) = &mut tag {
             map.remove(&"keepPacked".into());
         }
@@ -90,6 +98,7 @@ impl Game<'_> {
             }
         }
         let mut tag = horizon_client::block_entity_nbt::canonical(&input)?;
+        self.clean_saved_stack(&mut tag, "item");
         if let Tag::Compound(map) = &mut tag {
             map.remove(&"keepPacked".into());
         }
@@ -100,7 +109,7 @@ impl Game<'_> {
     }
     /// The pot's saved tag at `pos` with its loot unpacked (a new one for a
     /// pot without), or None when no pot is there.
-    fn pot_tag(&mut self, pos: [i32; 3]) -> Option<Tag> {
+    pub(super) fn pot_tag(&mut self, pos: [i32; 3]) -> Option<Tag> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         if &*self.res.facts().get(state).name != "minecraft:decorated_pot" {
             return None;
@@ -114,12 +123,25 @@ impl Game<'_> {
             ])
         });
         let loot = self.server_loot.get();
+        let mint = super::provenance_mint::MintHost::new(self.lan.as_ref(), self.dim);
+        let items = world_items!(self);
         unpack_loot(
             &mut tag,
             loot.as_deref(),
             &mut self.world.random,
             &mut self.rand_sequences,
             self.level.seed,
+            |stack| {
+                if let Some(mint) = mint {
+                    mint.loot_stack(
+                        items,
+                        stack,
+                        horizon_core::provenance::Actor::Server,
+                        pos,
+                        0,
+                    );
+                }
+            },
         );
         Some(tag)
     }
@@ -154,7 +176,7 @@ impl Game<'_> {
         let Some(mut tag) = self.pot_tag(pos) else {
             return Some(Answer::Pass);
         };
-        let mut pot_item = super::machines::pot_item(&tag, self.items());
+        let mut pot_item = self.pot_item_for_transfer(&tag);
         let insertable = held.filter(|stack| match &pot_item {
             None => true,
             Some(p) => p.same_item_same_components(stack) && p.count < self.max_stack(p),
@@ -176,17 +198,17 @@ impl Game<'_> {
             }
             None => pot_item.insert(ItemStack {
                 count: 1,
+                stack_id: if stack.count == 1 && !self.creative {
+                    stack.stack_id
+                } else {
+                    horizon_core::provenance::StackId::NONE
+                },
                 ..stack.clone()
             }),
         };
         let pitch_bend = inserted.count as f32 / self.max_stack(inserted) as f32;
-        if let (Tag::Compound(map), Some(item)) = (&mut tag, &pot_item) {
-            map.insert("item".into(), save::item_to_nbt(item));
-        }
-        spill::put_saved_entity(&mut self.world, pos, tag);
-        // The sherds and item go to the guests (BlockEntityData).
-        self.mark_block_entity_updated((pos[0], pos[1], pos[2]));
-        self.consume_held();
+        self.pot_store((pos[0], pos[1], pos[2]), &mut tag, pot_item);
+        self.consume_held_for_transfer();
         self.audio.play(
             "minecraft:block.decorated_pot.insert",
             Some(center),
@@ -208,10 +230,180 @@ impl Game<'_> {
             speed: [0.0; 3],
             count: 7,
             randomization: 0,
+            force: false,
         });
         // `DecoratedPotBlockEntity.setChanged()`: a comparator beside the pot re-reads it.
         self.container_changed((pos[0], pos[1], pos[2]));
         self.post_block_game_event("minecraft:block_change", pos, Some(Who::Player), None);
         Some(Answer::Success)
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_core::provenance::{Loaded, StackId};
+    use horizon_world::level::UseBranch;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_pot_hand_insert_retains_identity_only_for_a_whole_survival_stack() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            for (x, count, creative) in [(4, 1, false), (5, 2, false), (6, 1, true)] {
+                assert!(game.run_command(&format!("setblock {x} 64 5 decorated_pot")));
+                let pos = [x, 64, 5];
+                let state = game.world.block(x, 64, 5);
+                let mut item = ItemStack::new("minecraft:diamond", count);
+                item.stack_id = StackId::from_raw(sink.reserve(1).start);
+                game.as_guest(12, |g| {
+                    g.creative = creative;
+                    g.selected = 0;
+                    g.inventory[0] = Some(item.clone());
+                    assert_eq!(
+                        g.use_decorated_pot(pos, state, Some(&item), UseBranch::ItemOn),
+                        Some(mod_api::InteractionResult::Success)
+                    );
+                    let left = g.inventory[0].as_ref();
+                    assert_eq!(left.map_or(0, |s| s.count), count - u32::from(!creative));
+                    assert!(left.is_none_or(|stack| stack.stack_id.same_id(item.stack_id)));
+                })
+                .unwrap();
+                let saved = spill::saved_entity(&game.world, pos).unwrap();
+                let inserted = game.pot_item_for_transfer(&saved).unwrap();
+                assert_eq!(inserted.count, 1);
+                let whole = count == 1 && !creative;
+                assert!(inserted.stack_id.same_id(if whole {
+                    item.stack_id
+                } else {
+                    StackId::NONE
+                }));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod saved_stack_tests {
+    /// Vanilla 26.4.1: `/setblock ~ ~ ~ decorated_pot{item:{id:"minecraft:stone",count:2,
+    /// components:{"minecraft:max_stack_size":64,"minecraft:custom_data":{keep:881}}}}`, then
+    /// `/data get block ~ ~ ~ item` shows only the `custom_data` component.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pots_loaded_stack_drops_the_components_its_items_prototype_has() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let chunk = horizon_client::chunk::Chunk::empty(0, 0);
+            game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("setblock 1 64 1 minecraft:decorated_pot"));
+            let parse = |snbt: &str| horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            game.set_pot_data([1, 64, 1], &parse(r#"{item:{id:"minecraft:stone",count:2,components:{"minecraft:max_stack_size":64,"minecraft:custom_data":{keep:881}}}}"#)).unwrap();
+            let pot = game.pot_data([1, 64, 1]).unwrap();
+            assert_eq!(
+                pot.get("item").and_then(|item| item.get("components")),
+                Some(&parse(r#"{"minecraft:custom_data":{keep:881}}"#))
+            );
+            // The tracked identity of a stack inside the pot's stack stays with it.
+            for key in ["minecraft:container", ":container"] {
+                let container =
+                    r#"[{slot:0,item:{id:"minecraft:diamond",count:1,"horizon:stack_id":77L}}]"#;
+                let mut pot = parse(&format!(
+                    r#"{{item:{{id:"minecraft:shulker_box",count:1,components:{{max_stack_size:1,"{key}":{container}}}}}}}"#
+                ));
+                assert!(game.clean_saved_stack(&mut pot, "item"));
+                assert_eq!(
+                    pot.get("item").and_then(|item| item.get("components")),
+                    Some(&parse(&format!(r#"{{"{key}":{container}}}"#)))
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_pot_drops_empty_book_content_even_without_another_default() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            let parse = |snbt: &str| horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            let mut pot = parse(
+                r#"{item:{id:"minecraft:writable_book",count:1,components:{"minecraft:writable_book_content":{}}}}"#,
+            );
+            assert!(game.clean_saved_stack(&mut pot, "item"));
+            assert_eq!(
+                pot,
+                parse(r#"{item:{id:"minecraft:writable_book",count:1}}"#)
+            );
+            assert!(!game.clean_saved_stack(&mut pot, "item"));
+        });
+    }
+
+    /// The same pot from a chunk on disk: the chunk's next save writes the stack
+    /// as `ItemStack.CODEC` read it, though nobody used the pot.
+    #[test]
+    #[ignore = "daily"]
+    fn a_chunk_saved_again_writes_its_pots_stack_without_those_components() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let chunk = horizon_client::chunk::Chunk::empty(0, 0);
+            game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("setblock 1 64 1 minecraft:decorated_pot"));
+            let parse = |snbt: &str| horizon_core::nbt::parse_snbt(snbt).unwrap().0;
+            let saved = parse(
+                r#"{id:"minecraft:decorated_pot",x:1,y:64,z:1,item:{id:"minecraft:stone",count:2,components:{"minecraft:max_stack_size":64,"minecraft:custom_data":{keep:881}}}}"#,
+            );
+            super::spill::put_saved_entity(&mut game.world, [1, 64, 1], saved);
+            // The second record belongs to this list even with a stale saved x.
+            assert!(game.run_command("setblock 2 64 1 minecraft:decorated_pot"));
+            let second = parse(
+                r#"{id:"minecraft:decorated_pot",x:18s,y:64,z:1,item:{id:"minecraft:stone",count:3,components:{max_stack_size:64}}}"#,
+            );
+            super::spill::put_saved_entity(&mut game.world, [2, 64, 1], second);
+            game.world.loaded_chunks = vec![(0, 0, false)];
+            game.clean_loaded_stacks();
+            let chunk = &game.world.chunks[&(0, 0)];
+            let root =
+                horizon_client::save::encode(chunk, game.pack.assets.registry, game.res.biomes());
+            let Some(horizon_core::nbt::Tag::List(pots)) = root.tag.get("block_entities") else {
+                panic!("the chunk keeps its block entities");
+            };
+            assert_eq!(pots.len(), 2);
+            assert_eq!(
+                pots[1].get("item"),
+                Some(&parse(r#"{id:"minecraft:stone",count:3}"#))
+            );
+            assert_eq!(
+                pots[0].get("item").and_then(|item| item.get("components")),
+                Some(&parse(r#"{"minecraft:custom_data":{keep:881}}"#))
+            );
+        });
     }
 }

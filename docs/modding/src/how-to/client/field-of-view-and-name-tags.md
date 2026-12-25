@@ -1,6 +1,6 @@
 # Field of view and name tags
 
-Two client hooks change what the local player sees without drawing anything yourself.
+These client hooks change what the local player sees without drawing anything yourself.
 
 ## Field of view
 
@@ -16,6 +16,10 @@ Two client hooks change what the local player sees without drawing anything your
 A value that is not finite, or lies outside `0.01..=10`, falls back to `base`. The hook does not affect a spectator
 camera attached to a mob.
 
+`compute_hand_fov(partial, degrees)` changes the first-person hand's field of view, which the world's does not
+touch. It runs on the client before the hand's projection is made. Write `degrees` to make the held item look nearer
+or further away. A value that is not finite, or lies outside `1..=179`, keeps the computed angle.
+
 ## Name tags
 
 `render_name_tag` runs when the game decides whether to show the name tag of a player, mob, armor stand or item
@@ -27,6 +31,14 @@ frame, before the tag is drawn. It is NeoForge's `RenderNameTagEvent`.
 | `vanilla_visible` | What vanilla decided |
 | `visible` | Set it to show or hide the tag |
 | `text` | Set it to `Some(text)` to replace the tag's text |
+
+`render_name_tag_style` then runs for the same entity with its style overrides. It has no NeoForge counterpart.
+
+| `RenderNameTagStyleEvent` field | Meaning |
+| --- | --- |
+| `entity_id`, `kind` | The entity and its type id |
+| `faded_alpha` | Set it to `Some(alpha)` to override the faded text alpha (`None` keeps the default `0x7F`) |
+| `exact_light` | Set it to `true` to light the opaque copy of a see-through label by the entity's exact light without the minimum floor of 2 on sky and block light (`false` keeps the default) |
 
 Distance and the entity's availability still apply. The local player's own tag is considered only when its camera
 and settings would show it.

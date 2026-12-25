@@ -5,39 +5,50 @@
 //! way, against ~0.01 ms through the index.
 //!
 //! The index is a cache: the mob list changes in many places (spawns,
-//! removals, dimension swaps), and none of them has to tell it. A hit is
-//! checked against the list, and a miss falls back to the linear search,
-//! which rebuilds the index when it finds the mob. Ids are unique in the list
-//! (`spawn_entity` drops a mob with the same id before adding one), so the
-//! answer is always the linear search's.
+//! removals, dimension swaps), and none of them has to tell it. It is an
+//! [`IdIndex`] over the mobs: a hit is checked against the list, and a miss
+//! tries the appended tail and a shifted slot before the linear search. Ids
+//! are unique in the list (`spawn_entity` drops a mob with the same id before
+//! adding one), so the answer is always the linear search's.
 
 use horizon_client::fast_hash::FxHashMap;
 use horizon_client::mobs::Mob;
 
 #[derive(Default)]
-pub struct MobIndex {
-    slots: FxHashMap<u32, u32>,
-}
+pub struct MobIndex(IdIndex);
 
 impl MobIndex {
     /// The position of the mob with this id in `mobs`, as
     /// `mobs.iter().position(|m| m.id == id)`.
     pub fn find(&mut self, mobs: &[Mob], id: u32) -> Option<usize> {
-        self.position(mobs, |m| m.id, id)
+        self.0.find(mobs, |m| m.id, id)
     }
 
-    fn position<T>(&mut self, items: &[T], id_of: impl Fn(&T) -> u32, id: u32) -> Option<usize> {
-        if let Some(&i) = self.slots.get(&id)
-            && items.get(i as usize).is_some_and(|m| id_of(m) == id)
-        {
-            return Some(i as usize);
-        }
-        let i = items.iter().position(|m| id_of(m) == id)?;
-        self.slots.clear();
-        for (i, m) in items.iter().enumerate() {
-            self.slots.entry(id_of(m)).or_insert(i as u32);
-        }
-        Some(i)
+    /// Whether the cache already names every mob where it stands, so a
+    /// caller about to rebuild it can keep it instead: same answers as
+    /// [`Self::rebuild`], found by reading the slots rather than rewriting
+    /// them. A list with a repeated id can never cover (its rebuild keeps
+    /// the first slot only), which is the safe side to miss on.
+    pub fn covers(&self, mobs: &[Mob]) -> bool {
+        self.0.slots.len() == mobs.len()
+            && mobs
+                .iter()
+                .enumerate()
+                .all(|(i, m)| self.0.slots.get(&m.id) == Some(&(i as u32)))
+    }
+
+    /// Fills the cache from `mobs`, replacing the old slots.
+    pub fn rebuild(&mut self, mobs: &[Mob]) {
+        self.0.rebuild(mobs, |m| m.id);
+    }
+
+    /// The position of the mob with this id from the cache alone, when the slot
+    /// still holds that id. A caller that cannot take `&mut self` uses this,
+    /// then falls back to a linear search on `None`.
+    pub fn cached(&self, mobs: &[Mob], id: u32) -> Option<usize> {
+        let &i = self.0.slots.get(&id)?;
+        let i = i as usize;
+        mobs.get(i).is_some_and(|m| m.id == id).then_some(i)
     }
 
     /// The mob with this id, as `mobs.iter_mut().find(|m| m.id == id)`.
@@ -57,6 +68,86 @@ impl MobIndex {
     }
 }
 
+/// How far back from its old slot [`IdIndex::find`] looks for a shifted entry.
+const SHIFT_WALK: usize = 64;
+
+/// A self-validating id → position cache for one entity list whose ids are
+/// unique (falling blocks, primed TNT, dropped items, experience orbs), as
+/// [`MobIndex`] is for mobs. A hit is checked against the list, so a stale
+/// slot left by a removal, a swap, a dimension change or a reused id can
+/// never answer wrongly: it misses, adds just the tail slot when the entry
+/// was appended last, walks a short way back from the slot for one that removals shifted,
+/// and otherwise falls back to the linear search and rebuilds. The map stays
+/// bounded at `2 * items.len() + 32` slots (pruned by a rebuild if churn leaves stale entries behind), and [`Self::clear`]
+/// empties it when the list itself is cleared. A server burst (thousands of
+/// falling blocks landing in one tick) stays O(1) per lookup instead of
+/// rescanning the list for every motion and move packet.
+#[derive(Default)]
+pub struct IdIndex {
+    slots: FxHashMap<u32, u32>,
+}
+
+impl IdIndex {
+    /// The position of the entry with this id, as
+    /// `items.iter().position(|item| id_of(item) == id)`: the cache when its
+    /// slot still holds the id or the entry has moved back from it, otherwise the tail (a fresh spawn is appended
+    /// last, so its slot is added without a rebuild), otherwise the linear
+    /// search (which rebuilds the cache when it finds the entry).
+    pub fn find<T>(&mut self, items: &[T], id_of: impl Fn(&T) -> u32, id: u32) -> Option<usize> {
+        if let Some(&i) = self.slots.get(&id) {
+            let i = i as usize;
+            if items.get(i).is_some_and(|item| id_of(item) == id) {
+                return Some(i);
+            }
+            // A removal keeps the order, so a shifted entry is a few places back. A rebuild
+            // for it would cost the whole list after every removal in a burst of them. After
+            // many removals at once the walk stops short, and one rebuild repairs them all.
+            let end = i.min(items.len());
+            let start = end.saturating_sub(SHIFT_WALK);
+            if let Some(at) = items[start..end].iter().rposition(|item| id_of(item) == id) {
+                self.slots.insert(id, (start + at) as u32);
+                // After a mass removal the map holds mostly gone entries, and a
+                // shifted hit may be the only lookup left that can prune them.
+                if self.slots.len() > items.len().saturating_mul(2).saturating_add(32) {
+                    self.rebuild(items, id_of);
+                }
+                return Some(start + at);
+            }
+        }
+        if let Some(last) = items.last()
+            && id_of(last) == id
+        {
+            let i = items.len() - 1;
+            if self.slots.len() >= items.len().saturating_mul(2).saturating_add(32) {
+                self.rebuild(items, id_of);
+            } else {
+                self.slots.insert(id, i as u32);
+            }
+            return Some(i);
+        }
+        let i = items.iter().position(|item| id_of(item) == id)?;
+        self.rebuild(items, id_of);
+        Some(i)
+    }
+
+    /// Fills the cache from `items`, replacing the old slots.
+    fn rebuild<T>(&mut self, items: &[T], id_of: impl Fn(&T) -> u32) {
+        self.slots.clear();
+        self.slots.reserve(items.len());
+        for (i, item) in items.iter().enumerate() {
+            self.slots.entry(id_of(item)).or_insert(i as u32);
+        }
+    }
+
+    /// Drops every slot, for when the list itself is cleared.
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        if self.slots.capacity() > 1024 {
+            self.slots.shrink_to(1024);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,7 +159,7 @@ mod tests {
         let mut index = MobIndex::default();
         let check = |index: &mut MobIndex, ids: &[u32]| {
             for id in 0..20 {
-                let found = index.position(ids, |&m| m, id);
+                let found = index.0.find(ids, |&m| m, id);
                 assert_eq!(
                     found,
                     ids.iter().position(|&m| m == id),
@@ -90,5 +181,126 @@ mod tests {
         check(&mut index, &[12, 15, 1]);
         ids.clear();
         check(&mut index, &ids);
+    }
+
+    /// Whatever the list went through since the last lookup, the index
+    /// answers as the linear search does, including an id reused at a new
+    /// position after its old entry was removed.
+    #[test]
+    fn an_id_index_finds_what_a_linear_search_finds() {
+        let mut index = IdIndex::default();
+        let check = |index: &mut IdIndex, ids: &[u32]| {
+            for id in 0..20 {
+                let found = index.find(ids, |&m| m, id);
+                assert_eq!(
+                    found,
+                    ids.iter().position(|&m| m == id),
+                    "id {id} in {ids:?}"
+                );
+            }
+        };
+        let mut ids = vec![7, 3, 9, 12];
+        check(&mut index, &ids);
+        // Removing the head shifts every later slot: the cached positions are
+        // stale and must miss, then rebuild, not answer the old indices.
+        ids.remove(0);
+        check(&mut index, &ids);
+        // The removed id comes back at the back, as a respawned entity does.
+        ids.push(7);
+        check(&mut index, &ids);
+        ids.swap(0, 2);
+        check(&mut index, &ids);
+        ids.retain(|&m| m != 9);
+        check(&mut index, &ids);
+        ids.insert(0, 15);
+        check(&mut index, &ids);
+        // Another list altogether: a dimension swapped in, then cleared.
+        check(&mut index, &[12, 15, 1]);
+        ids.clear();
+        check(&mut index, &ids);
+        index.clear();
+        check(&mut index, &[5]);
+    }
+
+    /// A burst of spawns reads each new mob's own entry, not the whole list:
+    /// a rebuild per lookup cost 9 million reads for 3000 arrivals.
+    #[test]
+    fn mobs_appended_one_at_a_time_are_found_without_rescanning() {
+        let mut index = MobIndex::default();
+        let reads = std::cell::Cell::new(0);
+        let mut ids = Vec::new();
+        for id in 0..3000_u32 {
+            ids.push(id);
+            let found = index.0.find(
+                &ids,
+                |&m| {
+                    reads.set(reads.get() + 1);
+                    m
+                },
+                id,
+            );
+            assert_eq!(found, Some(id as usize));
+        }
+        assert_eq!(reads.get(), 3000);
+    }
+
+    /// A spawn appended to the tail is found by adding only its slot: the
+    /// entries already cached keep their slots (a rebuild would clear them,
+    /// sentinel included), so a burst of spawns stays O(1) per lookup
+    /// instead of rescanning and rebuilding for every fresh entity.
+    #[test]
+    fn a_tail_push_is_found_without_a_rebuild() {
+        let mut index = IdIndex::default();
+        let mut ids = vec![7, 3, 9, 12];
+        // Seed the cache (a miss on 7 rebuilds from the whole list).
+        assert_eq!(index.find(&ids, |&m| m, 7), Some(0));
+        assert_eq!(index.slots.len(), ids.len());
+        // A slot no list entry owns: it survives only if no rebuild (which
+        // clears every slot) runs for the tail lookup below.
+        index.slots.insert(999, 0);
+        ids.push(42);
+        assert_eq!(index.find(&ids, |&m| m, 42), Some(4));
+        // Only the new slot was added; the seeded entries are untouched.
+        assert_eq!(index.slots.get(&999), Some(&0));
+        assert_eq!(index.slots.get(&7), Some(&0));
+        assert_eq!(index.slots.get(&3), Some(&1));
+        assert_eq!(index.slots.get(&9), Some(&2));
+        assert_eq!(index.slots.get(&12), Some(&3));
+        assert_eq!(index.slots.get(&42), Some(&4));
+        // And they still answer correctly, as does a second tail push.
+        for (id, at) in [(7, 0), (3, 1), (9, 2), (12, 3), (42, 4)] {
+            assert_eq!(index.find(&ids, |&m| m, id), Some(at), "id {id}");
+        }
+        ids.push(43);
+        assert_eq!(index.find(&ids, |&m| m, 43), Some(5));
+        assert_eq!(index.slots.get(&999), Some(&0));
+        assert_eq!(index.slots.get(&43), Some(&5));
+    }
+
+    /// A lookup that finds its entry shifted still keeps the map bounded
+    /// after most of the list is gone.
+    #[test]
+    fn a_shifted_hit_after_a_mass_removal_prunes_the_map() {
+        let mut index = IdIndex::default();
+        let mut ids: Vec<u32> = (0..1000).collect();
+        assert_eq!(index.find(&ids, |&m| m, 0), Some(0));
+        assert_eq!(index.slots.len(), 1000);
+        ids.drain(..999);
+        assert_eq!(index.find(&ids, |&m| m, 999), Some(0));
+        assert_eq!(index.slots.len(), 1);
+    }
+
+    /// Repeatedly spawning and removing entries in a small list must not grow
+    /// the slot map without bound even when every lookup hits the tail path.
+    #[test]
+    fn a_churning_single_entry_list_keeps_the_map_bounded() {
+        let mut index = IdIndex::default();
+        let mut ids = Vec::new();
+        for id in 0..10_000_u32 {
+            ids.clear();
+            ids.push(id);
+            assert_eq!(index.find(&ids, |&m| m, id), Some(0));
+            assert!(index.slots.len() <= 2 * ids.len() + 32);
+        }
     }
 }

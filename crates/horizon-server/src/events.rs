@@ -204,7 +204,7 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
     let mut cursor = since.unwrap_or_else(|| shared.events.lock().unwrap().last);
     let shared = shared.clone();
     let mut response = Response::text(200, "text/event-stream", "");
-    response.stream = Some(Box::new(move |mut stream| {
+    response.stream = Some(Box::new(move |stream| {
         // A client that stops reading would otherwise hold this thread in a write for good.
         let _ = stream.set_write_timeout(Some(KEEP_ALIVE * 2));
         let mut quiet_since = Instant::now();
@@ -283,6 +283,8 @@ mod tests {
                 Err(error) => panic!("timed out accepting control client: {error}"),
             }
         };
+        // On macOS an accepted connection takes over the listener's non-blocking mode.
+        stream.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut auth = String::new();
         reader.read_line(&mut auth).unwrap();
@@ -550,7 +552,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let control = server.try_clone().unwrap();
         let write = response.stream.take().unwrap();
-        let writer = std::thread::spawn(move || write(&server));
+        let writer = std::thread::spawn(move || write(&mut crate::http::Body::Plain(&server)));
         let mut body = vec![0; expected.len()];
         client.read_exact(&mut body).unwrap();
         assert_eq!(body, expected);

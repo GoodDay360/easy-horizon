@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use wasmparser::{KnownCustom, Parser, Payload};
 use wasmtime::{
-    Engine, Extern, ExternType, Global, GlobalType, Instance, Memory, MemoryType, Module,
-    Mutability, RefType, Store, Table, TableType, Val, ValType,
+    Engine, Extern, ExternType, Func, FuncType, Global, GlobalType, Instance, Memory, MemoryType,
+    Module, Mutability, RefType, Store, Table, TableType, Val, ValType,
 };
 
 const PAGE: u64 = 65536;
@@ -25,6 +25,40 @@ const STACK: u64 = 256 * 1024;
 /// Memory a group may start with, however large its members say their data is.
 const MAX_STATIC: u64 = 1 << 30;
 const MAX_TABLE: u64 = 1 << 20;
+
+/// Whether `symbol` is one of core's or alloc's functions that only panic (`Option::unwrap`'s
+/// failure, a `Vec`'s too large capacity). Which of them the std member exports depends on the std
+/// build it was linked from, so a mod built against another may import one it lacks.
+fn panics(symbol: &str) -> bool {
+    const PANICS: [&str; 8] = [
+        "4core9panicking",
+        "4core6option13unwrap_failed",
+        "4core6option13expect_failed",
+        "4core6result13unwrap_failed",
+        "4core5slice5index",
+        "5alloc7raw_vec12handle_error",
+        "5alloc7raw_vec17capacity_overflow",
+        "5alloc5alloc18handle_alloc_error",
+    ];
+    // `_RNvNt…Cs<hash>_4core6option13unwrap_failed`: a plain path, so no closure or generic.
+    symbol.strip_prefix("_RN").is_some_and(|path| {
+        PANICS.iter().any(|known| {
+            path.split_once(known)
+                .is_some_and(|(crate_, _)| crate_.ends_with('_'))
+        })
+    })
+}
+
+/// Stands in for a panicking function the group has not: calling it stops the mod, as the panic
+/// would, without the panic's message.
+fn panic_stub<T: 'static>(store: &mut Store<T>, ty: FuncType, symbol: &str) -> Func {
+    let symbol: std::sync::Arc<str> = symbol.into();
+    Func::new(store, ty, move |_, _, _| {
+        Err(wasmtime::Error::msg(format!(
+            "it panicked (`{symbol}`; its message is lost, as this game's std lacks that function)"
+        )))
+    })
+}
 
 /// One member of a group, in dependency order: what it depends on comes first.
 pub struct Member<'a> {
@@ -170,13 +204,16 @@ impl<T: 'static> Group<T> {
         members: &[Member<'_>],
         host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
-        Self::link_cached_with(store, members, None, host)
+        Self::link_cached_with(store, members, None, |_| {}, host)
     }
 
+    /// `compiled` runs once every member is compiled, before any import is resolved or any
+    /// guest code runs.
     pub(crate) fn link_cached_with(
         mut store: Store<T>,
         members: &[Member<'_>],
         cache: Option<&crate::module_cache::ModuleCache>,
+        compiled: impl FnOnce(&mut Store<T>),
         mut host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
         let _timer = crate::load_times::timer(crate::load_times::Phase::Group);
@@ -185,6 +222,7 @@ impl<T: 'static> Group<T> {
         for member in members {
             parsed.push(Layout::read(engine, member, cache)?);
         }
+        compiled(&mut store);
         let mut next = STACK;
         let mut table_next = 1u64;
         let mut got_funcs = 0u64;
@@ -382,8 +420,11 @@ impl<T: 'static> Group<T> {
                                 .map_err(|e| load(e, member.name))?,
                             )
                         }
-                        ("env", symbol, ExternType::Func(_)) => match symbols.get(symbol) {
+                        ("env", symbol, ExternType::Func(ty)) => match symbols.get(symbol) {
                             Some((_, found @ Extern::Func(_))) => found.clone(),
+                            None if panics(symbol) && ty.results().len() == 0 => {
+                                Extern::Func(panic_stub(&mut store, ty, symbol))
+                            }
                             _ => return Err(unresolved()),
                         },
                         _ => return Err(unresolved()),
@@ -520,6 +561,9 @@ impl<T: 'static> Group<T> {
     }
 
     /// Calls `member`'s exported function `function`.
+    ///
+    /// Does not enter the shared epoch ticker; callers on a production engine with a finite epoch
+    /// deadline must hold an epoch guard (as [`crate::runtime::WasmMod`] does).
     pub fn call(
         &mut self,
         member: &str,

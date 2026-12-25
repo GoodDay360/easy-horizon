@@ -7,10 +7,10 @@ Mods control it through typed handles and Parts, without depending on game inter
 
 ## Proposal reviewed and representation chosen
 
-[horizon-rust/horizon#5313](https://gitlab.com/horizon-rust/horizon/-/issues/5313)
+[horizon-rust/horizon#5313](https://github.com/horizon-rust/horizon/issues/5313)
 proposes ownership, collision, persistence, synchronization and rendering, and leaves
 carrier identity, residency and rotation undecided. Its maintainer comment places the
-work on the Later roadmap and explicitly calls for several merge requests.
+work on the Later roadmap and explicitly calls for several pull requests.
 Adopt its entity direction and reuse of transformed block drawing. Reject a controller
 block entity as the authoritative owner: crossing chunks must not split ownership.
 Reject a disguised vanilla entity type; reserve a game-owned protocol type with a
@@ -44,6 +44,8 @@ Its world side, taking a block entity out with its attachments and none of its r
 side effects and installing it elsewhere as a new holder, is `BlockEntities::carry` and
 `land` (`crates/horizon-client-render/src/block_entities/carry.rs`), which pistons use
 for a block whose part answers `piston_carries_block_entity` with `Some(true)` (arismoko/horizon#3184).
+An in-line push-only block uses the same carry path without asking that hook;
+the live-payload guard must still allow the move.
 
 Assembly preflights a bounded selection in loaded, ticking chunks, permissions,
 block support and cell epochs. A server callback may veto within a transaction;

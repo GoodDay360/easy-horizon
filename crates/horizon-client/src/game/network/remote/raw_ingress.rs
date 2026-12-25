@@ -3,6 +3,18 @@ use super::super::raw_backlog::BundlePart;
 use super::*;
 use crate::game::export::ExportIngress;
 
+/// The transfer packet carries its port separately. It belongs to the
+/// authority, before any query that will be replayed in the next handshake.
+fn transfer_address(host: &str, port: i32) -> String {
+    let (base, query) = host.split_at(host.find('?').unwrap_or(host.len()));
+    let (prefix, name) = base.split_at(base.rfind('@').map_or(0, |at| at + 1));
+    if name.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("{prefix}[{name}]:{port}{query}")
+    } else {
+        format!("{base}:{port}{query}")
+    }
+}
+
 #[inline(always)]
 fn backlog_item_overdue(queued_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(queued_at) >= BACKLOG_LIMIT
@@ -94,6 +106,36 @@ fn prepare_export_ingress(
     }
 }
 
+/// RegistryDataCollector.collectGameRegistries reuses the live registries
+/// (including Play tag updates) when no registry contents arrived.
+fn reconfigured_registries(mut previous: Arc<Dynamic>, incoming: Arc<Dynamic>) -> Arc<Dynamic> {
+    if !incoming.registries.is_empty() {
+        return incoming;
+    }
+    // An empty configuration usually needs no copy. Horizon's protocol
+    // extensions are negotiated anew even when registry data is reused.
+    if incoming.tags.is_empty()
+        && previous.custom_components == incoming.custom_components
+        && previous.menu_extra_revision == incoming.menu_extra_revision
+    {
+        return previous;
+    }
+    let current = Arc::make_mut(&mut previous);
+    current.custom_components = incoming.custom_components;
+    current.menu_extra_revision = incoming.menu_extra_revision;
+    // Configuration already bounded its snapshot. Only old Play keys compete
+    // for the remaining slots, and a repeated key replaces its entire tag set.
+    let mut tags = Arc::unwrap_or_clone(incoming).tags;
+    for (key, retained) in current.tags.drain() {
+        if tags.len() >= horizon_protocol::registry::MAX_TAG_REGISTRIES {
+            break;
+        }
+        tags.entry(key).or_insert(retained);
+    }
+    current.tags = tags;
+    previous
+}
+
 impl Game<'_> {
     /// `ClientCommonPacketListenerImpl.onPacketError`: a packet its handler failed on ends the
     /// connection as `disconnect.packetError` ("Network Protocol Error"), with a disconnect
@@ -104,12 +146,30 @@ impl Game<'_> {
         self.reset_book_view();
         const KEY: &str = "disconnect.packetError";
         let reason = Text::translate(KEY, &[]);
-        let retry = self.reconnect_after(&reason.plain(), Some(KEY), false);
+        let plan = self.last_server.ended(&reason.plain(), Some(KEY), false);
         self.leave_server(Some(reason))?;
-        self.offer_reconnect(retry);
+        horizon_client::last_server::offer(self.title.as_mut(), plan);
         Ok(())
     }
-    pub(super) fn poll_remote_events(&mut self) -> Result<()> {
+    /// `PacketProcessor.ListenerAndPacket.handle`: dispatch each event to
+    /// the current connection, disconnecting on a handler error. Take one
+    /// receiving turn so releasing credit or waiting for a decode cannot
+    /// extend this batch with new arrivals.
+    pub(super) fn poll_remote_events(&mut self, phase: Ingress) -> Result<()> {
+        // The chunk budget stops a poll mid-batch and the frame limiter
+        // waits between polls; that wait is not batch time (see
+        // ChunkBatchSizeCalculator), so the polls bracket the work here.
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_batch.note_poll_start();
+        }
+        let result = self.poll_remote_events_body(phase);
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_batch.note_poll_end();
+        }
+        result
+    }
+
+    fn poll_remote_events_body(&mut self, phase: Ingress) -> Result<()> {
         let gate = self.export_ingress();
         let Some(r) = self.remote.as_mut() else {
             return Ok(());
@@ -144,7 +204,7 @@ impl Game<'_> {
                     let ready = self
                         .remote
                         .as_ref()
-                        .map_or(0, |r| r.decoder.ready_run(chunk_count));
+                        .map_or(0, |r| r.decoder.ready_run(chunk_count, phase));
                     if ready < chunk_count {
                         events.push_front((Received::Bundle(parts, credit), queued_at));
                         break;
@@ -180,8 +240,8 @@ impl Game<'_> {
                 self.forget_remote_columns(&mut forgotten, true)
             });
             forgotten_credits.clear();
-            let chunk = matches!(item, Received::Chunk(_, _));
-            if chunk
+            let budgeted = phase == Ingress::Frame && matches!(item, Received::Chunk(_, _));
+            if budgeted
                 && !in_bundle
                 && chunks >= CHUNK_PACKETS_PER_FRAME
                 && !backlog_item_overdue(queued_at, Instant::now())
@@ -196,21 +256,19 @@ impl Game<'_> {
                 }
                 continue;
             }
-            let started = chunk.then(Instant::now);
+            let started = budgeted.then(Instant::now);
             let (event, _credit) = match item {
                 Received::Event(event, credit) => (event, credit),
                 Received::Chunk(format, credit) => {
-                    // A column still decoding waits for the next frame, with
-                    // what came after it, overdue or not.
-                    let Some(next) = self.remote.as_ref().map(|r| r.decoder.next()) else {
+                    let Some(next) = self.remote.as_ref().map(|r| r.decoder.next(phase)) else {
                         break;
                     };
                     let (packet, column) = match next {
                         Next::Ready(decoded) => decoded,
                         Next::Decoding => {
                             debug_assert!(
-                                !in_bundle,
-                                "a bundle was released before all its chunks could decode"
+                                phase == Ingress::Frame && !in_bundle,
+                                "a tick or bundle cannot pass an unfinished column"
                             );
                             events.push_front((Received::Chunk(format, credit), queued_at));
                             break;
@@ -244,8 +302,10 @@ impl Game<'_> {
                     name,
                     uuid,
                 } => {
-                    self.set_registries(registries);
-                    self.extras_joined();
+                    if let Err(why) = self.set_registries(registries) {
+                        return self.packet_error(&why.to_string());
+                    }
+                    self.last_server.joined();
                     self.close_dialogs();
                     if let Some(r) = self.remote.as_mut() {
                         r.joined = true;
@@ -255,6 +315,11 @@ impl Game<'_> {
                             "multiplayer.downloadingTerrain",
                             "Loading terrain...",
                         );
+                    }
+                    if let Some(external_server) = self.remote.as_ref().map(|r| r.external_server) {
+                        // Fabric ClientPlayConnectionEvents.INIT: configuration finished and play
+                        // begins, before login and with the new play handler.
+                        self.native_client_connection_init(external_server, false);
                     }
                     self.begin_book_negotiation();
                 }
@@ -266,6 +331,7 @@ impl Game<'_> {
                 Event::Brand(brand) => {
                     if let Some(remote) = &mut self.remote {
                         remote.brand = brand;
+                        remote.brand_received = true;
                     }
                 }
                 Event::QuietCommands => {
@@ -276,6 +342,11 @@ impl Game<'_> {
                 Event::CustomBooks => {
                     if let Some(remote) = &mut self.remote {
                         remote.custom_books = true;
+                    }
+                }
+                Event::DataMaps(bytes) => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.initial_data_maps = Some(bytes);
                     }
                 }
                 Event::FarTerrain(offer) => {
@@ -295,7 +366,13 @@ impl Game<'_> {
                     // own features again.
                     if let Some(remote) = &mut self.remote {
                         remote.viewed.clear();
+                        remote.inventory_extra_slots.clear();
+                        remote.inventory_extra_geometry_rev =
+                            remote.inventory_extra_geometry_rev.wrapping_add(1);
                         remote.far_terrain = None;
+                        remote.initial_data_maps = None;
+                        remote.data_map_transfer = Default::default();
+                        remote.data_maps = None;
                         remote.quiet_commands = false;
                         remote.custom_books = false;
                     }
@@ -319,14 +396,38 @@ impl Game<'_> {
                     if let Some(r) = self.remote.as_mut() {
                         r.reconfiguring = Some(ticks);
                         r.chat_tree_received = false;
+                        r.abilities = None;
+                        r.last_input = 0;
+                        r.was_sprinting = false;
                     }
                 }
-                Event::Reconfigured(registries) => {
+                Event::ResetChat => {
+                    self.clear_chat_for_new_session(true);
+                    if let Some(r) = self.remote.as_mut() {
+                        r.chat.clear();
+                    }
+                }
+                Event::Reconfigured(epoch, registries) => {
+                    let registries = match &self.remote {
+                        Some(r) => reconfigured_registries(r.registries.clone(), registries),
+                        None => registries,
+                    };
+                    if let Err(why) = self.set_registries(registries) {
+                        return self.packet_error(&why.to_string());
+                    }
+                    if let Some(r) = self.remote.as_ref() {
+                        r.session.set_client_play_epoch(epoch);
+                    }
                     // handleConfigurationStart → clearClientLevel, and the next
                     // ClientPacketListener starts with no players or scoreboard,
                     // no waypoints (its own ClientWaypointManager: a proxy's next
                     // server never untracks the last one's), and its new
                     // ClientSuggestionProvider with no custom chat completions.
+                    // Its nextChatIndex starts at 0 (a proxy's next server, or the
+                    // same one restarted, counts its chat from 0 again), and its
+                    // new PlayerInfos have new message validators and no chat
+                    // session from the last server (a later INITIALIZE_CHAT
+                    // installs the new server's).
                     // clearClientLevel clears the narrator.
                     self.clear_narrator();
                     self.hud_disconnected();
@@ -334,14 +435,27 @@ impl Game<'_> {
                     self.clear_waypoints();
                     if let Some(r) = self.remote.as_mut() {
                         r.attachments.clear();
+                        r.general_entities.clear();
                         r.players.clear();
                         r.tab_players.clear();
+                        // PlayerInfo owns the profile properties. Downloaded
+                        // images stay in the client's skin cache.
+                        r.skin_textures.clear();
+                        r.skins.clear();
+                        r.skins_revision = r.skins_revision.wrapping_add(1);
                         r.listed.clear();
                         r.signatures = Default::default();
+                        r.next_chat_index = 0;
+                        r.chat_validators.clear();
+                        r.chat_sessions.clear();
                         r.custom_completions.clear();
                     }
                     self.ui.registries.custom_completions.clear();
-                    self.set_registries(registries);
+                    if let Some(external_server) = self.remote.as_ref().map(|r| r.external_server) {
+                        // Fabric ClientPlayConnectionEvents.INIT: configuration finished and a
+                        // new play handler begins, before login.
+                        self.native_client_connection_init(external_server, true);
+                    }
                 }
                 // handleTransfer: "Cannot transfer to server from
                 // singleplayer" (no ServerData), so the world just closes.
@@ -349,7 +463,7 @@ impl Game<'_> {
                     if let Some(r) = self.remote.as_mut()
                         && r.session.address != "local"
                     {
-                        r.transfer = Some(format!("{host}:{port}"));
+                        r.transfer = Some(transfer_address(&host, port));
                     }
                 }
                 Event::PackPush(p) => self.handle_pack_push(p),
@@ -403,9 +517,9 @@ impl Game<'_> {
                     if let Some(exception) = &exception {
                         self.store_disconnection_report(exception);
                     }
-                    let retry = self.reconnect_after(&reason, key.as_deref(), from_server);
+                    let plan = self.last_server.ended(&reason, key.as_deref(), from_server);
                     self.leave_server(Some(Text::literal(reason)))?;
-                    self.offer_reconnect(retry);
+                    horizon_client::last_server::offer(self.title.as_mut(), plan);
                     return Ok(());
                 }
                 Event::RawPayload(mut incoming) => {
@@ -434,7 +548,6 @@ impl Game<'_> {
                     unreachable!("bundles are not transported inside bundles")
                 }
             }
-            chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
             if self.remote.is_none() {
                 break;
             }
@@ -455,6 +568,48 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transfer_port_and_handshake_query_survive_reconnection_parsing() {
+        use horizon_protocol::servers::parse_address_with_query;
+
+        for (host, expected, suffix) in [
+            ("127.0.0.1?_id=panel", "127.0.0.1", "?_id=panel"),
+            ("panel@play.example", "play.example", "?_id=panel"),
+            ("[::1]?_id=a%3Ab&x=1", "::1", "?_id=a%3Ab&x=1"),
+            ("::1?_id=panel", "::1", "?_id=panel"),
+            ("play.example", "play.example", ""),
+        ] {
+            assert_eq!(
+                parse_address_with_query(&super::transfer_address(host, 25570)),
+                Some((expected.to_owned(), 25570, suffix.to_owned())),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconfiguration_prioritizes_incoming_tags_at_capacity() {
+        use horizon_protocol::registry::MAX_TAG_REGISTRIES;
+
+        let mut previous = Dynamic::default();
+        for index in 0..MAX_TAG_REGISTRIES {
+            previous
+                .tags
+                .insert(format!("test:{index}"), Default::default());
+        }
+        let mut incoming = Dynamic::default();
+        for key in ["test:0", "test:new"] {
+            incoming
+                .tags
+                .insert(key.into(), [("test:tag".into(), vec![42])].into());
+        }
+
+        let merged = reconfigured_registries(Arc::new(previous), Arc::new(incoming));
+        assert_eq!(merged.tags.len(), MAX_TAG_REGISTRIES);
+        assert_eq!(merged.tags["test:0"]["test:tag"], [42]);
+        assert_eq!(merged.tags["test:new"]["test:tag"], [42]);
+    }
+
     #[test]
     fn completed_export_batch_returns_credit_before_its_fence_arrives() {
         let packet_charge = horizon_mod_runtime::byte_channel::message_overhead::<Event>() + 1;
@@ -621,5 +776,61 @@ mod tests {
         assert_eq!(drained, ["fresh_2"]);
         assert!(since.is_none());
         assert!(events.is_empty());
+    }
+
+    struct Probe(Arc<std::sync::Mutex<Vec<(bool, bool)>>>);
+
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Probe {
+        fn client_connection_init(
+            &self,
+            _host: &mut dyn mod_api::ClientHost,
+            event: &mut mod_api::ClientConnectionInitEvent,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.external_server, event.reconfigured));
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_connection_init_fires_at_play_start_and_reconfiguration() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "client_connection_init_probe",
+            Box::new(Probe(calls.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let (client, _server) = horizon_protocol::connection::Pipe::pair();
+                game.connect_local(client, "ConnectionInitProbe").unwrap();
+                let registries = game.remote.as_ref().unwrap().registries.clone();
+                game.remote.as_mut().unwrap().backlog.push_back((
+                    Received::Event(
+                        Event::Joined {
+                            registries,
+                            uuid: 1,
+                            name: "ConnectionInitProbe".into(),
+                        },
+                        None,
+                    ),
+                    Instant::now(),
+                ));
+                game.poll_remote().unwrap();
+                let registries = game.remote.as_ref().unwrap().registries.clone();
+                game.remote.as_mut().unwrap().backlog.push_back((
+                    Received::Event(Event::Reconfigured(1, registries), None),
+                    Instant::now(),
+                ));
+                game.poll_remote().unwrap();
+            });
+        });
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [(false, false), (false, true)]
+        );
     }
 }

@@ -6,7 +6,7 @@ use super::{Game, Screen, native_mob_draw::PlayerRender, shoulders::shoulder_var
 use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_client::{
     blocks::BlockFacts,
-    camera::{CameraEntity, CameraType, LivingCamera},
+    camera::{CameraEntity, CameraType, LivingCamera, lerp, lerp_d},
     collisions::SceneCollisions,
 };
 use horizon_client::{
@@ -192,12 +192,20 @@ pub(super) fn player_type_with_document(
 }
 /// `player_type` from the document: the model and its layers from one parse.
 fn load_player_type(models: &horizon_client::mobs::EntityModelDocument) -> Option<Arc<MobType>> {
-    models.model("minecraft:player#main").map(|model| {
+    // The limbs split at the joint, as `MobTypes` loads them, so a mod can bend them.
+    let load = |key: &str| {
+        let mut part = models.model(key)?;
+        if horizon_client::mobs::bends_limbs(key) {
+            part.split_limbs();
+        }
+        Some(part)
+    };
+    load("minecraft:player#main").map(|model| {
         // PlayerModel's slim arms, for slim skins, and PlayerCapeModel.
         let layers = ["player_slim#main", "player#cape"]
             .into_iter()
             .filter_map(|key| {
-                let model = models.model(&format!("minecraft:{key}"))?;
+                let model = load(&format!("minecraft:{key}"))?;
                 Some((key.to_owned(), Arc::new(model)))
             })
             .collect();
@@ -242,6 +250,7 @@ fn player_mob_type(
         armor_toughness: 0.0,
         knockback_resistance: 0.0,
         jump_strength: 0.42,
+        spawn_reinforcements: 0.0,
         attributes: Default::default(),
         item_stack_limits: Default::default(),
         attribute_bounds: Default::default(),
@@ -252,6 +261,8 @@ fn player_mob_type(
         water_slowdown: 0.8,
         air_speed: 0.02,
         baby_scale: 0.5,
+        always_baby: false,
+        experience_multiplier: 1.0,
         head_rot_speed: 10.0,
         max_head_x_rot: 40.0,
         max_head_y_rot: 75.0,
@@ -278,8 +289,8 @@ fn player_mob_type(
 enum RiddenBody {
     /// The boat's yaw.
     Boat(f32),
-    /// The living vehicle's body yaw.
-    Living(f32),
+    /// The living vehicle's render samples and whether it also turns the rider.
+    Living(u32, f32, f32, bool),
 }
 
 /// Whether a shadow pass that draws the player (`shadow_draws_player`: shadowPlayer, or a
@@ -339,13 +350,6 @@ impl Game<'_> {
     /// front of) it, pulled in where visual shapes are in the way. Returns the
     /// position, yaw and pitch to render from.
     pub(super) fn camera_view(&mut self, partial: f32) -> Option<(glam::DVec3, f32, f32)> {
-        if self.studio.flying() {
-            return Some((
-                self.studio.freecam.position,
-                self.studio.freecam.yaw,
-                self.studio.freecam.pitch,
-            ));
-        }
         // Minecraft.cameraEntity: a server's spectator camera on a mob or
         // another player.
         let (entity, descending, entity_kind) = match self.spectated_camera_snapshot() {
@@ -395,6 +399,31 @@ impl Game<'_> {
             },
             facts: self.res.facts(),
         };
+        // `Camera.update`: the field of view is calculated and stored and
+        // the projection set up at the window size before aligning, as
+        // `getMaxZoom`'s near plane reads both. The fluid is taken at the
+        // eye; the rendered field of view still comes from `fov_degrees`
+        // at the aligned camera.
+        let eye = [
+            lerp_d(f64::from(partial), entity.previous[0], entity.position[0]),
+            lerp_d(f64::from(partial), entity.previous[1], entity.position[1])
+                + f64::from(lerp(partial, view.eye_height_old, view.eye_height)),
+            lerp_d(f64::from(partial), entity.previous[2], entity.position[2]),
+        ];
+        view.fov_option = self.settings.fov as i32 as f32;
+        let fov = view.calculate_fov(
+            partial,
+            self.settings.fov as i32,
+            self.fov_effect_scale(),
+            self.death_time(),
+            self.camera_fluid(eye),
+            false,
+        );
+        let [width, height] = self
+            .renderer
+            .as_ref()
+            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+        view.setup_perspective(fov, width as f32, height.max(1) as f32);
         view.align_with_entity_distance(
             &entity,
             partial,
@@ -417,6 +446,11 @@ impl Game<'_> {
                 (!hit.miss).then_some([hit.hit.location.x, hit.hit.location.y, hit.hit.location.z])
             },
         );
+        let mut detached = None;
+        self.native_camera_detached(&mut detached);
+        if let Some(detached) = detached {
+            view.detached = detached;
+        }
         self.view = view;
         Some((
             glam::DVec3::from_array(view.position),
@@ -427,9 +461,6 @@ impl Game<'_> {
     /// `Camera.rotation()` as the quads of particles take it: the frame's camera (a
     /// bed's, a front view's, a mod's), not the player's own yaw and pitch.
     pub(super) fn particle_rotation(&self) -> glam::Quat {
-        if self.studio.flying() {
-            return self.camera_orientation();
-        }
         let (yaw, pitch) = self
             .posed_rotation
             .unwrap_or((self.view.y_rot, self.view.x_rot));
@@ -541,6 +572,10 @@ impl Game<'_> {
                 return;
             };
             let mut m = Mob::new(0, kind, p.position, self.yaw);
+            // LocalPlayer starts with zero body yaw; the first position packet
+            // sets view yaw without seeding yBodyRot from it.
+            m.body_yaw = 0.0;
+            m.previous_body_yaw = 0.0;
             m.head_pitch = self.pitch;
             self.player_model = Some(m);
         }
@@ -592,6 +627,7 @@ impl Game<'_> {
         let armor = self.armor.clone();
         let riding = self.riding.is_some();
         let hurt = p.health.hurt_animation_time;
+        let dead_or_dying = p.health.dead_or_dying();
         let avatar = self.avatar;
         let previous_position = self.previous_position;
         // LivingEntity.getBedOrientation: the model lies in the bed as
@@ -599,9 +635,27 @@ impl Game<'_> {
         let bed = self.sleeping.map_or(0, |head| self.bed_facing(head));
         let spectator = self.spectator();
         let ridden = self.ridden_body();
+        if !self.right || self.screen != Screen::Playing || dead_or_dying {
+            self.legacy_block_suppressed = None;
+        }
+        // Combat feel Legacy: mirror first-person 1.8.9 sword blocking in the local player's
+        // third-person arm pose without altering gameplay `self.using`.
+        let legacy_block = self.legacy_sword_blocking(main.as_ref(), self.offhand.as_ref());
+        let (using, using_off_hand, use_animation) = if legacy_block {
+            (
+                using.max(1),
+                false,
+                horizon_core::use_animation::UseAnimation::Block,
+            )
+        } else {
+            (using, using_off_hand, use_animation)
+        };
         let Some(m) = self.player_model.as_mut() else {
             return;
         };
+        // LocalPlayer entered the level at login, not at this model's first pose.
+        // Recreating it (or reusing it for a respawn) follows the resident body.
+        m.join = self.resident_entities.local_player.join();
         m.extra.ints[1] = bed;
         m.extra.model_scale = scale;
         m.set_nameplate(nameplate);
@@ -620,17 +674,22 @@ impl Game<'_> {
         m.head_yaw = yaw;
         m.head_pitch = pitch;
         match ridden {
-            // AbstractBoat.positionRider (clampRotation): the passenger's body
-            // is set to the boat's yaw each tick.
-            Some(RiddenBody::Boat(boat)) => m.body_yaw += wrap(boat - m.body_yaw),
-            // A living vehicle's rider is drawn from its body
-            // (`LivingEntityRenderer.solveBodyRot`).
-            Some(RiddenBody::Living(body)) => {
-                m.body_yaw +=
-                    wrap(horizon_client::mobs::riders::solve_body_rot(yaw, body) - m.body_yaw);
+            Some(RiddenBody::Living(id, prev_body, body, _)) => {
+                m.extra.mount = Some(id);
+                m.extra.vehicle_body = Some((id, prev_body, body));
             }
-            // A minecart's, a cushion's: the body turns as on foot.
-            None => {
+            _ => {
+                m.extra.mount = None;
+                m.extra.vehicle_body = None;
+            }
+        }
+        match ridden {
+            // AbstractBoat.positionRider (clampRotation): assigns the boat's
+            // raw yaw to the passenger's body yaw each tick.
+            Some(RiddenBody::Boat(boat)) => m.body_yaw = boat,
+            Some(RiddenBody::Living(_, _, body, true)) => m.body_yaw = body,
+            // Other living mounts affect only `LivingEntityRenderer.solveBodyRot`.
+            Some(RiddenBody::Living(..)) | None => {
                 let mut target = m.body_yaw;
                 if dx * dx + dz * dz > 0.002_500_000_2 {
                     // LivingEntity.tick: walking backwards the body faces away from
@@ -710,7 +769,6 @@ impl Game<'_> {
         m.extra.using_item = using;
         m.extra.using_off_hand = using_off_hand;
         m.extra.use_animation = use_animation;
-        m.extra.held_arm_pose = [None; 2];
         m.extra.charged = charged;
         m.extra.ints[5] = charge_duration;
         m.extra.elytra.tick(fall_flying, crouching, velocity);
@@ -725,12 +783,6 @@ impl Game<'_> {
         m.extra.swing_right_arm = swing_right_arm;
         m.extra.swing_stab = self.swing.current.is_some_and(|c| c.animation.kind == 2);
         m.hurt_time = hurt;
-        let poses = self.held_arm_poses_with_stacks(
-            self.own_entity_id() as u32,
-            self.player_model.as_ref().unwrap(),
-            [self.selected, super::shield::OFFHAND_SLOT].map(|slot| self.stack_in(slot)),
-        );
-        self.player_model.as_mut().unwrap().extra.held_arm_pose = poses;
     }
     /// `Entity.turn` for the player, by the mouse, a pad, the arrow keys or an
     /// agent's `turn`.
@@ -746,12 +798,6 @@ impl Game<'_> {
             self.native_player_turn(&mut xo, &mut yo, &mut cancel);
         }
         if cancel {
-            return;
-        }
-        if self.studio.flying() {
-            self.studio
-                .freecam
-                .turn((xo * 0.15) as f32, (yo * 0.15) as f32);
             return;
         }
         let pitch_o = self.player_model.as_ref().map(|m| m.previous_head_pitch);
@@ -772,11 +818,8 @@ impl Game<'_> {
             .riding
             .and_then(|id| self.boats.iter().find(|b| b.id == id))
         {
-            let delta = (self.yaw - b.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            let clamped = delta.clamp(-105.0, 105.0) - delta;
-            self.yaw += clamped;
             // clampRotation moves `yRotO` with the view.
-            self.rope_rot_old.0 += clamped;
+            self.rope_rot_old.0 += super::boats::clamp_rider_yaw(&mut self.yaw, b.yaw);
         }
     }
     /// What the player rides that sets their body's yaw: a boat's yaw, or a
@@ -788,22 +831,34 @@ impl Game<'_> {
             return Some(RiddenBody::Boat(b.yaw));
         }
         let m = self.mobs.iter().find(|m| m.id == id)?;
-        Some(RiddenBody::Living(m.body_yaw))
+        Some(RiddenBody::Living(
+            m.id,
+            m.previous_body_yaw,
+            m.body_yaw,
+            horizon_client::mobs::riders::positions_living_body(m),
+        ))
     }
     /// `Entity.setOldRot` after a server sets the player's rotation
-    /// (`handleRotatePlayer`): the model's head snaps to it instead of easing
-    /// in over the next tick.
-    pub(super) fn snap_player_model_pitch(&mut self) {
-        let pitch = self.pitch;
+    /// (`handleRotatePlayer`): the model's yaw snaps to it instead of easing
+    /// in over the next tick (`absSnapRotationTo` snaps both old rotations).
+    /// The head yaw is not touched: vanilla never writes `yHeadRot`/
+    /// `yHeadRotO` there (`Player.aiStep` sets `yHeadRot` on the next tick),
+    /// so the head eases into the new yaw over that tick, as
+    /// `tick_player_model`'s copy does here. The body's own yaw is not the
+    /// player's `yRot` and still eases in `tick_player_model`.
+    pub(super) fn snap_player_model_rotation(&mut self) {
+        let (yaw, pitch) = (self.yaw, self.pitch);
         if let Some(m) = self.player_model.as_mut() {
+            m.previous_yaw = yaw;
+            m.yaw = yaw;
             m.previous_head_pitch = pitch;
             m.head_pitch = pitch;
         }
     }
-    /// `LevelExtractor`'s skip of the camera entity: the player's own body
-    /// is drawn unless the camera is in first person, or while it sleeps.
+    /// `LevelExtractor`'s skip of the camera entity: the body shows for
+    /// detached views and sleepers.
     pub(super) fn own_body_in_view(&self) -> bool {
-        !self.camera_type.is_first_person() || self.sleeping.is_some() || self.studio.flying()
+        body_visible_in_view(self.view.detached, self.sleeping.is_some())
     }
     /// Whether the player's own model shows in the world view (its body or,
     /// while invisible, only its armour and held items).
@@ -880,7 +935,7 @@ impl Game<'_> {
         let body = self.own_body_visible();
         // The mods' pre hooks (`render_player_pre`, then `render_living_pre`), as for the other
         // players: a cancel skips the rest of this player's drawing and its post hooks, and the
-        // frame's later passes (flames, name tag) leave it out too.
+        // name tag pass leaves it out too. Its flames and shadow stay.
         let name = self.own_profile_name();
         let who = PlayerRender {
             name: &name,
@@ -903,10 +958,17 @@ impl Game<'_> {
         // What it wears and holds as a mod's `render_worn_equipment` lets it be drawn: its
         // armour, wings, held and head items read it; the screens' previews don't.
         let _equipment = self.mod_render_equipment(m, true, alpha as f32);
+        // The colour of its own model as a mod's `render_living_tint` gave it.
+        let _tint = self.mod_render_tint(m, true, alpha as f32);
+        let _model_posed = self.mod_model_posed_scope(true);
         // The mods' layers' posed parts, kept from the draw below while they want them.
         let mut parts = None;
+        let layer_plan = self.entity_layer_plan(m);
+        let _stock_layers = (!layer_plan.hidden.is_empty()).then(|| {
+            horizon_client::mobs::stock_layer_mask::StockLayerScope::enter(layer_plan.hidden)
+        });
         let layers = if shows(Layer::CustomLayers) {
-            self.mod_layers(m)
+            layer_plan.layers
         } else {
             None
         };
@@ -920,20 +982,26 @@ impl Game<'_> {
         // visibility (set by player_model_visibility) hides body parts, and
         // translucent_body marks the body OIT for the ghostly look. Only first
         // person without opt-in and dead players skip the world draw.
+        let dynamic_skin = m
+            .skin
+            .as_deref()
+            .and_then(|s| self.dynamic_textures.lookup(s).map(|(h, _)| h));
         if body || self.spectator() {
-            horizon_client::mobs::render::render_with_hidden(
-                m,
-                alpha as f32,
-                camera,
-                &lookup,
-                packed,
-                self.res.mob_data(),
-                &Default::default(),
-                &armor,
-                hidden,
-                want_parts.then_some(&mut parts),
-                out,
-            );
+            horizon_client::mobs::render::with_dynamic_skin(dynamic_skin, || {
+                horizon_client::mobs::render::render_with_hidden(
+                    m,
+                    alpha as f32,
+                    camera,
+                    &lookup,
+                    packed,
+                    self.res.mob_data(),
+                    &Default::default(),
+                    &armor,
+                    hidden,
+                    want_parts.then_some(&mut parts),
+                    out,
+                );
+            });
         } else {
             horizon_client::mobs::render::render_layers(
                 m,
@@ -993,11 +1061,23 @@ impl Game<'_> {
                 self.head_item_geometry(m, camera, alpha, packed, true, out);
             }
             // Mods' layers (`register_entity_layers`), over vanilla's.
+            let stock_context = crate::game::native_entity_layers::StockLayerContext {
+                hidden: layer_plan.hidden,
+                modded_renderer: false,
+                in_world: true,
+                invisible: self.own_invisible(),
+                hidden_parts: hidden,
+                first_person,
+                player_name: Some(&name),
+                local_player: true,
+                in_gui: false,
+            };
             self.mod_layer_geometry(
                 m,
                 Some(who),
                 parts,
                 layers,
+                stock_context,
                 alpha as f32,
                 camera,
                 packed,
@@ -1037,7 +1117,6 @@ impl Game<'_> {
     /// `extractEntityInInventoryFollowsMouse`: the player in the box
     /// `[x0, x1) x [y0, y1)`, `size` pixels per block, turned toward the
     /// cursor; drawn with a depth buffer and back-face culling.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_player_preview(
         &self,
         batch: &mut HudBatch,
@@ -1048,6 +1127,7 @@ impl Game<'_> {
         size: f32,
         offset_y: f32,
     ) {
+        let cursor = self.cursor.pixel();
         let Some(m) = self.player_model.as_ref() else {
             return;
         };
@@ -1059,12 +1139,14 @@ impl Game<'_> {
             return;
         }
         let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        let x_angle = ((cx - self.cursor.0) / 40.0).atan();
-        let y_angle = ((cy - self.cursor.1) / 40.0).atan();
+        let x_angle = ((cx - cursor.0) / 40.0).atan();
+        let y_angle = ((cy - cursor.1) / 40.0).atan();
         let mut m = m.clone();
         // `extractEntityInInventory` divides the size by the entity's scale: the
         // preview is the same size whatever the player's scale.
         m.extra.model_scale = 0.0;
+        m.extra.mount = None;
+        m.extra.vehicle_body = None;
         // The render state: still, facing out, the head toward the cursor.
         m.previous = m.position;
         m.body_yaw = 180.0 + x_angle * 20.0;
@@ -1079,25 +1161,40 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let mut verts = Vec::new();
+        let layer_plan = self.entity_layer_plan(&m);
+        let _stock_layers = (!layer_plan.hidden.is_empty()).then(|| {
+            horizon_client::mobs::stock_layer_mask::StockLayerScope::enter(layer_plan.hidden)
+        });
+        let mut parts = None;
+        let want_parts = layer_plan.layers.is_some();
         // A spectator preview still draws its own model: the poses'
         // visibility hides body parts, leaving the head and its layers.
         let body = self.own_body_visible() || self.spectator();
         let (data, armour) = (self.res.mob_data(), self.player_armor_layers());
+        let _model_posed = self.mod_model_posed_scope(true);
+        let dynamic_skin = m
+            .skin
+            .as_deref()
+            .and_then(|s| self.dynamic_textures.lookup(s).map(|(h, _)| h));
         // A screen preview: custom entity model animations see is_in_gui = 1.
         horizon_client::mobs::cem_anim::in_gui(|| {
             let light = 240 | 240 << 8;
             if body {
-                horizon_client::mobs::render::render_with(
-                    &m,
-                    1.0,
-                    camera,
-                    &lookup,
-                    light,
-                    data,
-                    &Default::default(),
-                    &armour,
-                    &mut verts,
-                );
+                horizon_client::mobs::render::with_dynamic_skin(dynamic_skin, || {
+                    horizon_client::mobs::render::render_with_hidden(
+                        &m,
+                        1.0,
+                        camera,
+                        &lookup,
+                        light,
+                        data,
+                        &Default::default(),
+                        &armour,
+                        Default::default(),
+                        want_parts.then_some(&mut parts),
+                        &mut verts,
+                    );
+                });
             } else {
                 horizon_client::mobs::render::render_layers(
                     &m,
@@ -1108,23 +1205,19 @@ impl Game<'_> {
                     data,
                     &Default::default(),
                     &armour,
-                    None,
+                    want_parts.then_some(&mut parts),
                     &mut verts,
                 );
             }
         });
         let chest = self.armor[1].as_ref().map(|s| &*s.item);
+        let name = self.own_profile_name();
         if !self.own_invisible() {
-            self.player_cape_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+            horizon_client::mobs::cem_anim::in_gui(|| {
+                self.player_cape_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+            });
         }
-        self.player_ears_geometry(
-            &m,
-            &self.own_profile_name(),
-            camera,
-            1.0,
-            240 | 240 << 8,
-            &mut verts,
-        );
+        self.player_ears_geometry(&m, &name, camera, 1.0, 240 | 240 << 8, &mut verts);
         let picture = horizon_hooks::players::Pass::Picture;
         self.own_layers_geometry(
             &m,
@@ -1139,11 +1232,47 @@ impl Game<'_> {
         // wings' faces show from both sides (the elytra texture is empty on
         // the face that looks at the body).
         let wings_start = verts.len();
-        self.player_elytra_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        horizon_client::mobs::cem_anim::in_gui(|| {
+            self.player_elytra_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        });
         let wings = wings_start..verts.len();
+        let mut redrawn = Vec::new();
         self.shoulder_parrots_geometry(&m, camera, 1.0, 240 | 240 << 8, &mut verts);
         self.held_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, None, &mut verts);
         self.head_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, &mut verts);
+        if layer_plan.layers.is_some() {
+            let who = PlayerRender {
+                name: &name,
+                local: true,
+            };
+            let stock_context = crate::game::native_entity_layers::StockLayerContext {
+                hidden: layer_plan.hidden,
+                modded_renderer: false,
+                in_world: false,
+                invisible: self.own_invisible(),
+                hidden_parts: Default::default(),
+                first_person: None,
+                player_name: Some(&name),
+                local_player: true,
+                in_gui: true,
+            };
+            redrawn = self.mod_layer_geometry(
+                &m,
+                Some(who),
+                parts,
+                layer_plan.layers,
+                stock_context,
+                1.0,
+                camera,
+                240 | 240 << 8,
+                &mut verts,
+            );
+        }
+        let wings = if redrawn.is_empty() {
+            std::slice::from_ref(&wings)
+        } else {
+            &redrawn[..]
+        };
         let height = if m.extra.crouching { 1.5 } else { 1.8 };
         // PictureInPictureRenderer: the box centre, (size, size, -size);
         // then the translation and Rz(pi) * Rx(y_angle * 20 degrees).
@@ -1157,7 +1286,7 @@ impl Game<'_> {
             .as_ref()
             .filter(|p| p.fire_ticks > 0 && !p.spectator)
             .map(|p| (p.dimensions.width, p.dimensions.height));
-        let glints = preview_glint_quads(&verts, gui, wings.clone(), self.glint_frame);
+        let glints = preview_glint_quads(&verts, gui, wings, self.glint_frame);
         let quads = player_preview_quads_no_cull(verts, gui, fire, &atlas.sprites, wings);
         emit_preview(batch, quads, glints, [x0, y0, x1, y1]);
     }
@@ -1175,6 +1304,10 @@ impl Game<'_> {
             );
         }
     }
+}
+
+fn body_visible_in_view(view_detached: bool, sleeping: bool) -> bool {
+    view_detached || sleeping
 }
 
 /// What a `WingsLayer` reads of its wearer's render state: a player's cape
@@ -1212,7 +1345,7 @@ fn has_wings_layer(species: horizon_client::mobs::Species) -> bool {
 
 impl Game<'_> {
     /// `WingsLayer` for a player wearing `chest`.
-    pub(super) fn player_elytra_geometry(
+    pub(in crate::game) fn player_elytra_geometry(
         &self,
         m: &Mob,
         chest: Option<&str>,
@@ -1221,18 +1354,27 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
+        if horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+            .contains(mod_api::StockLayer::Wings)
+        {
+            return;
+        }
         let stack = m
             .extra
             .slot_stack(horizon_items::equipment::CHEST)
             .filter(|s| chest == Some(&*s.item));
-        let base = horizon_client::mobs::render::base_transform(m, partial, camera);
+        let mut base = horizon_client::mobs::render::base_transform(m, partial, camera);
+        // The wings hang from the shoulders: a body a mod bent carries them on its chest.
+        if let Some(upper) = horizon_client::mobs::render::upper_body(m, self.res.mob_data()) {
+            base *= upper;
+        }
         let wearer = Wearer {
             cape: m.cape.as_deref(),
             baby: false,
             angles: m.extra.elytra.angles(partial),
             crouching: m.extra.crouching,
         };
-        self.worn_wings_geometry(chest, stack, wearer, base, light, out);
+        self.worn_wings_geometry(m, partial, chest, stack, wearer, base, light, out);
     }
     /// `HumanoidMobRenderer` adds a `WingsLayer`: a zombie, husk, drowned,
     /// zombie villager, skeleton, stray, wither skeleton, bogged, parched,
@@ -1247,7 +1389,10 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
-        if !has_wings_layer(m.species()) {
+        if !has_wings_layer(m.species())
+            || horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+                .contains(mod_api::StockLayer::Wings)
+        {
             return;
         }
         use horizon_client::mobs::finalize;
@@ -1263,12 +1408,23 @@ impl Game<'_> {
             angles: horizon_client::mobs::ElytraAnimation::RESTING,
             crouching: false,
         };
-        self.worn_wings_geometry(Some(&*stack.item), Some(&stack), wearer, base, light, out);
+        self.worn_wings_geometry(
+            m,
+            partial,
+            Some(&*stack.item),
+            Some(&stack),
+            wearer,
+            base,
+            light,
+            out,
+        );
     }
     /// `WingsLayer` for any wearer, as a mod's `render_worn_equipment` lets it draw:
     /// hidden, without its glint, or tinted.
     fn worn_wings_geometry(
         &self,
+        mob: &Mob,
+        partial: f32,
         chest: Option<&str>,
         stack: Option<&horizon_client::items::ItemStack>,
         wearer: Wearer<'_>,
@@ -1292,6 +1448,8 @@ impl Game<'_> {
         };
         let start = out.len();
         self.wings_geometry(
+            Some(mob),
+            partial,
             chest,
             stack,
             wearer.cape,
@@ -1323,9 +1481,10 @@ impl Game<'_> {
     /// elytra (`WingsLayer.getPlayerElytraTexture`). `stack` is the worn
     /// stack when known: an OptiFine CIT elytra rule for it replaces the
     /// texture, the cape's too, as OptiFine's `LayerElytra` does.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn wings_geometry(
         &self,
+        mob: Option<&Mob>,
+        partial: f32,
         chest: Option<&str>,
         stack: Option<&horizon_client::items::ItemStack>,
         cape: Option<&str>,
@@ -1360,14 +1519,39 @@ impl Game<'_> {
             return;
         };
         let sprites = &self.gui.atlas.sprites;
-        let rule = stack.and_then(|s| self.cit_worn_rule(horizon_client::cit::Kind::Elytra, s));
-        let rect = horizon_client::cit_armor::wings(rule, cape, |s| sprites.get(s));
-        let (Some(model), Some(rect)) = (
+        let layer_key = if baby {
+            "elytra_baby#main"
+        } else {
+            "elytra#main"
+        };
+        let cem = self
+            .res
+            .mob_data()
+            .cem
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Without a wearer (an armor stand) there is no animation context: keep vanilla wings.
+        let custom = match mob {
+            Some(m) if !cem.is_empty() => cem.layer_of(layer_key, m),
+            _ => None,
+        };
+        let Some(model) = custom.map(|c| c.model.as_ref()).or_else(|| {
             assets
                 .player
-                .get(if baby { "elytra_baby" } else { "elytra" }),
-            rect.or_else(|| sprites.get(texture)),
-        ) else {
+                .get(if baby { "elytra_baby" } else { "elytra" })
+        }) else {
+            return;
+        };
+        let rule = stack.and_then(|s| self.cit_worn_rule(horizon_client::cit::Kind::Elytra, s));
+        let rule_rect = horizon_client::cit_armor::wings(rule, cape, |s| sprites.get(s));
+        let drawn_texture = custom
+            .and_then(|c| c.texture_for(texture))
+            .filter(|t| sprites.get(*t).is_some())
+            .unwrap_or(texture);
+        let Some(rect) = rule_rect
+            .or_else(|| sprites.get(drawn_texture))
+            .or_else(|| sprites.get(texture))
+        else {
             return;
         };
         let base = base * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.125));
@@ -1375,23 +1559,60 @@ impl Game<'_> {
             let mut p = part.pose;
             if part.name == "left_wing" || part.name == "right_wing" {
                 let invert = if part.name == "left_wing" { 1.0 } else { -1.0 };
-                p[1] = if crouching { 3.0 } else { 0.0 };
+                p[1] = if crouching {
+                    3.0 + horizon_client::mobs::anim::legacy_crouch_attachment_y()
+                } else {
+                    0.0
+                };
                 p[3] = angles[0];
                 p[4] = invert * angles[1];
                 p[5] = invert * angles[2];
             }
             p
         };
-        horizon_client::mobs::render_model(
+        // The elytra is an equipment model posed by this path alone: a CEM layer
+        // runs its own animation after the vanilla wing pose, and when a mod
+        // listens, `living_model_posed` can edit the result. Draw both the base
+        // and emissive passes from the complete poses so CEM visibility holds.
+        let mut poses = horizon_client::mobs::anim::Poses::new(model);
+        fn apply(
+            part: &horizon_client::mobs::Part,
+            poses: &mut horizon_client::mobs::anim::Poses,
+            pose: &dyn Fn(&horizon_client::mobs::Part) -> [f32; 9],
+        ) {
+            poses.get(&part.name).copy_from_slice(&pose(part));
+            for child in &part.children {
+                apply(child, poses, pose);
+            }
+        }
+        apply(model, &mut poses, &pose);
+        if let (Some(m), Some(c)) = (mob, custom) {
+            let s = horizon_client::mobs::anim::state(m, partial);
+            if let Some(animation) = c.animation.as_ref() {
+                animation.run(m, &s, &mut poses);
+            }
+        }
+        if let Some(mob) = mob {
+            horizon_client::mobs::render::fire_living_model_posed(
+                mob, partial, layer_key, model, &mut poses,
+            );
+        }
+        horizon_client::mobs::render::draw(
             model,
             base,
-            &pose,
+            &poses,
             [rect.u0, rect.v0, rect.u1, rect.v1],
+            0xFFFF_FFFF,
             light,
             overlay,
             out,
         );
         // The elytra texture's OptiFine emissive overlay (not a cape's), full bright.
+        let emissive_texture: &str = if rule_rect.is_some() {
+            texture
+        } else {
+            drawn_texture
+        };
         let glow = cape
             .and_then(|c| sprites.get(c))
             .is_none()
@@ -1403,17 +1624,18 @@ impl Game<'_> {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 emissive
-                    .overlay(texture)
+                    .overlay(emissive_texture)
                     .and_then(|e| sprites.get(e))
                     .copied()
             })
             .flatten();
         if let Some(g) = glow {
-            horizon_client::mobs::render_model(
+            horizon_client::mobs::render::draw(
                 model,
                 base,
-                &pose,
+                &poses,
                 [g.u0, g.v0, g.u1, g.v1],
+                0xFFFF_FFFF,
                 horizon_client::mobs::render::FULL_BRIGHT,
                 0,
                 out,
@@ -1422,7 +1644,7 @@ impl Game<'_> {
     }
     /// `CapeLayer` for a player wearing `chest`: no cape under an elytra's
     /// wings, and moved out over a chestplate.
-    pub(super) fn player_cape_geometry(
+    pub(in crate::game) fn player_cape_geometry(
         &self,
         m: &Mob,
         chest: Option<&str>,
@@ -1431,11 +1653,33 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
-        let Some(rect) = m
-            .cape
-            .as_deref()
-            .and_then(|c| self.gui.atlas.sprites.get(c))
-        else {
+        if horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+            .contains(mod_api::StockLayer::Cape)
+        {
+            return;
+        }
+        let sprites = &self.gui.atlas.sprites;
+        let rect = {
+            let cem = self
+                .res
+                .mob_data()
+                .cem
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let custom = (!cem.is_empty())
+                .then(|| cem.layer_of("player#cape", m))
+                .flatten();
+            custom
+                .and_then(|c| {
+                    m.cape
+                        .as_deref()
+                        .and_then(|cape| c.texture_for(cape))
+                        .and_then(|texture| sprites.get(texture))
+                })
+                .or_else(|| m.cape.as_deref().and_then(|c| sprites.get(c)))
+                .map(|r| [r.u0, r.v0, r.u1, r.v1])
+        };
+        let Some(rect) = rect else {
             return;
         };
         if m.is_invisible() {
@@ -1466,15 +1710,16 @@ impl Game<'_> {
             m,
             partial,
             base,
-            [rect.u0, rect.v0, rect.u1, rect.v1],
+            rect,
             light,
             self.res.mob_data(),
+            &|name| sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]),
             out,
         );
     }
     /// `Deadmau5EarsLayer` (`AbstractClientPlayer.showExtraEars`): the ears
     /// of a player whose profile name is `deadmau5`, in the player's skin.
-    pub(super) fn player_ears_geometry(
+    pub(in crate::game) fn player_ears_geometry(
         &self,
         m: &Mob,
         name: &str,
@@ -1483,31 +1728,81 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
-        if name != "deadmau5" {
+        if name != "deadmau5"
+            || horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+                .contains(mod_api::StockLayer::Deadmau5Ears)
+        {
             return;
         }
-        let sprites = &self.gui.atlas.sprites;
-        // The body's own fallback: a skin with no sprite draws the default.
-        let Some(rect) = m
+        let (uv, dynamic_handle) = if let Some((handle, _)) = m
             .skin
             .as_deref()
-            .and_then(|s| sprites.get(s))
-            .or_else(|| sprites.get(&m.kind.texture))
-        else {
-            return;
+            .and_then(|s| self.dynamic_textures.lookup(s))
+        {
+            ([0.0, 0.0, 1.0, 1.0], Some(handle))
+        } else {
+            let sprites = &self.gui.atlas.sprites;
+            // The body's own fallback: a skin with no sprite draws the default.
+            let Some(rect) = m
+                .skin
+                .as_deref()
+                .and_then(|s| sprites.get(s))
+                .or_else(|| sprites.get(&m.kind.texture))
+            else {
+                return;
+            };
+            ([rect.u0, rect.v0, rect.u1, rect.v1], None)
         };
+        let start = out.len();
         horizon_client::mobs::render::ears(
             m,
             partial,
             horizon_client::mobs::render::base_transform(m, partial, camera),
-            [rect.u0, rect.v0, rect.u1, rect.v1],
+            uv,
             light,
             self.res.mob_data(),
             out,
         );
+        if let Some(handle) = dynamic_handle {
+            let glint_uv = horizon_client::gfx::encode_dynamic_texture_handle(handle);
+            for v in &mut out[start..] {
+                v.layer = (v.layer & !0xffff) | horizon_client::gfx::DYNAMIC_OPAQUE_OVERLAY;
+                v.glint_uv = glint_uv;
+            }
+        }
+    }
+    /// Extract held-arm poses for this frame's draws: the local player model,
+    /// then every humanoid mob and remote player (`AvatarRenderer.extractRenderState`
+    /// and `HumanoidMobRenderer.extractRenderState`).
+    pub(in crate::game) fn extract_arm_poses(&mut self) {
+        self.extract_player_arm_poses();
+        self.extract_remote_arm_poses();
+    }
+    /// Extract held-arm poses for the local player model before this frame's draws.
+    pub(in crate::game) fn extract_player_arm_poses(&mut self) {
+        if self.player_model.is_none() {
+            return;
+        }
+        // One snapshot for the hook's stacks and the poses they select: a hand
+        // filled between ticks (a creative number-key swap) is in the stacks
+        // this frame, so the model's equipment mirrors them before
+        // `humanoid_arm_poses` reads it, without advancing the model tick.
+        let main = self.inventory[self.selected].clone();
+        let off = self.offhand.as_ref().map(|s| s.item.clone());
+        {
+            let m = self.player_model.as_mut().unwrap();
+            m.extra.set_main_hand_stack(main);
+            m.extra.set_slot_id(horizon_items::equipment::OFFHAND, off);
+        }
+        let poses = self.held_arm_poses_with_stacks(
+            self.own_entity_id() as u32,
+            self.player_model.as_ref().unwrap(),
+            [self.selected, super::shield::OFFHAND_SLOT].map(|slot| self.stack_in(slot)),
+        );
+        self.player_model.as_mut().unwrap().extra.held_arm_pose = poses;
     }
     /// Decide in the render layer, fire with a ClientHost, then stage the answer
-    /// on this tick's model. Stack snapshots are converted only with subscribers.
+    /// on this frame's model. Stack snapshots are converted only with subscribers.
     pub(super) fn held_arm_poses(
         &self,
         entity_id: u32,
@@ -1557,6 +1852,7 @@ impl Game<'_> {
             use_animation: m.extra.use_animation,
             main_arm_pose: main_arm_pose.try_into_api().unwrap(),
             off_arm_pose: off_arm_pose.try_into_api().unwrap(),
+            is_swinging: m.is_swinging(),
         };
         for ((pose, stack), hand) in poses
             .iter_mut()
@@ -1588,7 +1884,7 @@ impl Game<'_> {
     /// `ArrowLayer` and `BeeStingerLayer` (`StuckInBodyLayer`) for a player:
     /// the arrows and bee stingers stuck in the body, placed from the entity
     /// id `id`.
-    pub(super) fn stuck_in_body_geometry(
+    pub(in crate::game) fn stuck_in_body_geometry(
         &self,
         m: &Mob,
         id: i32,
@@ -1597,16 +1893,25 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
+        let hidden_stock = horizon_client::mobs::stock_layer_mask::hidden_stock_layers();
         let sprites = &self.gui.atlas.sprites;
         let layers = [
             (
-                m.extra.stuck.arrows,
+                if hidden_stock.contains(mod_api::StockLayer::Arrow) {
+                    0
+                } else {
+                    m.extra.stuck.arrows
+                },
                 false,
                 self.arrow_model.as_ref(),
                 "entity/projectiles/arrow",
             ),
             (
-                m.extra.stuck.stingers,
+                if hidden_stock.contains(mod_api::StockLayer::BeeStinger) {
+                    0
+                } else {
+                    m.extra.stuck.stingers
+                },
                 true,
                 self.bee_stinger_model.as_ref(),
                 "entity/bee/bee_stinger",
@@ -1633,7 +1938,7 @@ impl Game<'_> {
     }
     /// `ParrotOnShoulderLayer`: the parrots the player keeps in its
     /// `ShoulderEntityLeft` and `ShoulderEntityRight` (game/mobs/shoulders.rs).
-    pub(super) fn shoulder_parrots_geometry(
+    pub(in crate::game) fn shoulder_parrots_geometry(
         &self,
         m: &Mob,
         camera: glam::DVec3,
@@ -1641,6 +1946,11 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
+        if horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+            .contains(mod_api::StockLayer::ParrotOnShoulder)
+        {
+            return;
+        }
         let Some(parrot) = self.res.mob_types().get("minecraft:parrot") else {
             return;
         };
@@ -1657,7 +1967,7 @@ impl Game<'_> {
     }
     /// `SpinAttackEffectLayer`: Riptide's two boxes turning around a spinning
     /// player (`SpinAttackEffectModel.setupAnim`).
-    pub(super) fn spin_attack_geometry(
+    pub(in crate::game) fn spin_attack_geometry(
         &self,
         m: &Mob,
         camera: glam::DVec3,
@@ -1665,7 +1975,10 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
     ) {
-        if !m.extra.auto_spin_attack {
+        if !m.extra.auto_spin_attack
+            || horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+                .contains(mod_api::StockLayer::SpinAttackEffect)
+        {
             return;
         }
         let (Some(model), Some(rect)) = (
@@ -1710,13 +2023,15 @@ pub(super) fn entity_in_ui_shade(normal: glam::Vec3) -> f32 {
     (light * 0.6 + 0.4).min(1.0)
 }
 
+pub(super) type PreviewQuad = (f32, [[f32; 3]; 4], [[f32; 2]; 4], u32, Option<u32>);
+
 pub(super) fn player_preview_quads(
     verts: Vec<horizon_client_render::render_geometry::Vertex>,
     gui: glam::Mat4,
     fire: Option<(f32, f32)>,
     sprites: &std::collections::HashMap<String, horizon_client::hud::Rect>,
-) -> Vec<(f32, [[f32; 3]; 4], [[f32; 2]; 4], u32)> {
-    player_preview_quads_no_cull(verts, gui, fire, sprites, 0..0)
+) -> Vec<PreviewQuad> {
+    player_preview_quads_no_cull(verts, gui, fire, sprites, &[])
 }
 
 /// `player_preview_quads` where the faces of the vertices in `no_cull` are
@@ -1727,8 +2042,8 @@ pub(super) fn player_preview_quads_no_cull(
     gui: glam::Mat4,
     fire: Option<(f32, f32)>,
     sprites: &std::collections::HashMap<String, horizon_client::hud::Rect>,
-    no_cull: std::ops::Range<usize>,
-) -> Vec<(f32, [[f32; 3]; 4], [[f32; 2]; 4], u32)> {
+    no_cull: &[std::ops::Range<usize>],
+) -> Vec<PreviewQuad> {
     let flame_start = verts.len();
     if let Some((width, height)) = fire {
         horizon_client::fire_render::flames(
@@ -1742,14 +2057,17 @@ pub(super) fn player_preview_quads_no_cull(
             &mut verts,
         );
     }
-    let mut quads: Vec<(f32, [[f32; 3]; 4], [[f32; 2]; 4], u32)> = Vec::new();
+    let mut quads: Vec<PreviewQuad> = Vec::new();
     for (index, q) in verts.as_chunks::<4>().0.iter().enumerate() {
+        if q[0].layer & 0xffff == horizon_client::mobs::render::ARMOR_GLINT_ONLY {
+            continue;
+        }
         let p: [glam::Vec3; 4] =
             std::array::from_fn(|i| gui.transform_point3(glam::Vec3::from_array(q[i].pos)));
         let n = (p[1] - p[0]).cross(p[2] - p[0]);
         // The winding gives inward normals: faces with n.z >= 0 point away.
         let back = n.z >= 0.0;
-        if back && !no_cull.contains(&(index * 4)) {
+        if back && !no_cull.iter().any(|range| range.contains(&(index * 4))) {
             continue;
         }
         let n = n.normalize_or_zero();
@@ -1768,7 +2086,9 @@ pub(super) fn player_preview_quads_no_cull(
             pos.reverse();
             uv.reverse();
         }
-        quads.push((depth, pos, uv, color));
+        let dynamic_handle = horizon_client::gfx::is_dynamic_overlay(q[0].layer)
+            .then(|| horizon_client::gfx::dynamic_texture_handle(&q[0]));
+        quads.push((depth, pos, uv, color, dynamic_handle));
     }
     // Keep far-to-near order for translucent faces; opaque overlap uses depth.
     quads.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1790,7 +2110,7 @@ pub(super) type PreviewGlint = ([[f32; 3]; 4], [[f32; 2]; 4], [[f32; 2]; 4], boo
 pub(super) fn preview_glint_quads(
     verts: &[horizon_client::mesher::Vertex],
     gui: glam::Mat4,
-    no_cull: std::ops::Range<usize>,
+    no_cull: &[std::ops::Range<usize>],
     frame: horizon_client::item_render::GlintFrame,
 ) -> Vec<PreviewGlint> {
     let armor_glint = horizon_client::item_render::Glint {
@@ -1802,14 +2122,15 @@ pub(super) fn preview_glint_quads(
     let mut out = Vec::new();
     for (index, q) in verts.as_chunks::<4>().0.iter().enumerate() {
         let armor = match q[0].layer & 0xffff {
-            horizon_client::mobs::render::ARMOR_GLINT => true,
+            horizon_client::mobs::render::ARMOR_GLINT
+            | horizon_client::mobs::render::ARMOR_GLINT_ONLY => true,
             7 | 8 | horizon_client::gfx::TRANSLUCENT_GLINT_ITEM_OVERLAY => false,
             _ => continue,
         };
         let p: [glam::Vec3; 4] =
             std::array::from_fn(|i| gui.transform_point3(glam::Vec3::from_array(q[i].pos)));
         let back = (p[1] - p[0]).cross(p[2] - p[0]).z >= 0.0;
-        if back && !no_cull.contains(&(index * 4)) {
+        if back && !no_cull.iter().any(|range| range.contains(&(index * 4))) {
             continue;
         }
         let mut pos = p.map(|v| v.to_array());
@@ -1836,19 +2157,25 @@ pub(super) fn preview_glint_quads(
 /// same pass.
 pub(super) fn emit_preview(
     batch: &mut horizon_client::hud::HudBatch,
-    quads: Vec<(f32, [[f32; 3]; 4], [[f32; 2]; 4], u32)>,
+    quads: Vec<PreviewQuad>,
     glints: Vec<PreviewGlint>,
     clip: [f32; 4],
 ) {
     let start = batch.vertices.len();
-    for (_, p, uv, color) in quads {
+    let mut has_dynamic = false;
+    for &(_, p, uv, color, handle) in &quads {
         batch.quad_3d(p, uv, color);
+        has_dynamic |= handle.is_some();
     }
     let glint = batch.vertices.len();
     for (p, uv, glint_uv, armor) in glints {
         batch.quad_3d_glint(p, uv, glint_uv, armor);
     }
-    batch.depth_glint_since(start, glint, clip);
+    if has_dynamic {
+        batch.depth_materials_glint_since(start, glint, clip, quads.iter().map(|q| q.4));
+    } else {
+        batch.depth_glint_since(start, glint, clip);
+    }
 }
 
 /// `Entity.turn` adds the turn to `xRotO` as well as to `xRot`, so the local
@@ -1929,6 +2256,12 @@ fn player_walk_distance(from: Vec3, to: Vec3) -> f32 {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+    #[test]
+    fn a_detached_first_person_camera_shows_the_player_body() {
+        assert!(!body_visible_in_view(false, false));
+        assert!(body_visible_in_view(true, false));
+        assert!(body_visible_in_view(false, true));
+    }
     #[test]
     fn a_spectators_own_model_stays_out_of_a_shader_packs_shadow_pass() {
         // First person, a shader pack whose shadow pass draws the player: a spectator's head
@@ -2052,7 +2385,7 @@ mod preview_tests {
         let quads = player_preview_quads(verts, glam::Mat4::IDENTITY, None, &Default::default());
         assert_eq!(quads.len(), 2);
         let mut batch = HudBatch::scratch([320, 240]);
-        for (_, p, uv, color) in quads {
+        for (_, p, uv, color, _) in quads {
             batch.quad_3d(p, uv, color);
         }
         // Its centre is outside this scissor; the visible part must still be drawn.
@@ -2089,18 +2422,69 @@ mod preview_tests {
         let gui = glam::Mat4::IDENTITY;
         let culled = player_preview_quads(verts.clone(), gui, None, &sprites);
         assert_eq!(culled.len(), 1);
-        let kept = player_preview_quads_no_cull(verts.clone(), gui, None, &sprites, 4..8);
+        let kept = player_preview_quads_no_cull(
+            verts.clone(),
+            gui,
+            None,
+            &sprites,
+            std::slice::from_ref(&(4..8)),
+        );
         assert_eq!(kept.len(), 2);
         // The first face is outside the range and still culled when it looks away.
-        let first_away = player_preview_quads_no_cull(verts, gui, None, &sprites, 0..0);
+        let first_away = player_preview_quads_no_cull(verts, gui, None, &sprites, &[]);
         assert_eq!(first_away.len(), 1);
+    }
+
+    #[test]
+    fn dynamic_skin_preview_emits_depth_dynamic_texture_alongside_atlas_quads() {
+        use horizon_client::hud::{Blend, HudBatch};
+        use horizon_client_render::render_geometry::Vertex;
+        let face = |z: f32, layer: u32, handle: u32| {
+            [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]].map(|[x, y]| Vertex {
+                pos: [x, y, z],
+                uv: [0.0, 0.0],
+                layer,
+                color: u32::MAX,
+                light: 0,
+                normal: [0; 4],
+                glint_uv: if handle == 0 {
+                    [0.0, 0.0]
+                } else {
+                    horizon_client::gfx::encode_dynamic_texture_handle(handle)
+                },
+            })
+        };
+        let verts: Vec<_> = face(0.0, horizon_client::gfx::DYNAMIC_TRANSLUCENT_OVERLAY, 42)
+            .into_iter()
+            .chain(face(1.0, 0, 0))
+            .collect();
+        let quads = player_preview_quads(verts, glam::Mat4::IDENTITY, None, &Default::default());
+        assert_eq!(quads.len(), 2);
+        let mut batch = HudBatch::scratch([320, 240]);
+        emit_preview(&mut batch, quads, Vec::new(), [0.0, 0.0, 64.0, 64.0]);
+        assert!(
+            batch
+                .blends
+                .iter()
+                .any(|(_, b)| matches!(b, Blend::DepthDynamicTexture(_, 42, Some(_))))
+        );
+        assert!(
+            batch
+                .blends
+                .iter()
+                .any(|(_, b)| matches!(b, Blend::DepthScene { .. }))
+        );
     }
 
     /// #12666: enchanted armour glints on the inventory's player as in the
     /// world: `armorCutoutNoCullGlint` layers and foil items get a glint face.
     #[test]
     fn the_preview_glints_its_enchanted_armour_and_items() {
-        use horizon_client::{item_render::GlintFrame, mesher::Vertex, mobs::render::ARMOR_GLINT};
+        use horizon_client::{
+            item_render::GlintFrame,
+            mesher::Vertex,
+            mobs::render::{ARMOR_GLINT, ARMOR_GLINT_ONLY},
+        };
         let face = |layer: u32, glint_uv: [f32; 2]| {
             [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]].map(|[x, y]| Vertex {
                 pos: [x, y, 0.0],
@@ -2121,6 +2505,8 @@ mod preview_tests {
             // The upper bits carry the HDR tier, not the overlay.
             face(ARMOR_GLINT | 1 << 16, [0.25, 0.75]),
             away,
+            // A hidden armour base leaves its standalone foil as a glint face.
+            face(ARMOR_GLINT_ONLY, [0.25, 0.75]),
         ]
         .into_iter()
         .flatten()
@@ -2132,9 +2518,9 @@ mod preview_tests {
             sprite: true,
         };
         let gui = glam::Mat4::IDENTITY;
-        let glints = preview_glint_quads(&verts, gui, 0..0, frame);
+        let glints = preview_glint_quads(&verts, gui, &[], frame);
         // The plain face has none; the armour face looking away is culled.
-        assert_eq!(glints.len(), 3);
+        assert_eq!(glints.len(), 4);
         let armor = horizon_client::item_render::Glint {
             speed: 0.5,
             alpha: 0.75,
@@ -2150,9 +2536,12 @@ mod preview_tests {
         // The item's glint UV is already transformed.
         assert_eq!((glints[1].2[0], glints[1].3), ([3.0, 4.0], false));
         assert!(glints[2].3);
+        // The standalone foil is an armour glint face, its UV scrolled as armour.
+        assert!(glints[3].3);
+        assert_eq!(glints[3].2[0], armor.uv([0.25, 0.75]));
         // A no-cull (wings) face that looks away keeps its glint, turned.
-        let kept = preview_glint_quads(&verts, gui, 16..20, frame);
-        assert_eq!(kept.len(), 4);
+        let kept = preview_glint_quads(&verts, gui, std::slice::from_ref(&(16..20)), frame);
+        assert_eq!(kept.len(), 5);
         assert_eq!(kept[3].0[0], verts[16 + 3].pos);
     }
 
@@ -2242,11 +2631,11 @@ mod preview_tests {
     #[test]
     fn an_invisible_body_keeps_its_armour() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         let Some(kind) = player_type(&root) else {
             return;
         };
-        let m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
         let armour = [(&*kind.model, [0.5, 0.5, 0.75, 0.75], u32::MAX, 0, false)];
         let atlas = |_: &str| Some([0.0, 0.0, 0.25, 0.25]);
         let data = horizon_client::mobs::MobData {
@@ -2303,14 +2692,13 @@ mod preview_tests {
         assert!(hidden.iter().all(|v| v.uv[0] >= 0.5), "only the armour");
         assert_eq!(hidden.len() * 2, shown.len());
         // AvatarRenderer.shouldRenderLayers: a spectator has no armour layer.
-        let mut ghost = m.clone();
-        ghost.extra.spectator = true;
-        assert!(!horizon_client::mobs::render::layers_shown(&ghost));
+        m.extra.spectator = true;
+        assert!(!horizon_client::mobs::render::layers_shown(&m));
         let mut with_armour = Vec::new();
         let mut without = Vec::new();
         for (armour, out) in [(&armour[..], &mut with_armour), (&[][..], &mut without)] {
             horizon_client::mobs::render::render_layers(
-                &ghost,
+                &m,
                 1.0,
                 glam::DVec3::ZERO,
                 &atlas,

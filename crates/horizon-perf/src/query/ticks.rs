@@ -13,13 +13,13 @@ fn unit_row(u: &TickUnit) -> Row {
         id: ids::tick(u.counter),
         t: num(u.t),
         wall_ms: num(u.wall_ms),
-        cpu_ms: num(u.cpu_ms),
+        cpu_ms: u.cpu_ms.map(num),
         before_capture: u.t < 0.0,
         complete: u.complete,
         spans: u
             .spans
             .iter()
-            .map(|s| TickSpanRow(s.name.clone(), s.depth, num(s.wall_ms), num(s.cpu_ms)))
+            .map(|s| TickSpanRow(s.name.clone(), s.depth, num(s.wall_ms), s.cpu_ms.map(num)))
             .collect(),
         hot: Vec::new(),
         samples_from: None,
@@ -45,12 +45,20 @@ fn unit_label(side: Side) -> Unit {
     }
 }
 
+fn selected_units(ctx: &Ctx, side: Side) -> Result<Vec<TickUnit>, QueryError> {
+    let view = &ctx.views[0];
+    if ctx.q.filters.thread.is_some() {
+        Ok(view.thread_units(side, View::main_unit(side), Some(ctx.thread(0, side)?)))
+    } else {
+        Ok(view.tick_units(side, View::main_unit(side)))
+    }
+}
+
 /// The worst ticks or frames with their span trees: the summary's worst, the live slow events, then the ring from before the capture.
 pub(super) fn ticks(ctx: &Ctx) -> Result<Reply, QueryError> {
     let side = ctx.side(0)?;
     let window = ctx.window(0, side, f64::NEG_INFINITY)?;
-    let mut units: Vec<TickUnit> = ctx.views[0]
-        .tick_units(side, View::main_unit(side))
+    let mut units: Vec<TickUnit> = selected_units(ctx, side)?
         .into_iter()
         .filter(|u| window.contains(u.t) && ctx.q.over.is_none_or(|over| u.wall_ms > over))
         .collect();
@@ -75,7 +83,7 @@ pub(super) fn tick(ctx: &Ctx) -> Result<Reply, QueryError> {
         arg.strip_prefix("k:").unwrap_or(arg).parse().map_err(|_| {
             QueryError::new(format!("{arg} is not a tick id; expected k:<counter>"))
         })?;
-    let units = ctx.views[0].tick_units(side, View::main_unit(side));
+    let units = selected_units(ctx, side)?;
     let Some(found) = units.iter().find(|u| u.counter == counter) else {
         let mut worst: Vec<&TickUnit> = units.iter().collect();
         worst.sort_by(|a, b| b.wall_ms.total_cmp(&a.wall_ms));
@@ -94,6 +102,7 @@ pub(super) fn tick(ctx: &Ctx) -> Result<Reply, QueryError> {
     };
     let mut row = unit_row(found);
     if let (Row::Tick(tick), true) = (&mut row, found.t >= 0.0)
+        && ctx.thread(0, side).ok() == ctx.views[0].resolve_thread(side, None).ok()
         && let Some(slow_over_ms) =
             Samples::new(&ctx.views[0], side).map(|s| f64::from(s.profile.slow_over_ms))
         && let Some((hot, covered)) = profile::hot_around(

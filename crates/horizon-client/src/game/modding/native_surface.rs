@@ -81,6 +81,7 @@ mod tests {
             fire_ticks: 0,
             id: 8,
             stack: horizon_client::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:stone".into(),
                 count: 1,
                 damage: 0,
@@ -92,6 +93,7 @@ mod tests {
             previous: at,
             velocity: Vec3::new(0.2, -0.04, 0.0),
             on_ground: true,
+            support: Default::default(),
             fall_distance: 0.0,
             age: 0,
             pickup_delay: 0,
@@ -106,6 +108,7 @@ mod tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         };
         let step = item.tick_move(
             &game.world,
@@ -124,6 +127,7 @@ mod tests {
             game.res.facts(),
             false,
             step,
+            Some(game.world_movement()),
             &game.loop_context
         ));
         let mut orb = ExperienceOrb::new(9, at, Vec3::new(0.2, 0.0, 0.0), 1);
@@ -133,7 +137,7 @@ mod tests {
             game.res.facts(),
             game.collision,
             None,
-            false,
+            true,
             &mut || 0.0,
             None,
             &game.motion.fluids,
@@ -210,7 +214,7 @@ mod tests {
                         &mut scene,
                         game.res.facts(),
                         &game.motion.climbing,
-                        false,
+                        StandMedium::Air,
                         None,
                         &[],
                         &game.loop_context,

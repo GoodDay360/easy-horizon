@@ -286,28 +286,30 @@ fn each_pass_declares_what_it_lists() {
     };
     let before = prelude(StageKind::BeforeWorld, "cache_update.wgsl");
     assert!(
-        before.contains("@group(3) @binding(64) var<storage, read_write> cache: array<vec4<u32>>;")
+        before.contains("@group(3) @binding(96) var<storage, read_write> cache: array<vec4<u32>>;")
     );
     assert!(!before.contains("ray_length") && !before.contains("scene_color"));
     let ray = prelude(StageKind::Compute, "ray_length.wgsl");
     assert!(
-        ray.contains("@group(3) @binding(68) var ray_length: texture_storage_2d<r32float, write>;")
+        ray.contains(
+            "@group(3) @binding(100) var ray_length: texture_storage_2d<r32float, write>;"
+        )
     );
     assert!(!ray.contains("cache") && !ray.contains("PostInput"));
     let denoise = prelude(StageKind::Post, "denoise.wgsl");
     for line in [
-        "@group(3) @binding(64) var<storage, read> cache: array<vec4<u32>>;",
-        "@group(3) @binding(67) var exposure_previous: texture_2d<f32>;",
-        "@group(3) @binding(68) var ray_length: texture_2d<f32>;",
-        "@group(3) @binding(69) var ray_length_previous: texture_2d<f32>;",
-        "@group(3) @binding(71) var radiance_previous: texture_2d<f32>;",
+        "@group(3) @binding(96) var<storage, read> cache: array<vec4<u32>>;",
+        "@group(3) @binding(99) var exposure_previous: texture_2d<f32>;",
+        "@group(3) @binding(100) var ray_length: texture_2d<f32>;",
+        "@group(3) @binding(101) var ray_length_previous: texture_2d<f32>;",
+        "@group(3) @binding(103) var radiance_previous: texture_2d<f32>;",
     ] {
         assert!(denoise.contains(line), "{line}");
     }
     // Its output is its attachment, not a texture it reads.
     assert!(!denoise.contains("var radiance:"));
     let light = prelude(StageKind::Post, "light.wgsl");
-    assert!(light.contains("@group(3) @binding(70) var radiance: texture_2d<f32>;"));
+    assert!(light.contains("@group(3) @binding(102) var radiance: texture_2d<f32>;"));
 }
 
 /// What a runtime builds its layouts from, `kept_bindings`, is what each pass's module declares:
@@ -394,6 +396,90 @@ fn an_atomic_buffer_is_atomic_only_where_written() {
     assert!(before.contains("var<storage, read_write> counts: array<atomic<u32>>;"));
     let post = compose(&p, StageKind::Post, "show.wgsl").text;
     assert!(post.contains("var<storage, read> counts: array<u32>;"));
+}
+
+/// `photons`, an `atomic<f32>` buffer a `[[before_world]]` pass writes (`count`) and the last
+/// pass reads.
+fn splatting(count: &str) -> Pack {
+    let manifest = format!(
+        "{}[[before_world]]\nfile = \"splat.wgsl\"\ndispatch = [64, 1, 1]\nworkgroup = [64, 1, 1]\n\
+         writes = [\"photons\"]\n[[post]]\nfile = \"show.wgsl\"\nreads = [\"photons\"]\n",
+        resource("photons", "buffer = 256\nelement = \"atomic<f32>\"")
+    );
+    let splat = format!("fn compute(input: ComputeInput) {{\n    {count}\n}}\n");
+    let show = "fn post(input: PostInput) -> vec4<f32> {\n    \
+                return input.color * photons[0] * f32(frame.has_float_atomics);\n}\n";
+    pack(&manifest, &[("splat.wgsl", &splat), ("show.wgsl", show)])
+}
+
+/// One file runs on every device: it adds by compare and swap on the values' bits, and where the
+/// device has float atomics the same file is built on those.
+#[test]
+fn a_float_atomic_buffer_is_written_through_functions_built_for_either_device() {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let p = splatting(
+        "if input.cell.x == 0u { photons_store(1u, photons_load(0u)); }\n    \
+         photons_add(input.cell.x % 4u, 0.5);",
+    );
+    let before = compose(&p, StageKind::BeforeWorld, "splat.wgsl").text;
+    assert!(before.contains("var<storage, read_write> horizon_photons: array<atomic<u32>>;"));
+    let post = compose(&p, StageKind::Post, "show.wgsl").text;
+    assert!(post.contains("var<storage, read> photons: array<f32>;"));
+    let report = check(&p).unwrap();
+    let stage = |kind| report.stages.iter().find(|s| s.kind == kind).unwrap();
+    assert!(stage(StageKind::Post).float_atomics.is_none());
+    let splat = stage(StageKind::BeforeWorld);
+    let native = splat.float_atomics.as_ref().unwrap();
+    assert!(native.scene.is_none());
+    let valid = |module, capabilities| {
+        Validator::new(
+            ValidationFlags::all(),
+            Capabilities::default() | capabilities,
+        )
+        .validate(module)
+    };
+    assert!(valid(&splat.module, Capabilities::empty()).is_ok());
+    assert!(valid(&native.module, Capabilities::empty()).is_err());
+    // The backends whose devices have them take the functions Horizon builds on them.
+    let info = valid(&native.module, Capabilities::SHADER_FLOAT32_ATOMIC).unwrap();
+    naga::back::spv::write_vec(&native.module, &info, &Default::default(), None).unwrap();
+    let metal = naga::back::msl::Options {
+        lang_version: (3, 0),
+        ..Default::default()
+    };
+    let (text, _) =
+        naga::back::msl::write_string(&native.module, &info, &metal, &Default::default()).unwrap();
+    assert!(text.contains("atomic_float"), "{text}");
+}
+
+#[test]
+fn a_float_atomic_buffer_used_as_an_array_or_unlisted_says_what_to_call() {
+    for (count, at) in [
+        ("photons[0] = 1.0;", "`photons`: a compute pass"),
+        ("atomicAdd(&photons[0], 1.0);", "`photons`: a compute pass"),
+    ] {
+        let p = problems(&splatting(count));
+        let says = |p: &String| p.starts_with("splat.wgsl:2:") && p.contains(at);
+        assert!(p.iter().any(says), "{p:#?}");
+        assert!(p[0].contains("`photons_add`, `photons_load` and `photons_store`"));
+    }
+}
+
+#[test]
+fn a_float_atomic_buffer_s_functions_are_names_it_takes() {
+    let photons = resource("photons", "buffer = 64\nelement = \"atomic<f32>\"");
+    for name in ["photons_add", "photons_load", "photons_store"] {
+        let other = resource(name, "buffer = 64\nelement = \"u32\"");
+        refused(&format!("{photons}{other}"), "is declared twice");
+        refused(&format!("{other}{photons}"), "is declared twice");
+        refused(
+            &format!("{photons}[[post]]\nfile = \"o.wgsl\"\noutput = \"{name}\"\n"),
+            "is a function of the atomic<f32> buffer \"photons\"",
+        );
+        // Only an `atomic<f32>` buffer takes them.
+        let plain = resource("photons", "buffer = 64\nelement = \"atomic<u32>\"");
+        parse(&format!("{plain}{other}")).unwrap();
+    }
 }
 
 #[test]
@@ -553,10 +639,10 @@ fn pass_counts_are_bounded() {
             "[[before_world]]\nfile = \"b{i}.wgsl\"\ndispatch = [1, 1, 1]\nworkgroup = [1, 1, 1]\n"
         )
     };
-    parse(&(0..4).map(before).collect::<String>()).unwrap();
+    parse(&(0..8).map(before).collect::<String>()).unwrap();
     refused(
-        &(0..5).map(before).collect::<String>(),
-        "5 [[before_world]] entries; a pack may have 4",
+        &(0..9).map(before).collect::<String>(),
+        "9 [[before_world]] entries; a pack may have 8",
     );
     let computes = |n: usize| (0..n).map(|_| compute("")).collect::<String>();
     parse(&computes(8)).unwrap();
@@ -784,11 +870,11 @@ fn integer_texture(format: &str) {
         let c = compose(&p, kind, file);
         c.text[c.parts[0].1.clone()].to_owned()
     };
-    let written = format!("@group(3) @binding(64) var ints: texture_storage_2d<{format}, write>;");
+    let written = format!("@group(3) @binding(96) var ints: texture_storage_2d<{format}, write>;");
     assert!(prelude(StageKind::Compute, "c.wgsl").contains(&written));
     let last = prelude(StageKind::Post, "last.wgsl");
-    assert!(last.contains("@group(3) @binding(64) var ints: texture_2d<u32>;"));
-    assert!(last.contains("@group(3) @binding(65) var ints_previous: texture_2d<u32>;"));
+    assert!(last.contains("@group(3) @binding(96) var ints: texture_2d<u32>;"));
+    assert!(last.contains("@group(3) @binding(97) var ints_previous: texture_2d<u32>;"));
 }
 
 /// `[[before_world]]` dispatches are capped as compute `[[post]]` ones are, and count toward the

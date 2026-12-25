@@ -26,9 +26,8 @@ pub trait ReplayClientHost {
     /// later `replay_open` replaces a request still waiting or being read, which then fails
     /// with `Superseded`; once a read request waits for a world to be left, a later one is
     /// `WorldBusy` instead. An open asked while a replay plays fails with
-    /// `Unavailable` when the camera path edited in that replay can't be saved first, or when
-    /// it reads the very archive that was edited since the request (markers or mod data);
-    /// the replay playing stays.
+    /// `Unavailable` when it reads the very archive that was edited since the request
+    /// (markers or mod data); the replay playing stays.
     ///
     /// A replay is never played over a live session it would end: from a plain single-player
     /// world, the world is saved and left as Save and Quit does once the recording is ready,
@@ -68,9 +67,8 @@ pub trait ReplayClientHost {
     /// the end of this frame. Then the recording's packets up to the position the seek applied
     /// have been processed in order (a packet the game cannot decode or apply is skipped), and
     /// the next `replay_advanced` reports exactly that position, on the frame drawn with it; the clock runs on from there only on the frame
-    /// after. A standalone replay sought back starts again from a fresh session; what the game
-    /// keeps outside that session may carry over (today the difficulty shown, and the backing
-    /// state of a screen a packet opened). State that came only from the client's own
+    /// after. A standalone replay sought back starts again from a fresh session, resetting world
+    /// extras including difficulty and any packet-opened screen state. State that came only from the client's own
     /// simulation between packets (an entity moving between its updates, particles) is not
     /// promised either way. How the game gets there, and how long it takes, is not part of this
     /// contract: today a seek forward costs the packets between the clock and the target,

@@ -24,7 +24,7 @@ section has one page per surface, plus the rules every surface follows:
   needs it.
 - **Our own design.** Horizon's APIs are not modelled on any other project's. Contributors may know other mod
   loaders, renderers and server platforms exist, but their source and API references are never read, copied or
-  paraphrased here, and our names, shapes and docs are not taken from theirs. Vanilla Minecraft 26.3 is the reference for game
+  paraphrased here, and our names, shapes and docs are not taken from theirs. Vanilla Minecraft 26.4.1 is the reference for game
   concepts: ids, commands, `server.properties`, data packs and resource packs.
 - **Safe by default.** A content mod is data and runs no code; a native mod runs with the player's rights, so it is
   off by default, behind a warning and reviewed before the registry lists it; the control
@@ -41,11 +41,11 @@ A reference page is written by code from the source it describes, and a test fai
 | Page | Generated from | Update it with |
 | --- | --- | --- |
 | [server-reference.md](server-reference.md) | `horizon-server`'s help, `config::TEMPLATE`, `api::ROUTES` | `HORIZON_WRITE_DOCS=1 cargo test -p horizon-server reference` |
-| [horizon-ctl-commands.md](../horizon-ctl-commands.md) | the command table in `crates/horizon-client/src/bin/horizon-ctl/commands.rs` | `horizon-ctl help --markdown > docs/horizon-ctl-commands.md` |
+| [horizon-ctl-commands.md](../horizon-ctl-commands.md) | the command table in `crates/horizon-ctl/src/commands.rs` | `horizon-ctl help --markdown > docs/horizon-ctl-commands.md` |
 | [launcher-commands.md](../launcher-commands.md) | `launcher/src/cli.rs` | `HORIZON_WRITE_DOCS=1 cargo test --manifest-path launcher/Cargo.toml the_launcher_reference` |
 | [launch-reference.md](launch-reference.md) | `crates/horizon-client/src/game/runtime/launch_api.rs` | `HORIZON_WRITE_DOCS=1 cargo test -p horizon-client --lib launch_api` |
 
-So a merge request that changes an API also changes its reference, and the reviewer sees the API's diff in the
+So a pull request that changes an API also changes its reference, and the reviewer sees the API's diff in the
 reference's diff. The guides (overview, how-to, examples) are written by hand.
 
 ## Each surface's page

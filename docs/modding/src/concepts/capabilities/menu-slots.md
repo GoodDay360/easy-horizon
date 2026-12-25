@@ -124,9 +124,10 @@ types with no listening part never pay for it, and the asks of one click share o
 ## Keeping a block menu open
 
 The server closes a player's block menu when `AbstractContainerMenu.stillValid` says no: by default when the
-block entity is gone or the player's eyes are farther than their block interaction range plus 4 from it. A
-large machine whose menu belongs to a core block deep inside it answers `menu_still_valid` on its menu type
-instead, as a Java menu overrides `stillValid`:
+block entity is gone or the player's eyes are farther than their block interaction range plus 4 from it (which
+a server listener on `Hooks::block_interaction_range` may extend or shorten per block, for both vanilla and
+modded block menus). A large machine whose menu belongs to a core block deep inside it answers
+`menu_still_valid` on its menu type instead, as a Java menu overrides `stillValid`:
 
 ```rust,ignore
 struct ShellReach;
@@ -173,7 +174,12 @@ of stock has its uses at its maximum, so `offer.out_of_stock()` is true, and
 means the handle is no longer current, isn't the local player's, or isn't a merchant menu; an
 open merchant menu reads `Ok(Some(vec![]))` until its offers arrive; `Err(LevelReadError::Unavailable)`
 means the copy couldn't be read. Reading selects nothing, buys nothing and sends nothing; the
-server still decides every trade. The villager's own profession and level are on its
+server still decides every trade. `menu.merchant_selected_trade(host)` reads which of those
+offers the player has selected, as an index into the same list, with the same `Ok(None)` for a
+stale, foreign or non-merchant menu; a fresh menu starts at 0 and later reads return the raw
+hint even if refreshed offers are empty or shrunk, so check the index against the offers before
+using it. The villager's own
+profession and level are on its
 `MerchantRef` ([Villager professions](../../how-to/entities/villager-professions.md#reading-a-villager-on-the-client)).
 
 Mutable client hooks can submit a vanilla click with
@@ -247,6 +253,12 @@ another window, a closed menu or a player who left), and a write to `ItemPlace::
 transaction is sent with the next tick's container sync, one `ContainerSetSlot` per changed slot, as vanilla's
 `broadcastChanges` sends a menu a mod changed. Nothing reopens and the cursor stays where it is.
 
+`host.open_hopper_menu(uuid, title, items, replace)` opens the same kind of menu with a hopper's five slots
+(`minecraft:hopper`), and `host.open_dispenser_menu(uuid, title, items, replace)` one with the nine slots of a
+dispenser or dropper (`minecraft:generic_3x3`). Items are by slot, padded with empty ones and cut at the menu's size;
+the window id, `replace`, `menu_clicked`, `menu_closed` and the `host.menu(uuid, window)` writes work as for a chest
+menu. A block's own menu is opened with `player.open_menu(host, block_entity)`.
+
 ```rust,ignore
 // In menu_clicked: show the next page's item in slot 4 of the same menu.
 if let Some(menu) = host.menu(uuid, window) {
@@ -264,8 +276,12 @@ tick's sync, as vanilla's `sendAllDataToRemote` does: the screen, the title and 
 `items` with empty slots and drops the ones past the menu's last. It returns `Result<(), MenuItemsRefusal>` and each
 refusal sends and changes nothing: `Client`, `NoPlayer` (no placed player has that UUID), `NotOpen` (`window` is not
 the player's open `open_menu` menu: another window, a closed menu, or a menu the game opened) and
-`Stack(StackWriteError)` (an item the world lacks, a count or damage the item does not allow). For one slot or a few,
-write them through `host.menu` as above: they cost one packet each and no replacement of the others.
+`Stack(StackWriteError)` (an item the world lacks, a stack count above 9999, or damage the item does not allow).
+An icon opened or refreshed by these calls may carry a count up to 9999, such as 100 blocks on a chest button. Above
+the item's stack limit that count is only the number drawn over the slot: the menu holds a stack at the limit, so
+`host.menu` reads and transactions see no more than that, and inventory writes keep normal stack limits. The number
+goes once the slot holds something else. Item identity, components and damage face the same checks. For one slot or a
+few, write them through `host.menu` as above: they cost one packet each and no replacement of the others.
 
 A title or a row count changes only with a new menu, as in vanilla: `open_menu` again, with a new window id, the
 title and all the items. The old menu closes on the server as a close does, its cursor stack going back to the
@@ -327,13 +343,66 @@ if let Some(window) = window {
 ```
 
 For a blockless content menu, register a `MenuPart` with `Registrar::menu_part` using the menu's id
-and return a `Screen` from `MenuPart::menu_screen`. Provide a finite coordinate pair for every
-container slot declared by the menu type, in slot order. Choose positions that make the slots
-usable on the screen. Use the screen render and input hooks for custom controls, matching
-`ScreenView::menu` to the same menu id. A block's own menu still uses its block screen, including
-any registered recipe-book layout.
+and return a `Screen` from `MenuPart::menu_screen`. Provide a finite `Some([x, y])` for every
+container slot declared by the menu type, in slot order. To draw an icon in empty slots, call
+`r.menu_screen_extras(menu, ScreenExtras::new().slot_icon(slot, sprite))` at registration with a GUI
+sprite id (such as `minecraft:container/slot/helmet` or a mod's own sprite). It
+draws at 16 × 16 whenever the slot's displayed stack is empty (after quick-craft preview
+selection), including when `own_background` is set; an unknown sprite id refuses the screen with a
+diagnostic when opening. Choose positions that make the slots usable on the screen. For custom
+controls, the same `MenuPart` can also implement:
+
+- `menu_screen_draw`: draw with `event.draw` from `event.origin`, the panel's top left in GUI
+  pixels, after its background and before its labels and items.
+- `menu_screen_click`: for a press outside the slots, read `event.at` relative to the panel
+  and `event.right`. Return `Some(button)` to consume it and send `ContainerButtonClick`
+  to the server, or `None` for normal input. The server decides what a button does.
+- `menu_screen_tooltip`: push text into `event.lines` at the same relative coordinates.
+  Empty slots can show hints; an item keeps its own tooltip.
+
+Each callback receives `event.menu` and the synced `event.data` slots, which may be empty.
+The global screen render and input hooks still see `ScreenView::menu`, matching
+`ScreenView::menu` to the same menu id. A matching block keeps its block screen hooks and
+registered recipe-book layout, even for the same menu id, and its
+`BlockEntityPart::screen_draw_v2` hook receives `event.pos: Option<[i32; 3]>` (`Some(pos)` for a
+block menu, `None` for a positionless menu) so both-sided level reads can inspect the client level
+at that position.
 
 A vanilla menu and a menu no mod backed never take this path: their slots keep the backing they had.
+
+## Identify an ender chest menu
+
+On the server, `container_opening` reports `menu_owner: Option<&str>`. This is the acting player's name when
+the menu uses their own ender chest inventory, and `None` otherwise. A regular chest can have the same menu
+type (`minecraft:generic_9x3`), so check `menu_owner`, not the menu type or the block at `pos`.
+
+The original `container_opened` hook runs first and keeps its payload. If it vetoes the open,
+`container_opening` is skipped. A veto from either hook leaves the previous menu open. To observe a
+successful ender chest open instead of an attempt, use `ender_chest_opened`.
+
+## A player's ender chest without a block
+
+Use `player.open_ender_chest(host)` on the server to open the player's real 27 ender slots.
+A stock client shows the normal ender chest. Nothing is copied into the item and the call
+doesn't consume it. In an item hook, the window opens at the end of the player's turn, after
+the use has updated the inventory. Moving away doesn't close it. The usual menu hooks have
+no block position; there is no lid or block `ender_chest_opened` event.
+
+```rust,ignore
+fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+    let HostSide::Server(host) = host else { return Some(InteractionResult::Consume) };
+    let player = host.player(event.player)?;
+    Some(if player.open_ender_chest(host) {
+        InteractionResult::SuccessServer
+    } else {
+        InteractionResult::Fail
+    })
+}
+```
+
+A `container_opened` or `container_opening` veto or an unavailable player returns `false` without
+closing the old menu. Use a live player in the current level, not a fake player or an outer player
+displaced by a nested turn.
 
 ## A workstation with no block
 
@@ -349,7 +418,7 @@ inventory (main slots, armour, off hand) holds one of the items in `keep`, which
 opens station screens from the menu type alone.
 
 The menu replaces the one the player had open. The call returns the window id, `Ok(None)` when a mod cancelled the
-open (`container_opened`), or an `OpenStationError`: `NotStation` for any other menu type,
+open (`container_opened` or `container_opening`), or an `OpenStationError`: `NotStation` for any other menu type,
 `PlayerUnavailable`, `TooManyInputs`, or `Stack(StackWriteError)` for an input the game refuses.
 
 Before its inputs go back to the inventory on closing (the player closed it, it was no longer valid, another menu
@@ -367,7 +436,7 @@ fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<I
     let table = host
         .menu_keys()
         .into_iter()
-        .find(|key| host.menu_key_id(*key) == "minecraft:crafting")?;
+        .find(|key| key.id(host) == "minecraft:crafting")?;
     let grid = stored_grid(event.stack); // what this item kept from its last use
     player.open_station(host, table, grid, vec![self.stick]).ok()?;
     Some(InteractionResult::SuccessServer)
@@ -409,3 +478,19 @@ or outside a world. Creative returns the underlying inventory menu's 46 slots,
 never creative tab wrappers; read the screen type to distinguish them.
 The answer is stable for one open menu. Cache it: each read builds one Vec
 from the layout table and content declaration, with one allocation.
+
+## Slots in the player's inventory
+
+A native mod can register a survival inventory slot with `Registrar::inventory_slot`, using an
+`InventorySlotDefinition` to set its position relative to the inventory origin and its optional
+empty-slot sprite; an `InventorySlotRefusal` says why a slot was not taken. Implement
+`InventorySlot::place` to give the `ModPlace` (provider and key of an `ItemPlace::Mod`) for each player, and `may_place` to check the stack being inserted. Provider writes must
+participate in the supplied transaction so a refused or redirected transfer can be rolled back.
+
+When provenance tracking is active, implement `provenance_place` with the concrete player slot
+or same-level block-entity slot holding that stack. A click is refused if the backing place is
+unavailable, unsupported, or does not match the mod place. Slots are sent only to clients that
+negotiate the extension; without a registration the inventory remains vanilla. Shift-click,
+creative inventory and controller support are follow-up work.
+
+A provider whose physical storage changes must change its key, unless `provenance_place` exposes the new physical place. With provenance tracking active, compound chest backing is currently refused.

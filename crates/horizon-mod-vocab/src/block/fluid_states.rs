@@ -30,7 +30,8 @@ pub struct FluidTypeProperties {
     /// `FluidType.getDescriptionId`: `fluid_type.<mod>.<name>`, vanilla's by its block
     /// (`block.minecraft.water`, `block.minecraft.air` for the empty fluid).
     pub description_id: String,
-    /// `FluidType.getLightLevel`: what the fluid's block emits, 0 through 15.
+    /// `FluidType.getLightLevel`: lava 15, water and empty 0, or a mod fluid's declared
+    /// `light_level`, 0 through 15.
     pub light_level: u8,
     /// `FluidType.getFallDistanceModifier`: what an entity's fall distance is multiplied by
     /// each tick in the fluid: water's 0 resets it, lava's 0.5 halves it.
@@ -166,7 +167,13 @@ mod tests {
             ..source
         };
         assert!(source.matches(&[StateConstraint::new("falling", "true")]));
-        assert!(!source.matches(&[StateConstraint::new("level", "8")]));
+        // `FlowingFluid.createFluidStateDefinition`: every state has `source` and `level`.
+        assert!(source.matches(&[
+            StateConstraint::new("level", "8"),
+            StateConstraint::new("source", "true")
+        ]));
+        assert!(!source.matches(&[StateConstraint::new("source", "false")]));
+        assert!(flowing.matches(&[StateConstraint::new("source", "false")]));
         assert!(flowing.matches(&[
             StateConstraint::new("level", "8"),
             StateConstraint::new("falling", "false")
@@ -183,6 +190,7 @@ mod tests {
         };
         assert!(empty.matches(&[]));
         assert!(!empty.matches(&[StateConstraint::new("falling", "false")]));
+        assert!(!empty.matches(&[StateConstraint::new("source", "false")]));
         assert!(
             !FluidState {
                 amount: u8::MAX,

@@ -49,9 +49,29 @@ impl MaterialRuleLibrary {
         definitions: &BTreeMap<String, String>,
         conditions: &MaterialConditionRegistry,
         blocks: &BlockStateJsonCodec<'_>,
+        densities: DensityRegistry,
+        seed: i64,
+        legacy: bool,
+    ) -> Result<Self, DecodeError> {
+        Self::from_json_mapped(
+            definitions,
+            conditions,
+            blocks,
+            densities,
+            seed,
+            legacy,
+            None,
+        )
+    }
+    /// [`Self::from_json`] for a level whose noises read at `coordinate_map`'s columns.
+    pub fn from_json_mapped(
+        definitions: &BTreeMap<String, String>,
+        conditions: &MaterialConditionRegistry,
+        blocks: &BlockStateJsonCodec<'_>,
         mut densities: DensityRegistry,
         seed: i64,
         legacy: bool,
+        coordinate_map: Option<std::sync::Arc<dyn horizon_core::density::CoordinateMap>>,
     ) -> Result<Self, DecodeError> {
         if definitions.len() > 8192 {
             return Err(DecodeError::Field("material rule registry size"));
@@ -80,7 +100,8 @@ impl MaterialRuleLibrary {
         Ok(Self {
             definitions: loader.values,
             roots,
-            compiler: DensityCompiler::new_seeded(densities.into_graph(), seed, legacy),
+            compiler: DensityCompiler::new_seeded(densities.into_graph(), seed, legacy)
+                .with_coordinate_map(coordinate_map),
             compiled: BTreeMap::new(),
         })
     }
@@ -158,11 +179,22 @@ impl MaterialRuleLibrary {
                 density: self.compiler.get_sampler(self.roots[roots[0]])?,
                 richness: self.compiler.get_sampler(self.roots[roots[1]])?,
                 filler_gap: self.compiler.get_sampler(self.roots[roots[2]])?,
-                positive_y: self
-                    .compiler
-                    .graph()
-                    .positive_y_bounds(self.roots[roots[0]])?
-                    .unwrap_or([i32::MIN, i32::MAX]),
+                // Even above the vein, richness can populate a cache read
+                // later by the scalar filler gap. Keep the whole volume when
+                // a scalar read could differ from the cached bulk value.
+                positive_y: if !self.compiler.graph().can_skip_cache_fills() {
+                    [i32::MIN, i32::MAX]
+                } else {
+                    self.compiler
+                        .graph()
+                        .positive_y_bounds(self.roots[roots[0]])?
+                        .unwrap_or([i32::MIN, i32::MAX])
+                },
+                two_d: [
+                    self.compiler.graph().domain_axes(self.roots[roots[0]])? & 2 == 0,
+                    self.compiler.graph().domain_axes(self.roots[roots[1]])? & 2 == 0,
+                    self.compiler.graph().domain_axes(self.roots[roots[2]])? & 2 == 0,
+                ],
             },
         });
         self.compiled.insert(key, value.clone());

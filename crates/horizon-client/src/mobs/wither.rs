@@ -3,7 +3,7 @@
 //! skulls, breaking blocks around it when hurt, immune to arrows (tridents
 //! too) and a player's wind charges below half health.
 use super::{
-    Mob, MobEvent, MobWorld, Species, Who,
+    Mob, MobEvent, MobWorld, PlayerKey, PlayerView, Species, Who,
     anim::{Poses, State},
     control::MoveKind,
     goals::{
@@ -96,15 +96,18 @@ pub fn make_invulnerable(m: &mut Mob) {
 pub fn powered(m: &Mob) -> bool {
     m.health <= m.attrs.max_health / 2.0
 }
+/// `WitherBoss.getHeadX/Y/Z`: the centre head is 3 blocks up, the side
+/// heads 2.2 up and 1.3 out, every offset multiplied by `getScale()`.
 pub fn head_pos(m: &Mob, i: usize) -> [f64; 3] {
+    let s = super::riders::scale(m);
     if i == 0 {
-        return [m.position.x, m.position.y + 3.0, m.position.z];
+        return [m.position.x, m.position.y + 3.0 * s, m.position.z];
     }
     let a = (m.body_yaw + 180.0 * (i as f32 - 1.0)).to_radians();
     [
-        m.position.x + f64::from(a.mcos()) * 1.3,
-        m.position.y + 2.2,
-        m.position.z + f64::from(a.msin()) * 1.3,
+        m.position.x + f64::from(a.mcos()) * 1.3 * s,
+        m.position.y + 2.2 * s,
+        m.position.z + f64::from(a.msin()) * 1.3 * s,
     ]
 }
 /// `performRangedAttack`: a skull from a head toward a point.
@@ -155,30 +158,48 @@ pub fn steer(m: &mut Mob) {
             - 90.0;
     }
 }
+/// A side head's target: a mob's or a player's entity id (-1 the only player
+/// of a view that keeps no identity, 0 none).
 fn target_pos(w: &MobWorld, id: i32) -> Option<([f64; 3], f64, bool)> {
+    let player = |p: &PlayerView| {
+        (p.alive && !p.creative && !p.spectator && !p.hidden)
+            .then(|| ([p.position.x, p.position.y, p.position.z], p.eye[1], true))
+    };
     match id {
-        -1 => w
-            .selected_player()
-            .filter(|p| p.alive && !p.creative && !p.spectator)
-            .map(|p| ([p.position.x, p.position.y, p.position.z], p.eye[1], true)),
+        -1 => w.selected_player().and_then(player),
         0 => None,
-        id => w
-            .others
-            .iter()
-            .find(|s| s.id == id as u32 && s.alive)
-            .map(|s| ([s.position.x, s.position.y, s.position.z], s.eye_y, false)),
+        id => match w.player_view(PlayerKey(Some(id as u32))) {
+            Some(p) => player(p),
+            None => w
+                .others
+                .iter()
+                .find(|s| s.id == id as u32 && s.alive)
+                .map(|s| ([s.position.x, s.position.y, s.position.z], s.eye_y, false)),
+        },
     }
 }
-/// `WitherBoss.aiStep` on a client of a server: the smoke about each head
-/// (`radius` 0.3 of the wither's scale, which is 1 here).
+/// `hasLineOfSight` to a side head's target (see [`target_pos`]).
+fn head_sees(m: &mut Mob, w: &MobWorld, id: i32) -> bool {
+    if id == -1 {
+        return m.sees(w, Who::Player);
+    }
+    let key = PlayerKey(Some(id as u32));
+    if w.player_view(key).is_some() {
+        return w.as_player(m, key, |m, w| m.sees(w, Who::Player));
+    }
+    m.sees(w, Who::Mob(id as u32))
+}
+/// `WitherBoss.aiStep` on a client of a server: the smoke about each head,
+/// a gaussian times `0.3 * getScale()` away from it on each axis.
 pub fn client_smoke(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    let radius = 0.3 * super::riders::scale(m);
     for i in 0..3 {
         let h = head_pos(m, i);
         let r = &mut m.random;
         let at = [
-            h[0] + r.next_gaussian() * 0.3,
-            h[1] + r.next_gaussian() * 0.3,
-            h[2] + r.next_gaussian() * 0.3,
+            h[0] + r.next_gaussian() * radius,
+            h[1] + r.next_gaussian() * radius,
+            h[2] + r.next_gaussian() * radius,
         ];
         events.push(MobEvent::ParticleAt {
             kind: "smoke",
@@ -228,20 +249,6 @@ pub fn ai_step(
     turn_heads(m, |id| target_pos(w, id).map(|(p, eye, _)| (p, eye)));
     head_particles(m, level_random, events);
 }
-/// `WitherBoss.getHeadX/Y/Z`: the centre head is 3 blocks up, the side heads
-/// 2.2 up and 1.3 out, all scaled.
-fn particle_head(m: &Mob, index: usize, scale: f64) -> [f64; 3] {
-    let p = m.position;
-    if index == 0 {
-        return [p.x, p.y + 3.0 * scale, p.z];
-    }
-    let a = (m.body_yaw + 180.0 * (index as f32 - 1.0)).to_radians();
-    [
-        p.x + f64::from(a.mcos()) * 1.3 * scale,
-        p.y + 2.2 * scale,
-        p.z + f64::from(a.msin()) * 1.3 * scale,
-    ]
-}
 /// `WitherBoss.aiStep`'s head particles. Smoke is one per head, offset by
 /// the wither's gaussian times `0.3 * getScale()`. While powered, the level
 /// random picks one tick in four for an entity-effect particle `(0.7, 0.7,
@@ -257,7 +264,7 @@ pub fn head_particles(
     let scale = super::riders::scale(m);
     let radius = 0.3 * scale;
     for i in 0..3 {
-        let h = particle_head(m, i, scale);
+        let h = head_pos(m, i);
         let at = [
             h[0] + m.random.next_gaussian() * radius,
             h[1] + m.random.next_gaussian() * radius,
@@ -324,6 +331,7 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 name,
                 in_water: m.fluids.in_water,
                 kind: m.kind.id.clone(),
+                bounds: m.bounds(),
             });
             events.push(MobEvent::Explode(
                 [m.position.x, m.eye_y(), m.position.z],
@@ -387,14 +395,7 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                         + (p[1] - m.position.y).powi(2)
                         + (p[2] - m.position.z).powi(2)
                         <= 900.0
-                        && m.sees(
-                            w,
-                            if id == -1 {
-                                Who::Player
-                            } else {
-                                Who::Mob(id as u32)
-                            },
-                        ) =>
+                        && head_sees(m, w, id) =>
                 {
                     let at = [p[0], p[1] + (eye - p[1]) * 0.5, p[2]];
                     shoot(m, i + 1, at, false, events);
@@ -431,19 +432,27 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 })
                 .map(|s| s.id as i32)
                 .collect();
-            if let Some(pl) = w.selected_player()
-                && !friend(w.items, PLAYER)
-                && pl.alive
-                && !pl.creative
-                && !pl.spectator
-                && near(pl.position, {
-                    let visibility =
-                        w.player_visibility(pl, m.id, pl.visibility_percent(Species::Wither));
-                    (20.0 * visibility).max(2.0).powi(2)
-                })
-                && m.sees(w, Who::Player)
-            {
-                found.push(-1);
+            // Every player of the level too (`getNearbyEntities(LivingEntity.class)`),
+            // by entity id: a head keeps its player whoever the tick's is.
+            let players: Vec<PlayerKey> = w.level_players().map(|(key, _)| key).collect();
+            for key in players {
+                let Some(pl) = w.player_view(key) else {
+                    continue;
+                };
+                if !friend(w.items, PLAYER)
+                    && pl.alive
+                    && !pl.creative
+                    && !pl.spectator
+                    && !pl.hidden
+                    && near(pl.position, {
+                        let visibility =
+                            w.player_visibility(pl, m.id, pl.visibility_percent(Species::Wither));
+                        (20.0 * visibility).max(2.0).powi(2)
+                    })
+                    && w.as_player(m, key, |m, w| m.sees(w, Who::Player))
+                {
+                    found.push(key.0.map_or(-1, |id| id as i32));
+                }
             }
             if !found.is_empty() {
                 let pick = m.random.next_int_bound(found.len() as i32).unwrap_or(0) as usize;
@@ -490,12 +499,13 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 }
             }
             if destroyed {
-                // Level event 1022, once the game has broken a block.
+                // Level event 1022, once the game has broken a block: the
+                // client level-event table plays it at volume 2.0.
                 let start = events.len();
                 events.push(MobEvent::LevelEventSound {
                     sound: "entity.wither.break_block",
                     at: [m.position.x, m.position.y, m.position.z],
-                    volume: 1.0,
+                    volume: 2.0,
                     spread: 0.0,
                 });
                 super::after_break(events, w.asks_living_destroy_block, m.id, start);
@@ -506,14 +516,18 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
         m.heal(w.loop_context, 1.0);
     }
 }
-/// `WitherBoss.hurtServer` filter: not while charging, no direct AbstractArrow
-/// (including ThrownTrident) once powered, nothing from the undead.
+/// `WitherBoss.hurtServer` filter: nothing in `#wither_immune_to`, not
+/// while charging, no direct AbstractArrow (including ThrownTrident)
+/// once powered, nothing from the undead.
 pub fn accepts(
     m: &mut Mob,
     source: &super::Damage,
     attack: &crate::health::Attack,
     others_undead: bool,
 ) -> bool {
+    if source.wither_immune_to() {
+        return false;
+    }
     if m.extra.counter > 0 && !source.kind.bypasses_invulnerability() {
         return false;
     }
@@ -612,6 +626,40 @@ mod tests {
         assert_eq!(targets(8.0, false, true), Some(false), "20 x 0.07 < 2");
         assert_eq!(targets(1.5, false, true), Some(true), "the 2-block floor");
     }
+    /// `getHeadX/Y/Z` multiply every offset by `getScale()`: at scale 2 the
+    /// centre head sits 6 up and the side heads 4.4 up and 2.6 out.
+    #[test]
+    #[ignore = "daily"]
+    fn head_positions_scale_with_the_wither() {
+        use crate::mobs::world::with_test_world;
+        let heads = |scale: f32| {
+            let mut found = None;
+            with_test_world(&[], |_w, types| {
+                let kind = std::sync::Arc::new(types.types["minecraft:wither"].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                m.extra.model_scale = scale;
+                found = Some([head_pos(&m, 0), head_pos(&m, 1), head_pos(&m, 2)]);
+            });
+            found
+        };
+        // No prepared data: the world did not run, as other mob tests skip.
+        let Some(plain) = heads(0.0) else {
+            return;
+        };
+        let near = |got: [f64; 3], want: [f64; 3]| {
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+                "got {got:?}, want {want:?}"
+            );
+        };
+        near(plain[0], [0.5, 67.0, 0.5]);
+        let Some(doubled) = heads(2.0) else {
+            return;
+        };
+        near(doubled[0], [0.5, 70.0, 0.5]);
+        near(doubled[1], [3.1, 68.4, 0.5]);
+        near(doubled[2], [-2.1, 68.4, 0.5]);
+    }
     /// The break sound waits for the game's verdict only when a listener can
     /// cancel the break: an installed mod that does not listen leaves it plain.
     #[test]
@@ -647,11 +695,15 @@ mod tests {
                             ..
                         }
                     )));
+                    // Level event 1022 plays `entity.wither.break_block` at
+                    // volume 2.0 (the client level-event table), so the pushed
+                    // sound carries 2.0, not 1.0.
                     let plain = events.iter().any(|e| {
                         matches!(
                             e,
                             MobEvent::LevelEventSound {
                                 sound: "entity.wither.break_block",
+                                volume: 2.0,
                                 ..
                             }
                         )
@@ -659,7 +711,7 @@ mod tests {
                     let deferred = events.iter().any(|e| matches!(
                         e,
                         MobEvent::IfBroke { mob: 1, effects, .. }
-                            if matches!(effects.as_slice(), [MobEvent::LevelEventSound { sound: "entity.wither.break_block", .. }])
+                            if matches!(effects.as_slice(), [MobEvent::LevelEventSound { sound: "entity.wither.break_block", volume: 2.0, .. }])
                     ));
                     assert_eq!((plain, deferred), (!asks, asks), "asks: {asks}");
                 }
@@ -895,6 +947,46 @@ mod upstream_sync_tests {
                 Damage::of(kind),
             ));
             assert_eq!(m.health, 150.0);
+        }
+    }
+    /// `WitherBoss.hurtServer` refuses `#wither_immune_to` before the charging
+    /// check: vanilla's tag holds only `minecraft:drown`, but the refusal reads
+    /// the tag, so a registered type the tag names is refused whatever it is
+    /// called, and a `drown` the tag does not name lands.
+    #[test]
+    fn a_wither_refuses_damage_in_wither_immune_to() {
+        use crate::mobs::sensor_scan_tests::kind;
+        use crate::mobs::{Damage, DamageKind, NamedDamage};
+        use std::sync::Arc;
+        let mut kind = kind();
+        Arc::make_mut(&mut kind).species = Species::Wither;
+        let wither = || {
+            let mut m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            m.attrs.max_health = 300.0;
+            m.health = 150.0;
+            m
+        };
+        let mut test_level = crate::health::TestLevel::new(0);
+        let tagged = Damage::of(DamageKind::Named(NamedDamage::new(
+            "test:custom",
+            NamedDamage::WITHER_IMMUNE_TO,
+        )));
+        for source in [Damage::of(DamageKind::Drown), tagged] {
+            let mut m = wither();
+            assert!(
+                !m.damage(&mut test_level.level(), 1.0, source),
+                "{source:?} should be refused"
+            );
+            assert_eq!(m.health, 150.0);
+        }
+        let untagged_drown = Damage::of(DamageKind::Named(NamedDamage::new("minecraft:drown", 0)));
+        for source in [untagged_drown, Damage::of(DamageKind::Generic)] {
+            let mut m = wither();
+            assert!(
+                m.damage(&mut test_level.level(), 1.0, source),
+                "{source:?} should land"
+            );
+            assert_eq!(m.health, 149.0);
         }
     }
     /// A spawning wither rolled the three particles of `aiStep`'s

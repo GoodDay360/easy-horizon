@@ -1,0 +1,106 @@
+diff --git a/launcher/src/backend/prepare_store.rs b/launcher/src/backend/prepare_store.rs
+index 8c9ae69f13..7e16dd96e4 100644
+--- a/launcher/src/backend/prepare_store.rs
++++ b/launcher/src/backend/prepare_store.rs
+@@ -1,7 +1,7 @@
+ //! Choosing the Minecraft folder a preparation reads from: verified signed-in owners prepare from
+ //! Horizon's own hash-checked pinned store before falling back to borrowed launcher folders.
+ 
+-use super::{incomplete_or_not_found, MinecraftFrom};
++use super::MinecraftFrom;
+ use crate::sources;
+ use std::path::{Path, PathBuf};
+ 
+@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
+ /// chosen folder, and the preparation goes without them, saying so. Before, such a preparation
+ /// read the chosen folder as it was, which a Prism Launcher or Modrinth App install does not
+ /// keep its assets in: the game was silent and its title screen grey.
++#[cfg_attr(not(test), allow(dead_code))]
+ pub(super) fn assets_folder(
+     resolved: Result<sources::Resolved, String>,
+     chosen: &Path,
+@@ -34,6 +35,7 @@ pub(super) fn assets_folder(
+ }
+ 
+ /// Result of trying to download or verify the pinned version in Horizon's own store for an owner.
++#[allow(dead_code)]
+ pub(super) enum OwnerDownload {
+     /// A verified signed-in owner's pinned store is ready.
+     Ok,
+@@ -68,62 +70,26 @@ pub(super) struct PrepareMinecraft<'a> {
+     pub(super) from: MinecraftFrom,
+ }
+ 
+-/// Picks the Minecraft folder a preparation reads from: for a verified signed-in owner, prefers
+-/// Horizon's own pinned store (`own`, keeping files already present and whole); falls back to
+-/// searching borrowed launcher folders (`sources::resolve`) only when `from` is
+-/// [`MinecraftFrom::Install`] and no verified signed-in owner is available.
++/// easy-horizon: always download the pinned game files from Mojang into our own store (`own`)
++/// and prepare from it; never search another launcher's folders or copy/link their files.
+ pub(super) fn prepare_minecraft_dir(
+     request: &PrepareMinecraft<'_>,
+     fetch: sources::Fetch,
+     owner_download: OwnerDownloader<'_>,
+     log: &dyn Fn(String),
+ ) -> Result<PathBuf, String> {
+-    if request.from == MinecraftFrom::Mojang {
+-        // Straight from Mojang (what is already there and whole is kept), for an owner only.
+-        owner_download(request.pins, request.own, fetch, log)
+-            .into_result()
+-            .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
+-        return Ok(request.own.to_path_buf());
+-    }
+-    // Prefer Horizon's own hash-checked pinned store for a verified signed-in owner so a borrowed
+-    // launcher folder with a reissued version file or changed library build cannot break
+-    // preparation. Fall back to borrowed folders only when no verified owner is available.
+-    match owner_download(request.pins, request.own, fetch, log) {
+-        OwnerDownload::Ok => Ok(request.own.to_path_buf()),
+-        OwnerDownload::Failed(e) => Err(e.trim_start_matches("\n  • ").to_string()),
+-        OwnerDownload::Unavailable(refusal) => {
+-            let resolved = sources::resolve(
+-                request.chosen,
+-                request.pins,
+-                request.known,
+-                request.linked,
+-                request.whole,
+-                fetch,
+-                log,
+-            );
+-            if request.reused {
+-                Ok(assets_folder(
+-                    resolved,
+-                    request.chosen,
+-                    &request.pins.version,
+-                    log,
+-                ))
+-            } else {
+-                match resolved? {
+-                    sources::Resolved::Folder(dir) => Ok(dir),
+-                    sources::Resolved::NotFound(checked, incomplete) => {
+-                        Err(incomplete_or_not_found(
+-                            &request.pins.version,
+-                            &checked,
+-                            request.chosen,
+-                            incomplete,
+-                            &refusal,
+-                        ))
+-                    }
+-                }
+-            }
+-        }
+-    }
++    let _ = (
++        request.chosen,
++        request.known,
++        request.linked,
++        request.whole,
++        request.reused,
++        request.from,
++    );
++    owner_download(request.pins, request.own, fetch, log)
++        .into_result()
++        .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
++    Ok(request.own.to_path_buf())
+ }
+ 
+ #[cfg(test)]

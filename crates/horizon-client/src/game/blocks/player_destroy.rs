@@ -1,7 +1,7 @@
 //! The removal in a player's break (`ServerPlayerGameMode.destroyBlock`): the block's parts
 //! (`on_destroyed_by_player`, `IBlockExtension.onDestroyedByPlayer`) may take it over, and with
 //! none answering `playerWillDestroy` and `Level.removeBlock` are vanilla's.
-use super::{Game, storage};
+use super::Game;
 use horizon_client::{blocks::StateFacts, items::ItemStack};
 use horizon_core::position::BlockPos;
 use horizon_world::registry::BlockStateId;
@@ -66,7 +66,7 @@ impl Game<'_> {
         {
             self.mod_harvest_check(pos, state, &mut correct_tool);
         }
-        let removed = self.remove_block_as_player(pos, creative, correct_tool);
+        let removed = self.remove_block_as_player(pos, state, creative, correct_tool);
         (
             removed,
             state,
@@ -112,14 +112,14 @@ impl Game<'_> {
         // TripWireBlock.playerWillDestroy: shears disarm the string first (flags
         // 260), so taking it down does not trip the hook.
         if &*facts.name == "minecraft:tripwire"
-            && self.held().is_some_and(|s| &*s.item == "minecraft:shears")
+            && self.held_shears(super::item_abilities::ability::SHEARS_DISARM)
             && let Some(disarmed) = self.with_props(state, &[("disarmed", "true")])
         {
             let at = BlockPos::new(pos[0], pos[1], pos[2]);
             self.with_level(|b, level, ticks| b.set_block(level, ticks, at, disarmed, 260));
             self.post_block_game_event("minecraft:shear", pos, self.sculk_actor(), None);
         }
-        if creative && storage::is_shulker_box(&facts.name) {
+        if creative && self.res.behaviours().is_shulker_box(state) {
             self.drop_creative_shulker(pos);
         }
         // BeehiveBlock.playerWillDestroy: a creative break still drops the hive

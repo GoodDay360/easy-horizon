@@ -55,11 +55,11 @@ my_pack 0.1.0 (shader API 0.2): FAILED
 
 Put the pack folder (or its `.hshader`) in `shaderpacks/` beside `options.txt` (Open Pack Folder opens it) and pick
 it on Options > Video Settings > Shaders > Shader Packs..., which lists Horizon's packs, marked (Horizon), beside packs in the
-`shaders/` format; one runs at a time, and clicking it again turns it off. `HORIZON_SHADER_PACK=<its folder or file
-name>` runs a pack whatever the page says, for development. wgpu bounds every loop of a shader. On Vulkan, a loop that provably ends by itself (a counter stepped toward a
+`shaders/` format; one runs at a time, and clicking it again turns it off. Pressing the Extras shader pack key (`K` by default, rebound or unbound on Options > Horizon Settings > Extras) toggles the picked pack off and remembers it (`lastShaderPack` in `horizon-extras.txt`) so pressing it again restores the same pack even after a restart. `HORIZON_SHADER_PACK=<its folder or file
+name>` runs a pack whatever the page says, for development (and disables the toggle key). wgpu bounds every loop of a shader. On Vulkan and Metal, a loop that provably ends by itself (a counter stepped toward a
 bound it cannot wrap past, as in `for (int i = 0; i < 9; i++)`) gets no such bound, in a pack's programs as in
 Horizon's own shaders, so the driver can still unroll it; `HORIZON_SHADER_LOOP_PROOFS=0` bounds every loop again,
-for comparing. DirectX 12 and Metal still bound every loop. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
+for comparing. DirectX 12 still bounds every loop. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
 own tint, directional shade, ambient occlusion and face beside its vertices while one of Horizon's packs
 runs, as a pack whose material or vertex stage reads `tint`, `shade`, `ao` or `face` does, for the engine's
 own tests: they take a third again the terrain's memory, and the world loads again when such a pack starts or stops. The game checks the pack first, and refuses one that
@@ -187,7 +187,7 @@ solid_materials = [10]   # these cast whole shadows: their cutouts are ignored i
 ## Textures
 
 Each `[[textures]]` entry is a PNG in the pack that every stage reads under the name of its `id`, with a sampler named
-`<id>_sampler`. Eight at most, without mipmaps; `filter` is `linear` (the default) or `nearest`, `wrap` is `repeat` (the
+`<id>_sampler`. Eight at most, a PNG without mipmaps; `filter` is `linear` (the default) or `nearest`, `wrap` is `repeat` (the
 default) or `clamp`:
 
 ```toml
@@ -199,6 +199,37 @@ file = "noise.png"
 ```wgsl
 let n = textureSample(noise, noise_sampler, input.uv);
 ```
+
+An entry may list block sprites instead of a PNG, so a pack can read the player's own textures once and derive data from
+them (slopes, frost). It is a `texture_2d_array<f32>`: layer *i* is the *i*-th name's sprite.
+
+```toml
+[[textures]]
+id = "glass_sprites"
+sprites = ["block/ice", "block/slime_block", "block/honey_block_top"]
+```
+
+```wgsl
+let ice = textureLoad(glass_sprites, texel, 0, 2);   // layer 0, mip level 2
+```
+
+- An entry has `file` or `sprites`, never both; `depth` goes with `file` only. 1 to 64 names, `minecraft:` unless a
+  namespace is written, no `*`, none twice. `filter` and `wrap` work as for a PNG; `linear` also blends mip levels.
+- It counts as one of the 8 entries and takes one texture binding, whatever the number of names, in every stage that
+  reads `[[textures]]`.
+- Texels are copied as stored (data, no colour decoding) at the size the game stores its block sprites, the same for
+  every layer, with every mip level it holds, whatever the player's Mipmap Levels option is (a sprite 128 texels wide is
+  16 wide at level 3; read `textureDimensions` for the size).
+- A name no sprite has gives a transparent black layer and one warning in the log with the pack, entry and name.
+  The pack still loads.
+- Count the layers by the names you listed, not with `textureNumLayers`: on OpenGL, one name or a multiple of six gives
+  one more layer, which is empty.
+- An animated sprite gives one frame: the one its layer shows when the pack is built. The game rewrites an animated
+  layer each tick only while something draws it (on some devices, always), so a sprite out of view gives the frame it
+  last showed, and its first frame if it never has been drawn.
+- A resource pack change makes the game's textures and the pack again, so the entry has the new sprites. What a pack
+  keeps in a `[[resource]]` is dropped then, and when the entry's `sprites` change; an option or a saved file keeps it
+  as before.
 
 ## Coloured block light
 
@@ -264,10 +295,10 @@ and the check refuses a pack that names one itself.
 | --- | --- |
 | In the scene today | Terrain within 8 chunks of the camera, in two layers: solid terrain (cut-outs and lava included), which `trace` reads, and translucent terrain (water, stained glass, ice), which [`trace_layers`](#layers) reads; `frame.ray_distance` is how far it surely reaches. For a pack that names `RAY_ENTITY`, a third layer: [the entities within that reach](#entities), in view or not. For a pack with `lights = true` under `[ray_tracing]`, [the light sources around the camera](#light-sources) |
 | Not in it yet | Block entities at rest (a closed chest) or out of view, the hand, distant terrain tiles |
-| Turning it on | Pick the pack and start the game with it, on a GPU and graphics API with hardware ray queries: the device needs them from its creation, so in a game started without them a pack picked while it runs traces from the next start, and the shader pack screen says so. On DirectX 12 a discrete GPU started without ray queries compiles its shaders with FXC, which has none, so the screen says the next start, which asks for them, compiles with DXC instead of calling the GPU unsupported. The **Ray Tracing** setting (`rayTracing` in `horizon-graphics.txt`, on the Shaders page beside Shadow Cache and in the pack screen's built-in group) chooses: **Auto** (the default) traces when the pack asks, **On** asks for ray queries and keeps the scene with any pack or none, so a ray-traced pack picked later needs no restart, and **Off** never traces, sparing the scene's upkeep. `HORIZON_RAY_TRACING` overrides it: `1` is On, any other value Off |
+| Turning it on | Pick the pack and start the game with it, on a GPU and graphics API with hardware ray queries: the device needs them from its creation, so in a game started without them a pack picked while it runs traces from the next start, and the shader pack screen says so. On DirectX 12 a discrete GPU started without ray queries compiles its shaders with FXC, which has none, so the screen says the next start, which asks for them, compiles with DXC instead of calling the GPU unsupported. The **Ray Tracing** setting (`rayTracing` in `horizon-graphics.txt`, on the Shaders page beside Shadow Cache and in the pack screen's built-in group) chooses: **Auto** (the default) traces when the pack asks on a hardware GPU (skipping CPU software adapters such as `lavapipe` and WARP), **On** asks for ray queries (even on CPU software adapters) and keeps the scene with any pack or none, so a ray-traced pack picked later needs no restart, and **Off** never traces, sparing the scene's upkeep. `HORIZON_RAY_TRACING` overrides it: `1` is On, any other value Off |
 | Without it | The pack loads and runs as it is: `frame.has_ray_tracing` is 0, `trace` misses and `trace_any` is false. Branch on `has_ray_tracing` and keep a look that works without rays. It is also 0 in a pack none of whose stages calls a trace function |
 | Graphics APIs | Vulkan; DirectX 12 where it compiles shaders with DXC (integrated GPUs, a discrete GPU whose device asks for ray queries, or `WGPU_DX12_COMPILER=dxc`), as FXC has no ray queries; Metal on macOS 15 and later where the GPU traces rays from render passes (untested). OpenGL has none |
-| Video memory | About 450 MB more for solid terrain on an RTX 5070 Ti, the same at render distance 12 and 32, since the scene holds 8 chunks whatever the render distance: its vertex store (384 MiB there; it starts at 24 MiB, doubles when full and grows to at most 1.5 GiB) and its acceleration structures (65 MB; 190 MB on DirectX 12). More with water, glass and ice in view: their copy shares the store, which then doubles earlier (+192 MB where it first does) |
+| Video memory | About 450 MB more for solid terrain on an RTX 5070 Ti, the same at render distance 12 and 32, since the scene holds 8 chunks whatever the render distance: its vertex store (384 MiB there while it only doubled; it starts at 24 MiB, doubles when full up to 48 MiB, then grows 48 MiB at a time, to at most 1.5 GiB) and its acceleration structures (65 MB; 190 MB on DirectX 12). More with water, glass and ice in view: their copy shares the store, which then grows earlier |
 | When video memory runs out | The scene stops growing: sections that don't fit stay out of it, or as they were, or the whole scene stays as it was, until there is room, and the log says so once. Without room for the scene at all, the pack runs as without ray tracing |
 
 A hit also reads the resource packs' LabPBR maps, as a drawn surface does: `hit_normal_map(hit)` and
@@ -404,7 +435,8 @@ if input.translucent && frame.has_ray_tracing == 1u {
 - **Where a ray is paid.** A ray in `material` is paid for every terrain fragment drawn, hidden ones included where
   the depth test hasn't rejected them yet; a ray in a post pass once a pixel. But a post pass knows only the solid
   terrain's surface (`surface_at` isn't `present` behind water or glass, nor on entities without
-  `[entity] surface = true`) and has no albedo, so direct light that must be right there is traced in `material`. With `[material] reads`, a pack can also trace in a compute or
+  `[entity] surface = true`; `[material] translucent_surface` adds the frontmost water or glass as
+  `translucent_surface_at`) and has no albedo, so direct light that must be right there is traced in `material`. With `[material] reads`, a pack can also trace in a compute or
   `[[before_world]]` pass and apply the result in `material`.
 - **Only `material` itself traces.** `displacement` and the `[vertex]` file run in vertex shaders: the check refuses a
   pack whose `displacement` or `vertex` reaches a trace function.
@@ -534,6 +566,23 @@ file = "entity.wgsl"
 reads = ["cache"]
 ```
 
+### Blocks around the camera
+
+A pass that needs to know which block is where (a voxel light flood, caustics under glass, the depth of water
+below a point) sets `blocks = true` at the manifest root and calls `block_at` from a `[[post]]` (raster or compute) or
+`[[before_world]]` file:
+
+```wgsl
+let b = block_at(block_cell(position - vec3<f32>(0.0, 1.0, 0.0)));
+if b.fluid == BLOCK_FLUID_WATER { depth += f32(b.fluid_level) / 8.0; }
+if b.material == 12u { /* the pack's glass, by its [[materials]] id */ }
+```
+
+The grid is 128 blocks a side around the camera, in 16-block steps, and lags block edits by a frame or two (it is
+rebuilt off the render thread at most every 100 ms). Outside it, and in chunks not loaded, `block_at` reads air.
+Only the passes whose files name one of its names bind it. The full list is in the
+[reference](api/shaders-reference-0.2.md#blocks-around-the-camera).
+
 ## Options
 
 A picked pack with options gets a Shader Options... button at the top of the Shader Packs page. Float and int options
@@ -576,7 +625,9 @@ The shadow map is most of what a pack with `[shadow]` costs: each frame the terr
 Options can size it, so players pick their own quality. While `option` is off there is no map and no shadow pass
 (`frame.has_shadow` reads 0); `resolution_option` and `distance_option` name an `int` option, or a `choice` whose values
 are numbers, whose value replaces `resolution` or `distance`, checked against their ranges. Changing one rebuilds the map
-at the new size. These two need no `override` in your WGSL: the frame has the map's size.
+at the new size. These two need no `override` in your WGSL: the frame has the map's size. `entities_option`
+names a `bool` option that lets entities cast into the map while it is on (a "mob shadows" switch): while it is off the
+map holds the terrain alone and entities get vanilla's round shadows back. It needs no `override` either.
 
 ```toml
 [shadow]

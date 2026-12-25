@@ -34,6 +34,7 @@ fn install(game: &mut super::Game<'_>, shadow: bool) {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         Default::default(),
     );
     renderer.set_native_shader_pack(Some(pack)).unwrap();
@@ -64,6 +65,7 @@ fn mesh(game: &super::Game<'_>, sy: i32) -> SectionMesh {
         cutout_leaves: s.cutout_leaves,
         opaque_ice: false,
         translucent_layers: &[],
+        model_data: &[],
         leaf_culling: s.leaf_culling,
         hidden_states: &context.hidden_states,
         part_tables: &context.part_tables,
@@ -186,6 +188,11 @@ fn terrain_looks_stay_with_their_quads_through_pack_changes() {
         frame(game);
         frame(game);
         held_as_handed(game, key, "the same pack again");
+        // A device without flat draws (a software renderer) keeps that arena under every pack.
+        if !game.renderer.as_ref().unwrap().flat_draws() {
+            assert!(split, "the translucent arena is always there");
+            return;
+        }
         // Without `[shadow]`, flat draws give translucent quads an arena of their own: the
         // layout change drops every section, which the game meshes again.
         install(game, false);
@@ -230,6 +237,35 @@ fn terrain_looks_go_with_the_world_to_a_new_renderer() {
         frame(game);
         assert!(!game.renderer.as_mut().unwrap().take_dropped_sections());
         held_as_handed(game, key, "the renderer made again");
+    });
+}
+
+/// The same with Improved Transparency on: the frames drawn before the pack is back run no pack,
+/// so they would take the transparency path, whose group 2 the pages' looks take (a wgpu
+/// validation panic, "Terrain quad looks" against "Improved transparency"). They draw the
+/// ordinary way until the pack is back.
+#[test]
+#[ignore = "daily"]
+fn a_world_held_with_looks_draws_without_improved_transparency() {
+    let name = "game::shader_pack_looks_tests::a_world_held_with_looks_draws_without_improved_transparency";
+    if run_fresh_cases(name, "HORIZON_TERRAIN_LOOKS", &["1"]) {
+        return;
+    }
+    with_client_game(|game| {
+        let (event_loop, key) = scene(game);
+        install_and_upload(game, key, true);
+        make_again(game, &event_loop);
+        game.settings.improved_transparency = true;
+        game.renderer.as_mut().unwrap().improved_transparency = true;
+        frame(game);
+        frame(game);
+        assert!(
+            game.renderer.as_ref().unwrap().terrain_looks(),
+            "held for the pack"
+        );
+        install(game, true);
+        frame(game);
+        held_as_handed(game, key, "the pack back");
     });
 }
 

@@ -18,6 +18,12 @@ pub struct CapabilityKey<T: ?Sized + 'static> {
     /// The name.
     pub name: &'static str,
     pub(crate) default: Option<fn(&mut dyn ServerHost, BlockSide) -> Option<Box<T>>>,
+    /// Asked only when neither a provider nor the game answered: another key's answer, adapted
+    /// to this one (the 32-bit and 64-bit energy keys' views of each other).
+    pub(crate) fallback: Option<fn(&mut dyn ServerHost, BlockSide) -> Option<Capability<T>>>,
+    /// For a key made with [`Self::extension`]: how its providers cross between native and wasm
+    /// mods.
+    pub(crate) crossing: Option<crate::parts::BlockCrossing<T>>,
     pub(crate) handler: PhantomData<fn() -> Box<T>>,
 }
 
@@ -45,6 +51,66 @@ pub struct Capability<T: ?Sized> {
     pub(crate) owner: Option<&'static str>,
 }
 
+type OfferBuilder<T> = Box<dyn FnOnce(&mut dyn ServerHost, BlockSide) -> Box<T>>;
+
+enum OfferMode<'a, T: ?Sized + 'static> {
+    Presence(&'a mut bool),
+    Acquire(&'a mut Option<OfferBuilder<T>>),
+}
+
+// no wire: scoped provider offer borrowed during capability discovery, not serialized.
+/// Scoped offer handed to a block or block-entity capability provider.
+///
+/// During a presence query ([`LevelHost::has_item_capability`](crate::LevelHost::has_item_capability)),
+/// [`Self::offer`] records that a handler would be provided without invoking the builder closure.
+/// During real acquisition ([`LevelRef::capability`]), [`Self::offer`] stores the builder closure
+/// and the runtime invokes it once with the server host and [`BlockSide`].
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct CapabilityOffer<'a, T: ?Sized + 'static> {
+    mode: OfferMode<'a, T>,
+}
+
+impl<'a, T: ?Sized + 'static> CapabilityOffer<'a, T> {
+    pub(crate) fn presence(offered: &'a mut bool) -> Self {
+        Self {
+            mode: OfferMode::Presence(offered),
+        }
+    }
+
+    pub(crate) fn acquire(slot: &'a mut Option<OfferBuilder<T>>) -> Self {
+        Self {
+            mode: OfferMode::Acquire(slot),
+        }
+    }
+
+    /// Offer a capability handler constructed lazily by `build`.
+    ///
+    /// During a presence query this records presence and does not call `build`.
+    /// During acquisition the first offer wins and `build` runs once with the server host
+    /// and [`BlockSide`].
+    pub fn offer(
+        &mut self,
+        build: impl FnOnce(&mut dyn ServerHost, BlockSide) -> Box<T> + 'static,
+    ) {
+        match &mut self.mode {
+            OfferMode::Presence(offered) => **offered = true,
+            OfferMode::Acquire(slot) => {
+                if slot.is_none() {
+                    **slot = Some(Box::new(build));
+                }
+            }
+        }
+    }
+
+    /// Whether an offer has already been recorded.
+    pub fn is_offered(&self) -> bool {
+        match &self.mode {
+            OfferMode::Presence(offered) => **offered,
+            OfferMode::Acquire(slot) => slot.is_some(),
+        }
+    }
+}
+
 impl<T: ?Sized> Deref for Capability<T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -69,11 +135,15 @@ impl<T: ?Sized> Capability<T> {
 }
 
 impl<T: ?Sized + 'static> CapabilityKey<T> {
-    /// A mod's own capability, answered only by the parts registered for it.
+    /// A mod's own capability, answered only by the parts registered for it. Its providers answer
+    /// mods of their own target and wasm group: for a handler trait other mods reach across
+    /// native and wasm, mark the trait `#[mod_api::extension]` and use [`Self::extension`].
     pub const fn new(name: &'static str) -> Self {
         Self {
             name,
             default: None,
+            fallback: None,
+            crossing: None,
             handler: PhantomData,
         }
     }
@@ -84,10 +154,28 @@ impl<T: ?Sized + 'static> CapabilityKey<T> {
     }
 }
 
+impl<T: ?Sized + crate::Extension> CapabilityKey<T> {
+    /// A mod's own capability whose handler trait is marked `#[mod_api::extension]`: its
+    /// providers answer mods on both targets, native and wasm, and in every wasm group. A mod on
+    /// the provider's own side calls the handler directly; one on the other side calls it through
+    /// encoded calls the game forwards. Two mods may each write the trait: the trait's name, its
+    /// methods and their types make them one.
+    pub const fn extension(name: &'static str) -> Self {
+        Self {
+            name,
+            default: None,
+            fallback: None,
+            crossing: Some(crate::parts::BlockCrossing::block()),
+            handler: PhantomData,
+        }
+    }
+}
+
 /// Item slots, as NeoForge 26.3's `Capabilities.Item.BLOCK`: container slots as one side
 /// reaches them. The game answers for block entities with slots by their `WorldlyContainer`
 /// sides, including double chests as one container and a mod block's `Registrar::block_container`,
-/// plus composters without block entities. A composter has one input slot from above or without
+/// plus composters and decorated pots without block entities. A decorated pot is one slot on
+/// every side, matching hopper insertion. A composter has one input slot from above or without
 /// a side, and one output slot from below; horizontal faces give no game handler. Its input
 /// consumes one compostable item per insertion below level seven, its output holds one bone
 /// meal only at level eight, and feedback waits for the root commit. Its position-local random
@@ -100,16 +188,22 @@ pub const ITEMS: CapabilityKey<dyn ResourceHandler<ItemResource>> = CapabilityKe
             .container_size(at)
             .map(|_| Box::new(GameItems(at)) as Box<dyn ResourceHandler<ItemResource>>)
     }),
+    fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
-/// The game's own [`ITEMS`]: the container slots or composter port `.side` reaches, by the
-/// rules hoppers follow.
+/// The game's own [`ITEMS`]: the container slots, decorated-pot slot, or composter port
+/// `.side` reaches, by the rules hoppers follow.
 struct GameItems(BlockSide);
 impl ResourceHandler<ItemResource> for GameItems {
     fn set_max_stack_size(&self, host: &mut dyn ServerHost, tx: &Transaction, limit: u32) -> bool {
         backend_mut_of(host)
             .is_some_and(|backend| backend.container_set_stack_limit(self.0, limit, tx))
+    }
+
+    fn backing(&self, host: &mut dyn ServerHost, index: usize) -> Option<crate::StorageSlot> {
+        backend_of(&*host)?.container_slot_backing(self.0, index)
     }
 
     fn size(&self, host: &mut dyn ServerHost) -> usize {
@@ -177,7 +271,8 @@ impl LevelRef {
     /// `before_game` for the block or for the type of the block entity there, the game's own,
     /// and the mods' others, each group in registration order across both kinds. Against the
     /// game's own and against another mod's at the same priority, a mod should not count on its
-    /// place: one that must be asked first registers `before_game`. None
+    /// place: one that must be asked first registers `before_game`. Where none answers an energy
+    /// key, its 32-bit or 64-bit twin's answer, adapted ([`ENERGY_LONG`](crate::ENERGY_LONG)). None
     /// for a stale handle, and for a level not in place ([`LevelRef::in_place`]), whose block
     /// entities the game doesn't write: no provider is asked for one. Disabled mods' providers
     /// are skipped; re-enabling a mod makes its registrations available to the next lookup.
@@ -206,19 +301,33 @@ impl LevelRef {
             .provided(crate::ProvidedBy::Block, key.name)
             .then(|| self.block(host, pos))
             .flatten();
-        crate::answered(
+        let answer = if let Some((entity_parts, block_parts)) =
+            crate::parts::installed_block_providers(table, key.name, kind, block)
+        {
+            crate::parts::ask_block_providers_ref(
+                host,
+                (entity_parts, block_parts),
+                at,
+                key.crossing.as_ref(),
+                |host| {
+                    game = key.default.and_then(|default| default(host, at));
+                    game.is_some()
+                },
+            )
+        } else {
             crate::ask_providers(
                 host,
                 |index| table.block_provider(key.name, kind, block, index),
-                crate::BlockProviderOf::get::<T>,
+                |provider| provider.get::<T>(key.crossing.as_ref()),
                 |provider, host| provider.provide(host, at),
                 |host| {
                     game = key.default.and_then(|default| default(host, at));
                     game.is_some()
                 },
-            ),
-            game,
-        )
+            )
+        };
+        crate::answered(answer, game)
+            .or_else(|| key.fallback.and_then(|fallback| fallback(host, at)))
     }
 }
 

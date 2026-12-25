@@ -1,456 +1,528 @@
 #!/usr/bin/env python3
-"""The daily run's summary (.github/workflows/daily.yml): one issue per failing test.
+"""The daily tests' one issue, "Daily tests" (.github/workflows/daily-tests.yml).
 
-Reads this run's jobs (names, conclusions and step names from the Actions API, never a log) and the legs' verdict
-files (tools/ci/ignored_tests.py --report: test identity, kind, panic location, policy file), then:
-- a failing test: files `Daily: <crate> <test>` (label `bug`) with its panic location and this run as the first
-  that saw it, or comments on the open one; when its newest issue was closed by a pull request or commit that is not in
-  this run's commit (a fix merged after the commit under test), it comments on that closed issue and leaves it closed
-  instead of filing a new one;
-- a leg that failed without a test name (build error, timeout, killed, cancelled, skipped, or a leg with no
-  sanitised verdict): one issue per leg, `Daily: <leg> did not complete`, naming the failed steps and, for a shard,
-  why each run stopped as its verdict file says (signal or exit status, memory peak and limit, wall time, the tests
-  still running past 60 s; stopped_text);
-- a test (or leg) green again: closes its open issue with a comment.
-A job it does not know, or an expected leg with no job, is a red leg ("did not report"), never green; so is a
-shard of the matrix (tools/ci/ignored_shards.py, which builds it) with no job of its name. Each comment
-names this run's URL, and none is posted twice for one run (a rerun of failed jobs, or a retry after a partial
-write, completes what is missing). `daily_summary.py --seen SHA` prints a completed real daily run of SHA, if any.
-Only a run on refs/heads/main with DRY_RUN=false writes; otherwise it prints what it would do to the job summary.
-Lookups come first and fail the job on any API error (a rate limit included), so a failed lookup never files
-duplicates.
+    daily_summary.py [--dry-run] --commit SHA --run-url URL --package PACKAGE --legs N REPORTS
 
-Environment: GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_REF, GITHUB_SERVER_URL, GH_TOKEN, COMMIT, DRY_RUN,
-RESULTS (toJSON(needs)), REPORTS (the downloaded daily-report-* artifacts), GITHUB_STEP_SUMMARY.
+Reads the reports the legs wrote (tools/ci/daily_each.py), one JSON file per leg somewhere below REPORTS, and keeps
+one issue in step with them: opened, or opened again, when something is red; its text rewritten by every red run;
+closed when every test has a result and nothing is red. Which tests those are comes from the rows of
+tools/ci/ignored-tests/ in this checkout, leg by leg, not from what the legs say about themselves. A comment only
+when a test newly fails, or when the failing set changes and its previous identities could not all be retained, so its
+followers hear of news, not of every night. Incomplete runs show their own results but do not replace the last complete
+failure set or announce its changes.
+
+What it writes is test names, panic locations (`path:line:column`), policy files and numbers. A report that names a
+test its leg has no row for is not used at all; any other value that hasn't its shape is left out. The issue is found by its title and its
+author, the workflow's own account, so nobody else's issue of that title is ever touched.
+Needs `issues: write`, and GH_TOKEN for `gh`. The exit status is 1 when anything is red or missing, after the issue
+is written: a run without all its results is never a green one.
 """
 
+import argparse
 import datetime as dt
+import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
+import uuid
 from pathlib import Path
 
-sys.path.append(str(Path(__file__).resolve().parents[2]))
-from tools.ci import ignored_shards  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.ci import daily_each  # noqa: E402
 
-LABEL = "bug"
-PREFIX = "Daily: "
-UNFINISHED = " did not complete"
-DISCLOSURE = "> 🤖 Filed by the daily run."
-# daily.yml's leg jobs (each a called workflow), and the called workflows' own routing jobs, which test nothing.
-LEGS = ("shards", "wasm-mods", "fn-replace-check", "linkage", "windows-runtime-leases")
-HELPERS = ("plan", "route", "fresh", "gate")
-# Jobs of a called workflow that the daily run does not use: launcher-windows-check's push and pull-request tests,
-# and the wasm fixture, which needs the vanilla data and runs by dispatch only (wasm-mods.yml).
-NOT_DAILY = ("windows-runtime-leases / test", "wasm-mods / fixture")
-MAX_PAGES = 100
-# How far back a closed issue's fix is looked for: a fix that merged after the commit under test is hours old.
-FIX_LOOKBACK = dt.timedelta(days=14)
-# What closed an issue: a pull request (its merge commit) or a commit that named it.
-CLOSER = """query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) { issue(number: $number) {
-    timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent {
-      closer { ... on PullRequest { mergeCommit { oid } } ... on Commit { oid } } } } } } }
-}"""
-
-
-def send(url, method, body, what):
-    """One GitHub HTTP call; any HTTP error (a rate limit included) ends the job."""
-    request = urllib.request.Request(
-        url, method=method, data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json",
-                 "X-GitHub-Api-Version": "2022-11-28"})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return json.load(response) if response.status != 204 else None
-    except urllib.error.HTTPError as error:
-        remaining = error.headers.get("x-ratelimit-remaining")
-        sys.exit(f"::error::GitHub refused {what}: HTTP {error.code}"
-                 + (" (rate limit exhausted)" if remaining == "0" else "")
-                 + "; nothing more is written, so no duplicate issue can follow")
+TITLE = "Daily tests"
+AUTHOR = "github-actions[bot]"
+PANIC = re.compile(r"(?:crates|launcher)/[A-Za-z0-9_./-]{1,250}\.rs:\d{1,7}:\d{1,5}")
+POLICY = re.compile(r"tools/ci/ignored-tests/[A-Za-z0-9_.-]{1,120}\.txt")
+SHARD = re.compile(r"[a-z0-9-]{1,60}#\d{1,3}of\d{1,3}")
+ENDED = re.compile(r"timed out|signal \d{1,3}")
+# A row of the issue's own table, to carry over when a test was first seen failing.
+FIRST_SEEN = re.compile(r"\d{4}-\d\d-\d\d `[0-9a-f]{9}`")
+UNKNOWN_DATE = "not retained"
+SEEN = re.compile(r"^\| `([\w:]+)` \| .* \| (" + FIRST_SEEN.pattern + "|" + UNKNOWN_DATE + r") \|$", re.M | re.ASCII)
+ROWS = 200
+BODY_BYTES = 65536  # an issue holds 65,536 characters; bytes are a conservative bound
+STATE_BYTES = 16 * 1024
+PENDING_BYTES = 8 * 1024
+PENDING_PREFIX = "<!-- daily-pending-notification "
+PENDING_STATE = re.compile(r"<!-- daily-pending-notification ([0-9a-f]{32}) (.*) -->")
+FAILURE_STATE = re.compile(r"^<!-- daily-failures ([0-9a-f]{64}) (.*) -->$", re.M)
+HISTORY_STATE = re.compile(r"^<!-- daily-history ([0-9a-f]{64}|none) (.*) -->$", re.M)
+FAILURE_COUNT = re.compile(r"^\d+ tests passed, (\d+) failed, \d+ known failures\.$", re.M)
 
 
-def api(method, path, body=None):
-    """One GitHub REST call on this repository."""
-    return send(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{path}", method, body,
-                f"{method} {path}")
+def shaped(shape, value):
+    return value if isinstance(value, str) and shape.fullmatch(value) else None
 
 
-def graphql(query, variables):
-    """One GitHub GraphQL query; an error in its answer ends the job like an HTTP error."""
-    answer = send("https://api.github.com/graphql", "POST", {"query": query, "variables": variables}, "a GraphQL query")
-    if answer.get("errors"):
-        sys.exit(f"::error::GitHub refused a GraphQL query: {answer['errors'][0].get('message')}; "
-                 "nothing more is written, so no duplicate issue can follow")
-    return answer["data"]
+def count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
-def pages(call, path, key=None):
-    """Every item of a paginated listing; refuses to act on a listing it could not read whole."""
-    items = []
-    for page in range(1, MAX_PAGES + 1):
-        data = call("GET", f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
-        batch = data[key] if key else data
-        items.extend(batch)
-        if len(batch) < 100:
-            return items
-    sys.exit(f"::error::{path} has more than {MAX_PAGES * 100} items; refusing to act on a partial listing")
+def entries(report, key):
+    found = report.get(key)
+    return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
 
 
-def leg_jobs(jobs):
-    """This run's leg jobs (`<leg> / <job>`), without the called workflows' routing jobs."""
-    return [job for job in jobs
-            if job["name"].split(" / ", 1)[0] in LEGS and " / " in job["name"]
-            and job["name"].split(" / ", 1)[1] not in HELPERS and job["name"] not in NOT_DAILY]
+def expected_legs(package, legs):
+    """{shard: the names of its tests}, from the rows."""
+    return {f"{package}#{number}of{legs}": set(daily_each.selection(package, number, legs)[0])
+            for number in range(1, legs + 1)}
 
 
-def expected_shards():
-    """The `shards` leg's matrix jobs the daily run must have, from the matrix's own source
-    (tools/ci/ignored_shards.py --matrix --all): every package shard and every daily-rows leg."""
-    return [f"shards / ignored-tests-shards ({shard})"
-            for shard in [*ignored_shards.expand(ignored_shards.SHARDS), *ignored_shards.DAILY_ROWS_LEGS.values()]]
+def expected_skips(package, legs):
+    """{shard: {test: row}} of the tests each leg names as skipped, from the rows."""
+    return {f"{package}#{number}of{legs}": daily_each.skipped(package, number, legs) for number in range(1, legs + 1)}
 
 
-def job_green(job):
-    return job["conclusion"] == "success"
+def names_only(report, expected, skips):
+    """Whether every test the report names as red or unsteady is one of `expected`, the leg's rows; a skipped one can
+    only be gone."""
+    unsteady = report.get("unsteady", [])
+    lists = [report.get(key, []) for key in ("failed", "passes_now", "gone")]
+    if not all(isinstance(found, list) for found in [unsteady, *lists]):
+        return False
+    named = [item.get("test") if isinstance(item, dict) else None for found in lists[:2] for item in found] + unsteady
+    gone = [item.get("test") if isinstance(item, dict) else None for item in lists[2]]
+    return (all(isinstance(test, str) and test in expected for test in named)
+            and all(isinstance(test, str) and (test in expected or test in skips) for test in gone))
 
 
-def failed_helpers(jobs):
-    """leg -> its routing or helper jobs that did not succeed (whose failure skips the leg's real jobs)."""
-    failed = {}
-    for job in jobs:
-        leg, _, rest = job["name"].partition(" / ")
-        if leg in LEGS and rest in HELPERS and job["conclusion"] not in ("success", "skipped"):
-            failed.setdefault(leg, []).append(job["name"])
-    return failed
-
-
-def failed_steps(job):
-    return [step["name"] for step in job.get("steps") or []
-            if step.get("conclusion") in ("failure", "cancelled", "timed_out")]
-
-
-def report_for(job, reports):
-    """The verdict file a leg job wrote: a shard's names its shard."""
-    name = job["name"]
-    for report in reports:
-        if any(name.endswith(f"({shard})") for shard in report.get("shards", ())):
-            return report
+def unaccounted(report, expected, skips):
+    """What is wrong with a leg's account of its tests, or None: a result for each of `expected` and no other test, and
+    each of `skips` named as skipped or gone."""
+    ran, skipped = report.get("ran"), report.get("skipped")
+    gone = {item["test"] for item in entries(report, "gone")}
+    skipped = {test for test in skipped if isinstance(test, str)} if isinstance(skipped, list) else set()
+    to_skip, gone = skips.keys() - gone, gone - skips.keys()
+    ran = {test for test in ran if isinstance(test, str)} if isinstance(ran, list) else set()
+    if left := len(expected - ran - gone):
+        return f"{left} of {len(expected)} tests have no result"
+    if other := len((ran | gone) - expected):
+        return f"{other} results are of tests that aren't this job's"
+    if skipped != to_skip:
+        return "the tests it skipped aren't the ones to skip"
+    results = count(report.get("passed")) + count(report.get("known")) + sum(
+        len(entries(report, key)) for key in ("failed", "passes_now"))
+    if report.get("complete") is not True or results != len(ran):
+        return f"it ran {len(ran)} tests and reports {results} results"
     return None
 
 
-def known(name):
-    """daily.yml's own jobs and its legs' jobs; any other job is one the summary cannot judge."""
-    return (name in ("resolve", "schedule-dispatch") or name.startswith("summary ")
-            or name.split(" / ", 1)[0] in LEGS and " / " in name)
+def collect(reports, expected, skips):
+    """What the run says: failing tests, rows to take off, tests that needed a second try or were skipped, and what is
+    missing. `expected` is expected_legs(), `skips` is expected_skips()."""
+    out = {"failed": {}, "stale": {}, "unsteady": set(), "skipped": {}, "missing": [], "passed": 0, "known": 0}
+    seen = set()
+    for report in reports:
+        shard = shaped(SHARD, report.get("shard")) if isinstance(report, dict) else None
+        if shard not in expected or shard in seen:
+            out["missing"].append("a report that is not one of this run's jobs, or a second one of the same job")
+            continue
+        seen.add(shard)
+        if not names_only(report, expected[shard], skips[shard]):
+            out["missing"].append(f"`{shard}`: its report is unreadable or names a test that isn't this job's")
+            continue
+        if wrong := unaccounted(report, expected[shard], skips[shard]):
+            out["missing"].append(f"`{shard}`: {wrong}")
+        gone = {item["test"] for item in entries(report, "gone")}
+        out["skipped"] |= {test: row for test, row in skips[shard].items() if test not in gone}
+        for item in entries(report, "failed"):
+            out["failed"][item["test"]] = (shaped(PANIC, item.get("panic")), shaped(ENDED, item.get("ended")))
+        for key, what in (("passes_now", "passes now"), ("gone", "no longer exists")):
+            for item in entries(report, key):
+                out["stale"][item["test"]] = (what, shaped(POLICY, item.get("policy")))
+        out["unsteady"] |= set(report.get("unsteady", []))
+        out["passed"] += count(report.get("passed"))
+        out["known"] += count(report.get("known"))
+    out["missing"] += [f"`{shard}` left no report: see the run" for shard in expected if shard not in seen]
+    return out
 
 
-# A run's name and a test's name as ignored_tests.py writes them; anything else in a report is not shown.
-SHARD_NAME = re.compile(r"[\w#:.-]{1,200}")
-TEST_NAME = re.compile(r"(?=.{1,300}$)(?:r#)?[^\W\d]\w*(?:::(?:r#)?[^\W\d]\w*)*")
-STILL_RUNNING_SHOWN = 5
+def is_red(result):
+    return bool(result["failed"] or result["stale"] or result["missing"])
 
 
-def number(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+def names_digest(names):
+    return hashlib.sha256(json.dumps(sorted(names), separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def gib(size):
-    return f"{size / 1024 ** 3:.1f} GiB"
+def failure_state(names, digest, visible, dates):
+    """Bounded last-complete identities and dates that are not in the current table."""
+    state = {"hidden": None, "outside": [], "dates": {}}
+    if names is not None:
+        state["hidden"] = sorted(set(names) - visible)
+        state["outside"] = sorted(visible - set(names))
+
+    def render():
+        return f"<!-- daily-history {digest or 'none'} " + json.dumps(state, separators=(",", ":")) + " -->"
+
+    # In a partial run, current rows can include names outside the last complete set. Store both
+    # differences; if exact identities cannot fit, keep the full-set fingerprint instead.
+    if line_bytes([render()]) > STATE_BYTES:
+        state["hidden"], state["outside"] = None, []
+    room = STATE_BYTES - line_bytes([render()])
+    for name in sorted(dates.keys() - visible):
+        # The empty JSON object already has its braces; each added key needs its entry and a comma.
+        size = len(json.dumps({name: dates[name]}, separators=(",", ":")).encode("utf-8")) - 2
+        size += bool(state["dates"])
+        if size <= room:
+            state["dates"][name] = dates[name]
+            room -= size
+    return render()
 
 
-def stopped_text(entry):
-    """Why one run of a shard did not complete (ignored_tests.py's report: names and numbers only), as one sentence:
-    "`horizon-client#1of2` killed by signal 9 (SIGKILL), out of memory (1 kill); memory peak 32.0 GiB of 32.0 GiB;
-    after 70 min; still running: `a::b`". Unknown fields are left out, never guessed."""
-    shard = entry.get("shard")
-    name = f"`{shard}`" if isinstance(shard, str) and SHARD_NAME.fullmatch(shard) else "a run"
-    if entry.get("in_progress") is True:
-        return (f"{name} was still running when the leg ended (its time limit, a cancel, or a lost runner); which "
-                "tests were running and the process's end are not known")
-    parts = []
-    ended = entry.get("ended_by")
-    if isinstance(ended, str) and re.fullmatch(r"(?:signal|exit status) \d{1,5}(?: \(SIG[A-Z0-9]{1,10}\))?", ended):
-        parts.append(f"{name} killed by {ended}" if ended.startswith("signal") else f"{name} ended with {ended}")
+def history(old):
+    """Last complete names (or None), their fingerprint (or None), retained first-seen dates, and partial flag."""
+    # An issue edited through GitHub may use CRLF physical lines. The state is otherwise unchanged.
+    old = old.replace("\r\n", "\n")
+    visible = dict(SEEN.findall(old))
+    first = {name: date for name, date in visible.items() if date != UNKNOWN_DATE}
+    partial = "\n**Results incomplete:**\n" in old
+    if match := HISTORY_STATE.search(old):
+        digest, raw = match.groups()
+        digest = None if digest == "none" else digest
+        try:
+            state = json.loads(raw)
+        except ValueError:
+            state = None
+        names = None
+        if isinstance(state, dict):
+            hidden, outside = state.get("hidden"), state.get("outside")
+            if (isinstance(hidden, list) and isinstance(outside, list)
+                    and all(isinstance(name, str) for name in hidden + outside)):
+                known = (set(visible) - set(outside)) | set(hidden)
+                if names_digest(known) == digest:
+                    names = known
+            dates = state.get("dates")
+            if isinstance(dates, dict):
+                first = {**{name: date for name, date in dates.items()
+                            if shaped(FIRST_SEEN, date)}, **first}
+        return names, digest, first, partial
+    # A legacy partial body described that incomplete run, not the last complete set.
+    if partial:
+        return None, None, first, partial
+    if match := FAILURE_STATE.search(old):
+        digest, raw = match.groups()
+        try:
+            omitted = json.loads(raw)
+        except ValueError:
+            omitted = None
+        if isinstance(omitted, list) and all(isinstance(name, str) for name in omitted):
+            names = set(visible) | set(omitted)
+            if names_digest(names) == digest:
+                return names, digest, first, partial
+        return None, digest, first, partial
+    # In a pre-state body the count tells us whether the table contained every name.
+    if match := FAILURE_COUNT.search(old):
+        if int(match[1]) != len(visible):
+            return None, None, first, partial
+    return set(visible), None, first, partial
+
+
+def previous_failures(old):
+    """The last complete failure names and fingerprint, if retained."""
+    names, digest, _, _ = history(old)
+    return names, digest
+
+
+def line_bytes(lines):
+    return sum(len(line.encode("utf-8")) + 1 for line in lines)
+
+
+def append_sections(lines, sections, reserve=0):
+    """Keep each section heading and the omitted count, sharing the remaining byte budget among the rows."""
+    def omitted_count(n):
+        return f"\nand {n} more: see the run."
+
+    remaining = BODY_BYTES - STATE_BYTES - reserve - line_bytes(lines) - sum(
+        line_bytes(heading) + line_bytes([omitted_count(total)]) for heading, rows, total in sections)
+    sizes = [line_bytes(rows) for _, rows, _ in sections]
+    limits = {}
+    # Small sections keep all their rows; large ones share the remaining space.
+    for left, index in enumerate(sorted(range(len(sections)), key=sizes.__getitem__), 1):
+        limits[index] = min(sizes[index], max(0, remaining) // (len(sections) - left + 1))
+        remaining -= limits[index]
+    for index, (heading, rows, total) in enumerate(sections):
+        lines.extend(heading)
+        used = shown = 0
+        for row in rows:
+            size = line_bytes([row])
+            if used + size > limits[index]:
+                break
+            lines.append(row)
+            used += size
+            shown += 1
+        if shown < total:
+            lines.append(omitted_count(total - shown))
+
+
+def body(result, commit, run_url, now, old="", reserve=0):
+    """The issue's text, preserving retained first-seen dates and the last complete failure history."""
+    previous, digest, first, was_partial = history(old)
+    today = f"{now:%Y-%m-%d} `{commit[:9]}`"
+    dates = {test: first[test] for test in result["failed"] if test in first}
+    if previous is not None and not was_partial:
+        dates |= {test: today for test in result["failed"].keys() - previous if test not in dates}
+    lines = ["🤖 Agent: written by `tools/ci/daily_summary.py` (daily-tests workflow) after every red run; it closes "
+             "itself when all is green.", "",
+             f"Last run: {now:%Y-%m-%d %H:%M} UTC on `{commit[:9]}`, {run_url}", "",
+             f"{result['passed']} tests passed, {len(result['failed'])} failed, {result['known']} known failures."]
+    sections = []
+    if result["missing"]:
+        sections.append((["", "**Results incomplete:**", ""], [f"- {text}" for text in result["missing"]],
+                         len(result["missing"])))
+    if result["failed"]:
+        rows = []
+        for test, (panic, ended) in sorted(result["failed"].items())[:ROWS]:
+            where = ", ".join([*([f"`{panic}`"] if panic else []), *([ended] if ended else [])]) or "not reported"
+            rows.append(f"| `{test}` | {where} | {dates.get(test, UNKNOWN_DATE)} |")
+        sections.append((["", "**Failing:**", "", "| Test | Where | First seen |", "| --- | --- | --- |"], rows,
+                         len(result["failed"])))
+    if result["stale"]:
+        rows = [f"- `{test}` {what}" + (f": `{policy}`" if policy else "")
+                for test, (what, policy) in sorted(result["stale"].items())[:ROWS]]
+        sections.append((["", "**Rows to take off:**", ""], rows, len(result["stale"])))
+    if result["unsteady"]:
+        sections.append((["", "**Failed once, passed on the second try** (not counted as failing):", ""],
+                         [f"- `{test}`" for test in sorted(result["unsteady"])[:20]], len(result["unsteady"])))
+    for reason, why in daily_each.SKIPPED.items():
+        if tests := sorted(test for test, row in result["skipped"].items() if row.reason == reason):
+            sections.append((["", f"{len(tests)} skipped: {why}"], [f"- `{test}`" for test in tests], len(tests)))
+    append_sections(lines, sections, reserve)
+    visible = set(dict(SEEN.findall("\n".join(lines))))
+    if result["missing"]:
+        # An incomplete first run has no complete baseline. A legacy complete table can supply one.
+        if not old:
+            previous = None
+        if previous is not None and digest is None:
+            digest = names_digest(previous)
+        lines.append(failure_state(previous, digest, visible, first | dates))
     else:
-        reason = entry.get("reason")
-        parts.append(f"{name}: {reason}" if isinstance(reason, str) and re.fullmatch(r"[a-z ()]{1,120}", reason)
-                     else f"{name} did not complete")
-        if (code := number(entry.get("cargo_exit"))) is not None:
-            parts[-1] += f" (cargo exit {code})"
-    if kills := number(entry.get("oom_kills")):
-        parts[-1] += f", out of memory ({kills} kill{'s' if kills > 1 else ''} by the kernel)"
-    peak, limit = number(entry.get("memory_peak_bytes")), number(entry.get("memory_max_bytes"))
-    if peak is not None:
-        parts.append(f"job memory peak {gib(peak)}" + (f" of {gib(limit)}" if limit is not None else ""))
-    if (seconds := number(entry.get("wall_seconds"))) is not None:
-        parts.append(f"after {seconds // 60} min" if seconds >= 120 else f"after {seconds} s")
-    still = [test for test in entry.get("still_running") or () if isinstance(test, str) and TEST_NAME.fullmatch(test)]
-    if still:
-        more = len(still) - STILL_RUNNING_SHOWN + (number(entry.get("still_running_more")) or 0)
-        parts.append("still running past 60 s: " + ", ".join(f"`{test}`" for test in still[:STILL_RUNNING_SHOWN])
-                     + (f" and {more} more" if more > 0 else ""))
-    if never := number(entry.get("never_reported")):
-        parts.append(f"{never} listed test{'s' if never > 1 else ''} never reported")
-    return "; ".join(parts)
-
-
-def named(problem):
-    return not problem["test"].startswith("identity withheld")
-
-
-def verdicts(jobs, reports, results):
-    """(failing tests, unfinished legs, passing tests, green legs) of this run.
-
-    A failing test is a dict of package, test, kind, panic, policy and leg; an unfinished leg is (leg, conclusion,
-    failed steps, reason). Green means every leg job and every called workflow concluded success."""
-    tests, unfinished, passed, green_legs = [], [], set(), set()
-    helpers = failed_helpers(jobs)
-    for job in leg_jobs(jobs):
-        report = report_for(job, reports)
-        if report:
-            passed |= {(item["package"], item["test"]) for item in report["passed"]}
-        if job_green(job):
-            green_legs.add(job["name"])
-            continue
-        if job["conclusion"] == "skipped" and job["name"].split(" / ", 1)[0] in helpers:
-            continue  # its leg's failed helper is the one item for it, below
-        steps = failed_steps(job)
-        problems = [dict(item, leg=job["name"]) for item in (report or {}).get("problems", ())]
-        by_name = [item for item in problems if named(item)]
-        if job["name"].startswith("shards / "):
-            tests += by_name
-            if report is None:
-                unfinished.append((job["name"], job["conclusion"], steps, "no verdict file: the leg ended before its tests reported"))
-            elif report["incomplete"] or len(by_name) < len(problems) or not problems:
-                reason = ("a test run did not complete: " + ". ".join(
-                    stopped_text(entry if isinstance(entry, dict) else {}) for entry in report["incomplete"])
-                          if report["incomplete"] else
-                          "failed tests whose names are withheld" if problems else "failed outside its tests")
-                unfinished.append((job["name"], job["conclusion"], steps, reason))
-        else:
-            unfinished.append((job["name"], job["conclusion"], steps, "failed at the steps named"))
-    for job in jobs:
-        if not known(job["name"]):
-            unfinished.append((job["name"], job["conclusion"], [], "did not report: a job the summary does not know"))
-    names = {job["name"] for job in jobs}
-    if "shards" not in helpers:
-        for expected in expected_shards():
-            if expected not in names:
-                unfinished.append((expected, "missing", [], "did not report: the daily matrix has this shard, but "
-                                   "no job of that name ran"))
-    seen = {job["name"].split(" / ", 1)[0] for job in leg_jobs(jobs)}
-    for leg in LEGS:
-        result = results.get(leg, {}).get("result", "missing")
-        accounted = any(item["leg"].split(" / ", 1)[0] == leg for item in tests) or any(
-            entry[0].split(" / ", 1)[0] == leg for entry in unfinished)
-        if leg in helpers:
-            unfinished.append((leg, result, [], "did not complete: " + ", ".join(f"`{name}`" for name in helpers[leg])
-                               + " failed, so its jobs did not run"))
-        elif leg not in seen:
-            unfinished.append((leg, result, [], "did not report: no job of this leg ran, or its jobs are named differently"))
-        elif result != "success" and not accounted:
-            unfinished.append((leg, result, [], "did not complete, and no job or test of it says why"))
-        elif result == "success" and not accounted:
-            green_legs.add(leg)  # a whole leg that reported and passed closes its leg-level issue
-    failing = {(item["package"], item["test"]) for item in tests}
-    return tests, unfinished, passed - failing, green_legs
-
-
-def test_title(item):
-    return f"{PREFIX}{item['package']} {item['test']}"
-
-
-def leg_title(leg):
-    return f"{PREFIX}{leg}{UNFINISHED}"
-
-
-def detail(item):
-    where = f"`{item['panic']}`" if item["panic"] else "not reported"
-    kinds = {
-        "failed": f"fails in the daily run. Panic location: {where}.",
-        "gpu": f"fails with a Vulkan driver present. Panic location: {where}.",
-        "passes-now": f"passes now but is listed as a known failure in `{item['policy']}`: take it off that list.",
-        "no-longer-runs": f"is listed in `{item['policy']}` but no longer runs: remove the row or restore the test.",
-    }
-    return f"`{item['test']}` ({item['package']}, leg `{item['leg']}`) {kinds[item['kind']]}"
-
-
-def leg_detail(leg, conclusion, steps, reason):
-    named_steps = ", ".join(f"`{step}`" for step in steps) or "none recorded"
-    return f"Leg `{leg}` ended `{conclusion}`: {reason}. Failed steps: {named_steps}."
-
-
-def fixes_after(commit, titles, call, query, contains=None):
-    """title -> (number, fix) for each red title with no open issue whose newest closed issue was closed by a pull
-    request or commit `fix` that `commit` does not contain: the fix merged after the commit this run tested.
-    `contains(fix, commit)` answers True/False, or None when git cannot say; that is not evidence about the fix."""
-    contains = contains or contains_fix
-    if not titles:
-        return {}
-    since = (dt.datetime.now(dt.timezone.utc) - FIX_LOOKBACK).date().isoformat()
-    newest = {}
-    for issue in pages(call, f"issues?state=closed&labels={LABEL}&since={since}"):
-        if "pull_request" not in issue and issue["title"] in titles:
-            newest[issue["title"]] = max(newest.get(issue["title"], 0), issue["number"])
-    owner, name = os.environ["GITHUB_REPOSITORY"].split("/")
-    fixes = {}
-    for title, number in sorted(newest.items()):
-        nodes = query(CLOSER, {"owner": owner, "name": name, "number": number})["repository"]["issue"][
-            "timelineItems"]["nodes"]
-        closer = (nodes[-1].get("closer") if nodes else None) or {}
-        fix = (closer.get("mergeCommit") or {}).get("oid") or closer.get("oid")
-        if not fix:
-            continue
-        answer = contains(fix, commit)
-        if answer is None:
-            sys.exit(f"::error::git could not say whether `{commit[:9]}` contains the fix `{fix[:9]}`; nothing more "
-                     "is written, so a regression issue is never skipped on a git error")
-        # A commit the checkout does not hold is not in `commit` either: the checkout holds all of its history.
-        if not answer:
-            fixes[title] = (number, fix)
-    return fixes
-
-
-def plan(commit, run_url, tests, unfinished, passed, green_legs, open_issues, fixes=None):
-    """Every write this run makes, in order: ("create", title, body) / ("comment", number, title, body)
-    / ("close", number, title, body). `fixes` (fixes_after) holds the closed issues whose fix this commit predates."""
-    fixes = fixes or {}
-    actions = []
-    reds = [(test_title(item), detail(item)) for item in tests]
-    reds += [(leg_title(leg), leg_detail(leg, conclusion, steps, reason)) for leg, conclusion, steps, reason in unfinished]
-    filed = set()
-    for title, text in reds:
-        if title in filed:
-            continue
-        filed.add(title)
-        if title in open_issues:
-            actions.append(("comment", open_issues[title], title,
-                            f"🤖 Agent: {red_marks(run_url)[1]} on `{commit[:9]}`.\n\n{text}\n"))
-        elif title in fixes:
-            number, fix = fixes[title]
-            actions.append(("comment", number, title,
-                            f"🤖 Agent: {red_marks(run_url)[1]} on `{commit[:9]}`, which predates the fix `{fix[:9]}`"
-                            f" that closed this issue; it stays closed.\n\n{text}\n"))
-        else:
-            actions.append(("create", title,
-                            f"{DISCLOSURE}\n\n{text}\n\n{red_marks(run_url)[0]} on `{commit[:9]}`.\n\n"
-                            f"This issue gets a comment from each later daily run that still sees it and is "
-                            "closed by the first that does not.\n"))
-    for title, number in sorted(open_issues.items()):
-        if title in filed:
-            continue
-        rest = title[len(PREFIX):]
-        if rest.endswith(UNFINISHED):
-            back = rest[:-len(UNFINISHED)] in green_legs
-        else:
-            package, _, test = rest.partition(" ")
-            back = (package, test) in passed
-        if back:
-            actions.append(("close", number, title,
-                            f"🤖 Agent: {green_mark(run_url)} on `{commit[:9]}`; closing.\n"))
-    return actions
-
-
-def render(actions, writes):
-    lead = "## Daily summary" + ("" if writes else " (dry run: nothing written)")
-    lines = [lead, ""]
-    if not actions:
-        lines.append("Nothing to do: no leg is red and no open daily issue went green.")
-    for action in actions:
-        verb = {"create": "File", "comment": "Comment on", "close": "Close"}[action[0]]
-        if action[0] == "create":
-            lines += [f"- {verb} **{action[1]}**", "", "  " + action[2].strip().replace("\n", "\n  "), ""]
-        else:
-            lines += [f"- {verb} #{action[1]} **{action[2]}**", "", "  " + action[3].strip().replace("\n", "\n  "), ""]
+        names = set(result["failed"])
+        lines.append(failure_state(names, names_digest(names), visible, dates))
     return "\n".join(lines) + "\n"
 
 
-def red_marks(run_url):
-    """What a red report of this run says on an issue: its opening body, or its comment."""
-    return (f"First daily run that saw it: {run_url}", f"Still red in the daily run {run_url}")
+def pending_line(event, comment):
+    return f"{PENDING_PREFIX}{event} " + json.dumps(comment, separators=(",", ":")) + " -->\n"
 
 
-def green_mark(run_url):
-    return f"Green again in the daily run {run_url}"
+def red_comment(commit, run_url, new, changed, was_partial):
+    first = f"🤖 Agent: red on `{commit[:9]}`, {run_url}\n\n"
+    if new:
+        for shown in range(min(len(new), 20), 0, -1):
+            named = "\n".join(f"- `{test}`" for test in new[:shown])
+            if shown < len(new):
+                named += f"\n- and {len(new) - shown} more"
+            comment = first + f"New since the last {'complete ' if was_partial else ''}run:\n\n{named}\n"
+            if len(pending_line("0" * 32, comment).encode("utf-8")) <= PENDING_BYTES:
+                return comment
+        return first + f"{len(new)} newly failing tests; see the text above.\n"
+    if changed:
+        return first + "Failing test set changed; the previous list was incomplete. See the text above.\n"
+    return first + "See the text above.\n"
 
 
-def already_said(number, marks, call):
-    """Whether issue `number` already carries one of `marks` (its body, or one of its comments): one comment per
-    transition and run, so a rerun that turns a test green still posts its close comment."""
-    texts = [call("GET", f"issues/{number}")["body"] or ""]
-    texts += [comment["body"] or "" for comment in pages(call, f"issues/{number}/comments")]
-    return any(mark in text for mark in marks for text in texts)
+def plan(result, issue, commit, run_url, now):
+    """The planned transitions: reopen and edit commit together; a following comment uses the outbox."""
+    state, old = (issue["state"], issue["body"] or "") if issue else (None, "")
+    if not is_red(result):
+        return [("close", f"🤖 Agent: all green on `{commit[:9]}`, {run_url}")] if state == "open" else []
+    if issue is None:
+        return [("create", body(result, commit, run_url, now))]
+    # A closed issue's failures were all green since: its dates and names are history.
+    old = old if state == "open" else ""
+    actions = [("reopen",)] if state == "closed" else []
+    previous, digest, _, was_partial = history(old)
+    complete = not result["missing"]
+    new = sorted(result["failed"].keys() - previous) if complete and previous is not None else []
+    changed = complete and previous is None and digest is not None and names_digest(result["failed"]) != digest
+    comment = red_comment(commit, run_url, new, changed, was_partial) if new or changed or state == "closed" else None
+    reserve = len(pending_line("0" * 32, comment).encode("utf-8")) if comment else 0
+    actions.append(("edit", body(result, commit, run_url, now, old, reserve=reserve)))
+    if comment:
+        actions.append(("comment", comment))
+    return actions
 
 
-def apply(actions, call, run_url):
-    for action in actions:
-        if action[0] == "create":
-            call("POST", "issues", {"title": action[1], "body": action[2], "labels": [LABEL]})
-        elif action[0] == "comment":
-            if not already_said(action[1], red_marks(run_url), call):
-                call("POST", f"issues/{action[1]}/comments", {"body": action[3]})
-        else:
-            if not already_said(action[1], (green_mark(run_url),), call):
-                call("POST", f"issues/{action[1]}/comments", {"body": action[3]})
-            call("PATCH", f"issues/{action[1]}", {"state": "closed", "state_reason": "completed"})
+def gh(method, path, body=None):
+    command = ["gh", "api", "-X", method, path, *(["--input", "-"] if body is not None else [])]
+    done = subprocess.run(command, input=json.dumps(body) if body is not None else None, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"::error::GitHub refused {method} {path}: nothing more is written")
+    return json.loads(done.stdout) if done.stdout.strip() else None
 
 
-def contains_fix(fix, commit):
-    """True when `commit` already holds `fix`; False when it does not; None when git could not answer.
-    `git merge-base --is-ancestor` exits 0 for an ancestor, 1 for a non-ancestor and 128+ for an error."""
-    result = subprocess.run(["git", "merge-base", "--is-ancestor", fix, commit], capture_output=True, text=True)
-    if result.returncode == 0:
-        return True
-    return False if result.returncode == 1 else None
+def find_issue(call, repo):
+    """This workflow's issue: the open one, else the newest closed one, else None."""
+    found = []
+    for page in range(1, 11):
+        batch = call("GET", f"repos/{repo}/issues?creator={AUTHOR.replace('[', '%5B').replace(']', '%5D')}"
+                            f"&state=all&per_page=100&page={page}")
+        found += [issue for issue in batch if issue["title"] == TITLE and "pull_request" not in issue]
+        if len(batch) < 100:
+            break
+    return max(found, key=lambda issue: (issue["state"] == "open", issue["number"]), default=None)
 
 
-def main(call=api, run_git=contains_fix, query=graphql):
-    env = os.environ
-    commit = env["COMMIT"]
-    # Only main writes, whatever the input says: a branch's run is always a dry run.
-    writes = env.get("GITHUB_REF") == "refs/heads/main" and env.get("DRY_RUN") == "false"
-    run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
-    reports = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(Path(env["REPORTS"]).glob("*/*.json"))] \
-        if Path(env.get("REPORTS", "")).is_dir() else []
-    jobs = pages(call, f"actions/runs/{env['GITHUB_RUN_ID']}/jobs?filter=latest", "jobs")
-    tests, unfinished, passed, green_legs = verdicts(jobs, reports, json.loads(env["RESULTS"]))
-    open_issues = {issue["title"]: issue["number"]
-                   for issue in pages(call, f"issues?state=open&labels={LABEL}")
-                   if "pull_request" not in issue and issue["title"].startswith(PREFIX)}
-    reds = {test_title(item) for item in tests} | {leg_title(leg) for leg, *_ in unfinished}
-    fixes = fixes_after(commit, reds - open_issues.keys(), call, query, run_git)
-    actions = plan(commit, run_url, tests, unfinished, passed, green_legs, open_issues, fixes)
-    text = render(actions, writes)
-    print(text)
-    if env.get("GITHUB_STEP_SUMMARY"):
-        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write(text)
-    if writes:
-        apply(actions, call, run_url)
-    return 0
+def valid_notification(comment, repo):
+    """Do not repost arbitrary text edited into the issue's hidden state."""
+    header, separator, detail = comment.partition("\n\n")
+    if not separator or not re.fullmatch(
+            r"🤖 Agent: red on `[0-9a-f]{9}`, https://github\.com/" + re.escape(repo) + r"/actions/runs/[0-9]+",
+            header, re.ASCII | re.I):
+        return False
+    return (detail in ("See the text above.\n",
+                       "Failing test set changed; the previous list was incomplete. See the text above.\n")
+            or re.fullmatch(r"New since the last (?:complete )?run:\n\n(?:- `[\w:]+`\n){1,20}"
+                            r"(?:- and [1-9][0-9]* more\n)?", detail) is not None
+            or re.fullmatch(r"[1-9][0-9]* newly failing tests; see the text above.\n", detail) is not None)
 
 
-def seen(sha, call=api):
-    """The URL of a completed real daily run of sha (its summary job, named `summary <sha>`, finished), or ""."""
-    current = int(os.environ["GITHUB_RUN_ID"])
-    # The schedule asks about main's head, so a run of it is recent: look back two weeks, not at all history.
-    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)).date().isoformat()
-    for run in pages(call, f"actions/workflows/daily.yml/runs?status=completed&created=%3E%3D{since}", "workflow_runs"):
-        if run["id"] == current or run["conclusion"] not in ("success", "failure"):
-            continue
-        if any(job["name"] == f"summary {sha}" and job["conclusion"] in ("success", "failure")
-               for job in pages(call, f"actions/runs/{run['id']}/jobs?filter=latest", "jobs")):
-            return run["html_url"]
-    return ""
+def pending_notification(text, repo):
+    """Read our bounded, validated outbox record, or stop if it was damaged."""
+    # Normalize physical line endings only; the JSON-encoded comment is still validated verbatim.
+    text = text.replace("\r\n", "\n")
+    lines = text.splitlines(keepends=True)
+    records = [line for line in lines if line.startswith(PENDING_PREFIX.rstrip())]
+    if not records:
+        return None
+    if len(records) != 1 or records[0] != lines[-1] or len(records[0].encode("utf-8")) > PENDING_BYTES:
+        sys.exit("::error::Invalid pending daily-test notification; nothing more is written")
+    match = PENDING_STATE.fullmatch(records[0].rstrip("\n"))
+    try:
+        comment = json.loads(match[2]) if match else None
+    except ValueError:
+        comment = None
+    if not isinstance(comment, str) or not valid_notification(comment, repo):
+        sys.exit("::error::Invalid pending daily-test notification; nothing more is written")
+    return match[1], comment, "".join(lines[:-1])
+
+
+def notification_marker(event):
+    return f"<!-- daily-notification {event} -->"
+
+
+def post_notification(where, event, comment, call):
+    call("POST", f"{where}/comments", {"body": comment + "\n" + notification_marker(event) + "\n"})
+
+
+def notification_delivered(where, event, call):
+    # A POST may have landed despite a lost response. Check the bot's exact marker
+    # before trying again. An incomplete/failed read is not evidence of absence.
+    # The daily workflow is serialized; this still depends on GitHub returning
+    # already accepted comments in its read response (POST has no idempotency key).
+    marker = notification_marker(event)
+    for page in range(1, 101):
+        batch = call("GET", f"{where}/comments?per_page=100&page={page}")
+        if not isinstance(batch, list) or len(batch) > 100:
+            break
+        for comment in batch:
+            if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
+                    or "user" not in comment):
+                sys.exit("::error::Cannot confirm daily-test comment delivery; nothing more is written")
+            user = comment.get("user")
+            if user is None:
+                continue  # a deleted account, not the workflow bot
+            if not isinstance(user, dict) or not isinstance(user.get("login"), str):
+                sys.exit("::error::Cannot confirm daily-test comment delivery; nothing more is written")
+            if user["login"] == AUTHOR and marker in comment["body"].splitlines():
+                return True
+        if len(batch) < 100:
+            return False
+    sys.exit("::error::Cannot confirm daily-test comment delivery; nothing more is written")
+
+
+def finish_pending(issue, repo, call, dry_run=False):
+    if issue is None:
+        return None
+    pending = pending_notification(issue["body"] or "", repo)
+    if pending is None:
+        return issue
+    event, comment, clean = pending
+    where = f"repos/{repo}/issues/{issue['number']}"
+    if dry_run:
+        print("== pending notification (would check comments before retry)")
+    else:
+        if not notification_delivered(where, event, call):
+            post_notification(where, event, comment, call)
+        call("PATCH", where, {"body": clean})
+    return {**issue, "body": clean}
+
+
+def apply(actions, issue, repo, call):
+    where = f"repos/{repo}/issues" + (f"/{issue['number']}" if issue else "")
+    reopen = False
+    for index, (action, *text) in enumerate(actions):
+        if action == "create":
+            call("POST", where, {"title": TITLE, "body": text[0], "labels": ["bug"]})
+        elif action == "reopen":
+            # The next body starts a new incident. Commit it with the reopen, not after.
+            reopen = True
+        elif action == "edit":
+            clean = text[0]
+            payload = {"body": clean, **({"state": "open"} if reopen else {})}
+            # A change notification always follows its edit in the plan.
+            if index + 1 < len(actions) and actions[index + 1][0] == "comment":
+                _, comment = actions[index + 1]
+                event = uuid.uuid4().hex
+                record = pending_line(event, comment)
+                if (not valid_notification(comment, repo)
+                        or len(record.encode("utf-8")) > PENDING_BYTES
+                        or len((clean + record).encode("utf-8")) > BODY_BYTES):
+                    sys.exit("::error::Invalid pending daily-test notification; nothing more is written")
+                # Persist the outbox and the new baseline together, before the POST.
+                call("PATCH", where, {**payload, "body": clean + record})
+                post_notification(where, event, comment, call)
+                call("PATCH", where, {"body": clean})
+            else:
+                call("PATCH", where, payload)
+        elif action == "comment":
+            continue  # the preceding edit has sent and acknowledged it
+        elif action == "close":
+            call("POST", f"{where}/comments", {"body": text[0]})
+            call("PATCH", where, {"state": "closed", "state_reason": "completed"})
+
+
+def read(folder):
+    reports = []
+    for path in sorted(Path(folder).rglob("*.json")):
+        try:
+            reports.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            reports.append(None)  # counted as no job's report: red
+    return reports
+
+
+def main(arguments=None, call=gh):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("reports")
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--run-url", required=True)
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--legs", type=int, required=True)
+    parser.add_argument("--repo", default="horizon-rust/horizon")
+    parser.add_argument("--dry-run", action="store_true", help="print what it would write, change nothing")
+    args = parser.parse_args(arguments)
+    expected = expected_legs(args.package, args.legs)
+    skips = expected_skips(args.package, args.legs)
+    if any(not tests and not skips[shard] for shard, tests in expected.items()):
+        sys.exit(f"::error::{args.package} has no daily tests for some of {args.legs} jobs")
+    result = collect(read(args.reports), expected, skips)
+    issue = finish_pending(find_issue(call, args.repo), args.repo, call, args.dry_run)
+    actions = plan(result, issue, args.commit, args.run_url, dt.datetime.now(dt.timezone.utc))
+    for action, *text in actions:
+        print(f"== {action}", *text, sep="\n")
+    if not args.dry_run:
+        apply(actions, issue, args.repo, call)
+    print(f"daily tests: {'red' if is_red(result) else 'green'}, {result['passed']} passed")
+    print("", *daily_each.skip_lines(result["skipped"]), "", sep="\n")
+    for text in result["missing"]:
+        print(f"::error::results incomplete: {text}")
+    return 1 if is_red(result) else 0
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--seen"]:
-        print(seen(sys.argv[2]))
-        sys.exit(0)
     sys.exit(main())

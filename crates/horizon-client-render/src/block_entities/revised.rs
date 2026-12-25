@@ -4,24 +4,27 @@
 //! The map is only readable from outside (`Deref`): there is no `DerefMut`.
 use super::{BlockEntity, Pos, next_token};
 use crate::fast_hash::FxHashMap;
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Revised {
-    map: HashMap<Pos, BlockEntity>,
+    map: FxHashMap<Pos, BlockEntity>,
     /// A token from the process-wide counter, new for each write: a position
     /// and revision pair is never reused, by this store or any other.
     revisions: FxHashMap<Pos, u64>,
 }
 
 impl std::ops::Deref for Revised {
-    type Target = HashMap<Pos, BlockEntity>;
+    type Target = FxHashMap<Pos, BlockEntity>;
     fn deref(&self) -> &Self::Target {
         &self.map
     }
 }
 
 impl Revised {
+    pub(super) fn trim(&mut self) {
+        horizon_core::room::map(&mut self.map);
+        horizon_core::room::map(&mut self.revisions);
+    }
     fn touch(&mut self, pos: Pos) {
         self.revisions.insert(pos, next_token());
     }
@@ -95,6 +98,37 @@ impl Revised {
             kept
         });
         dropped
+    }
+    pub(super) fn reserve(&mut self, n: usize) {
+        self.map.reserve(n);
+    }
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+        self.revisions.shrink_to_fit();
+    }
+    /// Takes the block entity at `pos` out with its revision, for another store ([`Self::put`]): a region's
+    /// lend and take-back move block entities without changing them.
+    pub(super) fn take(&mut self, pos: &Pos) -> Option<(BlockEntity, Option<u64>)> {
+        let entity = self.map.remove(pos)?;
+        Some((entity, self.revisions.remove(pos)))
+    }
+    /// A block entity [`Self::take`] took from another store, with the revision it had there.
+    pub(super) fn put(&mut self, pos: Pos, entity: BlockEntity, revision: Option<u64>) {
+        match revision {
+            Some(revision) => {
+                self.revisions.insert(pos, revision);
+            }
+            None => self.touch(pos),
+        }
+        self.map.insert(pos, entity);
+    }
+    /// Every block entity of `other` moved in, each with its revision.
+    pub(super) fn absorb(&mut self, other: &mut Self) {
+        for (pos, entity) in other.map.drain() {
+            let revision = other.revisions.remove(&pos);
+            self.put(pos, entity, revision);
+        }
+        other.revisions.clear();
     }
     pub(super) fn clear(&mut self) {
         self.revisions.clear();

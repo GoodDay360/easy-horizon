@@ -62,6 +62,13 @@ fn effective_live(
     base: f64,
     bonus: f64,
 ) -> Option<f64> {
+    // With nothing to add and nothing to recompute the answer is read in place: no key, no lookup by it and no
+    // copy of the instance. Every mob is asked for its waypoint range on every tick.
+    if bonus == 0.0
+        && let Some(value) = live.clean_value_of(name)
+    {
+        return Some(value);
+    }
     let key = live.key(name)?;
     if let Some(handle) = live.lookup(Some(&key))
         && let Ok(source) = live.instance(&handle)
@@ -105,8 +112,26 @@ pub fn values(mob: &Mob) -> (f32, f32) {
     let map = mob.extra.armor_attributes.as_deref();
     let armor_base =
         finalize::base_value_with(mob, Attr::Armor, || Some(f64::from(mob.kind.armor)));
-    let armor = effective(map, "minecraft:armor", armor_base, 0.0)
-        .unwrap_or_else(|| mob.kind.attribute_bounds.sanitize(Attr::Armor, armor_base));
+    // Whether the store took an armor entry (a base or a modifier): its
+    // base as loaded or written, with its modifiers
+    // (`AttributeInstance.value`). A mob whose store never took one answers
+    // from its map or the type's armor field, as before.
+    let modelled_armor = mob.extra.attributes.as_deref().is_some_and(|s| {
+        s.bases.iter().any(|(a, _)| *a == Attr::Armor)
+            || s.modifiers.iter().any(|x| x.attr == Attr::Armor)
+            || s.transient.iter().any(|x| x.attr == Attr::Armor)
+    });
+    // With a store entry the store answers: the command map holds only the
+    // type's defaults and the writes made on it, so it would miss a loaded
+    // base's permanent modifiers (and a cube's size, a shulker's cover)
+    // whenever a mirrored write invalidated the live map. A sulfur cube's
+    // armor stays on its own map.
+    let armor = if modelled_armor && mob.species() != super::Species::SulfurCube {
+        finalize::value(mob, Attr::Armor)
+    } else {
+        effective(map, "minecraft:armor", armor_base, 0.0)
+            .unwrap_or_else(|| mob.kind.attribute_bounds.sanitize(Attr::Armor, armor_base))
+    };
     // Without a map, the type's own toughness: its row's value, which nothing
     // writes past the bounds.
     let toughness_base = f64::from(mob.kind.armor_toughness);
@@ -195,6 +220,59 @@ pub fn safe_fall_distance(mob: &Mob) -> f64 {
         return value;
     }
     (default + bonus).clamp(-1024.0, 1024.0)
+}
+
+/// A mob's effective `minecraft:waypoint_transmit_range`
+/// (`LivingEntity.getAttributeValue`): its live attribute map first when
+/// built (or built by this read when its loaded entries name the attribute),
+/// then a save's or spawn-time `armor_attributes` map, then the type
+/// default (0 for every kind but players). Effect modifiers are not read
+/// here (mobs keep few); the locator bar skips an invisible mob itself.
+pub fn waypoint_transmit_range(mob: &Mob, catalog: &Arc<Catalog>) -> f64 {
+    let default = mob
+        .kind
+        .attributes
+        .get("minecraft:waypoint_transmit_range")
+        .copied()
+        .unwrap_or(0.0);
+    // A loaded entry naming this attribute that no read has built yet: the
+    // read builds the map it keeps (as `Mob::live_attribute` does), instead
+    // of falling back to the type default.
+    if mob.extra.live.built().is_none()
+        && mob
+            .extra
+            .live
+            .unbuilt_names("minecraft:waypoint_transmit_range")
+    {
+        let _ = mob.extra.live.read(
+            catalog,
+            &mob.kind.id,
+            "minecraft:waypoint_transmit_range",
+            ValueKind::Computed,
+            || {
+                crate::entity_nbt::attribute_entries(mob)
+                    .into_iter()
+                    .map(|(_, entry)| entry)
+                    .collect()
+            },
+        );
+    }
+    if let Some(value) =
+        mob.extra.live.built().and_then(|live| {
+            effective_live(live, "minecraft:waypoint_transmit_range", default, 0.0)
+        })
+    {
+        return value;
+    }
+    if let Some(value) = mob
+        .extra
+        .armor_attributes
+        .as_deref()
+        .and_then(|map| effective(Some(map), "minecraft:waypoint_transmit_range", default, 0.0))
+    {
+        return value;
+    }
+    default
 }
 
 #[cfg(test)]
@@ -303,6 +381,32 @@ mod tests {
         let mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
         assert_eq!(values(&mob), (7.0, 2.0));
         assert!(mob.extra.live.built().is_none());
+    }
+    /// A mob whose store holds armor (a written base and a permanent
+    /// modifier) answers the store even when its command map holds the
+    /// written base alone: a base write mirrors to the store and
+    /// invalidates the live map, and until a read rebuilds it a hit must
+    /// still meet base + modifier, with nothing worn.
+    #[test]
+    fn stored_armor_answers_over_the_command_map_without_a_live_map() {
+        let (mut mob, catalog) = pig(0.0, 8.0);
+        mob.extra.live.invalidate();
+        finalize::set_base(&mut mob, Attr::Armor, 10.0);
+        finalize::add_modifier(
+            &mut mob,
+            Attr::Armor,
+            "test:plate",
+            2.0,
+            finalize::Op::AddValue,
+        );
+        let mut attrs = catalog.create("minecraft:pig").unwrap();
+        let key = catalog.id("minecraft:armor").unwrap();
+        attrs.edit(key, |value, observer| {
+            value.set_base_value(10.0, observer).unwrap();
+        });
+        mob.extra.armor_attributes = Some(Box::new(attrs));
+        assert!(mob.extra.live.built().is_none());
+        assert_eq!(values(&mob).0, 12.0);
     }
     /// The effect bonus counted in the `ADD_VALUE` phase gives what an
     /// `Instance` carrying it as one more `ADD_VALUE` modifier gives, under

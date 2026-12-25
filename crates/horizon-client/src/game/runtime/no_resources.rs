@@ -57,12 +57,9 @@ impl Missing {
     fn with_ui<R>(
         &self,
         batch: &mut HudBatch,
+        cursor: (f32, f32),
         f: impl FnOnce(&mut horizon_client::ui_theme::Ui) -> R,
     ) -> R {
-        let cursor = (
-            self.pointer.0 as f32 / batch.scale,
-            self.pointer.1 as f32 / batch.scale,
-        );
         let mut ui = horizon_client::ui_theme::Ui::new(&self.gui.atlas, batch, cursor);
         let result = f(&mut ui);
         ui.finish();
@@ -71,7 +68,9 @@ impl Missing {
 
     fn draw(&mut self) {
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
-        self.with_ui(&mut batch, |ui| self.screen.draw(ui));
+        let cursor = Game::gui_metrics(self.size(), self.settings.gui_scale_inputs())
+            .project(self.pointer.into());
+        self.with_ui(&mut batch, cursor.pixel(), |ui| self.screen.draw(ui));
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -90,7 +89,9 @@ impl Missing {
 
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
-        match self.with_ui(&mut batch, |ui| self.screen.click(ui)) {
+        let cursor = Game::gui_metrics(self.size(), self.settings.gui_scale_inputs())
+            .project(self.pointer.into());
+        match self.with_ui(&mut batch, cursor.input(), |ui| self.screen.click(ui)) {
             Some(Action::Open(address)) => packs::open_uri(address),
             Some(Action::Quit) => event_loop.exit(),
             None => {}
@@ -103,26 +104,57 @@ impl ApplicationHandler for Missing {
         if self.window.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        let previous_window = if let Some(renderer) = &mut self.renderer {
+            match renderer.resume_android_surface() {
+                Ok(window) if renderer.device_lost() => {
+                    // This screen has no recovery on redraw. Rebuild on the active window.
+                    self.renderer = None;
+                    Some(window)
+                }
+                Ok(window) => {
+                    window.request_redraw();
+                    self.window = Some(window);
+                    return;
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    event_loop.exit();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let attributes =
             horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"))
                 .with_inner_size(winit::dpi::LogicalSize::new(1040.0, 700.0));
-        let made = event_loop
-            .create_window(attributes)
-            .map_err(Into::into)
-            .and_then(|window| {
-                let window = Arc::new(window);
-                let renderer = loading_renderer(
-                    window.clone(),
-                    false,
-                    Some(&self.gui.atlas),
-                    Some(&self.gui.panorama),
-                    None,
-                    self.api,
-                    false,
-                    horizon_client::graphics::RayTracingMode::Auto,
-                )?;
-                Ok((window, renderer))
-            });
+        let create = || -> Result<Arc<Window>> {
+            #[cfg(target_os = "android")]
+            if let Some(window) = &previous_window {
+                return Ok(window.clone());
+            }
+            Ok(Arc::new(event_loop.create_window(attributes.clone())?))
+        };
+        let made = create().and_then(|window| {
+            #[cfg(windows)]
+            let mut create = create;
+            #[cfg(windows)]
+            let window = horizon_client::gfx::RendererWindow::startup(window, &mut create);
+            #[cfg(not(windows))]
+            let window = window.into();
+            let renderer = loading_renderer(
+                window,
+                false,
+                Some(&self.gui.atlas),
+                Some(&self.gui.panorama),
+                None,
+                self.api,
+                false,
+                horizon_client::graphics::RayTracingMode::Auto,
+            )?;
+            Ok((renderer.surface_window().clone(), renderer))
+        });
         match made {
             Ok((window, renderer)) => {
                 window.request_redraw();
@@ -133,6 +165,15 @@ impl ApplicationHandler for Missing {
                 self.error = Some(e);
                 event_loop.exit();
             }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.window.take().is_some()
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.suspend_android_surface();
         }
     }
 

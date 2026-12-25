@@ -1,6 +1,6 @@
 //! Read-only client session and local-player status.
 
-use crate::{BlockPos, GameMode, Identifier, Text, Vec3};
+use crate::{BlockPos, GameMode, Identifier, ItemStack, Text, Vec3};
 
 /// The connected server, not the reconnect target of an earlier session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +143,67 @@ impl ClientTabListEntry {
     }
 }
 
+/// The scoreboard sidebar as the HUD draws it (`Hud.displayScoreboardSidebar`), read with
+/// `ClientSession::client_sidebar`: what this client has been sent, changing as the server
+/// updates the scoreboard.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientSidebar {
+    /// The objective's display name, drawn above the lines.
+    pub title: Text,
+    /// The lines top to bottom (highest value first, then holder names case-insensitively),
+    /// without hidden `#` holders, at most the 15 the HUD draws.
+    pub lines: Vec<ClientSidebarLine>,
+}
+
+impl ClientSidebar {
+    /// A sidebar from its title and lines.
+    pub fn new(title: Text, lines: Vec<ClientSidebarLine>) -> Self {
+        Self { title, lines }
+    }
+}
+
+/// One line of the scoreboard sidebar as the HUD draws it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientSidebarLine {
+    /// The name as drawn: the score's display name if the server set one, else the holder's
+    /// name, with its team's prefix, suffix and colour.
+    pub name: Text,
+    /// The score as drawn, after the score's or the objective's number format; empty for a
+    /// blank format.
+    pub score: Text,
+    /// The score's value, whatever the number format shows.
+    pub value: i32,
+}
+
+impl ClientSidebarLine {
+    /// A line from its parts.
+    pub fn new(name: Text, score: Text, value: i32) -> Self {
+        Self { name, score, value }
+    }
+}
+
+/// One player `tab_list_players` may move or take out of the Tab overlay.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct TabListPlayer {
+    /// The player as `client_tab_list` tells of them.
+    pub player: ClientTabListEntry,
+    /// Their scoreboard team's name; `None` without a team.
+    pub team: Option<String>,
+}
+
+impl TabListPlayer {
+    /// A player from their entry and team.
+    pub fn new(player: ClientTabListEntry, team: Option<String>) -> Self {
+        Self { player, team }
+    }
+}
+
 /// The locator bar's tracked waypoints (`ClientWaypointManager`), read with
 /// `ClientSession::client_waypoints`: what this client has been sent, changing as the server
 /// tracks and untracks waypoints.
@@ -157,6 +218,23 @@ pub struct ClientWaypoints {
 impl ClientWaypoints {
     /// Waypoints from their entries.
     pub fn new(entries: Vec<ClientWaypointEntry>) -> Self {
+        Self { entries }
+    }
+}
+/// The listed players' skins as the Tab overlay draws them, read with
+/// `ClientSession::client_player_skins`: what this client has been sent, changing as the server
+/// updates the list and skins download.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientPlayerSkins {
+    /// The listed players' skins, in no order; join on `uuid`.
+    pub entries: Vec<ClientPlayerSkin>,
+}
+
+impl ClientPlayerSkins {
+    /// Skins from their entries.
+    pub fn new(entries: Vec<ClientPlayerSkin>) -> Self {
         Self { entries }
     }
 }
@@ -268,7 +346,7 @@ impl ClientBossBarEntry {
 }
 
 /// The local player's fishing hook, read with `ClientSession::client_fishing_hook`:
-/// its position and whether a fish is biting.
+/// its position, whether a fish is biting, and whether it floats in open water.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -278,11 +356,192 @@ pub struct ClientFishingHook {
     /// A fish is biting (`FishingHook.catchingFish`): the server's DATA_BITING on a
     /// server, the local bite timer in a single-player world.
     pub biting: bool,
+    /// The bobber's block is in open water right now (`FishingHook.calculateOpenWater`,
+    /// computed live at read time): the condition vanilla's `open_water` loot predicate
+    /// tests, so it already answers during the lure wait, before any bite. Before the
+    /// bobber has floated on water it only reflects the surroundings at its block, so a
+    /// cast still in flight over land or high above water reads false.
+    #[wire(since = 3, absent = false)]
+    pub open_water: bool,
 }
 
 impl ClientFishingHook {
     /// A fishing hook from its parts.
-    pub fn new(position: Vec3, biting: bool) -> Self {
-        Self { position, biting }
+    pub fn new(position: Vec3, biting: bool, open_water: bool) -> Self {
+        Self {
+            position,
+            biting,
+            open_water,
+        }
+    }
+}
+
+/// A lectern block entity this client tracks, read with
+/// `ClientSession::client_lectern`: the book on it and its current page,
+/// without opening the lectern screen.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientLectern {
+    /// The lectern's block position.
+    pub pos: BlockPos,
+    /// The book on the lectern, or none when it holds no book.
+    pub book: Option<ItemStack>,
+    /// Zero-based current page, as the client tracks it.
+    pub page: usize,
+}
+
+impl ClientLectern {
+    /// A lectern read from its parts.
+    pub fn new(pos: BlockPos, book: Option<ItemStack>, page: usize) -> Self {
+        Self { pos, book, page }
+    }
+}
+
+/// A server dialog as open now, read with `ClientSession::client_dialog_view`:
+/// title, body text, inputs and button labels. Read-only; filling or
+/// submitting is not part of this read.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientDialogView {
+    /// The dialog title.
+    pub title: Text,
+    /// Plain-message body lines and item descriptions, in sent order.
+    pub body: Vec<Text>,
+    /// Inputs in sent order.
+    pub inputs: Vec<ClientDialogInput>,
+    /// Button labels in drawn order.
+    pub buttons: Vec<Text>,
+}
+impl ClientDialogView {
+    /// A dialog view from its parts.
+    pub fn new(
+        title: Text,
+        body: Vec<Text>,
+        inputs: Vec<ClientDialogInput>,
+        buttons: Vec<Text>,
+    ) -> Self {
+        Self {
+            title,
+            body,
+            inputs,
+            buttons,
+        }
+    }
+}
+/// The control kind of a dialog input, as the server sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientDialogInputKind {
+    /// A text field.
+    Text,
+    /// A boolean toggle.
+    Boolean,
+    /// A single-choice option list.
+    SingleOption,
+    /// A number range slider.
+    NumberRange,
+}
+
+/// One dialog input as read: its key, label and control kind.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientDialogInput {
+    /// The key its value goes by.
+    pub key: String,
+    /// The input label.
+    pub label: Text,
+    /// The control kind.
+    pub kind: ClientDialogInputKind,
+}
+impl ClientDialogInput {
+    /// An input from its parts.
+    pub fn new(key: String, label: Text, kind: ClientDialogInputKind) -> Self {
+        Self { key, label, kind }
+    }
+}
+
+/// One listed player's skin (`PlayerInfo`) as the Tab overlay draws it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientPlayerSkin {
+    /// The profile UUID.
+    pub uuid: u128,
+    /// The skin texture path as the Tab overlay draws it: a downloaded skin (`skins/<hash>`) or
+    /// the profile's default (`entity/player/{slim,wide}/<name>`). Draw the face with a blit of
+    /// uv [8, 8], src [8, 8] over tex [64, 64], then the hat at uv [40, 8] when `show_hat`.
+    pub skin: String,
+    /// Whether the skin uses the slim (Alex) model.
+    pub slim: bool,
+    /// Whether the Tab overlay draws the skin's hat layer for this player
+    /// (`PlayerInfo.showHat`).
+    pub show_hat: bool,
+}
+
+impl ClientPlayerSkin {
+    /// A player's skin from its parts.
+    pub fn new(uuid: u128, skin: String, slim: bool, show_hat: bool) -> Self {
+        Self {
+            uuid,
+            skin,
+            slim,
+            show_hat,
+        }
+    }
+}
+
+/// Why the last multiplayer connection ended, read with
+/// `ClientSession::client_last_disconnect`. This is a coarse classification of
+/// the reason as shown, not a guarantee that a retry is safe or welcome; a mod
+/// must still cap retries, default off, and not retry a kick or a ban.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ClientDisconnectKind {
+    /// The player left on purpose. Nothing to retry.
+    UserQuit,
+    /// The server removed the player: a kick, a ban, or a whitelist refusal.
+    Kicked,
+    /// The server closed, is restarting, or the attempt timed out: retryable.
+    ServerClosed,
+    /// The connection itself failed: a reset or a protocol error.
+    NetworkError,
+    /// Anything else, including a server reason this client does not classify.
+    Other,
+}
+
+/// The last multiplayer disconnect, read with
+/// `ClientSession::client_last_disconnect`: the reason as shown to the player,
+/// the server address in the form `TitleRequest::Connect` accepts, and a coarse
+/// kind that classifies the reason as shown, not a guarantee that a retry is
+/// safe or welcome. Kept after the disconnect so a mod on the disconnected
+/// screen can decide whether to ask for a reconnect; a mod must still cap
+/// retries and default off. Cleared when a new connection starts.
+/// Friend-invite secrets are redacted from the address, as in `ClientServer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientDisconnect {
+    /// The disconnect reason as shown to the player; empty for a user quit.
+    pub reason: String,
+    /// The last server address (`host` or `host:port`), when there was one.
+    pub address: Option<String>,
+    /// The coarse kind of disconnect: a classification of the reason as shown,
+    /// not a guarantee a retry is safe or welcome.
+    pub kind: ClientDisconnectKind,
+}
+
+impl ClientDisconnect {
+    /// A disconnect from its parts.
+    pub fn new(reason: String, address: Option<String>, kind: ClientDisconnectKind) -> Self {
+        Self {
+            reason,
+            address,
+            kind,
+        }
     }
 }

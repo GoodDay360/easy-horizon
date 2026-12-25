@@ -4,7 +4,7 @@
 //! stack by its drop chance. The species whose `pickUpItem` does something
 //! else keep their own loops (`pandas.rs`, `piglins.rs`, `villagers.rs`,
 //! `allays.rs`, `sulfur_cubes.rs`).
-use crate::{item_areas::ItemAreas, mob_level::MobLevel};
+use crate::mob_level::MobLevel;
 use horizon_client::{
     items::{ItemStack, Items},
     mobs::{
@@ -32,7 +32,8 @@ pub fn tick_mob_looting<L: MobLevel + ?Sized>(l: &mut L) {
     if l.parts().dropped.is_empty() || (!griefing && !l.grief_hooked()) {
         return;
     }
-    let mut near = ItemAreas::default();
+    // The level's retained cells, rebuilt from the items as they lie now.
+    l.parts().item_areas.invalidate();
     for i in 0..l.parts().mobs.len() {
         let p = l.parts();
         let m = &p.mobs[i];
@@ -47,7 +48,7 @@ pub fn tick_mob_looting<L: MobLevel + ?Sized>(l: &mut L) {
         let m = &p.mobs[i];
         // `Mob.ITEM_PICKUP_REACH`.
         let reach = m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0));
-        let mut scan = near.scan(p.dropped, p.next_entity, reach);
+        let mut scan = p.item_areas.scan(p.dropped, p.next_entity, reach);
         if scan.is_empty() {
             continue;
         }
@@ -139,6 +140,11 @@ pub fn equip_item_if_possible<L: LootingLevel + ?Sized>(
     if !l.equip_can_apply(&prepared, id) {
         return None;
     }
+    let mut equipped = stack.clone();
+    equipped.count = taken;
+    if taken < stack.count {
+        l.rekey_copied_stack(&mut equipped);
+    }
     let m = &mut l.parts().mobs[index];
     let old = finalize::item_stack(m, slot.index());
     let chance = stored_drop_chance(m, slot.index());
@@ -146,8 +152,6 @@ pub fn equip_item_if_possible<L: LootingLevel + ?Sized>(
     let drop_old = old.is_some() && (m.random.next_float() - 0.1).max(0.0) < chance;
     // The whole stack comes with it: its enchantments (a Sharpness V sword
     // stays sharp), damage, name and components.
-    let mut equipped = stack.clone();
-    equipped.count = taken;
     set_item_stack(m, slot.index(), equipped);
     // `setItemSlotAndDropWhenKilled`, then `persistenceRequired`.
     set_drop_chance(m, slot.index(), 2.0);
@@ -217,18 +221,26 @@ pub fn attributes(items: &Items, m: &Mob, stack: &ItemStack, slot: Slot) -> (f64
     let modifiers = horizon_client::item_attributes::attribute_modifiers(stack, items);
     let modifiers = &*modifiers;
     (
-        equip::attribute_with(modifiers, "minecraft:armor", f64::from(m.kind.armor), slot),
+        equip::attribute_with(
+            modifiers,
+            "minecraft:armor",
+            f64::from(m.kind.armor),
+            slot,
+            None,
+        ),
         equip::attribute_with(
             modifiers,
             "minecraft:armor_toughness",
             f64::from(m.kind.armor_toughness),
             slot,
+            None,
         ),
         equip::attribute_with(
             modifiers,
             "minecraft:attack_damage",
             f64::from(m.attrs.attack_damage),
             slot,
+            None,
         ),
     )
 }

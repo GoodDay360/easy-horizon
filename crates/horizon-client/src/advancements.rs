@@ -4,6 +4,7 @@
 //! conditions advancements use).
 mod state_ranges;
 
+use horizon_command::args::slot_range_ids;
 use horizon_world::lazy_json::LazyJson;
 use serde_json::Value;
 use std::{
@@ -71,6 +72,12 @@ pub struct Tree {
     /// The triggers with a criterion that may test an entity's `nbt`
     /// (`index_nbt`).
     nbt_triggers: BTreeSet<String>,
+    /// The triggers with a criterion that may test an entity's scores
+    /// (`index_scores`).
+    scores_triggers: BTreeSet<String>,
+    /// The triggers with a criterion that may read entity slots
+    /// (`index_slots`).
+    slots_triggers: BTreeSet<String>,
     /// What the criteria of each trigger may ask of the player's level,
     /// statistics, advancements and recipes (`index_player_facts`).
     player_fact_triggers: HashMap<String, FactsAsked>,
@@ -249,6 +256,8 @@ impl Tree {
         tree.index_recipes();
         tree.index_looking_at();
         tree.index_nbt();
+        tree.index_scores();
+        tree.index_slots();
         tree.index_player_facts();
         tree.index_tick_filters();
         tree
@@ -314,6 +323,58 @@ impl Tree {
     /// Whether a criterion of `trigger` may test an entity's `nbt`.
     pub fn may_test_nbt(&self, trigger: &str) -> bool {
         self.nbt_triggers.contains(trigger)
+    }
+    /// Index the triggers whose criteria name `entity_scores`, or a predicate
+    /// file that might: a `minecraft:reference`, or a condition written as
+    /// the file's bare id. The text is searched first; a criterion it does
+    /// not settle is read for a bare id.
+    pub fn index_scores(&mut self) {
+        let keys = [
+            "entity_scores\"",
+            "\"minecraft:reference\"",
+            "\"reference\"",
+        ];
+        self.scores_triggers = (self.list.iter().flat_map(|a| &a.criteria))
+            .filter(|c| {
+                let json = c.conditions.json();
+                keys.iter().any(|k| json.contains(k))
+                    || c.conditions
+                        .read()
+                        .as_object()
+                        .is_some_and(|o| o.values().any(has_string_reference))
+            })
+            .map(|c| c.trigger.clone())
+            .collect();
+    }
+    /// Whether a criterion of `trigger` may test an entity's scores.
+    pub fn may_test_scores(&self, trigger: &str) -> bool {
+        self.scores_triggers.contains(trigger)
+    }
+    /// Whether any criterion may test an entity's scores.
+    pub fn tests_scores(&self) -> bool {
+        !self.scores_triggers.is_empty()
+    }
+    /// Index the triggers whose criteria name `slots`, or a
+    /// `minecraft:reference` to a predicate file that might: the text is
+    /// searched, nothing is read.
+    pub fn index_slots(&mut self) {
+        let keys = [
+            "\"minecraft:slots\"",
+            "\"slots\"",
+            "\"minecraft:reference\"",
+            "\"reference\"",
+        ];
+        self.slots_triggers = (self.list.iter().flat_map(|a| &a.criteria))
+            .filter(|c| {
+                let json = c.conditions.json();
+                keys.iter().any(|k| json.contains(k))
+            })
+            .map(|c| c.trigger.clone())
+            .collect();
+    }
+    /// Whether a criterion of `trigger` may read an entity's slots.
+    pub fn may_test_slots(&self, trigger: &str) -> bool {
+        self.slots_triggers.contains(trigger)
     }
     /// Whether any criterion may test an entity's `nbt`.
     pub fn tests_nbt(&self) -> bool {
@@ -741,6 +802,12 @@ pub trait World {
     fn predicate(&self, _id: &str) -> Option<&Value> {
         None
     }
+    /// The view of the entity a relation names (`TargetedEntityPredicate`),
+    /// resolved when a predicate asks so a target cycle cannot recurse while
+    /// a view is built. `None` without entities or without that one.
+    fn entity_view(&self, _who: crate::mobs::Who) -> Option<EntityView> {
+        None
+    }
 }
 /// An item stack as predicates see it.
 #[derive(Clone, Debug, Default)]
@@ -749,17 +816,76 @@ pub struct ItemView {
     pub count: u32,
     pub damage: u32,
     pub enchantments: Vec<(String, u32)>,
+    pub stored_enchantments: Vec<(String, u32)>,
     pub potion: Option<String>,
     pub custom_name: bool,
     /// Typed snapshot for supported mob equipment views. `None` leaves this
     /// family unprojected and unsupported; an empty compound is actual absence.
     pub custom_data: Option<horizon_core::nbt::Tag>,
+    /// The stack's component patch as saved (`components_tag`), removals
+    /// included as `!id` entries; prototype defaults are not in it.
+    pub components: Option<horizon_core::nbt::Tag>,
+    /// The item type's component defaults (its prototype), when a builder
+    /// projected them: exact tests fall back to it for a component the
+    /// patch neither sets nor removes (#25607).
+    pub prototype: Option<horizon_core::nbt::Tag>,
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
 pub struct MovementView {
     pub per_tick: [f64; 3],
     pub fall_distance: f64,
+}
+
+/// `Input` (`ServerPlayer.getLastClientInput`), for `InputPredicate`.
+/// `shift` is what the `sneak` field asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputView {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub shift: bool,
+    pub sprint: bool,
+}
+
+impl InputView {
+    /// `Input.STREAM_CODEC`'s flags: forward 1, backward 2, left 4, right 8,
+    /// jump 16, shift 32, sprint 64.
+    pub fn from_flags(flags: u8) -> Self {
+        Self {
+            forward: flags & 1 != 0,
+            backward: flags & 2 != 0,
+            left: flags & 4 != 0,
+            right: flags & 8 != 0,
+            jump: flags & 16 != 0,
+            shift: flags & 32 != 0,
+            sprint: flags & 64 != 0,
+        }
+    }
+}
+
+/// A `MobEffectInstance` as `MobEffectsPredicate.MobEffectInstancePredicate`
+/// compares it: the effect id, its amplifier and remaining duration, and the
+/// two flags a predicate may ask about (`MobEffectInstance.isAmbient` and
+/// `isVisible`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectView {
+    pub id: String,
+    pub amplifier: i32,
+    pub duration: i32,
+    pub ambient: bool,
+    pub visible: bool,
+}
+
+/// What `RaiderPredicate` reads of a `Raider`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaiderView {
+    /// `Raider.hasRaid`: the current raid, or an active one at its block.
+    pub has_raid: bool,
+    /// `Raider.isCaptain`: the patrol leader's ominous banner.
+    pub is_captain: bool,
 }
 
 /// An entity as predicates see it.
@@ -776,19 +902,39 @@ pub struct EntityView {
     pub flying: bool,
     pub baby: bool,
     pub on_ground: bool,
+    /// `Entity.mainSupportingBlockPos`: the block the entity stood on after
+    /// its last move. `None` is no supporting block, not unprojected data
+    /// (the vanilla fallback uses the entity's position).
+    pub supporting_block: Option<[i32; 3]>,
+    /// `Entity.isInWater` (`wasTouchingWater`).
+    pub in_water: bool,
+    /// `LivingEntity.isFallFlying` (gliding).
+    pub fall_flying: bool,
+    /// `Entity.tickCount`, for `PeriodicEntityTickPredicate`; `None` where the
+    /// view has no count.
+    pub tick_count: Option<i32>,
     /// mainhand, offhand, head, chest, legs, feet, body.
     pub equipment: [Option<ItemView>; 7],
+    /// `Entity.getSlot` for the slots this view can supply, keyed by vanilla
+    /// slot id (`SlotRanges`). An absent id is a slot the view cannot supply,
+    /// and `minecraft:slots` fails on it rather than inventing a stack.
+    pub slots: BTreeMap<i32, ItemView>,
     pub vehicle: Option<Box<EntityView>>,
     /// `Entity.getPassengers`, for `PassengerPredicate`.
     pub passengers: Vec<EntityView>,
+    /// `Mob.getTarget`, for `TargetedEntityPredicate`: the entity this one
+    /// targets, as the world names it. The world resolves it to a view on
+    /// demand, so a target pair that points at each other cannot recurse
+    /// while a snapshot is built. Non-mobs, a player included, have no target.
+    pub targeted_entity: Option<crate::mobs::Who>,
     /// Player: what it looks at within 100 blocks (`PlayerPredicate.lookingAt`).
     pub looking_at: Option<Box<EntityView>>,
-    pub effects: Vec<(String, i32, i32)>,
+    pub effects: Vec<EffectView>,
     /// Player: game mode name.
     pub gamemode: Option<String>,
-    /// Player: the sneak input is held (`Input.shift`, what `input.sneak`
-    /// asks; not the sneaking pose).
-    pub input_sneak: bool,
+    /// Player: its held inputs (`Input`, the last client input packet);
+    /// `Input.EMPTY` until one arrives.
+    pub input: InputView,
     /// Player: its level, statistics, advancements and recipes, as far as
     /// they were filled.
     pub player_facts: PlayerFacts,
@@ -797,9 +943,26 @@ pub struct EntityView {
     /// Lightning: blocks it set on fire (`LightningBolt.blocksSetOnFire`).
     pub blocks_set_on_fire: i32,
     pub fishing_open_water: Option<bool>,
+    /// Sheep: `Sheep.isSheared`; `None` for every other entity, which
+    /// `SheepPredicate` fails.
+    pub sheep_sheared: Option<bool>,
+    /// Slime, magma cube and sulfur cube: `AbstractCubeMob.getSize`; `None`
+    /// for every other entity, which `CubeMobPredicate` fails.
+    pub cube_size: Option<i32>,
+    /// Raider: its raid and captain state; `None` for every other entity.
+    pub raider: Option<RaiderView>,
+    /// `Entity.get(VILLAGER_VARIANT)` for a villager or zombie villager, as
+    /// the registry id a `minecraft:villager/variant` component predicate
+    /// tests; `None` for every other entity, which fails that predicate.
     pub variant: Option<String>,
     /// The data components the entity reports (`Entity.get`): id and value.
     pub components: Vec<(String, String)>,
+    /// `Entity.get(CUSTOM_DATA)` (`Entity.saveWithoutId`'s `data` compound).
+    /// `None` is an unprojected view; an empty compound is real absence.
+    pub custom_data: Option<horizon_core::nbt::Tag>,
+    /// `Entity.getTags`: the entity command tags. `None` is an unprojected
+    /// view; an empty set is a real entity with no tags.
+    pub entity_tags: Option<BTreeSet<String>>,
     /// `Entity.get(CUSTOM_NAME)`: the live Text component, preserving styles
     /// and siblings rather than treating its contents as a registry id.
     pub custom_name: Option<Value>,
@@ -809,9 +972,11 @@ pub struct EntityView {
     /// `Entity.getTeam().getName()` (a tamed pet answers its owner's team);
     /// `None` without a team or where the identity is not bound.
     pub team: Option<String>,
-    /// Existing objective scores for the bound command source holder. `None`
-    /// means this context did not bind a scoreboard holder; an empty map is a
-    /// real holder without scores. Named predicates snapshot current values.
+    /// Existing objective scores for the entity's scoreboard holder, for
+    /// `entity_scores`: a command source's, and a criterion's entity when a
+    /// criterion may ask (`Tree::tests_scores`). `None` means this context did
+    /// not bind a scoreboard holder; an empty map is a real holder without
+    /// scores. Named predicates snapshot current values.
     pub scores: Option<BTreeMap<String, i32>>,
 }
 /// What `PlayerPredicate` reads of a player beyond its entity. Each record
@@ -863,7 +1028,9 @@ pub fn range_i(v: &Value, x: i64) -> bool {
 }
 /// `Identifier.parse`: an id written without a namespace is a `minecraft:` one.
 pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
-    if id.contains(':') {
+    if id.starts_with(':') {
+        format!("minecraft{id}").into()
+    } else if id.contains(':') {
         id.into()
     } else {
         format!("minecraft:{id}").into()
@@ -936,6 +1103,40 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
         })
         && range_i(&c["size"], effects.len() as i64)
 }
+/// Exact component equality as vanilla's decoded-component `equals` sees it: the
+/// prototype side carries the loaded NBT numeric width (a `Short` max_damage, a
+/// `Byte` repair_cost) where the predicate side decoded an `Int`, and the values
+/// are the same component either way (#25607). Non-numeric tags compare exactly.
+fn component_tag_eq(
+    wanted: Option<&horizon_core::nbt::Tag>,
+    actual: Option<&horizon_core::nbt::Tag>,
+) -> bool {
+    use horizon_core::nbt::Tag;
+    fn number(tag: &Tag) -> Option<Result<i64, f64>> {
+        match tag {
+            Tag::Byte(v) => Some(Ok(i64::from(*v))),
+            Tag::Short(v) => Some(Ok(i64::from(*v))),
+            Tag::Int(v) => Some(Ok(i64::from(*v))),
+            Tag::Long(v) => Some(Ok(*v)),
+            Tag::Float(v) => Some(Err(f64::from(f32::from_bits(*v)))),
+            Tag::Double(v) => Some(Err(f64::from_bits(*v))),
+            _ => None,
+        }
+    }
+    match (wanted, actual) {
+        (None, None) => true,
+        (Some(w), Some(a)) => {
+            w == a
+                || match (number(w), number(a)) {
+                    (Some(Ok(w)), Some(Ok(a))) => w == a,
+                    (Some(Err(w)), Some(Err(a))) => w == a,
+                    (Some(Ok(w)), Some(Err(a))) | (Some(Err(a)), Some(Ok(w))) => w as f64 == a,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
 /// `ItemPredicate`.
 pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if v.is_null() {
@@ -959,10 +1160,56 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     {
         return false;
     }
+    // `DataComponentExactPredicate.test`: every other listed component equals
+    // the stack's, both read the way a `set_components` patch is.
+    for (key, want) in comps.as_object().into_iter().flatten() {
+        let id = full(key);
+        if (id == "minecraft:potion_contents" && want.is_string())
+            || (id == "minecraft:damage" && want.is_u64())
+        {
+            continue;
+        }
+        let patch = horizon_core::nbt::Tag::Compound(
+            [(id.as_ref().into(), crate::scoreboard::json_to_tag(want))].into(),
+        );
+        let (damage, data) = crate::item_data::decode_components(Some(&patch));
+        let expected = crate::item_data::components_tag(damage, data.as_deref());
+        // `DataComponentGetter.get` falls back to the item prototype: a component the
+        // patch sets reads from the patch (explicit values keep their live form, unlike
+        // the saved encoder), a removed one (`!id`) reads as absent, and only a component
+        // the patch never mentions falls back to the prototype (#25607).
+        // The expected side re-encodes through the live patch, which drops entries at their
+        // zero value (`repair_cost: 0`), so a dropped entry compares as the JSON value itself,
+        // the decoded component vanilla holds.
+        let patch = it.components.as_ref();
+        let actual = patch.and_then(|c| c.get(&id)).or_else(|| {
+            if patch.is_some_and(|c| c.get(&format!("!{id}")).is_some()) {
+                None
+            } else {
+                it.prototype.as_ref().and_then(|c| c.get(&id))
+            }
+        });
+        let wanted = expected
+            .as_ref()
+            .and_then(|c| c.get(&id))
+            .cloned()
+            .or_else(|| Some(crate::scoreboard::json_to_tag(want)));
+        if !component_tag_eq(wanted.as_ref(), actual) {
+            return false;
+        }
+    }
     let preds = &v["predicates"];
-    if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array) {
-        for e in list {
-            let ok = it.enchantments.iter().any(|(id, lvl)| {
+    // `EnchantmentsPredicate.Enchantments` / `.StoredEnchantments`.
+    for (key, have) in [
+        ("minecraft:enchantments", &it.enchantments),
+        ("minecraft:stored_enchantments", &it.stored_enchantments),
+    ] {
+        for e in keyed(preds, key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let ok = have.iter().any(|(id, lvl)| {
                 id_matches(&e["enchantments"], "enchantment", id, w)
                     && range_i(&e["levels"], i64::from(*lvl))
             });
@@ -979,12 +1226,16 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     }
     // `CustomDataPredicate.matches`: typed subset matching of a projected
     // stack snapshot. Unprojected consumers keep their unsupported behavior.
-    if let Some(pattern) = keyed(preds, "minecraft:custom_data").and_then(Value::as_str)
+    // `TagParser.LENIENT_CODEC` reads the pattern as SNBT text or a structured tag.
+    if let Some(pattern) = keyed(preds, "minecraft:custom_data")
         && let Some(actual) = it.custom_data.as_ref()
     {
-        let Ok(pattern @ horizon_core::nbt::Tag::Compound(_)) =
-            crate::command::snbt::parse_fully(pattern)
-        else {
+        let parsed = match pattern {
+            Value::String(s) => crate::command::snbt::parse_fully(s).ok(),
+            Value::Object(_) => Some(crate::scoreboard::json_to_tag(pattern)),
+            _ => None,
+        };
+        let Some(pattern @ horizon_core::nbt::Tag::Compound(_)) = parsed else {
             return false;
         };
         if !crate::nbt_path::compare_nbt(&pattern, Some(actual)) {
@@ -1124,19 +1375,20 @@ fn components(expected: &Value, entity: &EntityView) -> bool {
         })
     })
 }
-/// `DistancePredicate.matches` between two points.
+/// `DistancePredicate.matches` between two points: the diffs are floats
+/// (`(float) (x0 - x1)`), and the horizontal/absolute sums of squares are
+/// float arithmetic read through `matchesSqr`'s squared bounds.
 pub fn distance(v: &Value, a: [f64; 3], b: [f64; 3]) -> bool {
-    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    range_f(&v["x"], d[0].abs())
-        && range_f(&v["y"], d[1].abs())
-        && range_f(&v["z"], d[2].abs())
-        && range_f(&v["horizontal"], (d[0] * d[0] + d[2] * d[2]).sqrt())
-        && range_f(
-            &v["absolute"],
-            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(),
-        )
+    let xd = (a[0] - b[0]) as f32;
+    let yd = (a[1] - b[1]) as f32;
+    let zd = (a[2] - b[2]) as f32;
+    movement_range(&v["x"], f64::from(xd.abs()), false)
+        && movement_range(&v["y"], f64::from(yd.abs()), false)
+        && movement_range(&v["z"], f64::from(zd.abs()), false)
+        && movement_range(&v["horizontal"], f64::from(xd * xd + zd * zd), true)
+        && movement_range(&v["absolute"], f64::from(xd * xd + yd * yd + zd * zd), true)
 }
-/// `MinMaxBounds.Doubles.matches` and `matchesSqr`, only for movement predicates.
+/// `MinMaxBounds.Doubles.matches` and `matchesSqr`, for the distance and movement predicates.
 fn movement_range(v: &Value, value: f64, squared: bool) -> bool {
     let (mut min, mut max) = match v {
         Value::Null => (None, None),
@@ -1194,20 +1446,31 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
         let ok = match &*full(key) {
             "minecraft:entity_type" => id_matches(p, "entity_type", &e.kind, w),
             "minecraft:location" => location(p, e.position, w),
+            // `SteppingOnPredicate.matches`: only while on the ground, at the
+            // centre of `Entity.getOnPos()`.
             "minecraft:stepping_on" => {
-                location(p, [e.position[0], e.position[1] - 0.5, e.position[2]], w)
+                e.on_ground && location(p, block_center(on_pos(e, 1.0e-5, w)), w)
+            }
+            // `MovementAffectedByPredicate.matches`: at the centre of
+            // `Entity.getBlockPosBelowThatAffectsMyMovement()`.
+            "minecraft:movement_affected_by" => {
+                location(p, block_center(on_pos(e, 0.500001, w)), w)
             }
             "minecraft:distance" => distance(p, e.position, origin),
             "minecraft:movement" => e.movement.is_some_and(|m| movement(p, m)),
             "minecraft:flags" => {
+                // `EntityFlagsPredicate.matches`; `is_flying` is a gliding
+                // `LivingEntity` or a player in creative flight.
                 let f = |k: &str, have: bool| p[k].as_bool().is_none_or(|want| want == have);
                 f("is_on_fire", e.on_fire)
                     && f("is_sneaking", e.sneaking)
                     && f("is_sprinting", e.sprinting)
                     && f("is_swimming", e.swimming)
-                    && f("is_flying", e.flying)
+                    && f("is_flying", e.flying || e.fall_flying)
                     && f("is_baby", e.baby)
                     && f("is_on_ground", e.on_ground)
+                    && f("is_in_water", e.in_water)
+                    && f("is_fall_flying", e.fall_flying)
             }
             "minecraft:equipment" => {
                 let slots = [
@@ -1220,6 +1483,7 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                             .is_some_and(|it| item(&p[*s], it, w))
                 })
             }
+            "minecraft:slots" => slots(p, e, w),
             "minecraft:vehicle" => e
                 .vehicle
                 .as_ref()
@@ -1229,12 +1493,22 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                 .passengers
                 .iter()
                 .any(|passenger| entity(p, passenger, w, origin)),
+            // `TargetedEntityPredicate.matches`: the target of the Mob, when
+            // it has one, matches the nested predicate (a null target fails).
+            "minecraft:targeted_entity" => e
+                .targeted_entity
+                .and_then(|who| w.entity_view(who))
+                .is_some_and(|target| entity(p, &target, w, origin)),
             "minecraft:effects" => p.as_object().is_some_and(|m| {
+                // `MobEffectsPredicate.matches`: every listed effect instance
+                // exists and passes its amplifier, duration and flags.
                 m.iter().all(|(id, want)| {
-                    e.effects.iter().any(|(eid, amp, dur)| {
-                        *eid == full(id)
-                            && range_i(&want["amplifier"], i64::from(*amp))
-                            && range_i(&want["duration"], i64::from(*dur))
+                    e.effects.iter().any(|have| {
+                        have.id == *full(id)
+                            && range_i(&want["amplifier"], i64::from(have.amplifier))
+                            && range_i(&want["duration"], i64::from(have.duration))
+                            && want["ambient"].as_bool().is_none_or(|b| b == have.ambient)
+                            && want["visible"].as_bool().is_none_or(|b| b == have.visible)
                     })
                 })
             }),
@@ -1262,7 +1536,10 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                     && player_facts(p, &e.player_facts)
             }
             "minecraft:type_specific/lightning" => {
-                range_i(&p["blocks_set_on_fire"], i64::from(e.blocks_set_on_fire))
+                // `LightningBoltPredicate.matches`: only a bolt, then the
+                // blocks it set on fire and any entity it struck.
+                e.kind == "minecraft:lightning_bolt"
+                    && range_i(&p["blocks_set_on_fire"], i64::from(e.blocks_set_on_fire))
                     && (p["entity_struck"].is_null()
                         || e.struck
                             .iter()
@@ -1271,13 +1548,41 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
             "minecraft:type_specific/fishing_hook" => p["in_open_water"]
                 .as_bool()
                 .is_none_or(|want| e.fishing_open_water == Some(want)),
+            // `SheepPredicate.matches`: only a sheep, then the optional
+            // `sheared` flag (an omitted one asks nothing).
+            "minecraft:type_specific/sheep" => e
+                .sheep_sheared
+                .is_some_and(|have| p["sheared"].as_bool().is_none_or(|want| want == have)),
+            // `CubeMobPredicate.matches`: only a slime, magma cube or sulfur
+            // cube, then the `size` bounds on `AbstractCubeMob.getSize`.
+            "minecraft:type_specific/cube_mob" => e
+                .cube_size
+                .is_some_and(|size| range_i(&p["size"], i64::from(size))),
+            // `RaiderPredicate.matches`: only a raider, then both flags
+            // (they default to false in the codec).
+            "minecraft:type_specific/raider" => e.raider.is_some_and(|raider| {
+                p["has_raid"].as_bool().unwrap_or(false) == raider.has_raid
+                    && p["is_captain"].as_bool().unwrap_or(false) == raider.is_captain
+            }),
+            // `PeriodicEntityTickPredicate.matches`: `entity.tickCount`
+            // modulo the period, a positive integer in the codec.
+            "minecraft:periodic_tick" => {
+                let period = p.as_i64().filter(|n| *n > 0);
+                period.is_some_and(|n| e.tick_count.is_some_and(|t| i64::from(t) % n == 0))
+            }
             "minecraft:components" => components(p, e),
             // `TeamPredicate.matches`: a non-null effective team whose name
             // equals the string exactly.
             "minecraft:team" => {
                 matches!((p.as_str(), &e.team), (Some(want), Some(have)) if want == have)
             }
-            "minecraft:predicates" => true,
+            // `EntityPartialComponentsPredicate.matches`: every listed
+            // component predicate must hold; a type this view cannot supply
+            // fails rather than passing unconstrained.
+            "minecraft:predicates" => entity_components(p, e, w),
+            // `EntityTagPredicate.matches`: any_of, all_of and none_of over
+            // `Entity.getTags`; omitted lists ask nothing.
+            "minecraft:entity_tags" => entity_tags(p, e),
             _ => false,
         };
         if !ok {
@@ -1285,6 +1590,122 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
         }
     }
     true
+}
+/// `Vec3.atCenterOf(BlockPos)`: the point a location predicate reads for a
+/// block a sub-predicate names.
+fn block_center(p: [i32; 3]) -> [f64; 3] {
+    [
+        f64::from(p[0]) + 0.5,
+        f64::from(p[1]) + 0.5,
+        f64::from(p[2]) + 0.5,
+    ]
+}
+/// `Entity.getOnPos(offset)`: the main supporting block, except that walls,
+/// fence gates and (below half a block) fences keep the entity's supporting
+/// block instead of the column below its feet; without a supporting block the
+/// column below the feet is used.
+fn on_pos(e: &EntityView, offset: f32, w: &dyn World) -> [i32; 3] {
+    let y = (e.position[1] - f64::from(offset)).floor() as i32;
+    let Some(p) = e.supporting_block else {
+        return [
+            e.position[0].floor() as i32,
+            y,
+            e.position[2].floor() as i32,
+        ];
+    };
+    if offset <= 1.0e-5 {
+        return p;
+    }
+    let (name, _) = w.block(p);
+    let keeps_support = w.in_tag("block", "minecraft:walls", &name)
+        || w.in_tag("block", "minecraft:fence_gates", &name)
+        || (offset <= 0.5 && w.in_tag("block", "minecraft:fences", &name));
+    if keeps_support { p } else { [p[0], y, p[2]] }
+}
+/// The optional string list a tag predicate field carries. `None` is the
+/// omitted field; a non-list or a non-string entry is no predicate.
+fn tag_list(p: &Value, key: &str) -> Result<Option<Vec<String>>, ()> {
+    match &p[key] {
+        Value::Null => Ok(None),
+        Value::Array(a) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or(()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        _ => Err(()),
+    }
+}
+/// `EntityTagPredicate.matches`: the entity's command tags. A view without
+/// them fails rather than matching an invented empty set.
+fn entity_tags(p: &Value, e: &EntityView) -> bool {
+    let Some(tags) = e.entity_tags.as_ref() else {
+        return false;
+    };
+    if !p.is_object() {
+        return false;
+    }
+    let (Ok(any_of), Ok(all_of), Ok(none_of)) = (
+        tag_list(p, "any_of"),
+        tag_list(p, "all_of"),
+        tag_list(p, "none_of"),
+    ) else {
+        return false;
+    };
+    any_of.is_none_or(|list| list.iter().any(|tag| tags.contains(tag)))
+        && none_of.is_none_or(|list| !list.iter().any(|tag| tags.contains(tag)))
+        && all_of.is_none_or(|list| list.iter().all(|tag| tags.contains(tag)))
+}
+/// `EntityPartialComponentsPredicate.matches`: the component predicates an
+/// entity can carry. `Entity.get` supplies `CUSTOM_NAME` and `CUSTOM_DATA`
+/// (plus `VILLAGER_VARIANT` on villagers), so those are read; the remaining
+/// registered predicate types name item components, which `Entity.get`
+/// answers null for, so they fail, as does any other key.
+fn entity_components(v: &Value, e: &EntityView, w: &dyn World) -> bool {
+    v.as_object().is_some_and(|map| {
+        map.iter().all(|(key, want)| match &*full(key) {
+            // `custom_name` has no registered predicate type, so
+            // `DataComponentPredicate.Type.CODEC` resolves it through the
+            // data-component-type arm to an `AnyValueType` on `CUSTOM_NAME`.
+            // That type's codec is `MapCodec.unitCodec`: decoding calls
+            // `getMap` on the written value, so any map parses (its contents
+            // are dropped) and a non-map is a parse error. `AnyValue.matches`
+            // is then presence only (`get(CUSTOM_NAME) != null`), so a map
+            // value of any contents matches a named entity and a non-map
+            // never does. (The exact predicate in `components` above is a
+            // different codec and keeps value equality.)
+            "minecraft:custom_name" => want.as_object().is_some() && e.custom_name.is_some(),
+            "minecraft:custom_data" => want.as_str().is_some_and(|s| {
+                e.custom_data.as_ref().is_some_and(|actual| {
+                    horizon_core::nbt::parse_snbt(s).is_ok_and(|(pattern, _)| {
+                        crate::nbt_path::compare_nbt(&pattern, Some(actual))
+                    })
+                })
+            }),
+            "minecraft:villager/variant" => {
+                !want.is_null()
+                    && e.variant
+                        .as_deref()
+                        .is_some_and(|variant| id_matches(want, "villager_type", variant, w))
+            }
+            _ => false,
+        })
+    })
+}
+/// `SlotsPredicate.matches`: every named `SlotRange` needs a slot whose
+/// stack matches its `ItemPredicate`. A range the view cannot supply fails
+/// (vanilla skips a slot whose `getSlot` is null too).
+fn slots(v: &Value, e: &EntityView, w: &dyn World) -> bool {
+    v.as_object().is_some_and(|ranges| {
+        ranges.iter().all(|(range, item_pred)| {
+            slot_range_ids(range).is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    e.slots
+                        .get(id)
+                        .is_some_and(|stack| item(item_pred, stack, w))
+                })
+            })
+        })
+    })
 }
 /// The rest of `PlayerPredicate.matches` (expected from it): the experience
 /// level in the `level` bounds; the food (`FoodPredicate.matches`); each
@@ -1383,13 +1804,17 @@ fn player_facts(p: &Value, f: &PlayerFacts) -> bool {
     }
     true
 }
-/// `InputPredicate.matches`: the player's held inputs. The sneak input is
-/// what the game holds; the other inputs have no source here yet and count
-/// as unconstrained.
+/// `InputPredicate.matches`: each listed input equals the player's held
+/// one (`sneak` asking `Input.shift`); an unlisted one asks nothing.
 fn input(p: &Value, e: &EntityView) -> bool {
-    p["sneak"]
-        .as_bool()
-        .is_none_or(|want| want == e.input_sneak)
+    let asked = |key: &str, have: bool| p[key].as_bool().is_none_or(|want| want == have);
+    asked("forward", e.input.forward)
+        && asked("backward", e.input.backward)
+        && asked("left", e.input.left)
+        && asked("right", e.input.right)
+        && asked("jump", e.input.jump)
+        && asked("sneak", e.input.shift)
+        && asked("sprint", e.input.sprint)
 }
 /// `KilledByArrowTrigger.TriggerInstance.matches`: the weapon, each listed
 /// victim condition matched by a distinct victim, and the count of entity types.
@@ -1702,6 +2127,11 @@ fn predicate_references(
     w: &dyn World,
     active: &mut BTreeSet<String>,
 ) -> Result<(), InvalidReference> {
+    // A chain past the shared limit is refused as a loop is; the evaluation that follows a
+    // passing check is then no deeper.
+    let Some(_level) = horizon_world::loot::nesting::enter() else {
+        return Err(InvalidReference::Cycle);
+    };
     match v {
         Value::String(id) => {
             let id = full(id).into_owned();

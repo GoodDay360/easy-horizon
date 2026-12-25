@@ -129,6 +129,7 @@ pub(crate) struct Module {
 }
 
 /// The game crate's modules by path, parsed lazily from the pinned source.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Source {
     root: PathBuf,
     /// The crates whose modules are in `files`.
@@ -975,6 +976,7 @@ pub fn generate(
                     }
                 }
                 sig.constness = None;
+                sized_self(&mut declared);
                 // `Game<'_>` and `Game<'g>` alike are named with elided lifetimes in expressions.
                 let mut elided = (**self_ty).clone();
                 struct Elide;
@@ -1524,6 +1526,72 @@ fn qualify_self_sig(
     syn::visit_mut::VisitMut::visit_signature_mut(&mut QualifySelf::new(owner, self_ty, path), sig);
 }
 
+/// A signature declared in a generated helper trait, with the `Sized` bound a by-value `Self`
+/// needs there: in the trait `Self` may be unsized, so `Option<Self>` (or `Self` itself) in a
+/// parameter or the return fails with E0277 without it. A `Self` behind a reference, a pointer
+/// or a `Box`/`Rc`/`Arc` needs no bound and gets none.
+fn sized_self(sig: &mut syn::Signature) {
+    struct ByValue(bool);
+    impl ByValue {
+        /// Behind a reference or pointer a bare `Self` may stay unsized, but a container
+        /// around it (`&Option<Self>`) still needs the bound.
+        fn visit_pointee(&mut self, ty: &syn::Type) {
+            if !matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
+                syn::visit::Visit::visit_type(self, ty);
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for ByValue {
+        fn visit_type(&mut self, ty: &'ast syn::Type) {
+            match ty {
+                syn::Type::Reference(reference) => self.visit_pointee(&reference.elem),
+                syn::Type::Ptr(ptr) => self.visit_pointee(&ptr.elem),
+                syn::Type::Path(path) if path.path.is_ident("Self") => self.0 = true,
+                syn::Type::Path(path)
+                    if path.path.segments.last().is_some_and(|segment| {
+                        matches!(segment.ident.to_string().as_str(), "Box" | "Rc" | "Arc")
+                    }) && matches!(
+                        &path.path.segments.last().expect("a segment").arguments,
+                        syn::PathArguments::AngleBracketed(args)
+                            if args.args.len() == 1
+                                && matches!(&args.args[0], syn::GenericArgument::Type(inner) if matches!(inner, syn::Type::Path(inner) if inner.path.is_ident("Self")))
+                    ) => {}
+                _ => syn::visit::visit_type(self, ty),
+            }
+        }
+    }
+    let mut by_value = ByValue(false);
+    if let Some(receiver) = sig.receiver() {
+        if receiver.reference.is_some() {
+            by_value.visit_pointee(&receiver.ty);
+        } else {
+            syn::visit::Visit::visit_type(&mut by_value, &receiver.ty);
+        }
+    }
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(typed) = input {
+            syn::visit::Visit::visit_type(&mut by_value, &typed.ty);
+        }
+    }
+    syn::visit::Visit::visit_return_type(&mut by_value, &sig.output);
+    if !by_value.0 {
+        return;
+    }
+    let clause = sig.generics.make_where_clause();
+    let already = clause.predicates.iter().any(|predicate| {
+        matches!(predicate, syn::WherePredicate::Type(predicate)
+            if matches!(&predicate.bounded_ty, syn::Type::Path(path) if path.path.is_ident("Self"))
+                && predicate.bounds.iter().any(|bound| matches!(bound,
+                    syn::TypeParamBound::Trait(trait_bound)
+                        if matches!(trait_bound.modifier, syn::TraitBoundModifier::None)
+                            && trait_bound.path.segments.last()
+                                .is_some_and(|segment| segment.ident == "Sized"))))
+    });
+    if !already {
+        clause.predicates.push(syn::parse_quote!(Self: Sized));
+    }
+}
+
 /// An invoker's signature moves into a trait of its own, where `Self::Item` names nothing: an
 /// item of the trait `owner` implements is written `<Type as Trait>::Item`, and any other is
 /// refused, naming it.
@@ -1848,6 +1916,7 @@ fn bridge_trait(
             }
         }
         sig.ident = method.clone();
+        sized_self(&mut sig);
         invoker_self_items(&mut sig, owner).map_err(|why| ("E_MIXIN_BRIDGE_TARGET", why))?;
         let call = match &owner.trait_ {
             Some((_, path, _)) => quote!(<#self_ty as #path>::#original(#(#args),*)),
@@ -2268,15 +2337,7 @@ mod tests {
         std::fs::write(package.join("src/lib.rs"), "pub mod render {}\n").unwrap();
         let mut source = Source {
             root: root.path().to_owned(),
-            loaded: BTreeSet::new(),
-            files: BTreeMap::new(),
-            parsed: BTreeMap::new(),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         assert!(source.load("horizon_mod_render"));
         assert_eq!(
@@ -2390,9 +2451,6 @@ mod tests {
     #[test]
     fn lower_ancestors_do_not_export_unwidened_private_items() {
         let mut source = Source {
-            root: PathBuf::new(),
-            loaded: BTreeSet::new(),
-            files: BTreeMap::new(),
             parsed: BTreeMap::from([(
                 "lower::ancestor".to_owned(),
                 Module {
@@ -2401,12 +2459,7 @@ mod tests {
                         .items,
                 },
             )]),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let ancestor = mirror(
             &mut source,
@@ -2453,9 +2506,6 @@ mod tests {
     fn a_module_and_a_function_of_one_name_are_re_exported_once() {
         // `mobs.rs` has `pub mod render;` and `pub fn render`: one `use` imports both.
         let mut source = Source {
-            root: PathBuf::new(),
-            loaded: BTreeSet::new(),
-            files: BTreeMap::new(),
             parsed: BTreeMap::from([(
                 "lower::mobs".to_owned(),
                 Module {
@@ -2464,12 +2514,7 @@ mod tests {
                         .items,
                 },
             )]),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let out = mirror(
             &mut source,
@@ -2500,15 +2545,8 @@ mod tests {
         .unwrap();
         let mut source = Source {
             root: dir.clone(),
-            loaded: BTreeSet::new(),
             files: BTreeMap::from([("fixture".to_owned(), vec![file])]),
-            parsed: BTreeMap::new(),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let used = BTreeSet::from(["Arc".to_owned()]);
         let out = mirror(
@@ -2539,15 +2577,8 @@ mod tests {
         std::fs::write(&included, "use std::rc::Rc;").unwrap();
         let mut source = Source {
             root: dir.clone(),
-            loaded: BTreeSet::new(),
             files: BTreeMap::from([("fixture".to_owned(), vec![outer, included])]),
-            parsed: BTreeMap::new(),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let out = mirror(&mut source, "fixture", &Tree::default(), false, None, None).unwrap();
         let parsed: syn::File = syn::parse2(out).unwrap();
@@ -3000,6 +3031,69 @@ mod census {
         assert_eq!(
             invoker_self_items(&mut sig, &owner).unwrap_err(),
             "an invoker's signature names `Self::Other`, which a bridge cannot name; bridge a function whose signature spells the type out"
+        );
+    }
+
+    #[test]
+    fn a_by_value_self_in_a_helper_declaration_gets_its_sized_bound() {
+        let declared = |sig: syn::Signature| {
+            let mut sig = sig;
+            sized_self(&mut sig);
+            sig.to_token_stream().to_string().replace(' ', "")
+        };
+        // The #18578 case: `Option<Self>` in a helper trait is E0277 without the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self>)),
+            "fnnext(&self)->Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn take(&self, other: Self) -> bool)),
+            "fntake(&self,other:Self)->boolwhereSelf:Sized"
+        );
+        // Behind a reference or a box, `Self` may stay unsized: no bound is added.
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> Option<&Self>)),
+            "fnpeek(&self)->Option<&Self>"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn boxed(&self) -> Box<Self>)),
+            "fnboxed(&self)->Box<Self>"
+        );
+        // A bound already written is not written twice.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: Sized)),
+            "fnnext(&self)->Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: Clone + Sized)),
+            "fnnext(&self)->Option<Self>whereSelf:Clone+Sized"
+        );
+        // A trait whose name merely starts with `Sized` is not the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: SizedMarker)),
+            "fnnext(&self)->Option<Self>whereSelf:SizedMarker,Self:Sized"
+        );
+        // A boxed receiver may stay unsized; a bare one may not.
+        assert_eq!(
+            declared(syn::parse_quote!(fn boxed(self: Box<Self>) -> bool)),
+            "fnboxed(self:Box<Self>)->bool"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn owned(self) -> bool)),
+            "fnowned(self)->boolwhereSelf:Sized"
+        );
+        // A container behind a reference or pointer still needs the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> &Option<Self>)),
+            "fnpeek(&self)->&Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> *const Option<Self>)),
+            "fnpeek(&self)->*constOption<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> *const Self)),
+            "fnpeek(&self)->*constSelf"
         );
     }
 }

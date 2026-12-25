@@ -3,6 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // The C sources are inputs too: without this, a cached build folder reuses the compiled
+    // mimalloc archive after a `c_src` change (Horizon's `mi_thread_id` export) and links
+    // against a library that does not have the new symbol yet.
+    println!("cargo:rerun-if-changed=c_src");
+
     let mut build = cc::Build::new();
 
     // Horizon vendors only mimalloc v3 (THIRD_PARTY_NOTICES.md).
@@ -30,6 +35,11 @@ fn main() {
 
     build.include(format!("c_src/mimalloc/{version}/include"));
     build.include(format!("c_src/mimalloc/{version}/src"));
+
+    // Horizon: no 4 MiB "large" pages. A freed block stays committed while any other block in its
+    // page lives, and 64 KiB to 512 KiB buffers shared those pages: without them such a block is a
+    // page of its own, given back when freed (about 80 MiB of a world at render distance 16).
+    build.define("MI_ENABLE_LARGE_PAGES", "0");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("target_os not defined!");
     let target_family = env::var("CARGO_CFG_TARGET_FAMILY").expect("target_family not defined!");

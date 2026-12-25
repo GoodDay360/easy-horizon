@@ -56,6 +56,14 @@ impl mod_api::Hooks for InvalidCatch {
 }
 
 fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
+    let (stacks, orbs, stat, damage, random, advancement) = run_with(mode, &Default::default());
+    let items = stacks.iter().map(|s| (s.item.to_string(), s.count));
+    (items.collect(), orbs, stat, damage, random, advancement)
+}
+fn run_with(
+    mode: Option<u8>,
+    packs: &horizon_world::loot::PackOverlay,
+) -> (Vec<ItemStack>, usize, i32, u32, i64, bool) {
     let mut result = None;
     mod_platform::testing::with_mods(Default::default(), || {
         crate::game::native_entity_refs::tests::with_game(|game| {
@@ -81,7 +89,7 @@ fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
             game.adv.loaded = true;
             let loot = horizon_world::loot::LootData::load(
                 &game.options.resources,
-                &Default::default(),
+                packs,
                 game.res.item_defaults(),
             )
             .unwrap();
@@ -97,6 +105,7 @@ fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,
                 state: State::Bobbing,
+                left_owner: false,
                 last_deflected_by: None,
                 needs_sync: false,
                 tick_count: 0,
@@ -112,6 +121,7 @@ fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
                 lure: 0,
                 medium: None,
                 lerp: HookLerp::default(),
+                base: Default::default(),
                 random: EntityRandom::own(LegacyRandom::new(42)),
             };
             let mods = mode
@@ -141,7 +151,7 @@ fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
                 game.dropped
                     .iter()
                     .skip(before_items)
-                    .map(|item| (item.stack.item.to_string(), item.stack.count))
+                    .map(|item| item.stack.clone())
                     .collect(),
                 game.orbs.len() - before_orbs,
                 stat(game) - before_stat,
@@ -153,6 +163,59 @@ fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
     });
     result.unwrap()
 }
+/// `FishingHook.retrieve` spawns the rolled stacks as they are: a name, data and the own
+/// enchantments of a sword turned book stay. An emptied stack is no item but gives its orb.
+#[test]
+#[ignore = "daily"]
+fn a_catch_keeps_every_component_of_its_loot() {
+    let table = r#"{"pools": [
+        {"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:diamond_sword", "modifier": [
+            {"type": "minecraft:set_enchantments", "enchantments": {"minecraft:sharpness": 2}},
+            {"type": "minecraft:set_item", "item": "minecraft:enchanted_book"},
+            {"type": "minecraft:set_name", "name": "hi"},
+            {"type": "minecraft:set_custom_data", "tag": "{a:1}"}]}]},
+        {"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:stick",
+            "modifier": {"type": "minecraft:discard"}}]}]}"#;
+    let files = [(
+        "loot_table/minecraft:gameplay/fishing".to_owned(),
+        vec![table.as_bytes().to_vec()],
+    )];
+    let (caught, orbs, ..) = run_with(None, &horizon_world::loot::PackOverlay::new(&files));
+    assert_eq!(orbs, 2);
+    let [book] = &caught[..] else {
+        panic!("{caught:?}");
+    };
+    assert_eq!(&*book.item, "minecraft:enchanted_book");
+    assert!(book.stored_enchantments().is_empty());
+    assert_eq!(
+        horizon_client::item_data::components_tag(book.damage, book.data()),
+        Some(
+            horizon_core::nbt::parse_snbt(
+                r#"{"minecraft:enchantments":{"minecraft:sharpness":2},"minecraft:custom_name":"hi","minecraft:custom_data":{a:1}}"#
+            )
+            .unwrap()
+            .0
+        )
+    );
+}
+
+/// An emptied cod is no item and no caught fish, with a listener that changes nothing or without.
+#[test]
+#[ignore = "daily"]
+fn an_emptied_fish_gives_only_its_orb() {
+    let table = r#"{"pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:cod",
+        "modifier": {"type": "minecraft:set_count", "count": 0}}]}]}"#;
+    let files = [(
+        "loot_table/minecraft:gameplay/fishing".to_owned(),
+        vec![table.as_bytes().to_vec()],
+    )];
+    let packs = horizon_world::loot::PackOverlay::new(&files);
+    for mode in [None, Some(0)] {
+        let (caught, orbs, fish, ..) = run_with(mode, &packs);
+        assert_eq!((caught.len(), orbs, fish), (0, 1, 0), "{mode:?}");
+    }
+}
+
 /// `FishingRodItem.use` damages the rod with `hand.asEquipmentSlot()`: a rod
 /// broken in the off hand must report slot 48, not the main hand's 47.
 #[test]
@@ -179,6 +242,7 @@ fn an_offhand_fishing_rod_break_is_reported_in_the_offhand_slot() {
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,
                 state: State::Hooked(999),
+                left_owner: false,
                 last_deflected_by: None,
                 needs_sync: false,
                 tick_count: 0,
@@ -194,6 +258,7 @@ fn an_offhand_fishing_rod_break_is_reported_in_the_offhand_slot() {
                 lure: 0,
                 medium: None,
                 lerp: HookLerp::default(),
+                base: Default::default(),
                 random: EntityRandom::own(LegacyRandom::new(42)),
             };
             game.hook.put_back(hook);
@@ -339,6 +404,7 @@ fn reeling_in_a_hooked_dropped_item_tests_its_stack() {
                 previous: Vec3::ZERO,
                 velocity: Vec3::ZERO,
                 state: State::Hooked(50),
+                left_owner: false,
                 last_deflected_by: None,
                 needs_sync: false,
                 tick_count: 0,
@@ -354,6 +420,7 @@ fn reeling_in_a_hooked_dropped_item_tests_its_stack() {
                 lure: 0,
                 medium: None,
                 lerp: HookLerp::default(),
+                base: Default::default(),
                 random: EntityRandom::own(LegacyRandom::new(42)),
             };
             let damage = game

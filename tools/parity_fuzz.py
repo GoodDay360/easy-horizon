@@ -11,6 +11,8 @@ difference names its field), failures are shrunk while the same field still diff
 type and first differing field. docs/parity-workflow.md, "Fuzzing scenarios", says how to run it.
 """
 import argparse
+import glob
+import hashlib
 import json
 import os
 import random
@@ -18,12 +20,14 @@ import re
 import shutil
 import subprocess
 import sys
+from itertools import count
 from pathlib import Path
 
 try:
-    from . import lab, test_command_exec_parity as harness
+    from . import lab, parity_differences, test_command_exec_parity as harness
 except ImportError:
     import lab
+    import parity_differences
     import test_command_exec_parity as harness
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,20 +43,12 @@ RELOAD_TICKS = 60  # enough for both engines to save and drop a chunk whose forc
 GUARDS = {'chunk': [[True, 1]], 'entity': [[False, 0]]}
 
 
-def set_alike(vanilla, horizon):
-    """Absolute game times differ by the engines' clocks: only whether each is set (not 0 or -1) is compared."""
-    unset = lambda v: v is None or str(v).rstrip('L') in ('0', '-1')  # noqa: E731
-    return vanilla is not None and horizon is not None and unset(vanilla) == unset(horizon)
-
-
-# Differences that are not parity bugs: (regular expression on the normalised path, reason, test on the two values).
-# The two engines' worlds start the script at different game times (they settle in a different number of ticks).
-ALLOWED = [
-    (r'next_weather_age', 'absolute game time (CopperGolem.nextWeatheringTick)', set_alike),
-    (r'server_data\.state_updating_resumes_at', 'absolute game time (VaultServerData.pauseStateUpdatingUntil)',
-     set_alike),
-    (r'LastGossipDecay', 'absolute game time (Villager.maybeDecayGossip)', set_alike),
-]
+# The differences that are not parity bugs live in the differences registry (tools/differences/, kind
+# "deliberate", judged by parity_differences): the two engines' worlds start the script at different game
+# times (they settle in a different number of ticks), so absolute saved game times are compared only for
+# whether each is set. set_alike is that judgement, kept here as the name the registry entries used to carry.
+set_alike = parity_differences.set_alike
+DELIBERATE = [entry for entry in parity_differences.load() if entry["kind"] == "deliberate" and "field" in entry]
 
 # Differences already filed, by signature (family|subject|live/reloaded|first field). A pattern matches
 # the whole signature; the report lists a match under its issue, and only the rest as new. An entry that
@@ -88,7 +84,9 @@ def parse_snbt(text):
         if token == '{':
             out = {}
             while tokens[pos] != '}':
-                key = tokens[pos].strip('"\'')
+                key = tokens[pos]
+                if key[0] in ('"', "'") and key[-1] == key[0]:
+                    key = key[1:-1]  # remove the delimiter, not the key's own quote characters
                 assert tokens[pos + 1] == ':', text
                 pos += 2
                 out[key] = value()
@@ -154,19 +152,33 @@ def normalise(path):
 
 
 def allowed(path, vanilla, horizon):
-    return any(re.fullmatch(pattern, normalise(path)) and test(vanilla, horizon) for pattern, _, test in ALLOWED)
+    return parity_differences.field_entry(DELIBERATE, path, vanilla, horizon) is not None
 
 
-def compare(vanilla, rust):
-    """The differences between two records of one read, as [(field, vanilla, horizon)], allowlisted ones left out."""
+def compare(vanilla, rust, stale=None, excused=None):
+    """The differences between two records of one read, as [(field, vanilla, horizon)], allowlisted ones left out.
+    `stale`, when given, collects the ids of deliberate registry entries whose field is present and equal in
+    both records; `excused` collects those that excused a difference here. An entry in `stale` but never in
+    `excused` over a run is stale: the difference it excuses did not occur."""
     if vanilla['cmd'].startswith('/data get '):
         left, right = read_data(vanilla), read_data(rust)
         if left is None or right is None:
             if (left is None) != (right is None) or harness.compare(vanilla, rust):
                 return [('<result>', harness.render(vanilla)[:300], harness.render(rust)[:300])]
             return []
+        if stale is not None and isinstance(left[1], dict) and isinstance(right[1], dict):
+            stale.update(parity_differences.stale_field_ids(DELIBERATE, left[1], right[1]))
         found = ([('<name>', left[0], right[0])] if left[0] != right[0] else []) + diff(left[1], right[1])
-        return [d for d in found if not allowed(*d)]
+        kept = []
+        for difference in found:
+            entry = parity_differences.field_entry(DELIBERATE, *difference)
+            if entry is None:
+                kept.append(difference)
+            elif excused is not None:
+                excused.add(entry["id"])
+        return kept
+    if vanilla.get('state') != rust.get('state'):  # `block_states`: a difference names the block's place in the box
+        return diff(vanilla.get('state'), rust.get('state'))
     kind = harness.compare(vanilla, rust)
     return [(f'<{kind}>', harness.render(vanilla)[:300], harness.render(rust)[:300])] if kind else []
 
@@ -227,17 +239,35 @@ def stack_command(step, pos):
     raise ValueError(how)
 
 
-def sync_op(seed, slot):
+def sync_op(scenario, slot):
     """Both engines' randoms from one state; entity ids are unique in a batch, the same modulo 4 in every slot."""
-    return {'op': 'sync_randoms', 'uniquifier': seed, 'entity_id': 10_000_000 + 10_000 * slot, 'level_seed': seed}
+    seed = scenario['seed']
+    op = {'op': 'sync_randoms', 'uniquifier': seed, 'entity_id': 10_000_000 + 10_000 * slot, 'level_seed': seed}
+    if scenario['family'] == 'player':
+        op['player_seed'] = seed  # what the player throws draws from the player's own random
+    return op
 
 
-def render(scenario, slot):
+STEP_KINDS = frozenset({
+    'summon', 'block', 'stack', 'cmd', 'tick', 'dispense', 'sync', 'reload',
+    'read_entity', 'read_near', 'read_block',
+    'use', 'break', 'interact', 'click', 'close', 'states', 'read_player',  # the player's (parity_fuzz_player)
+})
+SCENARIO_KEYS = frozenset({'family', 'seed', 'steps', 'player_at', 'look'})
+DEFAULT_CORPUS_DIR = ROOT / 'tools' / 'fuzz_corpus'
+
+
+def render(scenario, slot, *, resync_slots=None):
     """The scenario's harness operations in this slot, each command op tagged with its step index."""
     x0, y0, z0 = area(slot)
+    if resync_slots is None:
+        resync_slots = count(slot + 1)
 
     def at(offset):
         return f'{x0 + offset[0]} {y0 + offset[1]} {z0 + offset[2]}'
+
+    def place(offset):
+        return [x0 + offset[0], y0 + offset[1], z0 + offset[2]]
 
     def cmd(text, step, record=True):
         op = {'op': 'cmd', 'cmd': text, 'step': step}
@@ -245,17 +275,17 @@ def render(scenario, slot):
             op['record'] = False
         return op
 
-    chunk = [[x0 >> 4, z0 >> 4]]
-    seed = scenario['seed']
+    chunk_x, chunk_z = x0 >> 4, z0 >> 4
+    chunk = [[chunk_x, chunk_z]]
     ops = [cmd(f'/forceload add {x0} {z0}', -1, False), {'op': 'wait_chunks', 'chunks': chunk},
            cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} minecraft:stone', -1, False),
-           sync_op(seed, slot)]
+           sync_op(scenario, slot)]
     player_at = scenario.get('player_at')
     if player_at is not None:
         # A survival player can be targeted. Resistance keeps repeated scenarios from depleting their health.
         ops += [cmd('/gamemode survival @a', -1, False),
                 cmd('/effect give @a minecraft:resistance 10 4 true', -1, False),
-                cmd(f'/tp @a {at(player_at)}', -1, False)]
+                cmd(f'/tp @a {at(player_at)}' + ''.join(f' {angle}' for angle in scenario.get('look') or ()), -1, False)]
     for i, step in enumerate(scenario['steps']):
         kind = step['k']
         if kind == 'summon':
@@ -286,16 +316,18 @@ def render(scenario, slot):
         elif kind == 'sync':
             # A second sync at the tick a redstone dispenser fires: the ticks since the scenario's own sync leave
             # the engines' randoms apart, so the fire would draw different values (#16834).
-            ops.append(sync_op(seed, slot))
+            ops.append(sync_op(scenario, next(resync_slots)))
         elif kind == 'reload':
             summoned = [uuid_text(uuid_words(slot, s['n'])) for s in scenario['steps'][:i] if s['k'] == 'summon']
             # `allow_chunk_io`: the oracle's ticks have no spare time by default, so `ChunkMap.processUnloads` would
             # leave the chunk in memory, unsaved, with its scheduled ticks still counting.
+            # `ChunkMap.prepareTickingChunk` needs the full 3x3 neighbourhood before the first block tick.
+            ticking_ring = [[chunk_x + dx, chunk_z + dz] for dx in (-1, 0, 1) for dz in (-1, 0, 1)]
             ops += [cmd(f'/forceload remove {x0} {z0}', i, False),
                     {'op': 'tick', 'n': RELOAD_TICKS, 'allow_chunk_io': True},
                     {**cmd(f'/execute unless loaded {x0} {y0} {z0}', i), 'guard': 'chunk'},
                     *({**cmd(f'/execute if entity {uuid}', i), 'guard': 'entity'} for uuid in summoned),
-                    cmd(f'/forceload add {x0} {z0}', i, False), {'op': 'wait_chunks', 'chunks': chunk}]
+                    cmd(f'/forceload add {x0} {z0}', i, False), {'op': 'wait_chunks', 'chunks': ticking_ring}]
         elif kind == 'read_entity':
             path = f' {step["path"]}' if step.get('path') else ''
             ops.append({**cmd(f'/data get entity {uuid_text(uuid_words(slot, step["n"]))}{path}', i), 'read': True})
@@ -309,8 +341,27 @@ def render(scenario, slot):
         elif kind == 'read_block':
             path = f' {step["path"]}' if step.get('path') else ''
             ops.append({**cmd(f'/data get block {at(step["at"])}{path}', i), 'read': True})
+        elif kind == 'read_player':
+            ops.append({**cmd(f'/data get entity @s {step["path"]}', i), 'read': True})
+        elif kind == 'states':
+            ops.append({'op': 'block_states', 'from': place(step['from']), 'to': place(step['to']), 'step': i, 'read': True})
+        elif kind == 'use':
+            ops.append({'op': 'use_block', 'pos': place(step['at']), 'face': step['face'], 'cursor': step['cursor']})
+        elif kind == 'break':
+            ops.append({'op': 'break', 'pos': place(step['at'])})
+        elif kind == 'interact':
+            ops.append({'op': 'entity_interact', 'uuid': uuid_text(uuid_words(slot, step['n'])), 'at': step['at']})
+        elif kind == 'click':
+            ops.append({'op': 'menu_click', 'slot': step['slot'], 'button': step['button'], 'input': step['input']})
+        elif kind == 'close':
+            ops.append({'op': 'close_menu'})
         else:
             raise ValueError(kind)
+    if scenario['family'] == 'player':
+        # The next scenario's player starts with nothing: no open menu, vehicle, items or experience.
+        ops += [{'op': 'close_menu'}, cmd('/ride @s dismount', -1, False), cmd('/clear @s', -1, False),
+                cmd('/item fill entity @s enderchest.* with minecraft:air', -1, False),
+                cmd('/experience set @s 0 levels', -1, False), cmd('/experience set @s 0 points', -1, False)]
     if player_at is not None:
         ops += [cmd('/gamemode creative @a', -1, False),
                 cmd('/effect clear @a minecraft:resistance', -1, False),
@@ -366,7 +417,9 @@ class Runner:
         self.batches += 1
         batch = self.work / f'batch-{self.batches:03d}'
         batch.mkdir(parents=True, exist_ok=True)
-        rendered = [render(s, slot) for slot, s in enumerate(scenarios)]
+        # Reserve one range per scenario, then allocate fresh ranges for mid-scenario resyncs.
+        resync_slots = count(len(scenarios))
+        rendered = [render(s, slot, resync_slots=resync_slots) for slot, s in enumerate(scenarios)]
         groups = [[f'fuzz {s["family"]} {s["seed"]}', [{k: v for k, v in op.items() if k not in ('step', 'read', 'guard')}
                                                        for op in ops]] for s, ops in zip(scenarios, rendered)]
         (batch / 'groups.json').write_text(json.dumps(groups), encoding='utf-8')
@@ -380,6 +433,9 @@ class Runner:
                                 env={**os.environ, 'HORIZON_HARNESS_TIMEOUT': str(30 * len(scenarios) + 600)})
         (batch / 'harness.log').write_text(result.stdout + result.stderr, encoding='utf-8')
         if result.returncode:
+            unknown = re.search(r'command harness: unknown op \w+', result.stdout + result.stderr)
+            if unknown:  # not a finding: this binary is older than the scenario's steps
+                sys.exit(f'{unknown[0]}: build the game from the commit of these tools')
             if len(scenarios) == 1:
                 return [{'crash': (result.stdout + result.stderr)[-2000:]}]
             half = len(scenarios) // 2  # find the scenario that stops the run
@@ -390,16 +446,16 @@ class Runner:
             shutil.rmtree(batch / 'run' / world, ignore_errors=True)
         out, position = [], 0
         for scenario, ops in zip(scenarios, rendered):
-            entry = {'failures': [], 'invalid': None, 'refused': None, 'reads': []}
+            entry = {'failures': [], 'invalid': None, 'refused': None, 'reads': [], 'stale': set(), 'excused': set()}
             for op in ops:
-                if op['op'] != 'cmd' or op.get('record') is False:
+                if not harness.records(op):
                     continue
                 vanilla, rust = records[0][position], records[1][position]
                 position += 1
                 step = scenario['steps'][op['step']]
                 if step.get('setup') and not any(result[0] for result in vanilla['results']):
                     # Not invalid: a setup Horizon accepts and vanilla refuses is a difference, compared below.
-                    entry['refused'] = op['cmd']
+                    entry['refused'] = vanilla['cmd']
                 if op.get('guard'):
                     invalid, failure = witness(scenario['family'], op, vanilla, rust)
                     if invalid:
@@ -408,14 +464,14 @@ class Runner:
                         entry['failures'].append(failure)
                     continue
                 if op.get('read'):
-                    entry['reads'].append((op['cmd'], vanilla, rust))
-                differences = compare(vanilla, rust)
+                    entry['reads'].append((vanilla['cmd'], vanilla, rust))
+                differences = compare(vanilla, rust, entry['stale'], entry['excused'])
                 if differences:
-                    what = subject(scenario, step) if op.get('read') else step.get('subject') or op['cmd'].split()[0]
+                    what = subject(scenario, step) if op.get('read') else step.get('subject') or vanilla['cmd'].split()[0]
                     reloaded = any(s['k'] == 'reload' for s in scenario['steps'][:op['step']])
                     first = normalise(differences[0][0])
                     entry['failures'].append((f'{scenario["family"]}|{what}|{"reloaded" if reloaded else "live"}|{first}',
-                                              op['cmd'], differences))
+                                              vanilla['cmd'], differences))
             out.append(entry)
         assert position == len(records[0]) == len(records[1]), (position, len(records[0]), len(records[1]))
         return out
@@ -426,6 +482,15 @@ def signatures(result):
     if 'crash' in result:
         return ['crash']
     return [] if result['invalid'] else list(dict.fromkeys(failure[0] for failure in result['failures']))
+
+
+def stale_differences(results):
+    """Ids of deliberate registry entries seen equal and never excusing a difference, over valid scenarios
+    only: an invalid scenario (signatures() discards it too) neither makes an entry look stale nor hides a
+    stale one through its excused set, and a crash carries no observations at all."""
+    valid = [result for result in results if not result.get('invalid')]
+    return sorted({entry_id for result in valid for entry_id in result.get('stale', ())}
+                  - {entry_id for result in valid for entry_id in result.get('excused', ())})
 
 def classify(groups):
     """(known, new, not_observed): signatures by known issue, the groups no entry names, and entries whose
@@ -484,7 +549,7 @@ def runnable(scenario):
     """A candidate still reads something, and activates a dispenser only where one was placed."""
     steps = scenario['steps']
     placed = {tuple(s['at']) for s in steps if s['k'] == 'block' and s['block'].startswith('dispenser')}
-    return (any(s['k'].startswith('read') for s in steps)
+    return (any(s['k'] == 'states' or s['k'].startswith('read') for s in steps)
             and all(tuple(s['at']) in placed for s in steps if s['k'] == 'dispense'))
 
 
@@ -515,6 +580,186 @@ def shrink(runner, failing, rounds):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# Input-only corpus: promote still-reproducing findings and replay corpus files report-only.
+
+def validate_scenario(scenario):
+    """Validate that `scenario` is an input-only scenario dict accepted by `render`."""
+    if not isinstance(scenario, dict):
+        raise ValueError('scenario must be a JSON object')
+    extra = sorted(set(scenario) - SCENARIO_KEYS)
+    if extra:
+        raise ValueError(f'unexpected non-input scenario keys: {", ".join(extra)}')
+    family = scenario.get('family')
+    if not isinstance(family, str) or not family:
+        raise ValueError('scenario family must be a non-empty string')
+    seed = scenario.get('seed')
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError('scenario seed must be an integer')
+    steps = scenario.get('steps')
+    if not isinstance(steps, list) or not steps:
+        raise ValueError('scenario steps must be a non-empty list')
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise ValueError(f'step {i} must be a JSON object')
+        kind = step.get('k')
+        if kind not in STEP_KINDS:
+            raise ValueError(f'step {i} has unknown kind: {kind!r}')
+    player_at = scenario.get('player_at')
+    if player_at is not None:
+        if (not isinstance(player_at, list) or len(player_at) != 3
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in player_at)):
+            raise ValueError('scenario player_at must be a 3-number list')
+    look = scenario.get('look')
+    if look is not None:
+        if (not isinstance(look, list) or len(look) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in look)):
+            raise ValueError('scenario look must be a yaw and a pitch')
+    return scenario
+
+
+def strip_scenario(scenario):
+    """Return a copy of a scenario containing only its replayable input fields."""
+    if not isinstance(scenario, dict):
+        raise ValueError('scenario must be a JSON object')
+    clean = {k: scenario[k] for k in ('family', 'seed', 'steps') if k in scenario}
+    clean.update({k: scenario[k] for k in ('player_at', 'look') if scenario.get(k) is not None})
+    return validate_scenario(clean)
+
+
+def load_scenarios(path, strict=False):
+    """Load one scenario dict or a list of scenario dicts from JSON."""
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    items = [data] if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError(f'{path}: expected a scenario object or list of scenarios')
+    if strict:
+        return [validate_scenario(s) for s in items]
+    return items
+
+
+def collect_corpus_files(paths, default_dir=DEFAULT_CORPUS_DIR):
+    """Resolve corpus file paths, directories, or globs into a sorted, deduplicated list of JSON files."""
+    if not paths:
+        default = Path(default_dir)
+        return sorted(p for p in default.rglob('*.json') if p.is_file()) if default.is_dir() else []
+    found, seen = [], set()
+    for raw in paths:
+        text = str(raw)
+        if any(ch in text for ch in '*?['):
+            matches = [Path(m) for m in sorted(glob.glob(text, recursive=True))]
+            if not matches and not Path(text).is_absolute():
+                matches = [Path(m) for m in sorted(glob.glob(str(ROOT / text), recursive=True))]
+            candidates = [p for p in matches if p.is_file()]
+        else:
+            path = Path(text)
+            if path.is_dir():
+                candidates = sorted(p for p in path.rglob('*.json') if p.is_file())
+            elif path.is_file():
+                candidates = [path]
+            else:
+                raise FileNotFoundError(f'corpus path not found: {path}')
+        for p in candidates:
+            key = p.resolve()
+            if key not in seen:
+                seen.add(key)
+                found.append(p)
+    return found
+
+
+def corpus_filename(scenario):
+    """Deterministic, filesystem-safe filename for an input-only corpus case."""
+    family = re.sub(r'[^a-z0-9_-]+', '_', scenario['family'].lower()).strip('_') or 'case'
+    digest = hashlib.sha256(json.dumps(scenario, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    return f'{family}_{scenario["seed"]}_{digest[:8]}.json'
+
+
+def load_promote_candidates(source_path):
+    """Extract (label, shrunk_scenario, original_scenario_or_None) from a report.json or scenario JSON."""
+    data = json.loads(Path(source_path).read_text(encoding='utf-8'))
+    if isinstance(data, dict) and 'groups' in data:
+        candidates = []
+        for group in data['groups']:
+            if 'scenario' not in group:
+                raise ValueError('report group missing "scenario"')
+            shrunk = strip_scenario(group['scenario'])
+            original = strip_scenario(group['original']) if group.get('original') is not None else None
+            label = group.get('signature') or f'{shrunk["family"]}:{shrunk["seed"]}'
+            candidates.append((label, shrunk, original))
+        return candidates
+    items = [data] if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError(f'{source_path}: expected a report.json or scenario JSON')
+    return [(f'{clean["family"]}:{clean["seed"]}', clean, None) for clean in (strip_scenario(s) for s in items)]
+
+
+def promote(runner, source_path, corpus_dir):
+    """Re-run candidate findings through `runner` and save still-reproducing cases as input-only JSON files."""
+    candidates = load_promote_candidates(source_path)
+    if not candidates:
+        print(f'0 candidates in {source_path}', flush=True)
+        return []
+    to_run, index = [], []
+    for label, shrunk, original in candidates:
+        shrunk_idx = len(to_run)
+        to_run.append(shrunk)
+        orig_idx = None
+        if original is not None and original != shrunk:
+            orig_idx = len(to_run)
+            to_run.append(original)
+        index.append((label, shrunk, shrunk_idx, orig_idx))
+    results = runner.run(to_run)
+    corpus_dir = Path(corpus_dir)
+    saved = []
+    for label, shrunk, shrunk_idx, orig_idx in index:
+        shrunk_sigs = signatures(results[shrunk_idx])
+        if not shrunk_sigs:
+            print(f'dropped  {label}  (shrunk scenario no longer reproduces)', flush=True)
+            continue
+        if orig_idx is not None and not signatures(results[orig_idx]):
+            print(f'dropped  {label}  (original scenario no longer reproduces)', flush=True)
+            continue
+        corpus_dir.mkdir(parents=True, exist_ok=True)
+        dest = corpus_dir / corpus_filename(shrunk)
+        dest.write_text(json.dumps([shrunk], indent=2) + '\n', encoding='utf-8')
+        saved.append(dest)
+        print(f'promoted {dest.name}  ({", ".join(shrunk_sigs)})', flush=True)
+    print(f'promoted {len(saved)}/{len(candidates)} cases to {corpus_dir}', flush=True)
+    return saved
+
+
+def replay_corpus(runner, paths, default_dir=DEFAULT_CORPUS_DIR):
+    """Run corpus files in one batch, print each scenario's signatures, and return diverging/invalid count.
+
+    Report-only: never shrinks and never writes found.json or report.json.
+    """
+    files = collect_corpus_files(paths, default_dir=default_dir)
+    if not files:
+        print('0 corpus files', flush=True)
+        return 0
+    entries = []
+    for path in files:
+        scenarios = load_scenarios(path, strict=True)
+        for i, scenario in enumerate(scenarios):
+            label = f'{path.name}[{i}]' if len(scenarios) > 1 else path.name
+            entries.append((label, scenario))
+    results = runner.run([scenario for _, scenario in entries])
+    diverging = invalid = matched = 0
+    for (label, _), result in zip(entries, results):
+        sigs = signatures(result)
+        if result.get('invalid'):
+            invalid += 1
+            print(f'invalid  {label}  {result["invalid"]}', flush=True)
+        elif sigs:
+            diverging += 1
+            print(f'diverge  {label}  {", ".join(sigs)}', flush=True)
+        else:
+            matched += 1
+            print(f'match    {label}', flush=True)
+    print(f'{len(entries)} corpus scenarios: {diverging} diverge, {invalid} invalid, {matched} match', flush=True)
+    return diverging + invalid
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # Command line
 
 # Fixed scenarios that match today: a chest with items and a bare armor stand, read after an unload and reload.
@@ -524,7 +769,15 @@ SMOKE = [{'family': 'smoke', 'seed': 1, 'steps': [
     {'k': 'reload'}, {'k': 'read_block', 'at': [7, 0, 7]}, {'k': 'read_entity', 'n': 0}]}]
 
 
-def main():
+def found_something(record):
+    """Whether a read reached what it looks at. A read of a whole block or entity, and a count of one, give the
+    result 1; a read of one path gives the value or its size, and a box of states has no result."""
+    if 'state' in record:
+        return bool(record['state'])
+    return record['results'][:1] == [[True, 1]] or read_data(record) is not None
+
+
+def main(argv=None, runner_factory=Runner):
     try:
         from . import parity_fuzz_scenarios as families
     except ImportError:
@@ -536,18 +789,32 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--replay', type=Path, help='run the scenarios of this JSON file instead of generating them')
     source.add_argument('--smoke', action='store_true', help='fixed scenarios that must match: the tool works')
+    source.add_argument('--promote', type=Path, metavar='REPORT',
+                        help='re-run findings from this report (or scenario JSON) and save still-reproducing '
+                             'input-only cases into --corpus-dir')
+    source.add_argument('--corpus', nargs='*', metavar='PATH',
+                        help='report-only replay of corpus JSON files (paths, dirs, or globs; defaults to --corpus-dir)')
+    parser.add_argument('--corpus-dir', type=Path, default=DEFAULT_CORPUS_DIR,
+                        help='directory for promoted input-only corpus files (default: tools/fuzz_corpus)')
     parser.add_argument('--batch', type=int, default=40, help='scenarios per harness run')
     parser.add_argument('--shrink-rounds', type=int, default=6)
     parser.add_argument('--ordinary', action='store_true',
                         help='items, blockdata, commands: only what a command or a played world gives')
     parser.add_argument('--binary', type=Path, help='an already built Horizon game')
     parser.add_argument('--work-dir', type=Path, default=lab.LOCAL / 'parity-fuzz')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     work = args.work_dir.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    runner = Runner(work, args.binary and args.binary.resolve(strict=True), args.batch)
+    runner = runner_factory(work, args.binary and args.binary.resolve(strict=True), args.batch)
+    if args.promote:
+        promote(runner, args.promote, args.corpus_dir)
+        return
+    if args.corpus is not None:
+        if replay_corpus(runner, args.corpus, default_dir=args.corpus_dir):
+            sys.exit(1)
+        return
     if args.smoke or args.replay:
-        scenarios = SMOKE if args.smoke else json.loads(args.replay.read_text(encoding='utf-8'))
+        scenarios = SMOKE + families.parity_fuzz_player.SMOKE if args.smoke else load_scenarios(args.replay)
     else:
         families.parity_fuzz_data.EDGES = not args.ordinary
         families.prepare(args.family, runner, work)
@@ -560,7 +827,7 @@ def main():
     print(f'{len(scenarios)} scenarios: {len(failing)} diverge, {len(invalid)} invalid, vanilla refused the setup of '
           f'{len(refused)}', flush=True)
     if args.smoke:
-        empty = [cmd for r in results for cmd, vanilla, _ in r.get('reads', []) if vanilla['results'][:1] != [[True, 1]]]
+        empty = [cmd for r in results for cmd, vanilla, _ in r.get('reads', []) if not found_something(vanilla)]
         if failing or invalid or empty:
             sys.exit(f'smoke scenarios diverge: {[s["seed"] for s, _ in failing]} invalid: {invalid} '
                      f'empty reads: {empty}; see {work}')
@@ -581,9 +848,12 @@ def main():
     for group in found:
         print(f'found {len(group["seeds"]):3d}  {group["signature"]}  seeds {group["seeds"][:8]}', flush=True)
     # One bug, one shrink: each new group's smallest scenario stands for it.
-    shrunk = shrink(runner, {sig: min(members, key=lambda m: len(json.dumps(m[0])))
-                             for sig, members in new_groups.items()}, args.shrink_rounds)
+    smallest = {sig: min(members, key=lambda m: len(json.dumps(m[0])))
+                for sig, members in new_groups.items()}
+    shrunk = shrink(runner, smallest, args.shrink_rounds)
+    stale = stale_differences(results)
     report = {'scenarios': len(scenarios), 'invalid': invalid, 'refused': refused, 'diverging': len(failing),
+              'stale_differences': stale,
               'known': [{'issue': issue, 'signatures': signatures} for issue, signatures in sorted(known.items())],
               'not_observed': [{'issue': issue, 'pattern': pattern} for issue, pattern in not_observed],
               # Each diverging seed's signatures, to compare runs of the same seeds before and after a change.
@@ -592,6 +862,7 @@ def main():
         scenario, result = shrunk[sig]
         report['groups'].append({
             'signature': sig, 'seeds': [s['seed'] for s, _ in members], 'scenario': scenario,
+            'original': smallest[sig][0],
             'commands': [op['cmd'] if op['op'] == 'cmd' else json.dumps({k: v for k, v in op.items() if k != 'step'})
                          for op in render(scenario, 0)],
             'differences': result.get('crash') or [[cmd, d[:8]] for s, cmd, d in result['failures'] if s == sig][:3]})
@@ -603,6 +874,9 @@ def main():
         print(f'  not observed this round (not evidence of a fix): #{entry["issue"]} ({entry["pattern"]})')
     for group in report['groups']:
         print(f'  {len(group["seeds"]):3d}  {group["signature"]}')
+    for entry_id in stale:
+        print(f'  stale deliberate difference {entry_id}: its field was equal here and excused nothing; '
+              f'take its entry off the differences registry (tools/differences/{entry_id}.json)')
     print(f'report: {work / "report.json"}')
 
 

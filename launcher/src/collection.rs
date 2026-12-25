@@ -133,10 +133,9 @@ impl Launcher {
         ))
     }
 
-    /// Whether the question covers the window: not answered for this consent version, and the
-    /// opening is over.
+    /// Whether the question covers the window: not answered for this consent version.
     pub(crate) fn asking_consent(&self) -> bool {
-        self.opening.is_none() && self.collection.consent.needs_asking()
+        self.collection.consent.needs_asking()
     }
 
     fn answer_consent(&mut self, choices: Choices) {
@@ -204,8 +203,6 @@ impl Launcher {
                     .items_start()
                     .gap(px(16.))
                     .py(px(10.))
-                    .border_b_1()
-                    .border_color(t.rule)
                     .child(
                         div()
                             .flex()
@@ -250,12 +247,10 @@ impl Launcher {
                 div()
                     .flex()
                     .flex_col()
-                    .border_t_1()
-                    .border_color(t.rule)
                     .children(rows),
             )
             .child(text(theme::CAPTION).text_color(t.muted).child(tr(telemetry::NEVER)))
-            .child(
+            .child(crate::keyboard(
                 div()
                     .id("ask-view")
                     .text_size(px(theme::UI.px))
@@ -267,7 +262,8 @@ impl Launcher {
                         this.toggle_view();
                         cx.notify();
                     })),
-            )
+                &t,
+            ))
             .children(self.collection.view.as_ref().map(|v| json_view(v, &t, &self.collection.json_scroll)));
         let answers = div()
             .flex()
@@ -301,8 +297,6 @@ impl Launcher {
             .max_w(px(680.))
             .max_h_full()
             .bg(t.page)
-            .border_1()
-            .border_color(t.rule)
             .child(self.collection.body_scroll.wrap(body, &t))
             .child(answers);
         div()
@@ -326,7 +320,7 @@ impl Launcher {
     pub(crate) fn collection_section(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let consent = self.collection.consent.clone();
-        let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+        let mut list = div().flex().flex_col();
         for (i, &(kind, name, summary, what)) in telemetry::SWITCHES.iter().enumerate() {
             let on = !consent.needs_asking() && consent.choices.allows(kind);
             let toggle = switch(kind_id("data", kind), on, &t).on_click(cx.listener(
@@ -364,7 +358,7 @@ impl Launcher {
             Some(self.ping_switch("data-ping", cx).into_any_element()),
             &t,
         ));
-        let waiting = horizon_telemetry::outbox::pending(&telemetry::home()).len();
+        let waiting = telemetry::waiting_count();
         let id = match consent.install_id.as_str() {
             "" => tr("No install ID: nothing has been collected").to_string(),
             id => trf(

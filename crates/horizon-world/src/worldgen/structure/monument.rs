@@ -170,7 +170,15 @@ impl MonumentBuilding {
         direction: Direction,
     ) -> Self {
         let frame = PieceFrame::new(
-            make_bounding_box(west, 39, north, direction, 58, 23, 58),
+            make_bounding_box(
+                west,
+                super::monument_floor::monument_floor_y(),
+                north,
+                direction,
+                58,
+                23,
+                58,
+            ),
             Some(direction),
         );
         let mut g = Graph { rooms: Vec::new() };
@@ -396,7 +404,6 @@ impl W<'_, '_> {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn bx(
         &mut self,
         x0: i32,
@@ -439,7 +446,6 @@ impl W<'_, '_> {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn fill_only(
         &mut self,
         x0: i32,
@@ -1852,7 +1858,7 @@ mod tests {
                 "{id}"
             );
         }
-        let mut empty = tag.clone();
+        let mut empty = tag;
         *empty.get_mut("Children").unwrap() = Tag::List(Vec::new());
         assert!(read(&empty).is_none());
     }

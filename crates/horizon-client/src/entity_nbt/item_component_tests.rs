@@ -218,3 +218,89 @@ fn a_spawn_eggs_entity_data_reaches_the_mob_it_spawned() {
     // A plain egg is unchanged.
     assert!(!spawn(&egg(None)).no_ai);
 }
+
+/// `Villager` and `ZombieVillager.applyImplicitComponent(VILLAGER_VARIANT)`:
+/// the egg's type replaces the biome's and finalizes the villager data.
+#[test]
+fn a_villager_spawn_egg_sets_its_villager_type() {
+    use crate::mobs::Species;
+    let mut egg = crate::items::ItemStack::new("minecraft:villager_spawn_egg", 1);
+    egg.data_mut()
+        .set_other("minecraft:villager/variant", Some(string("minecraft:snow")));
+    for (id, species) in [
+        ("minecraft:villager", Species::Villager),
+        ("minecraft:zombie_villager", Species::ZombieVillager),
+    ] {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let data = Arc::make_mut(&mut kind);
+        data.id = id.into();
+        data.species = species;
+        let mut m = Mob::new(1, kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
+        // What `finalizeSpawn` leaves in a plains biome.
+        m.extra.variant = 0;
+        apply_item_components(&mut m, &egg);
+        assert_eq!(m.extra.variant, 4, "{id}: snow, not the biome's plains");
+        assert!(crate::mobs::villager::ext(&m).is_some_and(|e| e.data_finalized));
+    }
+}
+
+/// `Cat`, `Wolf` and `Shulker.applyImplicitComponent`: `cat/collar`,
+/// `wolf/collar` and `shulker/color` colour the mob the egg spawns. The ids
+/// here are `DyeColor`'s: cyan 9, black 15.
+#[test]
+fn a_cat_wolf_or_shulker_spawn_egg_sets_its_colour() {
+    use crate::mobs::Species;
+    let mobs = [
+        ("cat", Species::Cat, "minecraft:cat/collar"),
+        ("wolf", Species::Wolf, "minecraft:wolf/collar"),
+        ("shulker", Species::Shulker, "minecraft:shulker/color"),
+    ];
+    for (name, species, component) in mobs {
+        let spawn = |component: &str, colour: &str| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let data = Arc::make_mut(&mut kind);
+            data.id = format!("minecraft:{name}");
+            data.species = species;
+            let mut m = Mob::new(1, kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
+            let before = m.extra.color;
+            let mut egg = crate::items::ItemStack::new(&format!("minecraft:{name}_spawn_egg"), 1);
+            egg.data_mut().set_other(component, Some(string(colour)));
+            apply_item_components(&mut m, &egg);
+            (before, m.extra.color)
+        };
+        assert_eq!(spawn(component, "cyan").1, 9, "{name}");
+        assert_eq!(spawn(component, "minecraft:black").1, 15, "{name}");
+        // Another mob's colour component does nothing.
+        let (before, after) = spawn("minecraft:sheep/color", "cyan");
+        assert_eq!(after, before, "{name}");
+    }
+}
+
+/// `Rabbit.applyImplicitComponents`: the variant component goes through
+/// `setVariant`, so an evil spawn egg hatches the killer bunny with its
+/// armor, goals, name and transient attack bonus, before any tick.
+#[test]
+fn a_rabbit_spawn_egg_with_the_evil_variant_component_kits_the_killer_immediately() {
+    use crate::mobs::finalize::{Attr, base_value, has_transient_modifier, value};
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let data = Arc::make_mut(&mut kind);
+    data.id = "minecraft:rabbit".into();
+    data.species = crate::mobs::Species::Rabbit;
+    data.attack_damage = 0.0;
+    let mut rabbit = Mob::new(1, kind, Vec3::new(0.0, 4.0, 0.0), 0.0);
+    assert!(!rabbit.ai.goals.has("MeleeAttack"));
+    let mut egg = crate::items::ItemStack::new("minecraft:rabbit_spawn_egg", 1);
+    egg.data_mut()
+        .set_other("minecraft:rabbit/variant", Some(string("minecraft:evil")));
+    apply_item_components(&mut rabbit, &egg);
+    assert_eq!(rabbit.extra.variant, crate::mobs::rabbit::EVIL);
+    assert_eq!(base_value(&rabbit, Attr::Armor), 8.0);
+    assert_eq!(value(&rabbit, Attr::AttackDamage), 5.0);
+    assert!(has_transient_modifier(
+        &rabbit,
+        Attr::AttackDamage,
+        "minecraft:evil"
+    ));
+    assert!(rabbit.ai.goals.has("MeleeAttack"));
+    assert!(rabbit.custom_name.is_some(), "{:?}", rabbit.custom_name);
+}

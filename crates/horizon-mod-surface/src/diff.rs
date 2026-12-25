@@ -80,6 +80,14 @@ pub struct Note {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrate: Option<String>,
+    /// Why the wasm mods built before the change can't be served as they are
+    /// (`#[wire(since)]`): what a change that refuses them needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuses_wasm: Option<String>,
+    /// Why the mods made with a published SDK can't keep what it takes from them: what a change
+    /// that breaks one of those SDKs needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks_published: Option<String>,
 }
 
 /// One record's change, with its folded members.
@@ -90,6 +98,9 @@ pub struct Change {
     pub class: Class,
     /// What changed, one line per fact.
     pub what: Vec<String>,
+    /// Whether the game refuses wasm mods built before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_wasm: bool,
     /// The ids of member records whose own change is reported here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
@@ -225,7 +236,7 @@ fn entries(surface: &Surface) -> BTreeMap<String, Entry> {
 
 /// The container of a member record: a trait method's or associated item's trait, a field's
 /// or variant's type, a hook argument's hook.
-fn container(id: &str) -> Option<String> {
+pub(crate) fn container(id: &str) -> Option<String> {
     let (kind, rest) = id.split_once(':')?;
     match kind {
         "method" | "assoc" => Some(format!("trait:{}", rest.rsplit_once("::")?.0)),
@@ -399,6 +410,7 @@ pub fn diff(old: &Surface, new: &Surface) -> Diff {
                 class,
                 what: lines.into_iter().map(|(line, _)| line).collect(),
                 members: Vec::new(),
+                refuses_wasm: false,
                 notes: Vec::new(),
             },
         );
@@ -430,6 +442,7 @@ pub fn diff(old: &Surface, new: &Surface) -> Diff {
             class: Class::Conditional,
             what: Vec::new(),
             members: Vec::new(),
+            refuses_wasm: false,
             notes: Vec::new(),
         });
         change.class = change.class.max(Class::Conditional);
@@ -893,11 +906,16 @@ impl Diff {
         stale
     }
 
-    /// The breaking changes no note declares.
+    /// The breaking changes no note declares: one that refuses built wasm mods needs a note that
+    /// says so ([`Note::refuses_wasm`]), any other a note.
     pub fn undeclared(&self) -> impl Iterator<Item = &Change> {
-        self.changes
-            .iter()
-            .filter(|c| c.class == Class::Breaking && c.notes.is_empty())
+        self.changes.iter().filter(|c| {
+            c.class == Class::Breaking
+                && !(c.notes.iter()).any(|note| {
+                    let why = note.refuses_wasm.as_deref();
+                    !c.refuses_wasm || why.is_some_and(|why| !why.trim().is_empty())
+                })
+        })
     }
 
     /// The report as text: the verdict and counts, then breaking, conditional and additive changes.
@@ -952,6 +970,12 @@ impl Diff {
                     text.push_str(&format!("    why ({}): {}\n", note.file, note.why));
                     if let Some(migrate) = &note.migrate {
                         text.push_str(&format!("    migrate: {migrate}\n"));
+                    }
+                    if let Some(why) = &note.refuses_wasm {
+                        text.push_str(&format!("    refuses built wasm mods: {why}\n"));
+                    }
+                    if let Some(why) = &note.breaks_published {
+                        text.push_str(&format!("    breaks mods of published SDKs: {why}\n"));
                     }
                 }
             }

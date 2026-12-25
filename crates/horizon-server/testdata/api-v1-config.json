@@ -5,8 +5,15 @@
     "headers": [],
     "body": {
       "config": {
-        "api": {"allow_public": false, "bind": "", "token": "(set)"},
-        "backups": {"every": "6h", "keep": 12},
+        "api": {
+          "allow_public": false,
+          "bind": "",
+          "tls": false,
+          "tls_keystore": "",
+          "tls_keystore_password": "",
+          "token": "(set)"
+        },
+        "backups": {"every": "6h", "keep": 12, "path": "backups", "replaced_keep": 0},
         "discord": {
           "enabled": true,
           "events": ["chat", "join", "leave", "death"],

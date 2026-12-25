@@ -170,11 +170,42 @@ pub struct Dynamic {
     /// The `horizon:menu_extra` payload layout the peer serves: the revision its
     /// configuration query carried, 0 when it never asked (the legacy layout).
     pub menu_extra_revision: u8,
+    /// The server sent the same both-side mod ids and versions during configuration.
+    pub matching_mods: bool,
+    /// Running [`Self::try_add`] accounting for `registries`, so a cap check
+    /// costs the incoming packet, not everything kept so far. Maintained only
+    /// by `add`/`try_add`; `counted` is false until the first call rebuilds the
+    /// totals from the map (a `Dynamic` built by struct literal). Public only
+    /// so those literals can use `..Default::default()`.
+    #[doc(hidden)]
+    pub entry_count: usize,
+    #[doc(hidden)]
+    pub entry_bytes: usize,
+    #[doc(hidden)]
+    pub counted: bool,
 }
 /// The most registries whose tags one connection keeps. Vanilla names well under a hundred; a
 /// server naming more is not a registry list, and the bound keeps a hostile one from growing the
 /// client's memory with every packet.
 pub const MAX_TAG_REGISTRIES: usize = 512;
+/// The most distinct data-driven registries one connection keeps (see
+/// [`Dynamic::try_add`]). Vanilla synchronizes well under a dozen (dimension
+/// types, biomes, chat and damage types, variants), and datapacks add a
+/// handful more, so 512 is generous headroom that still bounds a hostile
+/// server naming a new registry per packet.
+pub const MAX_REGISTRIES: usize = 512;
+/// The most entries across all kept registries. Vanilla's largest synchronized
+/// registry (biomes) has dozens of entries; even a datapack-heavy server
+/// syncing thousands stays far under this.
+pub const MAX_REGISTRY_ENTRIES: usize = 65_536;
+/// The most charged bytes of kept registries (names plus entry NBT, see
+/// [`Dynamic::try_add`]). A vanilla configuration syncs well under a megabyte
+/// of registry data; 32 MiB leaves ample room for datapack registries
+/// while bounding what a hostile server can make the client retain.
+pub const MAX_REGISTRY_BYTES: usize = 32 * 1024 * 1024;
+/// Per-entry overhead charged on top of the entry name and its NBT heap: the
+/// `(String, Option<Tag>)` slot in the vector.
+const REGISTRY_ENTRY_OVERHEAD: usize = 32;
 
 impl Dynamic {
     /// Retained heap charge for a frozen configuration snapshot built by
@@ -193,6 +224,10 @@ impl Dynamic {
             tags,
             custom_components: _,
             menu_extra_revision: _,
+            matching_mods: _,
+            entry_count: _,
+            entry_bytes: _,
+            counted: _,
         } = self;
         let registry_bytes = registries.iter().fold(
             fresh_hash_table_bytes::<(String, Vec<(String, Option<Tag>)>)>(registries.capacity()),
@@ -236,9 +271,96 @@ impl Dynamic {
     pub fn tag(&self, registry: &str, tag: &str) -> Option<&[i32]> {
         self.tags.get(registry)?.get(tag).map(Vec::as_slice)
     }
+    /// Charged bytes of one registry's entries: each entry name plus its
+    /// NBT heap, with a fixed per-entry overhead for the vector slot.
+    fn entries_charge<'a>(entries: impl Iterator<Item = (&'a str, &'a Option<Tag>)>) -> usize {
+        use crate::retained::OwnedHeap;
+        entries.fold(0usize, |sum, (name, data)| {
+            sum.saturating_add(name.len().saturating_add(REGISTRY_ENTRY_OVERHEAD))
+                .saturating_add(data.as_ref().map_or(0, OwnedHeap::owned_heap_bytes))
+        })
+    }
+    /// Rebuilds the running totals from the map (a struct-literal `Dynamic`
+    /// has none yet).
+    fn recount(&mut self) {
+        self.entry_count = self
+            .registries
+            .values()
+            .map(Vec::len)
+            .fold(0usize, usize::saturating_add);
+        self.entry_bytes = self.registries.iter().fold(0usize, |sum, (name, entries)| {
+            sum.saturating_add(name.len())
+                .saturating_add(Self::entries_charge(
+                    entries.iter().map(|(n, d)| (n.as_str(), d)),
+                ))
+        });
+        self.counted = true;
+    }
+    /// Adds (or replaces) one synchronized registry, refusing past
+    /// [`MAX_REGISTRIES`], [`MAX_REGISTRY_ENTRIES`] or
+    /// [`MAX_REGISTRY_BYTES`] charged bytes (registry and entry names plus
+    /// entry NBT heap). A refused packet changes nothing; replacing the
+    /// registry with a smaller one is always allowed. The network path uses
+    /// this to end the connection on a server past the caps. The kept data's
+    /// whole numbers are ints (see `widen_numbers`).
+    pub fn try_add(&mut self, packet: RegistryData) -> std::result::Result<(), String> {
+        if !self.counted {
+            self.recount();
+        }
+        let RegistryData {
+            registry,
+            mut entries,
+        } = packet;
+        let vanilla = registry.starts_with("minecraft:");
+        for data in entries.iter_mut().filter_map(|e| e.data.as_mut()) {
+            widen_numbers(data, false, vanilla);
+        }
+        let new_charge = Self::entries_charge(entries.iter().map(|e| (e.id.as_str(), &e.data)))
+            .saturating_add(registry.len());
+        let (old_len, old_charge) = match self.registries.get(&registry) {
+            Some(old) => (
+                old.len(),
+                Self::entries_charge(old.iter().map(|(n, d)| (n.as_str(), d)))
+                    .saturating_add(registry.len()),
+            ),
+            None => (0, 0),
+        };
+        if old_len == 0
+            && !self.registries.contains_key(&registry)
+            && self.registries.len() >= MAX_REGISTRIES
+        {
+            return Err(format!(
+                "server synchronized more than {MAX_REGISTRIES} registries"
+            ));
+        }
+        let total_entries = self
+            .entry_count
+            .saturating_sub(old_len)
+            .saturating_add(entries.len());
+        if total_entries > MAX_REGISTRY_ENTRIES {
+            return Err(format!(
+                "server synchronized more than {MAX_REGISTRY_ENTRIES} registry entries"
+            ));
+        }
+        let total_bytes = self
+            .entry_bytes
+            .saturating_sub(old_charge)
+            .saturating_add(new_charge);
+        if total_bytes > MAX_REGISTRY_BYTES {
+            return Err(format!(
+                "server synchronized more than {MAX_REGISTRY_BYTES} bytes of registries"
+            ));
+        }
+        self.entry_count = total_entries;
+        self.entry_bytes = total_bytes;
+        let entries = entries.into_iter().map(|e| (e.id, e.data)).collect();
+        self.registries.insert(registry, entries);
+        Ok(())
+    }
+    /// [`Self::try_add`] for callers with no connection to end: a packet past
+    /// the caps is dropped, like a tag registry past [`MAX_TAG_REGISTRIES`].
     pub fn add(&mut self, packet: RegistryData) {
-        let entries = packet.entries.into_iter().map(|e| (e.id, e.data)).collect();
-        self.registries.insert(packet.registry, entries);
+        let _ = self.try_add(packet);
     }
     pub fn name(&self, registry: &str, id: i32) -> Option<&str> {
         let i = usize::try_from(id).ok()?;
@@ -257,6 +379,10 @@ impl Dynamic {
         let i = usize::try_from(id).ok()?;
         self.registries.get(registry)?.get(i)?.1.as_ref()
     }
+    /// The data of entry `id` as the JSON a data pack writes it (see [`Self::dimension_json`]).
+    pub fn entry_json(&self, registry: &str, id: i32) -> Option<serde_json::Value> {
+        self.data(registry, id).map(tag_json)
+    }
     pub fn len(&self, registry: &str) -> usize {
         self.registries.get(registry).map_or(0, Vec::len)
     }
@@ -272,6 +398,42 @@ impl Dynamic {
         let tag = self.data("minecraft:dimension_type", id)?;
         Some((name, tag_json(tag)))
     }
+    /// What `DimensionType.NETWORK_CODEC` refuses of the synchronized dimension types, among the
+    /// fields [`Self::dimension`] reads: a missing one or one that is no number, and a height out
+    /// of range. A client that went on would read the level's chunks wrong.
+    pub fn check_dimensions(&self) -> std::result::Result<(), String> {
+        for (name, data) in self
+            .registries
+            .get("minecraft:dimension_type")
+            .into_iter()
+            .flatten()
+        {
+            let Some(data) = data else { continue };
+            let field = |key: &str| {
+                let Tag::Compound(map) = data else {
+                    return Err(format!("dimension_type {name}: not a compound"));
+                };
+                map.get(&JavaString::from(key))
+                    .and_then(tag_number)
+                    .ok_or_else(|| format!("dimension_type {name}: no number in {key}"))
+            };
+            for key in [
+                "has_skylight",
+                "has_ceiling",
+                "ambient_light",
+                "logical_height",
+            ] {
+                field(key)?;
+            }
+            let (min_y, height) = (field("min_y")? as i32, field("height")? as i32);
+            if !DimensionType::valid_shape(min_y, height) {
+                return Err(format!(
+                    "dimension_type {name}: invalid min_y {min_y} and height {height}"
+                ));
+            }
+        }
+        Ok(())
+    }
     /// The dimension type's vertical range and sky light, from its
     /// synchronized data or the vanilla defaults for known names.
     pub fn dimension(&self, id: i32) -> DimensionType {
@@ -280,10 +442,10 @@ impl Dynamic {
             .unwrap_or("minecraft:overworld");
         let mut d = DimensionType::vanilla(name);
         if let Some(Tag::Compound(map)) = self.data("minecraft:dimension_type", id) {
-            let int = |k: &str| match map.get(&JavaString::from(k)) {
-                Some(Tag::Int(v)) => Some(*v),
-                _ => None,
-            };
+            // Any numeric tag, as vanilla's codecs read them.
+            let field = |k: &str| map.get(&JavaString::from(k)).and_then(tag_number);
+            let int = |k: &str| field(k).map(|v| v as i32);
+            let flag = |k: &str| field(k).map(|v| v != 0.0);
             if let Some(v) = int("min_y") {
                 d.min_y = v;
             }
@@ -300,21 +462,9 @@ impl Dynamic {
                 d.min_y = vanilla.min_y;
                 d.height = vanilla.height;
             }
-            if let Some(Tag::Byte(v)) = map.get(&JavaString::from("has_skylight")) {
-                d.has_skylight = *v != 0;
-            }
-            if let Some(Tag::Byte(v)) = map.get(&JavaString::from("has_ceiling")) {
-                d.has_ceiling = *v != 0;
-            }
-            // Any number, as vanilla's codec reads it (Horizon's own server sends a
-            // world pack's JSON numbers as doubles).
-            d.ambient_light = match map.get(&JavaString::from("ambient_light")) {
-                Some(Tag::Float(v)) => f32::from_bits(*v),
-                Some(Tag::Double(v)) => f64::from_bits(*v) as f32,
-                Some(Tag::Int(v)) => *v as f32,
-                Some(Tag::Byte(v)) => f32::from(*v),
-                _ => d.ambient_light,
-            };
+            d.has_skylight = flag("has_skylight").unwrap_or(d.has_skylight);
+            d.has_ceiling = flag("has_ceiling").unwrap_or(d.has_ceiling);
+            d.ambient_light = field("ambient_light").map_or(d.ambient_light, |v| v as f32);
             // DimensionType.defaultClock: the world clock this level's day
             // time follows (absent in the Nether).
             d.default_clock = match map.get(&JavaString::from("default_clock")) {
@@ -327,6 +477,154 @@ impl Dynamic {
             };
         }
         d
+    }
+}
+/// The fields of vanilla's synchronized registries that hold numbers and never a boolean,
+/// sorted. The numbers of a list count as the list's field.
+const NUMBER_FIELDS: &[&str] = &[
+    "added",
+    "ambient_light",
+    "amount",
+    "anvil_cost",
+    "base",
+    "base_amplitude",
+    "base_octave",
+    "block_search_extent",
+    "button_width",
+    "chance",
+    "charge",
+    "columns",
+    "comparator_output",
+    "coordinate_scale",
+    "count",
+    "cubic_bezier",
+    "direction",
+    "downfall",
+    "duration",
+    "energy_budget",
+    "exhaustion",
+    "factor",
+    "fuse",
+    "height",
+    "high_chance",
+    "horizontal_power",
+    "item_damage_per_use",
+    "length_in_seconds",
+    "logical_height",
+    "max",
+    "max_amplifier",
+    "max_damage",
+    "max_delay",
+    "max_exclusive",
+    "max_inclusive",
+    "max_level",
+    "max_ticks",
+    "min",
+    "min_amplifier",
+    "min_damage",
+    "min_delay",
+    "min_duration",
+    "min_inclusive",
+    "min_y",
+    "monster_spawn_block_light_limit",
+    "monster_spawn_light_level",
+    "movement_scale",
+    "offset",
+    "per_level_above_first",
+    "period_ticks",
+    "pitch",
+    "plateau",
+    "power",
+    "priority",
+    "probability",
+    "push_sound_cooldown",
+    "push_sound_impulse_threshold",
+    "radius",
+    "range",
+    "scale",
+    "seed",
+    "setup_ticks",
+    "slow_scale",
+    "speed",
+    "temperature",
+    "threshold",
+    "tick_chance",
+    "tick_delay",
+    "ticks",
+    "uncertainty",
+    "use_duration",
+    "values",
+    "variety",
+    "vertical_power",
+    "volume",
+    "weight",
+    "width",
+];
+/// The boolean fields of vanilla's dimension types and biomes, which a number can hold too.
+const FLAG_FIELDS: &[&str] = &[
+    "has_ceiling",
+    "has_ender_dragon_fight",
+    "has_fixed_time",
+    "has_precipitation",
+    "has_skylight",
+];
+/// `NbtOps.getNumberValue`: the number in any numeric tag.
+pub fn tag_number(tag: &Tag) -> Option<f64> {
+    Some(match *tag {
+        Tag::Byte(v) => f64::from(v),
+        Tag::Short(v) => f64::from(v),
+        Tag::Int(v) => f64::from(v),
+        Tag::Long(v) => v as f64,
+        Tag::Float(v) => f64::from(f32::from_bits(v)),
+        Tag::Double(v) => f64::from_bits(v),
+        _ => return None,
+    })
+}
+/// `NbtOps.getBooleanValue`, as the byte the readers of [`Dynamic`]'s data take for a boolean.
+pub fn to_flag(tag: &mut Tag) {
+    if let Some(v) = tag_number(tag) {
+        *tag = Tag::Byte(i8::from(v != 0.0));
+    }
+}
+/// Turns the bytes and shorts of a registry entry that are numbers into ints. Vanilla's codecs
+/// read a number from any numeric tag (`NbtOps.getNumberValue`), and some limbo servers send
+/// each whole number in the smallest one that holds it, while the readers of [`Dynamic`]'s data
+/// take a byte for a boolean, all that vanilla's own encoder writes as one. So a byte is a
+/// number if it is neither 0 nor 1, or if its field in a `vanilla` registry always holds one. The
+/// client settles the environment attributes' values first, by the attribute's type.
+fn widen_numbers(tag: &mut Tag, number: bool, vanilla: bool) {
+    match tag {
+        Tag::Byte(v) if number || !matches!(*v, 0 | 1) => *tag = Tag::Int(i32::from(*v)),
+        Tag::Short(v) => *tag = Tag::Int(i32::from(*v)),
+        Tag::List(items) => {
+            for item in items {
+                widen_numbers(item, number, vanilla);
+            }
+        }
+        Tag::Compound(map) => {
+            for (key, value) in map {
+                if vanilla && FLAG_FIELDS.iter().any(|&flag| *key == flag.into()) {
+                    to_flag(value);
+                    continue;
+                }
+                let field = match value {
+                    // `Timeline.timeMarkers`: a marker is its ticks, or a compound with them.
+                    Tag::Compound(markers) if vanilla && *key == "time_markers".into() => {
+                        for marker in markers.values_mut() {
+                            widen_numbers(marker, true, vanilla);
+                        }
+                        continue;
+                    }
+                    Tag::Byte(_) | Tag::List(_) if vanilla => {
+                        let key = key.to_string_lossy();
+                        NUMBER_FIELDS.binary_search(&key.as_str()).is_ok()
+                    }
+                    _ => false,
+                };
+                widen_numbers(value, field, vanilla);
+            }
+        }
+        _ => {}
     }
 }
 /// A dimension type's tag as JSON (see `Dynamic::dimension_json`).
@@ -481,6 +779,56 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_registries_are_bounded_by_count_entries_and_bytes() {
+        let one = |registry: String| RegistryData {
+            registry,
+            entries: vec![RegistryEntry {
+                id: "minecraft:a".into(),
+                data: None,
+            }],
+        };
+        let mut dynamic = Dynamic::default();
+        for i in 0..MAX_REGISTRIES {
+            dynamic.try_add(one(format!("attack:r{i}"))).unwrap();
+        }
+        assert!(dynamic.try_add(one("attack:extra".into())).is_err());
+        assert_eq!(dynamic.registries.len(), MAX_REGISTRIES);
+        // Replacing a kept registry still works at the cap.
+        dynamic.try_add(one("attack:r0".into())).unwrap();
+
+        let mut dynamic = Dynamic::default();
+        let many: Vec<RegistryEntry> = (0..=MAX_REGISTRY_ENTRIES)
+            .map(|i| RegistryEntry {
+                id: format!("attack:e{i}"),
+                data: None,
+            })
+            .collect();
+        assert!(
+            dynamic
+                .try_add(RegistryData {
+                    registry: "attack:many".into(),
+                    entries: many,
+                })
+                .is_err()
+        );
+        assert!(dynamic.registries.is_empty());
+
+        let mut dynamic = Dynamic::default();
+        assert!(
+            dynamic
+                .try_add(RegistryData {
+                    registry: "attack:big".into(),
+                    entries: vec![RegistryEntry {
+                        id: "attack:big".into(),
+                        data: Some(Tag::ByteArray(vec![0; MAX_REGISTRY_BYTES + 1])),
+                    }],
+                })
+                .is_err()
+        );
+        assert!(dynamic.registries.is_empty());
+    }
+
+    #[test]
     fn synced_names_look_up_builtin_then_synced_registries() {
         use crate::item::Names;
         let report = r#"{"minecraft:item":{"default":"minecraft:air","entries":{"minecraft:stone":{"protocol_id":1},"minecraft:air":{"protocol_id":0}},"protocol_id":5}}"#;
@@ -550,6 +898,146 @@ mod tests {
         assert_eq!(items.name(1), Some("minecraft:stone"));
         assert_eq!(items.id("minecraft:air"), Some(0));
         assert_eq!(items.name(2), None);
+    }
+
+    /// #27794: vanilla's dimension types mean the same with every number in the smallest tag that
+    /// holds it, as PicoLimbo sends them, and in the largest, flags included.
+    #[test]
+    fn dimension_types_are_the_same_in_any_numeric_tag() {
+        fn whole(tag: &Tag) -> Option<i64> {
+            match *tag {
+                Tag::Byte(v) => Some(v.into()),
+                Tag::Int(v) => Some(v.into()),
+                _ => None,
+            }
+        }
+        fn smallest(tag: &Tag) -> Option<Tag> {
+            let v = whole(tag)?;
+            Some(if let Ok(v) = i8::try_from(v) {
+                Tag::Byte(v)
+            } else if let Ok(v) = i16::try_from(v) {
+                Tag::Short(v)
+            } else {
+                Tag::Int(v as i32)
+            })
+        }
+        fn pack(tag: &Tag, number: &dyn Fn(&Tag) -> Option<Tag>) -> Tag {
+            match tag {
+                Tag::Compound(map) => Tag::Compound(
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), pack(v, number)))
+                        .collect(),
+                ),
+                other => number(other).unwrap_or_else(|| other.clone()),
+            }
+        }
+        let double = |v: f64| Tag::Double(v.to_bits());
+        let flag = |v: bool| Tag::Byte(v.into());
+        type Row = (&'static str, i32, i32, i32, bool, bool, bool, f64, f64, i32);
+        let rows: [Row; 4] = [
+            ("overworld", -64, 384, 384, true, false, false, 1.0, 0.0, 0),
+            (
+                "overworld_caves",
+                -64,
+                384,
+                384,
+                true,
+                true,
+                false,
+                1.0,
+                0.0,
+                0,
+            ),
+            ("the_nether", 0, 256, 128, false, true, true, 8.0, 0.1, 15),
+            ("the_end", 0, 256, 256, true, false, true, 1.0, 0.25, 0),
+        ];
+        let sent = |number: &dyn Fn(&Tag) -> Option<Tag>| {
+            let entries = rows
+                .iter()
+                .map(
+                    |&(name, min_y, height, logical, sky, ceiling, fixed, scale, light, spawn)| {
+                        let data = Tag::compound([
+                            ("min_y", Tag::Int(min_y)),
+                            ("height", Tag::Int(height)),
+                            ("logical_height", Tag::Int(logical)),
+                            ("has_skylight", flag(sky)),
+                            ("has_ceiling", flag(ceiling)),
+                            ("has_fixed_time", flag(fixed)),
+                            ("has_ender_dragon_fight", flag(name == "the_end")),
+                            ("coordinate_scale", double(scale)),
+                            ("ambient_light", double(light)),
+                            ("monster_spawn_block_light_limit", Tag::Int(spawn)),
+                            (
+                                "monster_spawn_light_level",
+                                Tag::compound([
+                                    ("min_inclusive", Tag::Int(0)),
+                                    ("max_inclusive", Tag::Int(7)),
+                                ]),
+                            ),
+                        ]);
+                        RegistryEntry {
+                            id: format!("test:{name}"),
+                            data: Some(pack(&data, number)),
+                        }
+                    },
+                )
+                .collect();
+            let mut dynamic = Dynamic::default();
+            dynamic.add(RegistryData {
+                registry: "minecraft:dimension_type".into(),
+                entries,
+            });
+            dynamic.check_dimensions().unwrap();
+            dynamic
+        };
+        let plain = sent(&|_| None);
+        let packed = sent(&smallest);
+        let wide = sent(&|tag| whole(tag).map(Tag::Long));
+        for (id, row) in rows.iter().enumerate() {
+            let id = id as i32;
+            let dimension = plain.dimension(id);
+            assert_eq!(
+                (dimension.min_y, dimension.height, dimension.logical_height),
+                (row.1, row.2, row.3)
+            );
+            assert_eq!(
+                (dimension.has_skylight, dimension.has_ceiling),
+                (row.4, row.5)
+            );
+            for other in [&packed, &wide] {
+                assert_eq!(other.dimension(id), dimension);
+                assert_eq!(other.dimension_json(id), plain.dimension_json(id));
+            }
+        }
+    }
+
+    /// `DimensionType.NETWORK_CODEC` refuses a type without its height, or with one that is no
+    /// number or out of range, instead of guessing.
+    #[test]
+    fn an_unreadable_dimension_type_is_refused_by_name() {
+        for height in [None, Some(Tag::String("256".into())), Some(Tag::Int(250))] {
+            let mut fields = vec![
+                ("min_y", Tag::Int(0)),
+                ("logical_height", Tag::Int(128)),
+                ("has_skylight", Tag::Byte(1)),
+                ("has_ceiling", Tag::Byte(0)),
+                ("ambient_light", Tag::Float(0)),
+            ];
+            fields.extend(height.map(|height| ("height", height)));
+            let mut dynamic = Dynamic::default();
+            dynamic.add(RegistryData {
+                registry: "minecraft:dimension_type".into(),
+                entries: vec![RegistryEntry {
+                    id: "test:broken".into(),
+                    data: Some(Tag::compound(fields)),
+                }],
+            });
+            let why = dynamic.check_dimensions().unwrap_err();
+            assert!(
+                why.contains("test:broken") && why.contains("height"),
+                "{why}"
+            );
+        }
     }
 
     /// A crafted huge protocol_id must error instead of allocating a

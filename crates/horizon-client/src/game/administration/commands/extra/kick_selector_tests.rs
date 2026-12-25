@@ -10,8 +10,10 @@ use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
 /// A server with Bob (conn 2, beside the spawn) and Carol (conn 7, a hundred
 /// blocks away), each on its own connection.
-fn server_with_two_guests() -> (Game<'static>, [mpsc::Receiver<Out>; 2]) {
-    let mut game = server_game();
+fn server_with_two_guests<'a>(
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> (Game<'a>, [mpsc::Receiver<Out>; 2]) {
+    let mut game = server_game(resources);
     game.build_registries();
     game.set_allow_commands(true);
     game.lan_host(
@@ -126,6 +128,14 @@ fn failure_key(line: &Text) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The text of a literal component; a team member's name sits between its team's prefix and
+/// suffix (`PlayerTeam.formatNameForTeam`).
+fn literal(component: &serde_json::Value) -> String {
+    let own = component.as_str().or_else(|| component["text"].as_str());
+    let extra = component["extra"].as_array().into_iter().flatten();
+    own.unwrap_or_default().to_owned() + &extra.map(literal).collect::<String>()
+}
+
 /// `commands.kick.success`'s name: who the issuer was told was kicked. None
 /// for any other line (a failure).
 fn kicked_name(line: &Text) -> Option<String> {
@@ -135,8 +145,7 @@ fn kicked_name(line: &Text) -> Option<String> {
     line.component()["with"]
         .as_array()
         .and_then(|a| a.first())
-        .and_then(|first| first["text"].as_str())
-        .map(str::to_owned)
+        .map(literal)
 }
 
 /// One `/kick` and what came of it.
@@ -158,7 +167,8 @@ struct Kicked {
 #[test]
 #[ignore = "daily"]
 fn kick_kicks_the_selectors_players_only() {
-    let (mut game, [bob, carol]) = server_with_two_guests();
+    let mut resources = None;
+    let (mut game, [bob, carol]) = server_with_two_guests(&mut resources);
     assert!(game.run_command("team add red"));
     assert!(game.run_command("team join red Bob"));
     // Every case starts with nobody kicked: the hub only takes the kicks on

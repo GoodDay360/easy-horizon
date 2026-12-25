@@ -21,6 +21,36 @@ use crate::{
     packets::handshake,
 };
 
+/// An older server's encryption request (`ClientboundHelloPacket` before 26.4), which arrives under the
+/// pinned `key` id: the server id, its RSA public key, the challenge and, from 1.20.5, whether the client
+/// should authenticate. Older releases always ask it to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegacyHello {
+    pub server_id: String,
+    pub public_key: Vec<u8>,
+    pub challenge: Vec<u8>,
+    pub should_authenticate: bool,
+}
+
+impl LegacyHello {
+    pub fn read(version: ServerVersion, payload: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(payload);
+        let server_id = r.string(20)?;
+        let public_key = r.byte_array(r.remaining())?;
+        let challenge = r.byte_array(r.remaining())?;
+        let should_authenticate = version.at_most(ServerVersion::V1_20_3) || r.bool()?;
+        if r.remaining() != 0 {
+            return Err(crate::Error::new("bytes left after an encryption request"));
+        }
+        Ok(Self {
+            server_id,
+            public_key,
+            challenge,
+            should_authenticate,
+        })
+    }
+}
+
 fn to_u8(state: State) -> u8 {
     match state {
         State::Handshake => 0,
@@ -43,6 +73,9 @@ fn from_u8(v: u8) -> State {
 /// Shared by a connection's reader and writer.
 pub struct Session {
     pub version: ServerVersion,
+    /// The hashed seed of the older server's last login or respawn, which 26.4's spawn info no longer
+    /// carries: its chunks hold a biome per quart cell, which the client zooms with it.
+    biome_seed: std::sync::atomic::AtomicI64,
     /// Dimension of the last play login or respawn, for older packets with only a local block position.
     pub(super) dimension: Mutex<String>,
     /// Local entity id and last shift input, for pre-1.21.6 crouch commands.
@@ -72,9 +105,18 @@ pub struct Session {
 }
 
 impl Session {
+    /// The hashed biome seed the server sent last (`CommonPlayerSpawnInfo.seed` through 26.3).
+    pub fn biome_seed(&self) -> i64 {
+        self.biome_seed.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) fn set_biome_seed(&self, seed: i64) {
+        self.biome_seed
+            .store(seed, std::sync::atomic::Ordering::Release);
+    }
     pub fn new(version: ServerVersion) -> Self {
         Self {
             version,
+            biome_seed: std::sync::atomic::AtomicI64::new(0),
             dimension: Mutex::new("minecraft:overworld".into()),
             local_player: Mutex::new(None),
             chat_index: std::sync::atomic::AtomicI32::new(0),
@@ -102,7 +144,7 @@ impl Session {
     pub fn writing(&self) -> State {
         from_u8(self.writing.load(Ordering::Acquire))
     }
-    fn set_reading(&self, state: State) {
+    pub(super) fn set_reading(&self, state: State) {
         self.reading.store(to_u8(state), Ordering::Release);
     }
     fn set_writing(&self, state: State) {
@@ -169,6 +211,9 @@ impl Session {
             }
             (State::Play, ids::play::clientbound::START_CONFIGURATION) => {
                 self.set_legacy_secure_chat_enforcement(None);
+                // A reconfiguration starts a new play listener, which counts server chat from
+                // index 0 again; the synthesized index must restart with it.
+                self.chat_index.store(0, Ordering::Release);
                 self.set_reading(State::Configuration)
             }
             (State::Play, ids::play::clientbound::LOGIN) => {
@@ -191,9 +236,9 @@ impl Session {
             }
         };
         if state == State::Login
-            && let Some((id, payload)) = &translated
-            && let Ok(crate::packets::login::Clientbound::Hello(hello)) =
-                crate::packets::login::Clientbound::decode(*id, payload)
+            && !self.version.is_pinned_layout()
+            && let Some((ids::login::clientbound::KEY, payload)) = &translated
+            && let Ok(hello) = LegacyHello::read(self.version, payload)
         {
             self.login_requires_authentication
                 .store(hello.should_authenticate, Ordering::Release);
@@ -225,10 +270,12 @@ impl Session {
                 self.set_writing(State::Play)
             }
             (State::Play, ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED) => {
+                self.chat_index.store(0, Ordering::Release);
                 self.set_writing(State::Configuration)
             }
             _ => {}
         }
+        let _exact = super::stand_in::Exact::start();
         let Some((mapped, payload)) = translate::serverbound(self, state, id, payload)? else {
             return Ok(None);
         };
@@ -251,7 +298,12 @@ impl Session {
     fn intention(&self, payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let _pinned = r.varint()?;
-        let host = r.string(255)?;
+        // 26.4 and later read a host of 1024 characters, older releases 255.
+        let host = r.string(if self.version.is_pinned_layout() {
+            1024
+        } else {
+            255
+        })?;
         let port = r.u16()?;
         let intent = r.varint()?;
         let next = if intent == handshake::STATUS {
@@ -286,6 +338,73 @@ mod tests {
         (0..256)
             .find(|&id| version.clientbound_id(State::Play, id) == Some(pinned))
             .unwrap()
+    }
+
+    #[test]
+    fn synthesized_chat_index_starts_at_zero_again_after_a_reconfiguration() {
+        use crate::buf::Codec;
+        use crate::packets::play;
+        use horizon_core::nbt::Tag;
+        let version = ServerVersion::V1_21_4;
+        let session = Session::new(version);
+        session.set_reading(State::Play);
+        session.set_writing(State::Play);
+        // A pre-1.21.5 player chat: the adapter adds the global index itself.
+        let mut old = Writer::new();
+        old.uuid(42);
+        old.varint(5);
+        old.bool(false);
+        old.string("Hello");
+        old.i64(1);
+        old.i64(2);
+        old.varint(0);
+        old.bool(false);
+        old.varint(0);
+        play::ChatTypeBound::write(
+            &play::ChatTypeBound {
+                chat_type: play::ChatTypeHolder::Registry(0),
+                name: Tag::String("Player".into()),
+                target: None,
+            },
+            &mut old,
+        );
+        let chat = |session: &Session| {
+            let (id, body) = session
+                .clientbound(
+                    old_play_id(version, ids::play::clientbound::PLAYER_CHAT),
+                    old.data.clone(),
+                )
+                .unwrap()
+                .unwrap();
+            let play::Clientbound::PlayerChat(chat) = play::Clientbound::decode(id, &body).unwrap()
+            else {
+                panic!("chat");
+            };
+            chat.global_index
+        };
+        assert_eq!(chat(&session), 0);
+        assert_eq!(chat(&session), 1);
+
+        // A proxy moves the connection to another sub-server: back to configuration and play.
+        let start = old_play_id(version, ids::play::clientbound::START_CONFIGURATION);
+        session.clientbound(start, Vec::new()).unwrap();
+        assert_eq!(session.reading(), State::Configuration);
+        let mut finish = None;
+        for id in 0..256 {
+            if version.clientbound_id(State::Configuration, id)
+                == Some(ids::configuration::clientbound::FINISH_CONFIGURATION)
+            {
+                finish = Some(id);
+                break;
+            }
+        }
+        session
+            .clientbound(finish.expect("finish configuration id"), Vec::new())
+            .unwrap();
+        assert_eq!(session.reading(), State::Play);
+
+        assert_eq!(chat(&session), 0);
+        assert_eq!(chat(&session), 1);
     }
 
     #[test]
@@ -373,7 +492,7 @@ mod tests {
 
     #[test]
     fn legacy_logins_preserve_the_encryption_requests_authentication_signal() {
-        use crate::packets::{login, play};
+        use crate::packets::play;
         for version in [ServerVersion::V1_20_3, ServerVersion::V1_20_6] {
             for authenticated in [false, true] {
                 let s = Session::new(version);
@@ -387,13 +506,7 @@ mod tests {
                     if version == ServerVersion::V1_20_6 {
                         hello.bool(authenticated);
                     }
-                    let (id, payload) = s.clientbound(1, hello.data).unwrap().unwrap();
-                    let login::Clientbound::Hello(hello) =
-                        login::Clientbound::decode(id, &payload).unwrap()
-                    else {
-                        panic!("hello")
-                    };
-                    assert_eq!(hello.should_authenticate, authenticated);
+                    let (_, _payload) = s.clientbound(1, hello.data).unwrap().unwrap();
                 }
                 assert_eq!(s.login_requires_authentication(), authenticated);
                 if version == ServerVersion::V1_20_3 {

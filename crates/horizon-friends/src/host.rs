@@ -18,7 +18,7 @@ use crate::{
 use std::{
     collections::HashMap,
     io::{self, BufReader},
-    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -31,9 +31,23 @@ use std::{
 /// Wrong short codes tried at the relay before the host retires it.
 pub const MAX_WRONG: u32 = 5;
 /// Wrong short codes over one sharing session before the host leaves the
-/// relay for good (the full code keeps working directly). Each short code
-/// has a fresh 20-bit secret, so this caps a relay's chance of guessing one
-/// at 50 / 2^20 per session.
+/// relay for good (a guest whose full code carries a reachable direct
+/// endpoint can still join directly; a relay-only invite carries none).
+/// Each short code has a fresh 20-bit secret, so this caps a relay's
+/// chance of guessing one at 50 / 2^20 per session.
+///
+/// The residual griefing: whoever knows the current short code can force
+/// the host to retire it after 5 wrong secrets (friends must be told the
+/// new code), and to leave the relay after 50 over the session, by spending
+/// the guess budget with wrong secrets of their own. That is accepted,
+/// because the alternative -- keeping one code and secret valid through
+/// unlimited wrong guesses -- would let the same peer keep guessing online
+/// until the 20-bit secret falls (about 2^20 tries), where retirement
+/// bounds the session at 50 tries and the growing [`retire_delay`] between
+/// codes bounds their rate. The full invite code, whose secret is not
+/// 20 bits, keeps working directly throughout where it carries a reachable
+/// direct endpoint: after the relay stops, the published invite names no
+/// relay either, so it offers no relay fallback then.
 pub const MAX_WRONG_TOTAL: u32 = 50;
 /// The longest wait before registering again after a retired short code.
 const MAX_RETIRE_DELAY: Duration = Duration::from_secs(300);
@@ -44,7 +58,7 @@ pub const MAX_SESSIONS: usize = 8;
 pub const DEFAULT_PORT: u16 = 25580;
 /// Code handshakes in progress at once (scanners can't pile them up).
 const MAX_HANDSHAKES: usize = 8;
-/// Of those, the most one source address may hold: a silent peer can't take
+/// Of those, the most one source ([`source`]) may hold: a silent peer can't take
 /// every slot, while two friends behind one router (plus a retry) still fit.
 const MAX_HANDSHAKES_PER_IP: usize = 3;
 /// The most an inbound stream's opening (hello, key exchange, confirmation)
@@ -103,6 +117,12 @@ pub enum HostEvent {
 
 /// How long to wait before registering again after the `retired`th short
 /// code was retired for wrong secrets: 1 s, 2 s, 4 s ... up to 5 minutes.
+/// The waits also pace an attacker who knows the code: when each code is
+/// retired by five wrong guesses, reaching [`MAX_WRONG_TOTAL`] takes the
+/// sum of the waits before it (over eight minutes of them), not 50 instant
+/// guesses. A disconnect and re-registration resets the count on the
+/// current code (the session total stands), so that path reaches the total
+/// without the retirement waits, although reconnect backoff still applies.
 pub fn retire_delay(retired: u32) -> Duration {
     let doubling = retired.saturating_sub(1).min(16);
     Duration::from_secs(1 << doubling).min(MAX_RETIRE_DELAY)
@@ -192,7 +212,7 @@ struct Shared {
     /// Inbound direct streams waiting for their relayed session.
     routes: Mutex<HashMap<u64, (Sender<TcpStream>, Instant)>>,
     sessions: AtomicUsize,
-    /// Handshakes in progress by source address.
+    /// Handshakes in progress by [`source`].
     handshakes: Mutex<HashMap<IpAddr, usize>>,
     wrong: AtomicU32,
     guesses: Mutex<Guesses>,
@@ -408,7 +428,7 @@ fn route_inbound(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
             idle = false;
             // Given back however the handshake ends, a failed spawn included: a slot lost each
             // time would close the direct port after MAX_HANDSHAKES of them.
-            let Some(slot) = Handshake::take(&shared, peer.ip().to_canonical()) else {
+            let Some(slot) = Handshake::take(&shared, peer.ip()) else {
                 continue;
             };
             let shared = shared.clone();
@@ -446,14 +466,31 @@ fn route_inbound(listeners: Vec<TcpListener>, shared: Arc<Shared>) {
     }
 }
 
+/// What a peer's handshakes are counted by: its IPv4 address (also one written as IPv6), or a
+/// public IPv6 address's /64, which one home or host holds whole, so dialling from a new address
+/// in it frees no slot. A local network's devices share its link-local or unique local /64: each
+/// counts by its own address.
+fn source(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6)
+            if !v6.is_loopback() && !v6.is_unique_local() && !v6.is_unicast_link_local() =>
+        {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        own => own,
+    }
+}
+
 /// A guest who dialled an endpoint from the code: agree on the key from
 /// the code's secret, then carry the session (`deadline` bounds the
 /// handshake, not the game).
 /// One of the [`MAX_HANDSHAKES`], given back when dropped.
 struct Handshake(Arc<Shared>, IpAddr);
 impl Handshake {
-    /// None when every slot is taken, or `ip` already holds its share.
+    /// None when every slot is taken, or the [`source`] of `ip` already holds its share.
     fn take(shared: &Arc<Shared>, ip: IpAddr) -> Option<Self> {
+        let ip = source(ip);
         let mut held = shared.handshakes.lock().unwrap_or_else(|e| e.into_inner());
         if held.values().sum::<usize>() >= MAX_HANDSHAKES
             || held.get(&ip).is_some_and(|n| *n >= MAX_HANDSHAKES_PER_IP)
@@ -685,7 +722,6 @@ fn register(shared: &Arc<Shared>, relay_url: &str) -> io::Result<()> {
 
 /// One guest through the relay: attach, agree on the key from the short
 /// code, settle on a direct or relayed stream, carry it.
-#[allow(clippy::too_many_arguments)]
 fn serve_relayed(
     shared: &Arc<Shared>,
     reserved: Reserved,
@@ -868,6 +904,42 @@ mod tests {
         drop(held);
         assert!(Handshake::take(&shared, ip("203.0.113.1")).is_some());
         drop(friend);
+    }
+
+    /// Whoever holds one public IPv6 address usually holds its whole /64, and can dial from a new
+    /// address each time.
+    #[test]
+    fn one_ipv6_network_cannot_hold_every_handshake_slot() {
+        let shared = quiet_shared();
+        let take = |ip: &str| Handshake::take(&shared, ip.parse().unwrap());
+        let reserve = || {
+            (1..=MAX_HANDSHAKES_PER_IP)
+                .filter_map(|n| take(&format!("2001:db8::{n:x}")))
+                .collect::<Vec<_>>()
+        };
+        let held = reserve();
+        assert_eq!(held.len(), MAX_HANDSHAKES_PER_IP);
+        // Change just the first host bit, then just the last network bit.
+        assert!(take("2001:db8:0:0:8000::1").is_none());
+        let friend = take("2001:db8:0:1::1");
+        assert!(friend.is_some(), "a friend elsewhere still gets in");
+        drop(held);
+        let returned = reserve();
+        assert_eq!(returned.len(), MAX_HANDSHAKES_PER_IP);
+    }
+
+    /// Everyone on a local network shares its link-local (or unique local) /64: they are counted
+    /// one by one, or one silent device would keep the others out.
+    #[test]
+    fn devices_of_a_local_ipv6_network_are_counted_apart() {
+        for prefix in ["fe80::", "fd00:1:2:3::"] {
+            let shared = quiet_shared();
+            let take = |n| Handshake::take(&shared, format!("{prefix}{n:x}").parse().unwrap());
+            let silent: Vec<_> = (0..MAX_HANDSHAKES_PER_IP).filter_map(|_| take(1)).collect();
+            assert_eq!(silent.len(), MAX_HANDSHAKES_PER_IP);
+            assert!(take(1).is_none());
+            assert!(take(2).is_some(), "{prefix}");
+        }
     }
 
     #[test]

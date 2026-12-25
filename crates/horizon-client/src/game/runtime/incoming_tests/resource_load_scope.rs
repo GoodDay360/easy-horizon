@@ -13,6 +13,52 @@ impl mod_api::Hooks for Owner {
 }
 
 #[test]
+fn persistent_registries_record_mod_namespaces_and_skip_network_menus() {
+    use horizon_protocol::registry::{Builtin, Ids};
+    let ids =
+        |names: &[&str]| Ids::from_names(names.iter().map(|name| (*name).to_owned()).collect());
+    let builtin = Builtin {
+        registries: [
+            ("minecraft:item", ids(&["minecraft:stone", "items:widget"])),
+            (
+                "minecraft:potion",
+                ids(&["minecraft:healing", "brews:swift"]),
+            ),
+            (
+                "minecraft:villager_profession",
+                ids(&["minecraft:farmer", "jobs:smith"]),
+            ),
+            (
+                "minecraft:villager_type",
+                ids(&["minecraft:plains", "folk:desert"]),
+            ),
+            (
+                "minecraft:attribute",
+                ids(&["minecraft:speed", "stats:mana"]),
+            ),
+            (
+                "minecraft:data_component_type",
+                ids(&["minecraft:damage", "parts:custom"]),
+            ),
+            (
+                "minecraft:point_of_interest_type",
+                ids(&["minecraft:home", "homes:bed"]),
+            ),
+            ("minecraft:menu", ids(&["minecraft:chest", "screens:panel"])),
+        ]
+        .into_iter()
+        .map(|(registry, ids)| (registry.to_owned(), ids))
+        .collect(),
+    };
+    assert_eq!(
+        persistent_registry_namespaces(&builtin, ["minecraft:vanilla", "declared:attr"]),
+        [
+            "brews", "declared", "folk", "homes", "items", "jobs", "parts", "stats"
+        ]
+    );
+}
+
+#[test]
 #[ignore = "daily"]
 fn loader_workers_keep_owning_mod_sets_and_share_only_matching_numeric_payloads() {
     let prepared = std::path::PathBuf::from(
@@ -88,4 +134,46 @@ fn loader_workers_keep_owning_mod_sets_and_share_only_matching_numeric_payloads(
     // References to the same immutable Vec element prove payload sharing without a new API.
     assert!(std::ptr::eq(state(loaded[0]), state(loaded[1])));
     assert!(!std::ptr::eq(state(loaded[0]), state(loaded[2])));
+}
+
+/// A menu load for a role with no window (a dedicated server) prepares the
+/// game's own handoff tables but no renderer textures: nothing uploads them,
+/// and preparing them is what panicked an isolated server load.
+#[test]
+#[ignore = "daily"]
+fn a_server_role_load_prepares_no_window_textures() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources are required"),
+    );
+    let settings = Settings::default();
+    let loaded = load_resources(
+        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        Instant::now(),
+        true,
+        crate::game::execution_role::ExecutionRole::DedicatedServer,
+        &Progress::new(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let Loaded {
+        game_cpu,
+        renderer_cpu,
+        rest_loader,
+        ..
+    } = loaded;
+    if let Some(rest) = rest_loader {
+        let _ = rest.handle.join();
+    }
+    assert!(
+        game_cpu.is_some(),
+        "the game's handoff tables still prepare"
+    );
+    assert!(
+        renderer_cpu.is_none(),
+        "a server role prepares no window textures"
+    );
 }

@@ -63,12 +63,61 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
     fn in_water(&self, bounds: Aabb) -> bool {
         self.w.fluids(bounds, bounds.max_position().y).in_water
     }
+    fn crossed_water(&self, from: Vec3, to: Vec3, bounds_at_end: Aabb) -> bool {
+        use horizon_world::fluid::FluidKind;
+
+        let water = |state| {
+            self.w
+                .fluid_tables
+                .fluid(state)
+                .kind()
+                .same_family(FluidKind::Water)
+        };
+        let movement = to.subtract(from);
+        let bounds_at_start = bounds_at_end.move_by(from.subtract(to));
+        let swept = bounds_at_start.union_bounds(bounds_at_end);
+        let floor = |p: Vec3| p.components().map(horizon_core::jmath::floor_i32);
+        let lo = floor(swept.min_position());
+        let hi = floor(swept.max_position());
+        let one_column = (lo[0] >> 4, lo[2] >> 4) == (hi[0] >> 4, hi[2] >> 4);
+        if one_column && !self.w.world.may_hold(lo, hi, water) {
+            return false;
+        }
+        let lookup = |p: BlockPos| self.w.fluid_tables.fluid(self.w.world.block(p.x, p.y, p.z));
+        let eps = f64::from(1.0e-5_f32);
+        let deflated = bounds_at_end.deflate(Vec3::new(eps, eps, eps));
+        horizon_client::projectiles::swept_cells(from, to, deflated)
+            .into_iter()
+            .any(|p| {
+                let fluid = lookup(p);
+                if !fluid.kind().same_family(FluidKind::Water) {
+                    return false;
+                }
+                // `Entity.collidedWithFluid`: sweep against the fluid's own height.
+                let above = lookup(BlockPos::new(p.x, p.y.wrapping_add(1), p.z));
+                let height = if fluid.kind().same_family(above.kind()) {
+                    1.0
+                } else {
+                    fluid.own_height()
+                };
+                let at = Vec3::from_block(p);
+                let shape = Aabb::new(at, at.add_vector(Vec3::new(1.0, f64::from(height), 1.0)));
+                bounds_at_start.collided_along_vector(movement, &[shape])
+            })
+    }
+    fn in_lava(&self, bounds: Aabb) -> bool {
+        self.w.fluids(bounds, bounds.max_position().y).in_lava
+    }
     fn pushed_by_currents(&self, bounds: Aabb, velocity: Vec3) -> Vec3 {
         self.w.pushed_by_currents(bounds, velocity)
     }
     fn targets(&self) -> &[(Who, Aabb)] {
         self.targets
     }
+    fn has_chunk_at(&self, p: [i32; 3]) -> bool {
+        self.w.world.loaded(p[0], p[2])
+    }
+
     /// `BaseFireBlock.entityInside` for a thrown projectile: fire and soul
     /// fire set it alight for 160 ticks.
     fn ignites(&self, p: [i32; 3]) -> bool {
@@ -103,6 +152,14 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
         horizon_client::projectiles::stuck_speed_of(
             &self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name,
         )
+    }
+    fn put_out_by(&self, from: Vec3, to: Vec3, bounds: Aabb, fall_distance: f64) -> Vec<BlockPos> {
+        horizon_client::block_contact::put_out_by(from, to, bounds, fall_distance, |p| {
+            self.w.registry.state(self.w.world.block(p.x, p.y, p.z))
+        })
+    }
+    fn honey(&self, p: [i32; 3]) -> bool {
+        &*self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name == "minecraft:honey_block"
     }
     fn bubble_column(&self, p: [i32; 3]) -> Option<(bool, bool)> {
         horizon_client::motion::bubble_column_at(

@@ -18,9 +18,8 @@ use serde_json::Value;
 use crate::control::Request;
 
 mod autotune;
-pub use autotune::{
-    AUTOTUNE_PACK_BLOCK, AUTOTUNE_PACK_ID, autotune_pack_loaded, prepare_autotune_pack,
-};
+mod sampler;
+pub use autotune::{WORLD_GENERATION_FILE, WORLD_PROGRESS_FILE, WORLD_SCENARIO, WorldGeneration};
 
 pub const SEED: i64 = 1234;
 /// The world the benchmark creates under `saves/`, replaced on every run.
@@ -116,8 +115,10 @@ pub enum Scenario {
     Travel,
     /// The flight with the switch's B applied, then its two values interleaved B A A B.
     Ab(&'static Switch),
-    /// Seven fixed graphics workloads for a local settings trial.
+    /// Three fixed graphics workloads for a local settings trial.
     Autotune { thorough: bool },
+    /// Generates the settings trials' world out to a render distance and saves it.
+    World { radius: u32 },
 }
 
 impl Scenario {
@@ -127,6 +128,13 @@ impl Scenario {
             "travel" => Ok(Scenario::Travel),
             "autotune-quick" => Ok(Scenario::Autotune { thorough: false }),
             "autotune-thorough" => Ok(Scenario::Autotune { thorough: true }),
+            name if name.starts_with(autotune::WORLD_SCENARIO) => name
+                [autotune::WORLD_SCENARIO.len()..]
+                .parse()
+                .ok()
+                .filter(|radius| (2..=128).contains(radius))
+                .map(|radius| Scenario::World { radius })
+                .ok_or_else(|| format!("{name}: expected a render distance from 2 to 128")),
             name if name.starts_with("ab:") => SWITCHES
                 .iter()
                 .find(|s| s.name == &name[3..])
@@ -143,7 +151,7 @@ impl Scenario {
                 .find(|s| s.0 == name)
                 .map(|s| Scenario::Scenes(vec![*s]))
                 .ok_or_else(|| {
-                    format!("unknown benchmark {name}: standard, village, forest, ocean, mountain, travel, autotune-quick, autotune-thorough or ab:SWITCH ({})", SWITCHES.map(|s| s.name).join(", "))
+                    format!("unknown benchmark {name}: standard, village, forest, ocean, mountain, travel, autotune-quick, autotune-thorough, autotune-world-N or ab:SWITCH ({})", SWITCHES.map(|s| s.name).join(", "))
                 }),
         }
     }
@@ -210,10 +218,7 @@ impl Control {
     fn send(&self, line: &str) -> Result<mpsc::Receiver<String>, String> {
         let (reply, response) = mpsc::channel();
         self.0
-            .send(Request {
-                line: line.to_owned(),
-                reply,
-            })
+            .send(Request::new(line.to_owned(), reply))
             .map_err(|_| "the game has exited".to_owned())?;
         Ok(response)
     }
@@ -273,12 +278,15 @@ fn run(control: &Control, setup: Setup) -> Result<PathBuf, String> {
     let pid = std::process::id();
     report.conditions.load_avg_1m = horizon_bench::load_average();
     report.conditions.power = horizon_bench::power_source().map(str::to_owned);
-    let rss = RssSampler::start(pid);
+    let sampler = sampler::Sampler::start(pid);
 
     let title = poll(control, LOAD_LIMIT, |s| {
         s["screen"] == "title" && !s["renderer"].is_null()
     })?;
     report.metric("startup.title_ms", &[ms(setup.started.elapsed())]);
+    if let Scenario::World { radius } = &scenario {
+        return autotune::build_world(control, &setup, *radius);
+    }
     let renderer = &title["renderer"];
     if matches!(scenario, Scenario::Autotune { .. }) {
         let graphics = crate::graphics::Graphics::load(&setup.game_dir);
@@ -355,12 +363,19 @@ fn run(control: &Control, setup: Setup) -> Result<PathBuf, String> {
         Scenario::Ab(_) => (2 * PAIRS, Some(WARMUP_SECONDS)),
         Scenario::Scenes(_) => (1, Some(SETTLE.as_secs_f64())),
         Scenario::Autotune { thorough } => (autotune::repeats(thorough), None),
+        Scenario::World { .. } => unreachable!("a world run returns before its report"),
     };
     (c.repeats, c.warmup_s) = (Some(repeats), warmup);
     if let Some(bytes) = renderer["gpu_allocated_bytes"].as_f64() {
         report.metric("memory.gpu_mb", &[bytes / f64::from(1 << 20)]);
     }
-    let samples = rss.stop();
+    let sampler::Samples {
+        rss: samples,
+        thermal,
+    } = sampler.stop();
+    if let Some(percent) = sampler::throttled_pct(&thermal) {
+        report.metric("thermal.throttled_pct", &[percent]);
+    }
     if let Some(peak) = samples.iter().map(|s| s.1).max() {
         report.metric("memory.rss_peak_mb", &[peak as f64 / f64::from(1 << 20)]);
     }
@@ -410,23 +425,20 @@ fn measure(
     report: &mut Report,
     steady: &mut Vec<(Instant, Instant)>,
 ) -> Result<(), String> {
-    if matches!(scenario, Scenario::Autotune { .. }) {
-        autotune::check_pack(control)?;
-    }
     match (scenario, &setup.set) {
         (Scenario::Ab(switch), _) => apply_set(control, switch.name, switch.b)?,
         (_, Some((name, value))) => apply_set(control, name, value)?,
         _ => {}
     }
-    replace_world(&setup.game_dir)?;
+    // A settings trial opens the world its supervisor copied in; the others start from scratch.
+    if matches!(scenario, Scenario::Autotune { .. }) {
+        // Reusing the supervisor's copy must not adopt (and later delete) someone else's save.
+        check_world_owned(&setup.game_dir)?;
+    } else {
+        replace_world(&setup.game_dir)?;
+    }
     control.call(&format!("open {WORLD} {SEED} creative"))?;
-    // The world opens on a worker: its folder may not exist yet when `open` replies.
-    std::fs::create_dir_all(setup.game_dir.join("saves").join(WORLD)).map_err(|e| e.to_string())?;
-    std::fs::write(
-        setup.game_dir.join("saves").join(WORLD).join(MARKER),
-        "Created by horizon-client --benchmark; replaced by the next run.\n",
-    )
-    .map_err(|e| e.to_string())?;
+    mark_world(&setup.game_dir)?;
     let loaded = wait_loaded(control, |_| true)?;
     report.metric("startup.world_ms", &[ms(loaded - setup.started)]);
 
@@ -449,6 +461,7 @@ fn measure(
         }
         Scenario::Travel => travel(control, report, steady)?,
         Scenario::Autotune { thorough } => autotune::measure(control, *thorough, report, steady)?,
+        Scenario::World { .. } => unreachable!("a world run returns before it measures"),
         Scenario::Ab(switch) => {
             trip(control, report, steady)?;
             let plan = Plan {
@@ -734,17 +747,36 @@ fn ab_blocks(
     Ok(())
 }
 
-/// Removes the previous run's world, never one the benchmark didn't create.
-fn replace_world(game_dir: &Path) -> Result<(), String> {
+/// Marks the benchmark's world as its own.
+fn mark_world(game_dir: &Path) -> Result<(), String> {
+    // The world opens on a worker: its folder may not exist yet when `open` replies.
     let world = game_dir.join("saves").join(WORLD);
-    if !world.exists() {
-        return Ok(());
-    }
-    if !world.join(MARKER).exists() {
+    std::fs::create_dir_all(&world).map_err(|e| e.to_string())?;
+    std::fs::write(
+        world.join(MARKER),
+        "Created by horizon-client --benchmark; replaced by the next run.\n",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Refuses a world of the benchmark's name that it didn't create.
+fn check_world_owned(game_dir: &Path) -> Result<(), String> {
+    let world = game_dir.join("saves").join(WORLD);
+    if world.exists() && !world.join(MARKER).exists() {
         return Err(format!(
             "{} exists and was not created by the benchmark: rename it",
             world.display()
         ));
+    }
+    Ok(())
+}
+
+/// Removes the previous run's world, never one the benchmark didn't create.
+fn replace_world(game_dir: &Path) -> Result<(), String> {
+    check_world_owned(game_dir)?;
+    let world = game_dir.join("saves").join(WORLD);
+    if !world.exists() {
+        return Ok(());
     }
     std::fs::remove_dir_all(&world).map_err(|e| e.to_string())
 }
@@ -780,12 +812,22 @@ const QUIET_MESHES_PER_S: f64 = 100.0;
 /// a second before it starts loading: the counts must change once, or stay full for 5 s, and the
 /// resident chunks reach [`view_chunks`], before "steady" means loaded.
 fn wait_loaded(control: &Control, near: impl Fn(&Value) -> bool) -> Result<Instant, String> {
+    wait_loaded_with(control, near, &mut |_| {})
+}
+
+/// [`wait_loaded`], showing each status it reads to `seen`.
+fn wait_loaded_with(
+    control: &Control,
+    near: impl Fn(&Value) -> bool,
+    seen: &mut dyn FnMut(&Value),
+) -> Result<Instant, String> {
     let deadline = Instant::now() + LOAD_LIMIT;
     let (mut last, mut changed, mut meshing) = (None, Instant::now(), Instant::now());
     let mut previous: Option<(Instant, f64)> = None;
     let (mut first, mut moved, began) = (None, false, Instant::now());
     while Instant::now() < deadline {
         let s = control.status();
+        seen(&s);
         let now = Instant::now();
         let position = &s["player"]["position"];
         if position.is_null()
@@ -860,32 +902,6 @@ fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }
 
-/// Samples the process's resident memory four times a second, as `tools/perf_bench.py` does.
-struct RssSampler {
-    stop: Sender<()>,
-    thread: thread::JoinHandle<Vec<(Instant, u64)>>,
-}
-
-impl RssSampler {
-    fn start(pid: u32) -> Self {
-        let (stop, stopped) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            let mut samples = Vec::new();
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                stopped.recv_timeout(Duration::from_millis(250))
-            {
-                samples.extend(horizon_bench::rss_bytes(pid).map(|b| (Instant::now(), b)));
-            }
-            samples
-        });
-        Self { stop, thread }
-    }
-    fn stop(self) -> Vec<(Instant, u64)> {
-        let _ = self.stop.send(());
-        self.thread.join().unwrap_or_default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +940,11 @@ mod tests {
             Scenario::parse("autotune-thorough"),
             Ok(Scenario::Autotune { thorough: true })
         ));
+        assert!(matches!(
+            Scenario::parse("autotune-world-64"),
+            Ok(Scenario::World { radius: 64 })
+        ));
+        assert!(Scenario::parse("autotune-world-1").is_err());
         assert!(matches!(Scenario::parse("travel"), Ok(Scenario::Travel)));
         assert!(matches!(
             Scenario::parse("ab:gpu-culling"),

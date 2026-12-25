@@ -3,9 +3,10 @@
 //! pack's files to build a stage: the prelude before (the inputs and the
 //! resources), the entry points after.
 use crate::inputs::{
-    COMPUTE_INPUT, DISPLACEMENT_INPUT, ENTITY_INPUT, Frame, MATERIAL_INPUT, POST_INPUT, SKY_INPUT,
-    SURFACE, Struct, TONEMAP_INPUT, VERTEX_INPUT, WEATHER_INPUT, ray_hit,
+    COMPUTE_INPUT, DISPLACEMENT_INPUT, ENTITY_INPUT, Frame, MATERIAL_INPUT, OptionalFrameFields,
+    POST_INPUT, SKY_INPUT, SURFACE, Struct, TONEMAP_INPUT, VERTEX_INPUT, WEATHER_INPUT, ray_hit,
 };
+use crate::manifest::{PackTexture, TextureSource};
 use crate::package::Pack;
 
 /// The bind group of a pack's resources; groups 0 to 2 are the renderer's.
@@ -262,7 +263,7 @@ const MATERIAL_RESOURCES: [Resource; 11] = [
         binding: 1,
         name: "reflection",
         ty: "var reflection: texture_2d<f32>",
-        doc: "The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution, mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank.",
+        doc: "The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution by default (or full resolution under `[reflection] scale = 1`), mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Alpha is 1 where terrain shows and 0 where only sky shows, so a pack may put its own sky there; the colour is the same either way. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank.",
     },
     Resource {
         binding: 2,
@@ -363,16 +364,107 @@ fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32) {
     };
 }
 
+/// Where the entity stage's `entity_normal_map` and `entity_specular_map` read the shared atlas's
+/// LabPBR maps, in its group, for a pack that sets `[entity] entity_maps`.
+pub const ENTITY_NORMALS_BINDING: u32 = 82;
+pub const ENTITY_SPECULAR_BINDING: u32 = 83;
+
+/// The entity stage's LabPBR maps: the resource packs' `_n` and `_s` beside an entity's, item's or
+/// block's texture, as paged maps of the shared atlas (the renderer's `paged_maps.rs`, whose
+/// layout this reads: a header texel with the atlas's size, one with the value where no texture
+/// has a map, a table of the atlas's 16x16 pages, then the pages that hold a map).
+pub const ENTITY_MAPS: &str = "\
+@group(3) @binding(82) var horizon_entity_normals: texture_2d<f32>;
+@group(3) @binding(83) var horizon_entity_specular: texture_2d<f32>;
+fn horizon_entity_paged(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let w = i32(textureDimensions(t).x);
+    if w < 16 {
+        return textureLoad(t, vec2(0i), 0);
+    }
+    let h = vec4<i32>(round(textureLoad(t, vec2(0i), 0) * 255.0));
+    let size = max(vec2<i32>(h.x | (h.y << 8u), h.z | (h.w << 8u)), vec2(1i));
+    let texel = clamp(vec2<i32>(floor(uv * vec2<f32>(size))), vec2(0i), size - 1);
+    let pages = (size + 15) >> vec2(4u);
+    let entry = 2 + (texel.y >> 4u) * pages.x + (texel.x >> 4u);
+    let e = vec4<i32>(round(textureLoad(t, vec2(entry % w, entry / w), 0) * 255.0));
+    let k = e.x | (e.y << 8u) | (e.z << 16u);
+    if k == 0 {
+        return textureLoad(t, vec2(1i, 0i), 0);
+    }
+    let rows = ((2 + pages.x * pages.y + w - 1) / w + 15) & ~15;
+    let per_row = w >> 4u;
+    let page = vec2((k - 1) % per_row, (k - 1) / per_row) * 16 + vec2(0, rows);
+    return textureLoad(t, page + (texel & vec2(15)), 0);
+}
+// The resource packs' LabPBR normal map at `uv` (EntityInput.uv), one texel, nearest: rg the
+// normal's x and y in the texture's space (x along u, y down the texture; 0..1 for -1..1), b
+// ambient occlusion, a height. (0.5, 0.5, 1, 1) where the texture has none.
+fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {
+    return horizon_entity_paged(horizon_entity_normals, uv);
+}
+// The LabPBR specular map at `uv` (r perceptual smoothness, g F0 or a metal's id, b porosity or
+// subsurface scattering, a emission, 1 none). (0, 0, 0, 0) where the texture has none.
+fn entity_specular_map(uv: vec2<f32>) -> vec4<f32> {
+    return horizon_entity_paged(horizon_entity_specular, uv);
+}
+";
+
+/// `set_surface` in `[material] surface_material`'s packed layout: x the normal, y the
+/// smoothness and LabPBR fields, z the bfloat16 data and 16-bit id, w the fragment's depth.
+macro_rules! set_surface_packed {
+    () => {
+        "\
+var<private> horizon_surface: vec4<u32>;
+fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32) {
+    let n = normal / (abs(normal.x) + abs(normal.y) + abs(normal.z));
+    var e = n.xz;
+    if n.y < 0.0 {
+        e = (1.0 - abs(n.zx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xz >= vec2<f32>(0.0));
+    }
+    let packed = pack4x8unorm(vec4<f32>(smoothness, 0.0, 0.0, 0.0));
+    horizon_surface = vec4<u32>(pack2x16snorm(e),
+        (horizon_surface.y & 0xffffff00u) | (packed & 0xffu),
+        (horizon_surface.z & 0xffff0000u) | (bitcast<u32>(data) >> 16u), 1u);
+}
+"
+    };
+}
+
+/// The material-only helper for the packed surface's LabPBR fields and id.
+const MATERIAL_SURFACE_MATERIAL: &str = "\
+fn set_surface_material(reflectance: f32, porosity: f32, emission: f32, id: u32) {
+    horizon_surface.y = (horizon_surface.y & 0xffu)
+        | (pack4x8unorm(vec4<f32>(0.0, reflectance, porosity, emission)) & 0xffffff00u);
+    horizon_surface.z = (horizon_surface.z & 0xffffu) | ((id & 0xffffu) << 16u);
+}
+";
+
+/// The material-only albedo helper, packed beside the surface target.
+const MATERIAL_ALBEDO: &str = "\
+var<private> horizon_albedo: vec2<u32>;
+fn set_surface_albedo(albedo: vec3<f32>, light: vec2<f32>, ao: f32) {
+    horizon_albedo = vec2<u32>(pack4x8unorm(vec4<f32>(albedo, ao)),
+        pack4x8unorm(vec4<f32>(light, 0.0, 1.0)));
+}
+";
+
 /// The entity prelude's `set_surface`, under `[entity] surface = true`.
-const ENTITY_SURFACE: &str = concat!(
-    "\
+fn entity_surface(packed: bool) -> String {
+    let mut out = String::from(
+        "\
 // What the post stage's `surface_at` reads for this point of an entity: its `normal` (a unit
 // vector in world axes), `smoothness` (0..1, say for reflections) and `data`, a value of the
 // pack's own passed through. Unset, the point keeps the normal its triangle faces and 0 for
 // both; translucent entities store their frontmost point.
 ",
-    set_surface!()
-);
+    );
+    out += if packed {
+        set_surface_packed!()
+    } else {
+        set_surface!()
+    };
+    out
+}
 
 /// The entity prelude's helpers: the coloured-light grid, and the normal its entries give.
 const ENTITY_HELPERS: &str = concat!(
@@ -391,16 +483,27 @@ fn horizon_entity_normal(position: vec3<f32>) -> vec3<f32> {
 /// is decoded; the LabPBR maps are data. Both sums of the tangent carry the sign of the screen's
 /// handedness against `normal`, negative for a normal that faces the camera (the framebuffer's y
 /// points down).
-const MATERIAL_HELPERS: &str = concat!(
-    block_light_color!("reflection_sampler"),
-    "\
+fn material_helpers(packed: bool) -> String {
+    let mut out = String::from(block_light_color!("reflection_sampler"));
+    out += "\
 // What the post stage's `surface_at` reads for this point of solid terrain: its `normal` (a
 // unit vector in world axes), `smoothness` (0..1, say for reflections) and `data`, a value of
 // the pack's own passed through. Unset, the point keeps the face's own normal and 0 for both;
 // translucent terrain stores none.
-",
-    set_surface!(),
-    "\
+";
+    out += if packed {
+        set_surface_packed!()
+    } else {
+        set_surface!()
+    };
+    if packed {
+        out += MATERIAL_SURFACE_MATERIAL;
+    }
+    out += MATERIAL_HELPERS_REST;
+    out
+}
+
+const MATERIAL_HELPERS_REST: &str = "\
 // The point being shaded: its sprite's layer and mip level (the entries set them).
 var<private> horizon_block_layer: u32;
 var<private> horizon_block_lod: f32;
@@ -485,25 +588,42 @@ fn horizon_material_tangent(position: vec3<f32>, uv: vec2<f32>, normal: vec3<f32
     let tangent = normalize(t - normal * dot(normal, t));
     return vec4<f32>(tangent, select(-1.0, 1.0, dot(cross(normal, tangent), b) >= 0.0));
 }
-"
-);
+";
 
-/// The post prelude's `surface_at`, for the post helpers' end.
-const POST_SURFACE: &str = "\
-// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
-struct SurfaceData {
-    // False where the sky, an entity, water, glass or a particle shows instead.
-    present: bool,
-    // A unit vector in world axes.
-    normal: vec3<f32>,
-    smoothness: f32,
-    // The pack's own value, passed through.
-    data: f32,
+/// The post prelude's `surface_at`: `packed` selects `[material] surface_material`'s layout.
+fn post_surface(packed: bool) -> String {
+    if packed {
+        POST_SURFACE_PACKED.to_owned()
+    } else {
+        POST_SURFACE.to_owned()
+    }
 }
-fn surface_at(texel: vec2<i32>) -> SurfaceData {
-    let size = vec2<i32>(textureDimensions(scene_surface));
+
+/// The post prelude's `translucent_surface_at`, under `[material] translucent_surface`: the
+/// same decoder as `surface_at`, over the translucent layer's target.
+fn post_translucent_surface(packed: bool) -> &'static str {
+    if packed {
+        POST_TRANSLUCENT_SURFACE_PACKED
+    } else {
+        POST_TRANSLUCENT_SURFACE
+    }
+}
+
+/// A reader of the surface target `$texture` called `$name`, for the full float layout: the
+/// text of `surface_at` and `translucent_surface_at`, so the two decode alike.
+macro_rules! surface_reader {
+    ($name:literal, $texture:literal) => {
+        concat!(
+            "fn ",
+            $name,
+            "(texel: vec2<i32>) -> SurfaceData {
+    let size = vec2<i32>(textureDimensions(",
+            $texture,
+            "));
     let t = clamp(texel, vec2<i32>(0), size - 1);
-    let s = bitcast<vec4<f32>>(textureLoad(scene_surface, t, 0));
+    let s = bitcast<vec4<f32>>(textureLoad(",
+            $texture,
+            ", t, 0));
     let depth_size = vec2<i32>(textureDimensions(scene_depth));
     let depth = textureLoad(scene_depth, clamp(texel, vec2<i32>(0), depth_size - 1), 0);
     // The terrain's own depth is stored with it: anything drawn nearer since hides it. The
@@ -517,6 +637,116 @@ fn surface_at(texel: vec2<i32>) -> SurfaceData {
     }
     return SurfaceData(present, select(vec3<f32>(0.0), normalize(n), present),
         select(0.0, s.y, present), select(0.0, s.z, present));
+}
+"
+        )
+    };
+}
+
+/// `surface_reader!` for `[material] surface_material`'s packed layout.
+macro_rules! surface_reader_packed {
+    ($name:literal, $texture:literal) => {
+        concat!(
+            "fn ",
+            $name,
+            "(texel: vec2<i32>) -> SurfaceData {
+    let size = vec2<i32>(textureDimensions(",
+            $texture,
+            "));
+    let t = clamp(texel, vec2<i32>(0), size - 1);
+    let s = textureLoad(",
+            $texture,
+            ", t, 0);
+    let depth_size = vec2<i32>(textureDimensions(scene_depth));
+    let depth = textureLoad(scene_depth, clamp(texel, vec2<i32>(0), depth_size - 1), 0);
+    let z = bitcast<f32>(s.w);
+    let present = z > 0.0 && abs(z - depth) <= z * 2e-5;
+    let e = unpack2x16snorm(s.x);
+    var n = vec3<f32>(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
+    if n.y < 0.0 {
+        n = vec3<f32>((1.0 - abs(n.z)) * sign(n.x), n.y, (1.0 - abs(n.x)) * sign(n.z));
+    }
+    let material = unpack4x8unorm(s.y);
+    return SurfaceData(present, select(vec3<f32>(0.0), normalize(n), present),
+        select(0.0, material.x, present), select(0.0, bitcast<f32>(s.z << 16u), present),
+        select(0.0, material.y, present), select(0.0, material.z, present),
+        select(0.0, material.w, present), select(0u, s.z >> 16u, present));
+}
+"
+        )
+    };
+}
+
+const POST_SURFACE: &str = concat!(
+    "\
+// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
+struct SurfaceData {
+    // False where the sky, an entity, water, glass or a particle shows instead.
+    present: bool,
+    // A unit vector in world axes.
+    normal: vec3<f32>,
+    smoothness: f32,
+    // The pack's own value, passed through.
+    data: f32,
+}
+",
+    surface_reader!("surface_at", "scene_surface")
+);
+
+const POST_SURFACE_PACKED: &str = concat!(
+    "\
+// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
+struct SurfaceData {
+    present: bool,
+    normal: vec3<f32>,
+    smoothness: f32,
+    data: f32,
+    reflectance: f32,
+    porosity: f32,
+    emission: f32,
+    id: u32,
+}
+",
+    surface_reader_packed!("surface_at", "scene_surface")
+);
+
+/// What `translucent_surface_at` is, above it in both layouts.
+macro_rules! translucent_surface_comment {
+    () => {
+        "\
+// The frontmost translucent terrain's (water, glass, ice) surface at a pixel, as the material
+// stage's `set_surface` left it for that fragment. `present` where it is the frontmost thing
+// in `scene_depth`, which then holds its depth.
+"
+    };
+}
+
+const POST_TRANSLUCENT_SURFACE: &str = concat!(
+    translucent_surface_comment!(),
+    surface_reader!("translucent_surface_at", "scene_translucent_surface")
+);
+
+const POST_TRANSLUCENT_SURFACE_PACKED: &str = concat!(
+    translucent_surface_comment!(),
+    surface_reader_packed!("translucent_surface_at", "scene_translucent_surface")
+);
+
+const POST_ALBEDO: &str = "\
+struct AlbedoData {
+    present: bool,
+    albedo: vec3<f32>,
+    ao: f32,
+    light: vec2<f32>,
+}
+fn albedo_at(texel: vec2<i32>) -> AlbedoData {
+    let size = vec2<i32>(textureDimensions(scene_albedo));
+    let t = clamp(texel, vec2<i32>(0), size - 1);
+    let s = textureLoad(scene_albedo, t, 0);
+    let a = unpack4x8unorm(s.x);
+    let l = unpack4x8unorm(s.y);
+    let present = l.w > 0.5 && surface_at(texel).present;
+    return AlbedoData(present, select(vec3<f32>(0.0), a.rgb, present),
+        select(0.0, a.a, present), select(vec2<f32>(0.0), l.xy, present));
 }
 ";
 
@@ -597,11 +827,16 @@ const RAY_ENABLE: &str = "enable wgpu_ray_query;\n";
 /// `text` as the prelude of a pack that names `RAY_ENTITY` (`entities`) has it, or as every
 /// other pack's: a line marked `+|` is only the first's, one marked `-|` only the others'. The
 /// marks go, so the others' prelude is the same as before the entity layer, byte for byte.
-fn layered(text: &str, entities: bool) -> String {
+/// Lines marked `*|` access the scene's entity bindings, which terrain-only passes omit
+/// even in packs that expose `RayHit.entity`.
+fn layered(text: &str, entities: bool, entity_bindings: bool) -> String {
     let (keep, drop) = if entities { ("+|", "-|") } else { ("-|", "+|") };
     text.split_inclusive('\n')
         .filter(|line| !line.starts_with(drop))
-        .map(|line| line.strip_prefix(keep).unwrap_or(line))
+        .filter_map(|line| match line.strip_prefix("*|") {
+            Some(code) => entity_bindings.then_some(code),
+            None => Some(line.strip_prefix(keep).unwrap_or(line)),
+        })
         .collect()
 }
 
@@ -691,25 +926,33 @@ fn trace_any_layers(origin: vec3<f32>, direction: vec3<f32>, max_distance: f32, 
 }
 ";
 
-/// The LabPBR maps in group 3 at the material stage's bindings 12 and 13, and what reads them:
-/// the material prelude's `block_normal_map` and its kin, and every stage's `hit_normal_map`
-/// and `hit_specular_map`. The arguments are the stage's sampler and the colour sprite array
-/// whose size the maps' mip levels follow (they may be smaller than the colour).
+/// The LabPBR maps in group 3, with bindings chosen for the stage. Post and compute stages use
+/// 82 and 83 so `[material] surface_albedo` can reserve binding 12 for `scene_albedo`.
 macro_rules! pbr_maps {
-    ($sampler:literal, $sprites:literal) => {
+    ($normal:literal, $specular:literal, $sampler:literal, $sprites:literal) => {
         concat!(
             "\
 // The resource packs' LabPBR maps, one array each, a blank 1x1 without them.
-@group(3) @binding(12) var horizon_pbr_normals: texture_2d_array<f32>;
-@group(3) @binding(13) var horizon_pbr_specular: texture_2d_array<f32>;
+@group(3) @binding(",
+            stringify!($normal),
+            ") var horizon_pbr_normals: texture_2d_array<f32>;
+@group(3) @binding(",
+            stringify!($specular),
+            ") var horizon_pbr_specular: texture_2d_array<f32>;
 fn horizon_block_pbr_present() -> bool {
     return textureDimensions(horizon_pbr_normals).x > 1u;
 }
 fn horizon_block_pbr_size() -> vec2<f32> {
-    return vec2<f32>(textureDimensions(horizon_pbr_normals).xy);
+    return vec2<f32>(f32(textureDimensions(horizon_pbr_normals).x));
 }
 fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32> {
-    if !horizon_block_pbr_present() || layer >= textureNumLayers(horizon_pbr_normals) {
+    // Past the device's layers per array the arrays stand one under the other, a sprite's
+    // height each (gfx.rs `native_pbr_maps`): layer l is array l / layers' row.
+    let dims = textureDimensions(horizon_pbr_normals);
+    let per = textureNumLayers(horizon_pbr_normals);
+    let stack = max(dims.y / max(dims.x, 1u), 1u);
+    let array = layer / per;
+    if !horizon_block_pbr_present() || array >= stack {
         return select(vec4<f32>(0.5, 0.5, 1.0, 1.0), vec4<f32>(0.0), map == 1u);
     }
     let s = ",
@@ -721,32 +964,48 @@ fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32>
             ").x)
         / f32(textureDimensions(horizon_pbr_normals).x);
     let l = max(lod - log2(scale), 0.0);
-    if map == 0u {
-        return textureSampleLevel(horizon_pbr_normals, s, uv, i32(layer), l);
+    var at = uv;
+    if stack > 1u {
+        // Within the sprite's row, half a texel of the level read from its edges, so the
+        // filter never reaches the row next to it: clamped there, as the sampler's
+        // ClampToEdge clamps one array.
+        let h = 0.5 / max(f32(dims.x) * exp2(-ceil(l)), 1.0);
+        at.y = (f32(array) + clamp(at.y, h, 1.0 - h)) / f32(stack);
     }
-    return textureSampleLevel(horizon_pbr_specular, s, uv, i32(layer), l);
+    let i = i32(layer % per);
+    if map == 0u {
+        return textureSampleLevel(horizon_pbr_normals, s, at, i, l);
+    }
+    return textureSampleLevel(horizon_pbr_specular, s, at, i, l);
 }
 "
         )
     };
 }
 
-/// The bindings `pbr_maps!` declares the LabPBR maps at in group 3: normals, specular.
+/// The bindings `pbr_maps!` declares for material/entity and traced post/compute stages.
 pub const PBR_NORMALS_BINDING: u32 = 12;
 pub const PBR_SPECULAR_BINDING: u32 = 13;
+pub const POST_PBR_NORMALS_BINDING: u32 = 82;
+pub const POST_PBR_SPECULAR_BINDING: u32 = 83;
 
 /// The terrain's (`native_material.rs`), with its sprite sampler.
-pub const PBR_MAPS_TERRAIN: &str =
-    pbr_maps!("horizon_terrain_sprite_sampler", "horizon_terrain_sprites");
+pub const PBR_MAPS_TERRAIN: &str = pbr_maps!(
+    12,
+    13,
+    "horizon_terrain_sprite_sampler",
+    "horizon_terrain_sprites"
+);
 
 /// A traced post, compute or before-world pass's, against the scene: its `nearest_sampler` (at
 /// full size, the one mip level a hit reads, as the terrain's sampler there) and the scene's
-/// first sprite array.
-const PBR_MAPS_POST: &str = pbr_maps!("nearest_sampler", "horizon_ray_sprites_0");
+/// first sprite array. It keeps bindings 12 and 13 unless `surface_albedo` reserves binding 12.
+const PBR_MAPS_POST: &str = pbr_maps!(12, 13, "nearest_sampler", "horizon_ray_sprites_0");
+const PBR_MAPS_POST_ALBEDO: &str = pbr_maps!(82, 83, "nearest_sampler", "horizon_ray_sprites_0");
 
 /// A traced entity stage's, against the scene: the frame's bilinear `block_light_sampler`, which
 /// reads a hit's texel at its centre (`horizon_hit_pbr`) as it is.
-const PBR_MAPS_ENTITY: &str = pbr_maps!("block_light_sampler", "horizon_ray_sprites_0");
+const PBR_MAPS_ENTITY: &str = pbr_maps!(12, 13, "block_light_sampler", "horizon_ray_sprites_0");
 
 /// A traced post, entity, compute or before-world pass's `block_pbr_maps`, as the material prelude's.
 const POST_PBR: &str = "\
@@ -803,9 +1062,9 @@ macro_rules! ray_hit {
 -|            vec4<f32>(0.0), 0u@shaded_tint@);
 +|            false, vec4<f32>(0.0), 0u@shaded_tint@);
     }
-+|    if hit.instance_index >= horizon_ray_space.translucent_instances {
-+|        return horizon_ray_entity_hit(hit, origin, direction);
-+|    }
+*|    if hit.instance_index >= horizon_ray_space.translucent_instances {
+*|        return horizon_ray_entity_hit(hit, origin, direction);
+*|    }
     let t = horizon_ray_triangle(hit.instance_custom_data, hit.primitive_index, hit.barycentrics);
     let a = horizon_ray_corner(t.corners.x);
     let e1 = horizon_ray_corner(t.corners.y) - a;
@@ -983,9 +1242,9 @@ fn horizon_ray_tangent(t: horizon_RayTriangle, e1: vec3<f32>, e2: vec3<f32>, nor
 // where its texel's alpha is 0.5 or more. Translucent terrain's (terrain.wgsl's
 // `fs_translucent`): every texel but a clear one, alpha below 0.01, stops it.
 fn horizon_ray_stops(c: RayIntersection) -> bool {
-+|    if c.instance_index >= horizon_ray_space.translucent_instances {
-+|        return horizon_ray_entity_stops(c);
-+|    }
+*|    if c.instance_index >= horizon_ray_space.translucent_instances {
+*|        return horizon_ray_entity_stops(c);
+*|    }
     let t = horizon_ray_triangle(c.instance_custom_data, c.primitive_index, c.barycentrics);
     let layer = horizon_ray_word(t.corners.x, 4u) & 0xffffu;
     if c.instance_index >= horizon_ray_space.solid_instances {
@@ -1633,7 +1892,7 @@ struct HorizonEntityIn {
     let input = EntityInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint),
         horizon_decode_rgba(in.overlay), horizon_decode(in.lightmap), horizon_decode(vec3<f32>(in.shade)).x,
         in.world, in.full_light != 0u, horizon_entity_normal(in.world), in.kind, vec3<f32>(0.0),
-        in.translucent != 0u, in.light, in.uv, in.position.xy / frame.resolution@light_source@);
+        in.translucent != 0u, in.light, in.uv, in.position.xy / frame.resolution@entity_material@@light_source@);
     return horizon_encode_rgba(entity(input).color);
 }
 ";
@@ -1741,8 +2000,27 @@ impl StageKind {
                 | StageKind::BeforeWorld
         );
         self.prelude_rays(
-            tracing, rays, false, false, false, false, false, false, false, false, false, false,
-            false, false,
+            tracing,
+            rays,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            OptionalFrameFields::default(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
         )
     }
 
@@ -1755,31 +2033,45 @@ impl StageKind {
     /// name it. `lit`: `LIT_TINT` in `MaterialInput`, for a pack whose files name it.
     /// `moon_phase`: the frame's `moon_phase`, for a pack whose files name it.
     /// `light_source`: the input's `inputs::light_source` fields, for a pack whose files name
-    /// one of them (`names_light_source`). `full_lightmap`: the frame's `full_lightmap`, for a
-    /// pack whose files name it. `jitter`: the frame's `jitter` and `previous_jitter`, for a pack
-    /// whose files name one of them (`names_jitter`).
+    /// one of them (`names_light_source`). `full_lightmap`: the frame's `full_lightmap` and
+    /// `darkness_factor`, for a pack whose files name one of them (`names_full_lightmap`). `jitter`: the frame's `jitter` and `previous_jitter`, for a pack
+    /// whose files name one of them (`names_jitter`). `world`: the frame's `WORLD_FIELDS` (the
+    /// camera's block, the world's heights, skylight and ceiling), for a pack whose files name
+    /// one of them (`names_world`). `optional`: the `Frame`'s optional trailing fields
+    /// (`OptionalFrameFields`): the flash fields, when a file names either one, the nearest
+    /// bolt, when a file names it, the dynamic lights, when a file names either one, the
+    /// boss bar field, when a file names `boss_battle`, the player state fields, when a file
+    /// names any field in that group, the held item IDs, when a file names `held_item`,
+    /// the selected block and its material, when a file names either one, and the biome key
+    /// for packs with `[[biomes]]`.
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
     /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
     /// `[ray_tracing] step = true` and the stage's files name one of `STEP_NAMES`, `names_step`)
     /// so is `trace_step` with its names.
-    #[allow(clippy::too_many_arguments)]
     fn prelude_rays(
         self,
         tracing: Tracing,
         rays: bool,
         kept: bool,
         entities: bool,
+        entity_bindings: bool,
         fog: bool,
         shaded: bool,
         moon_phase: bool,
         light_source: bool,
+        entity_material: bool,
         full_lightmap: bool,
         jitter: bool,
+        world: bool,
+        optional: OptionalFrameFields,
         lit: bool,
         looks: bool,
         lights: bool,
         step: bool,
+        surface_material: bool,
+        surface_albedo: bool,
+        translucent_surface: bool,
     ) -> String {
         let rays = rays && tracing != Tracing::None;
         let mut out = match tracing {
@@ -1791,18 +2083,26 @@ impl StageKind {
             crate::API,
             crate::reference::PATH
         );
-        out += &Frame::declared_wgsl(
+        out += &Frame::declared_pack_wgsl(
             tracing != Tracing::None,
             kept,
             moon_phase,
             full_lightmap,
             jitter,
+            world,
+            optional,
         );
         if kept {
             out += &crate::kept::reasons_wgsl();
         }
         let terrain = self.terrain();
-        out += &crate::inputs::declared(self.input(), light_source, lit, shaded && terrain);
+        out += &crate::inputs::declared(
+            self.input(),
+            entity_material,
+            light_source,
+            lit,
+            shaded && terrain,
+        );
         if matches!(self, StageKind::Material | StageKind::Entity) {
             out += &SURFACE.wgsl();
         }
@@ -1821,11 +2121,20 @@ impl StageKind {
         match self {
             StageKind::Post | StageKind::Compute => {
                 out += POST_HELPERS;
-                out += POST_SURFACE;
+                out += &post_surface(surface_material);
+                if translucent_surface {
+                    out += post_translucent_surface(surface_material);
+                }
+                if surface_albedo {
+                    out += POST_ALBEDO;
+                }
                 out += SHADOW_HELPERS;
             }
             StageKind::Material => {
-                out += MATERIAL_HELPERS;
+                out += &material_helpers(surface_material);
+                if surface_albedo {
+                    out += MATERIAL_ALBEDO;
+                }
                 out += SHADOW_HELPERS;
             }
             StageKind::Vertex | StageKind::BeforeWorld => out += SHADOW_HELPERS,
@@ -1836,21 +2145,22 @@ impl StageKind {
             StageKind::Sky | StageKind::Weather | StageKind::Tonemap => {}
         }
         if rays {
+            let layers = |text: &str| layered(text, entities, entity_bindings);
             out += &crate::inputs::shaded(&ray_hit(entities), shaded);
             let looks = looks && tracing == Tracing::Scene;
             let scene = match tracing {
                 Tracing::Scene => looked(RAY_SCENE, looks),
                 _ => RAY_STUB.to_owned(),
             };
-            out += &shaded_entries(&layered(&scene, entities), shaded);
+            out += &shaded_entries(&layers(&scene), shaded);
             if looks {
                 out += RAY_LOOKS;
                 out += &look_shade("horizon_ray_look_shade");
             }
-            if tracing == Tracing::Scene && entities {
+            if tracing == Tracing::Scene && entity_bindings {
                 out += &shaded_entries(RAY_ENTITY_SCENE, shaded);
             }
-            out += &layered(RAY_LAYERS, entities);
+            out += &layers(RAY_LAYERS);
             if lights {
                 out += match tracing {
                     Tracing::Scene => RAY_LIGHTS_SCENE,
@@ -1863,18 +2173,19 @@ impl StageKind {
                     Tracing::Scene => looked(RAY_STEP_SCENE, looks),
                     _ => RAY_STEP_STUB.to_owned(),
                 };
-                out += &shaded_entries(&layered(&step, entities), shaded);
+                out += &shaded_entries(&layers(&step), shaded);
             }
             // The material stage's renderer, or the check's stand-in, reads the LabPBR maps.
             if self != StageKind::Material {
                 out += match (tracing, self) {
                     (Tracing::Scene, StageKind::Entity) => PBR_MAPS_ENTITY,
+                    (Tracing::Scene, _) if surface_albedo => PBR_MAPS_POST_ALBEDO,
                     (Tracing::Scene, _) => PBR_MAPS_POST,
                     _ => PBR_STUB,
                 };
                 out += POST_PBR;
             }
-            out += &layered(RAY_PBR, entities);
+            out += &layers(RAY_PBR);
         }
         out
     }
@@ -1906,11 +2217,16 @@ pub const TEXTURE_BINDING: u32 = 16;
 pub const TEXTURE_SAMPLER_BINDING: u32 = 24;
 
 /// The declarations of a pack's `[[textures]]`, part of every stage's prelude.
-pub fn texture_declarations(textures: &[crate::manifest::PackTexture]) -> String {
+pub fn texture_declarations(textures: &[PackTexture]) -> String {
     let mut out = String::new();
     for (i, t) in textures.iter().enumerate() {
+        let ty = match &t.source {
+            TextureSource::File { depth, .. } if *depth > 1 => "texture_3d",
+            TextureSource::File { .. } => "texture_2d",
+            TextureSource::Sprites(_) => "texture_2d_array",
+        };
         out += &format!(
-            "@group({GROUP}) @binding({}) var {}: texture_2d<f32>;\n\
+            "@group({GROUP}) @binding({}) var {}: {ty}<f32>;\n\
              @group({GROUP}) @binding({}) var {}_sampler: sampler;\n",
             TEXTURE_BINDING + i as u32,
             t.id,
@@ -1970,10 +2286,20 @@ pub const MOTION_BINDING: u32 = 14;
 pub const POST_OPAQUE_DEPTH_BINDING: u32 = 8;
 pub const POST_OPAQUE_COLOR_BINDING: u32 = 15;
 
+/// The solid terrain's albedo in post and compute stages under `[material] surface_albedo`.
+pub const POST_ALBEDO_BINDING: u32 = 12;
+
+/// The frontmost translucent terrain's surface in post and compute stages under `[material]
+/// translucent_surface`, past the LabPBR maps' 82 and 83 (binding 12 is `scene_albedo`'s).
+pub const POST_TRANSLUCENT_SURFACE_BINDING: u32 = 84;
+/// Where the first-person hand drew in post and compute stages under `[entity] hand = "scene"`.
+pub const POST_HAND_MASK_BINDING: u32 = 64;
+
 /// The motion guide's declarations, at `MOTION_BINDING`. The raw texture holds the engine's
 /// objects (`frame_gen/motion.wgsl`): z 1 a matched one with xy its delta, w 1 one with nothing
-/// to match. At depth 0 the engine writes the sky's camera motion from its unposed view (no bob
-/// or spin, as the sky is drawn): xy the delta, w 1 behind last frame's view. `motion_at` adds
+/// to match. At depth 0 the engine writes the sky's camera motion from its view as the sky is drawn
+/// (with the bob and the spin, `globals.inverse_view`; no jitter): xy the delta, w 1 behind last
+/// frame's view or without a last frame. `motion_at` adds
 /// the camera's motion for the rest.
 const MOTION: &str = "\
 // The engine's objects' motion this frame (read it through `motion_at`).
@@ -2001,7 +2327,7 @@ fn motion_at(texel: vec2<i32>) -> MotionData {
         return MotionData(object.xy, MOTION_OBJECT);
     }
     let depth = textureLoad(scene_depth, t, 0);
-    // The sky, drawn without the view bob: the engine wrote its motion, w 1 behind last frame's view.
+    // The sky has no depth: the engine wrote its motion, w 1 behind last frame's view.
     if depth == 0.0 {
         if object.w > 0.5 {
             return MotionData(vec2<f32>(0.0), MOTION_NO_HISTORY);
@@ -2025,9 +2351,101 @@ fn motion_at(texel: vec2<i32>) -> MotionData {
 }
 ";
 
+/// The blocks around the camera (`blocks = true`), in group 3: one `r32uint` texel a block
+/// (`BLOCK_IDS_BINDING`) and the grid's corner (`BLOCK_GRID_BINDING`), in the post, compute and
+/// `[[before_world]]` stages whose files name one of `BLOCK_NAMES`.
+pub const BLOCK_IDS_BINDING: u32 = 85;
+pub const BLOCK_GRID_BINDING: u32 = 86;
+/// Blocks along each side of the grid: 128³ texels of 4 bytes, 8 MiB.
+pub const BLOCK_GRID: u32 = 128;
+/// A texel's bits: the `[[materials]]` id (bits 0 to 15), the fluid's level (16 to 19), the
+/// fluid (20 and 21, a `BLOCK_FLUID_` constant) and whether the block isn't air (22).
+pub const BLOCK_MATERIAL_MASK: u32 = 0xffff;
+pub const BLOCK_LEVEL_SHIFT: u32 = 16;
+pub const BLOCK_FLUID_SHIFT: u32 = 20;
+pub const BLOCK_FILLED: u32 = 1 << 22;
+
+/// The names `blocks = true` brings to a stage whose files name one of them.
+pub(crate) const BLOCK_NAMES: [&str; 10] = [
+    "block_ids",
+    "block_grid",
+    "GridBlock",
+    "block_at",
+    "block_cell",
+    "block_corner",
+    "BLOCK_FLUID_NONE",
+    "BLOCK_FLUID_WATER",
+    "BLOCK_FLUID_LAVA",
+    "BLOCK_FLUID_OTHER",
+];
+
+/// The blocks' declarations and helpers (`BLOCK_NAMES`).
+const BLOCKS: &str = "\
+// The blocks around the camera, one texel a block (`blocks = true`): read them through `block_at`.
+@group(3) @binding(85) var block_ids: texture_3d<u32>;
+// Where `block_ids` lies: xyz its corner, camera-relative, in blocks; w the side of a cell (1), or 0
+// while it holds no blocks of the current world (every cell reads air then).
+@group(3) @binding(86) var<uniform> block_grid: vec4<f32>;
+// `GridBlock.fluid`: none, water, lava, another (a mod's).
+const BLOCK_FLUID_NONE: u32 = 0u;
+const BLOCK_FLUID_WATER: u32 = 1u;
+const BLOCK_FLUID_LAVA: u32 = 2u;
+const BLOCK_FLUID_OTHER: u32 = 3u;
+struct GridBlock {
+    // The pack's `[[materials]]` id of the block's model, as `RayHit.material` reports it; 0 for none.
+    material: u32,
+    // A BLOCK_FLUID_ constant: the fluid in the block, a waterlogged block's included.
+    fluid: u32,
+    // The fluid's amount, 1 to 8 (8 a source or a falling column); 0 without a fluid.
+    fluid_level: u32,
+    // The block is anything but air: false outside the grid and in chunks not loaded.
+    filled: bool,
+}
+// The cell of the grid holding the camera-relative `position` (it may lie outside the grid).
+fn block_cell(position: vec3<f32>) -> vec3<i32> {
+    return vec3<i32>(floor(position - block_grid.xyz));
+}
+// The camera-relative corner of `cell` (its lowest x, y and z).
+fn block_corner(cell: vec3<i32>) -> vec3<f32> {
+    return block_grid.xyz + vec3<f32>(cell);
+}
+fn horizon_block_word(cell: vec3<i32>) -> u32 {
+    let size = vec3<i32>(textureDimensions(block_ids));
+    if block_grid.w == 0.0 || any(cell < vec3<i32>(0)) || any(cell >= size) {
+        return 0u;
+    }
+    return textureLoad(block_ids, cell, 0).r;
+}
+// The block in `cell` of the grid; air (every field 0) outside it.
+fn block_at(cell: vec3<i32>) -> GridBlock {
+    let v = horizon_block_word(cell);
+    return GridBlock(v & 0xffffu, (v >> 20u) & 3u, (v >> 16u) & 15u, (v & 0x400000u) != 0u);
+}
+";
+
+/// Whether `pack` has `blocks = true`.
+pub(crate) fn blocks_on(pack: &Pack) -> bool {
+    pack.manifest.blocks
+}
+
+/// Whether `texts`, a stage's files, name one of `BLOCK_NAMES`.
+fn names_blocks<'a>(mut texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.any(|text| {
+        identifiers(text)
+            .iter()
+            .any(|(_, n)| BLOCK_NAMES.contains(n))
+    })
+}
+
 /// The binding of a pack's first `[[resource]]` in group 3, a texture's last-frame version the
-/// next; the others after, two each.
-pub const KEPT_BINDING: u32 = 64;
+/// next; the others after, two each: 96 to 159 for `kept::MAX_RESOURCES`, past the ray scene's
+/// lights and looks (`RAY_LIGHTS_BINDING`, `RAY_LOOKS_BINDING`).
+pub const KEPT_BINDING: u32 = 96;
+
+const _: () = assert!(KEPT_BINDING > RAY_LOOKS_BINDING && KEPT_BINDING > RAY_LIGHTS_BINDING);
+const _: () = assert!(
+    KEPT_BINDING > BLOCK_GRID_BINDING && BLOCK_IDS_BINDING > POST_TRANSLUCENT_SURFACE_BINDING
+);
 
 /// How a pass binds a kept resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2078,24 +2496,48 @@ pub fn kept_bindings(
 }
 
 /// The declarations of `kept_bindings`, part of the pass's prelude: a buffer as
-/// `array<element>`, read-write where written (an `atomic<u32>` read as `u32` where only read);
+/// `array<element>`, read-write where written (an atomic read as its plain type where only
+/// read, and an `atomic<f32>` written through its functions, `float_atomic_functions`);
 /// this frame's texture a storage texture where written, else read as `texture_2d`; last
 /// frame's (`_previous`) read only.
-pub fn kept_declarations(manifest: &crate::manifest::Manifest, stage: &crate::Stage) -> String {
+fn kept_declarations(
+    manifest: &crate::manifest::Manifest,
+    stage: &crate::Stage,
+    float_atomics: bool,
+) -> String {
     use crate::kept::{Element, Shape};
     let mut out = String::new();
+    let mut functions = String::new();
     for b in kept_bindings(manifest, stage) {
         let r = &manifest.kept.resources[b.resource];
         let name = &r.name;
         let texel = r.format().map_or("f32", |f| f.texel());
         let ty = match (r.shape, b.access) {
             (_, KeptAccess::Previous) => format!("var {name}_previous: texture_2d<{texel}>"),
+            (
+                Shape::Buffer {
+                    element: element @ Element::AtomicF32,
+                    ..
+                },
+                KeptAccess::Write,
+            ) => {
+                functions += &float_atomic_functions(name, float_atomics);
+                let element = match float_atomics {
+                    true => element,
+                    false => Element::AtomicU32,
+                };
+                format!(
+                    "var<storage, read_write> horizon_{name}: array<{}>",
+                    element.wgsl()
+                )
+            }
             (Shape::Buffer { element, .. }, KeptAccess::Write) => {
                 format!("var<storage, read_write> {name}: array<{}>", element.wgsl())
             }
             (Shape::Buffer { element, .. }, KeptAccess::Read) => {
                 let element = match element {
                     Element::AtomicU32 => Element::U32,
+                    Element::AtomicF32 => Element::F32,
                     e => e,
                 };
                 format!("var<storage, read> {name}: array<{}>", element.wgsl())
@@ -2107,7 +2549,38 @@ pub fn kept_declarations(manifest: &crate::manifest::Manifest, stage: &crate::St
         };
         out += &format!("@group({GROUP}) @binding({}) {ty};\n", b.binding);
     }
-    out
+    out + &functions
+}
+
+/// The functions (`kept::float_atomic_names`) through which a pass uses the `atomic<f32>` buffer
+/// `name` it writes: on the GPU's float atomics, or without them on the values' bits in an
+/// `atomic<u32>`, adding by compare and swap. Both leave an index past the end alone.
+fn float_atomic_functions(name: &str, native: bool) -> String {
+    let array = format!("horizon_{name}");
+    let (load, store, add) = match native {
+        true => (
+            format!("atomicLoad(&{array}[i])"),
+            "value",
+            format!("    atomicAdd(&{array}[i], value);\n"),
+        ),
+        false => (
+            format!("bitcast<f32>(atomicLoad(&{array}[i]))"),
+            "bitcast<u32>(value)",
+            format!(
+                "    var old = atomicLoad(&{array}[i]);\n    loop {{\n        \
+                 let sum = bitcast<u32>(bitcast<f32>(old) + value);\n        \
+                 let swap = atomicCompareExchangeWeak(&{array}[i], old, sum);\n        \
+                 if swap.exchanged {{ return; }}\n        old = swap.old_value;\n    }}\n"
+            ),
+        ),
+    };
+    let past = format!("if i >= arrayLength(&{array})");
+    format!(
+        "fn {name}_add(i: u32, value: f32) {{\n    {past} {{ return; }}\n{add}}}\n\
+         fn {name}_load(i: u32) -> f32 {{\n    {past} {{ return 0.0; }}\n    return {load};\n}}\n\
+         fn {name}_store(i: u32, value: f32) {{\n    {past} {{ return; }}\n    \
+         atomicStore(&{array}[i], {store});\n}}\n"
+    )
 }
 
 /// A compute pass's entry point: its workgroup size, every invocation calling `compute`, with
@@ -2132,7 +2605,7 @@ fn compute_entries(stage: &crate::Stage) -> String {
 /// pack with `[ray_tracing]` gets `trace` without the scene (`Tracing::Stub`), which every
 /// device takes.
 pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
-    compose_traced(pack, kind, file, None, false)
+    compose_traced(pack, kind, file, None, Build::default())
 }
 
 /// `compose` for a pack with `[ray_tracing]` where the renderer binds the scene: its post
@@ -2140,7 +2613,11 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
 /// function (`TRACE_NAMES`).
 /// Such a module needs a device with ray queries.
 pub fn compose_scene(pack: &Pack, kind: StageKind, file: &str) -> Composed {
-    compose_traced(pack, kind, file, None, true)
+    let build = Build {
+        scene: true,
+        ..Build::default()
+    };
+    compose_traced(pack, kind, file, None, build)
 }
 
 /// The manifest entry of the stage `kind` whose file is `file`: with `at`, the entry at that
@@ -2170,19 +2647,16 @@ pub fn entry<'a>(
     }
 }
 
-/// The names in WGSL `text` outside its comments (block comments nest), each with its byte
-/// offset, in order.
-pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut names = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        if text[at..].starts_with("//") {
-            at += text[at..].find('\n').unwrap_or(text.len() - at);
+/// Advance over whitespace and WGSL comments, including nested block comments.
+fn skip_trivia(text: &str, mut at: usize) -> usize {
+    while at < text.len() {
+        let rest = text[at..].trim_start();
+        at = text.len() - rest.len();
+        if rest.starts_with("//") {
+            at += text[at..].find(['\n', '\r']).unwrap_or(text.len() - at);
         } else if text[at..].starts_with("/*") {
             let mut depth = 0;
-            while at < bytes.len() {
+            while at < text.len() {
                 let (opens, closes) = (text[at..].starts_with("/*"), text[at..].starts_with("*/"));
                 depth += i32::from(opens) - i32::from(closes);
                 // A character of any width: `at` stays on a boundary.
@@ -2194,7 +2668,26 @@ pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
                     break;
                 }
             }
-        } else if word(bytes[at]) {
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// The names in WGSL `text` outside its comments (block comments nest), each with its byte
+/// offset, in order.
+pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        at = skip_trivia(text, at);
+        if at == bytes.len() {
+            break;
+        }
+        if word(bytes[at]) {
             let end = at + bytes[at..].iter().take_while(|b| word(**b)).count();
             names.push((at, &text[at..end]));
             at = end;
@@ -2211,8 +2704,7 @@ pub(crate) const TRACE_NAMES: [&str; 4] =
     ["trace", "trace_any", "trace_layers", "trace_any_layers"];
 
 /// Whether the files of `pack`, a pack with `[ray_tracing]`, name `RAY_ENTITY` anywhere outside
-/// a comment, dead code included: only then do its traced stages have the entity layer, and does
-/// the renderer build it.
+/// a comment, dead code included. This determines the pack-wide `RayHit` type.
 pub fn names_ray_entity(pack: &Pack) -> bool {
     let named = |file: &str| {
         let text = pack.source(file).unwrap_or_default();
@@ -2323,15 +2815,15 @@ pub fn lit_entries(entries: &str, argument: Option<&str>) -> String {
 /// each corner, in a varying the check's entry point has no room left for).
 const LIT_TINT_STUB: &str = ", horizon_decode(in.shaded.rgb * in.lightmap)";
 
-/// Whether the files of `pack` name `moon_phase` anywhere outside a comment, dead code included:
-/// only then does its `Frame` have the field, so a pack that doesn't is built from the WGSL it
-/// had before it.
+/// Whether the files of `pack` name `moon_phase` or `day_count` anywhere outside a comment, dead
+/// code included: only then does its `Frame` have the fields, so a pack that doesn't is built from
+/// the WGSL it had before them.
 pub fn names_moon_phase(pack: &Pack) -> bool {
     let named = |file: &str| {
         let text = pack.source(file).unwrap_or_default();
         identifiers(text)
             .iter()
-            .any(|(_, name)| *name == "moon_phase")
+            .any(|(_, name)| *name == "moon_phase" || *name == "day_count")
     };
     pack.manifest.files().into_iter().any(named)
 }
@@ -2362,15 +2854,39 @@ pub fn names_light_source(pack: &Pack) -> bool {
     files_name(pack, &LIGHT_SOURCE_NAMES)
 }
 
-/// Whether the files of `pack` name `full_lightmap`: only then does its `Frame` have the field.
+/// Whether the files of `pack` name `full_lightmap` or `darkness_factor`: only then does its
+/// `Frame` have both fields (`Frame::FULL_LIGHTMAP_FIELDS`).
 pub fn names_full_lightmap(pack: &Pack) -> bool {
-    files_name(pack, &["full_lightmap"])
+    files_name(pack, &["full_lightmap", "darkness_factor"])
 }
 
 /// Whether the files of `pack` name `jitter` or `previous_jitter`: only then does its `Frame`
 /// have both fields (`Frame::JITTER_FIELDS`).
 pub fn names_jitter(pack: &Pack) -> bool {
     files_name(pack, &["jitter", "previous_jitter"])
+}
+
+/// Whether the files of `pack` name one of `Frame::WORLD_FIELDS`: only then does its `Frame`
+/// have them.
+pub fn names_world(pack: &Pack) -> bool {
+    let fields = &crate::inputs::Frame::WGSL.fields[crate::inputs::Frame::WORLD_FIELDS];
+    files_name(pack, &fields.iter().map(|f| f.name).collect::<Vec<_>>())
+}
+
+/// Whether the files of `pack` name `entity_material`: only then does `EntityInput` have it
+/// (`inputs::ENTITY_MATERIAL`).
+pub fn names_entity_material(pack: &Pack) -> bool {
+    files_name(pack, &[crate::inputs::ENTITY_MATERIAL.name])
+}
+
+/// Where the entity stage's constructor of `EntityInput` takes `entity_material` in a pack that
+/// names it, before `LIGHT_SOURCE_ARGUMENT`.
+pub const ENTITY_MATERIAL_ARGUMENT: &str = "@entity_material@";
+
+/// `entries` with `ENTITY_MATERIAL_ARGUMENT` filled in with `argument` (after a comma) for a pack
+/// that names the field, removed for one that doesn't (`None`).
+pub fn entity_material_entries(entries: &str, argument: Option<&str>) -> String {
+    entries.replace(ENTITY_MATERIAL_ARGUMENT, argument.unwrap_or_default())
 }
 
 /// Where an entry point's constructor of `MaterialInput` or `EntityInput` takes its
@@ -2403,15 +2919,24 @@ fn traces<'a>(mut texts: impl Iterator<Item = &'a str>, lights: bool, step: bool
     texts.any(|text| identifiers(text).iter().any(ray))
 }
 
-/// `compose` (`scene`: `compose_scene`) of the entry `at` of the stage's list (`entry`).
+/// What a device has that a stage is built for; by default nothing, which every device takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Build {
+    /// The ray-traced scene (`compose_scene`).
+    pub scene: bool,
+    /// Atomic adds to an `f32` in a storage buffer.
+    pub float_atomics: bool,
+}
+
+/// `compose`, for `build`, of the entry `at` of the stage's list (`entry`).
 pub(crate) fn compose_traced(
     pack: &Pack,
     kind: StageKind,
     file: &str,
     at: Option<usize>,
-    scene: bool,
+    build: Build,
 ) -> Composed {
-    let tracing = match (&pack.manifest.ray_tracing, scene) {
+    let tracing = match (&pack.manifest.ray_tracing, build.scene) {
         (None, _) => Tracing::None,
         (Some(_), false) => Tracing::Stub,
         (Some(_), true) => Tracing::Scene,
@@ -2473,31 +2998,86 @@ pub(crate) fn compose_traced(
     let shaded = names_shaded_tint(pack);
     let moon_phase = names_moon_phase(pack);
     let light = names_light_source(pack);
+    let entity_material = names_entity_material(pack);
     let full_lightmap = names_full_lightmap(pack);
     let jitter = names_jitter(pack);
+    let world = names_world(pack);
+    let optional = OptionalFrameFields {
+        end_flash: files_name(pack, &["end_flash", "end_flash_direction"]),
+        lightning: files_name(pack, &["lightning"]),
+        dynamic_lights: files_name(pack, &["dynamic_lights", "dynamic_light_count"]),
+        boss_battle: files_name(pack, &["boss_battle"]),
+        player: files_name(
+            pack,
+            &[
+                "health",
+                "max_health",
+                "food",
+                "air",
+                "armor",
+                "mood",
+                "is_hurt",
+                "is_burning",
+                "is_sneaking",
+                "is_sprinting",
+                "is_swimming",
+                "is_gliding",
+                "is_spectator",
+                "is_invisible",
+                "is_riding",
+                "is_on_ground",
+                "right_handed",
+                "first_person",
+            ],
+        ),
+        held_item: files_name(pack, &["held_item"]),
+        selection: files_name(pack, &["selected_block", "selected_block_material"]),
+        biome_key: !pack.manifest.biomes.is_empty(),
+        float_atomics: (m.kept.resources.iter()).any(crate::kept::Resource::is_float_atomic),
+    };
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
     let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
     let step = rays && step_on(pack) && names_step(files.iter().map(source));
+    // A disabled pass can be the only file naming RAY_ENTITY. Keep the pack's
+    // RayHit layout in other passes, but trace and trace_any only hit terrain.
+    // Keep the bindings for layered calls even with a dynamic mask.
+    let entity_bindings = entities
+        && (step
+            || files.iter().map(source).any(|text| {
+                identifiers(text).iter().any(|(_, name)| {
+                    matches!(*name, "RAY_ENTITY" | "trace_layers" | "trace_any_layers")
+                })
+            }));
     // Read off the stage as the stub builds it, which has the same files and `RayHit`.
     let looks = rays
         && tracing == Tracing::Scene
-        && crate::check::reads_hit_looks(&compose_traced(pack, kind, file, at, false).text, step);
+        && crate::check::reads_hit_looks(
+            &compose_traced(pack, kind, file, at, Build::default()).text,
+            step,
+        );
     let mut prelude = kind.prelude_rays(
         tracing,
         rays,
         kept,
         entities,
+        entity_bindings,
         fog,
         shaded,
         moon_phase,
         light,
+        entity_material,
         full_lightmap,
         jitter,
+        world,
+        optional,
         lit,
         looks,
         lights,
         step,
+        m.surface_material,
+        m.surface_albedo,
+        m.translucent_surface,
     ) + &texture_declarations(&pack.manifest.textures);
     if matches!(kind, StageKind::Post | StageKind::Compute) {
         prelude += &post_target_declarations(&pack.manifest);
@@ -2505,6 +3085,21 @@ pub(crate) fn compose_traced(
             prelude += &format!(
                 "@group({GROUP}) @binding({POST_OPAQUE_DEPTH_BINDING}) var opaque_depth: texture_depth_2d;\n\
                  @group({GROUP}) @binding({POST_OPAQUE_COLOR_BINDING}) var opaque_color: texture_2d<f32>;\n"
+            );
+        }
+        if m.surface_albedo {
+            prelude += &format!(
+                "@group({GROUP}) @binding({POST_ALBEDO_BINDING}) var scene_albedo: texture_2d<u32>;\n"
+            );
+        }
+        if m.translucent_surface {
+            prelude += &format!(
+                "@group({GROUP}) @binding({POST_TRANSLUCENT_SURFACE_BINDING}) var scene_translucent_surface: texture_2d<u32>;\n"
+            );
+        }
+        if m.entity_hand == crate::manifest::Hand::Scene {
+            prelude += &format!(
+                "@group({GROUP}) @binding({POST_HAND_MASK_BINDING}) var hand_mask: texture_2d<f32>;\n"
             );
         }
         // `horizon_` is reserved. Unchanged stages that don't use the helper keep the old WGSL.
@@ -2519,11 +3114,22 @@ pub(crate) fn compose_traced(
     if kind == StageKind::Post && pack.manifest.motion.is_some() {
         prelude += MOTION;
     }
+    // Only the stages whose own files name them: a pass that doesn't has no binding 85.
+    let block_stage = matches!(
+        kind,
+        StageKind::Post | StageKind::Compute | StageKind::BeforeWorld
+    );
+    if block_stage && blocks_on(pack) && names_blocks(files.iter().map(source)) {
+        prelude += BLOCKS;
+    }
     if kind == StageKind::Entity && pack.manifest.entity_surface {
-        prelude += ENTITY_SURFACE;
+        prelude += &entity_surface(m.surface_material);
+    }
+    if kind == StageKind::Entity && pack.manifest.entity_maps {
+        prelude += ENTITY_MAPS;
     }
     if let Some(stage) = stage {
-        prelude += &kept_declarations(m, stage);
+        prelude += &kept_declarations(m, stage, build.float_atomics);
     }
     push("<prelude>", &prelude);
     for f in &files {
@@ -2532,7 +3138,8 @@ pub(crate) fn compose_traced(
     let entries = |text: &str| {
         let stub = light.then(|| light_source_stub(kind));
         let lit = lit_entries(&shaded_entries(text, shaded), lit.then_some(LIT_TINT_STUB));
-        light_source_entries(&lit, stub)
+        let material = entity_material_entries(&lit, entity_material.then_some(", 0u"));
+        light_source_entries(&material, stub)
     };
     if kind == StageKind::Material && m.displacement.is_some() {
         push(
@@ -2549,9 +3156,67 @@ pub(crate) fn compose_traced(
     composed
 }
 
+/// Count calls to `set_surface` in WGSL `text`: occurrences followed by `(` (across whitespace
+/// and comments) and not immediately preceded by `fn`.
+fn count_set_surface_calls(text: &str) -> usize {
+    let idents = identifiers(text);
+    idents
+        .iter()
+        .enumerate()
+        .filter(|&(i, &(at, name))| {
+            name == "set_surface"
+                && text[skip_trivia(text, at + name.len())..].starts_with('(')
+                && !i.checked_sub(1).is_some_and(|prev| {
+                    let (prev_at, prev_name) = idents[prev];
+                    prev_name == "fn" && skip_trivia(text, prev_at + prev_name.len()) == at
+                })
+        })
+        .count()
+}
+
 /// Whether a material stage's `source` (with its prelude) calls `set_surface` itself, and so
 /// needs the surface target, which a pack without it doesn't pay for.
 pub fn calls_set_surface(source: &str) -> bool {
-    let call = "set_surface(";
-    source.matches(call).count() > MATERIAL_HELPERS.matches(call).count()
+    count_set_surface_calls(source) > count_set_surface_calls(&material_helpers(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_set_surface_ignores_fields_locals_and_definitions() {
+        let with_prelude = |body: &str| format!("{}\n{body}", material_helpers(false));
+
+        // Field and local accesses named `set_surface` must not trigger the surface target.
+        assert!(!calls_set_surface(&with_prelude(
+            "struct Flags { set_surface: f32 }\nfn m(flags: Flags) -> f32 { let set_surface = flags.set_surface; return set_surface; }"
+        )));
+        // Function definitions named `set_surface` must not trigger the surface target.
+        assert!(!calls_set_surface("fn set_surface(a: f32) {}"));
+        assert!(!calls_set_surface(
+            "fn /* note */ set_surface /* args */ (a: f32) {}"
+        ));
+        assert!(!calls_set_surface(&with_prelude(
+            "fn set_surface(a: f32) {}"
+        )));
+        // Commented-out calls must not trigger the surface target.
+        assert!(!calls_set_surface(&with_prelude(
+            "// set_surface(n, 0.5, 1.0);\n/* set_surface(n, 0.5, 1.0); */"
+        )));
+    }
+
+    #[test]
+    fn calls_set_surface_detects_spaced_and_commented_calls() {
+        let with_prelude = |body: &str| format!("{}\n{body}", material_helpers(false));
+
+        for call in [
+            "set_surface(n, 0.5, 1.0);",
+            "set_surface (n, 0.5, 1.0);",
+            "set_surface /* c */ (n, 0.5, 1.0);",
+            "set_surface /* outer /* nested */ */ // line\n(n, 0.5, 1.0);",
+        ] {
+            assert!(calls_set_surface(&with_prelude(call)), "{call}");
+        }
+    }
 }

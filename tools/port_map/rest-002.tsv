@@ -1,8 +1,8 @@
-InputPredicate.matches	inline	crates/horizon-client/src/advancements.rs::input	gap: only the sneak input is read; forward, back, jump and sprint have no source here yet and count as unconstrained
+InputPredicate.matches	inline	crates/horizon-client/src/advancements.rs::input	every listed field is read from the entity's InputView (held keys for the local player, client-input flags for guests); an absent field is unconstrained
 ItemPredicate.Builder.of	skip:java		builder for item predicates in code
-LightPredicate.matches	inline	crates/horizon-client/src/advancements.rs::location,crates/horizon-world/src/loot.rs::Context::location_matches	the light range inside location(); the loot place captures getMaxLocalRawBrightness
+LightPredicate.matches	inline	crates/horizon-client/src/advancements.rs::location	the light range inside location() against World::light at the floored position; the loot path reads the captured getMaxLocalRawBrightness at the origin
 LocationPredicate.PositionPredicate.of	skip:java		factory: empty when no bound is set; location() reads the position key directly
-LocationPredicate.PositionPredicate.matches	inline	crates/horizon-client/src/advancements.rs::location,crates/horizon-world/src/loot.rs::Context::location_matches	the x, y and z ranges inside location(); the loot path adds LocationCheck's offset
+LocationPredicate.PositionPredicate.matches	inline	crates/horizon-client/src/advancements.rs::location	the x, y and z ranges inside location() against the unfloored position; the loot path's evaluate_location_check does the same against origin plus LocationCheck offset
 MinMaxBounds.validateContainedInRange	skip:java		codec validation that one range lies inside another
 MinMaxBounds.Bounds.isAny	inline	crates/horizon-client/src/advancements.rs::range_f	an empty bound matches any value; range_f treats a missing min or max as open
 MinMaxBounds.Bounds.validateSwappedBoundsInCodec	skip:java		codec check rejecting min above max when data loads
@@ -13,12 +13,12 @@ MinMaxBounds.Bounds.map	skip:java		converts bounds between number types in Java
 MinMaxBounds.Bounds.createCodec	skip:java		codec for a number or a min/max object; range_f reads the JSON directly
 MinMaxBounds.Bounds.readNumber	port	crates/horizon-command/src/args.rs::read_bounds	reads one number of a range argument
 MinMaxBounds.Bounds.isAllowedInputChar	inline	crates/horizon-command/src/args.rs::read_bounds	the digit, minus and single dot test inside read_bounds
-MinMaxBounds.Doubles.matchesSqr	inline	crates/horizon-client/src/advancements.rs::distance	takes the square root and tests the range; same result as the squared bounds
+MinMaxBounds.Doubles.matchesSqr	inline	crates/horizon-client/src/advancements.rs::distance	float-diff sums of squares (f32) are tested against the squared bounds; the point ranges read the f32 diffs
 MinMaxBounds.Ints.matchesSqr	skip:other		no caller in vanilla 26.3
 MobEffectsPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: ambient and visible flags are not checked; no vanilla advancement uses them
 MobEffectsPredicate.Builder.and	skip:java		builder for effect predicates in code
 MobEffectsPredicate.MobEffectInstancePredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: ambient and visible flags are not checked; amplifier and duration are
-NbtPredicate.matches	missing		minor: custom_data and entity NBT predicates are not read; no vanilla advancement uses them
+NbtPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands and loot filters test it; minor: advancements read neither custom_data nor entity NBT predicates; no vanilla advancement uses them
 SingleComponentItemPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	gap: minor: enchantments, damage and potion contents are read from components and predicates; adventure/play_jukebox_in_meadows asks for minecraft:jukebox_playable, which is ignored, so any tool passes that match_tool test
 SlotsPredicate.matches	port	crates/horizon-world/src/loot.rs::LootData::entity_matches	the loot reader's minecraft:slots arm: every range needs a matching item, over the equipment ranges; container and inventory ranges have no slot source here
 SlotsPredicate.matchSlots	inline	crates/horizon-world/src/loot.rs::LootData::entity_matches	the any-slot-of-the-range test inside the minecraft:slots arm
@@ -59,7 +59,7 @@ LightningBoltPredicate.matches	inline	crates/horizon-client/src/advancements.rs:
 MovementAffectedByPredicate.matches	missing		minor: movement_affected_by key is not read; no vanilla advancement uses it
 MovementPredicate.matches	port	crates/horizon-client/src/advancements.rs::movement	the per-tick delta scaled by 20, then x, y, z, speed, horizontal_speed, vertical_speed and fall_distance in order
 PassengerPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	the `passenger` key: any passenger of the vehicle matches the nested predicate
-PlayerPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gamemode, looking_at and input in entity(), the rest in player_facts; gap: minor: input reads only sneak
+PlayerPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gamemode, looking_at and input in entity(), the rest in player_facts; input reads every listed field from the entity's InputView
 PlayerPredicate.AdvancementCriterionsPredicate.test	inline	crates/horizon-client/src/advancements.rs::player_facts	an advancement entry in object form checks each named criterion exists on it and is granted as asked
 PlayerPredicate.Builder.addStat	skip:java		builder
 PlayerPredicate.Builder.checkAdvancementDone	skip:java		builder

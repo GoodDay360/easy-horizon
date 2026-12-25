@@ -3,6 +3,21 @@ use super::*;
 
 impl Game<'_> {
     pub(in crate::game) fn mob_world_base<'s>(&'s self, others: &'s [Seen]) -> MobWorld<'s> {
+        self.mob_world_with_teams(others, self.mob_teams())
+    }
+    /// [`Self::mob_world_base`] with no teams in it, for a reader that never asks them (a projectile's
+    /// tick: blocks, fluids, collisions): their pass over every entity of the level is not made.
+    pub(in crate::game) fn mob_world_base_without_teams<'s>(
+        &'s self,
+        others: &'s [Seen],
+    ) -> MobWorld<'s> {
+        self.mob_world_with_teams(others, Default::default())
+    }
+    fn mob_world_with_teams<'s>(
+        &'s self,
+        others: &'s [Seen],
+        teams: horizon_client::mobs::Teams<'s>,
+    ) -> MobWorld<'s> {
         if self.is_logical_server() {
             self.world.enable_path_type_cache();
         }
@@ -32,7 +47,7 @@ impl Game<'_> {
             player_selection: None,
             others,
             live_mobs: None,
-            dragon: self.dragon_target(),
+            dragons: self.dragon_targets(),
             armor_stands: &self.stand_targets,
             leash_boats: &self.leash_boats,
             others_grid: None,
@@ -42,6 +57,7 @@ impl Game<'_> {
             village: None,
             species_slots: None,
             others_solid: None,
+            solid_entities: &self.solid_general_entities,
             daylight: self.dim != Dim::Nether && self.sky_darken() < 4,
             // day.json: false from tick 12542, true from 23460 (a step track).
             monsters_burn: self.dimension_type().has_timeline("minecraft:day")
@@ -55,6 +71,10 @@ impl Game<'_> {
             entity_tags: self.world_entity_tags(),
             landing: &self.motion.landing,
             biomes: world_biomes!(self),
+            behaviours: Some(self.res.behaviours()),
+            block_registries: Some(&self.pack.block_registries),
+            enabled_features: Some(self.enabled_feature_ids()),
+            api_level: self.level(self.dim.id()),
             mob_griefing: self
                 .ui
                 .rules
@@ -63,6 +83,10 @@ impl Game<'_> {
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::UNIVERSAL_ANGER),
+            pvp: self
+                .ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::PVP),
             mob_drops: self
                 .ui
                 .rules
@@ -74,7 +98,7 @@ impl Game<'_> {
             dimension_type: self.dimension_type(),
             world_seed: self.level.seed,
             sea_level: self.dim.sea_level(),
-            teams: std::sync::Arc::new(self.mob_teams()),
+            teams: std::sync::Arc::new(teams),
             items: Some(self.items()),
             lid_openers: &self.lid_openers,
             mod_effects: if self.remote.is_none() {
@@ -101,6 +125,7 @@ impl Game<'_> {
             .then_some(self as &dyn horizon_client::mobs::MobHooks),
             goal_host: (self.native_authoritative()
                 && (mod_api::__private::has_entity_parts()
+                    || mod_api::__private::listened(mod_api::HookId::ApplyEffectTick)
                     || mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)))
             .then_some(self as &dyn horizon_client::mobs::part_goals::GoalHost),
             asks_animal_tame: self.remote.is_none()
@@ -119,6 +144,9 @@ impl Game<'_> {
                 None
             },
             border: Some(self.border.geometry()),
+            compact_tickets: (!self.streaming.compact_forced.is_empty()
+                && self.is_dedicated_server())
+            .then_some(&self.streaming.compact_forced),
             // The first player in the level: a server has no player of its own.
             difficulty: self.local_difficulty(
                 self.level_players_iter()

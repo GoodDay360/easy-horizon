@@ -18,12 +18,26 @@ fn running(dir: &Path) -> Result<Client, String> {
     Client::open(dir)?.ok_or_else(|| format!("no server is running in {}", dir.display()))
 }
 
+/// `cmd`, `kick` and `report` need the game itself. A supervisor that is up while the
+/// game is stopped (`stop` from in-game or RCON leaves it so) would otherwise wait
+/// `START_TIMEOUT` for a game that no one is starting.
+pub(crate) fn game_running(client: &Client) -> Result<(), String> {
+    if client.call("GET", "/api/v1/status", None)?["phase"] == "stopped" {
+        return Err("the game isn't running: `horizon-server start` starts it".into());
+    }
+    Ok(())
+}
+
 /// `start`: `run` in the background, its output in logs/supervisor.log; returns once the game is up.
 pub fn start(dir: &Path) -> Result<(), String> {
     if let Some(client) = Client::open(dir)? {
         let status = client.call("GET", "/api/v1/status", None)?;
         if status["phase"] != "stopped" {
             return Err(format!("a server is already running in {}", dir.display()));
+        }
+        if backup::path_override().is_some() {
+            let (_, server_path) = server_backups(&client, &config::Config::load(dir)?)?;
+            check_override_against_server(dir, &server_path)?;
         }
         client.call("POST", "/api/v1/start", None)?;
         wait_running(&client, None)?;
@@ -44,9 +58,11 @@ pub fn start(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", log_path.display()))?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
+    command.arg("--dir").arg(dir);
+    if let Some(path) = backup::path_override() {
+        command.arg("--backups-path").arg(path);
+    }
     command
-        .arg("--dir")
-        .arg(dir)
         .arg("run")
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -154,6 +170,7 @@ pub fn command(dir: &Path, words: &[String]) -> Result<(), String> {
     }
     let client = running(dir)?;
     // A game that is starting or restarting takes the command once it is up.
+    game_running(&client)?;
     wait_running(&client, None)?;
     let reply = client.call(
         "POST",
@@ -276,6 +293,7 @@ pub fn moderate(dir: &Path, command: &str, words: &[String]) -> Result<(), Strin
         body["reason"] = json!(words[1..].join(" "));
     }
     let client = running(dir)?;
+    game_running(&client)?;
     wait_running(&client, None)?;
     let reply = client.call("POST", &format!("/api/v1/players/{command}"), Some(&body))?;
     for line in reply["output"].as_array().into_iter().flatten() {
@@ -288,6 +306,7 @@ pub fn moderate(dir: &Path, command: &str, words: &[String]) -> Result<(), Strin
 pub fn report(dir: &Path, words: &[String]) -> Result<(), String> {
     let (seconds, line) = report_line(words)?;
     let client = running(dir)?;
+    game_running(&client)?;
     wait_running(&client, None)?;
     let reports = dir.join("reports");
     let before = capture_files(&reports);
@@ -486,38 +505,87 @@ fn duration(secs: u64) -> String {
     }
 }
 
+/// The backups the running supervisor reports, and the folder its own configuration resolved.
+fn server_backups(
+    client: &Client,
+    config: &config::Config,
+) -> Result<(Vec<backup::Backup>, String), String> {
+    let reply = client.call("GET", "/api/v1/backups", None)?;
+    let path = reply["path"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| backup::path_text(config));
+    let list = reply["backups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            Some(backup::Backup {
+                name: b["name"].as_str()?.to_owned(),
+                bytes: b["bytes"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    Ok((list, path))
+}
+
+fn check_override_against_server(dir: &Path, server_path: &str) -> Result<(), String> {
+    if let Some(local) = backup::path_override()
+        && !backup::same_directory(dir, &local, server_path)
+    {
+        return Err(format!(
+            "the running server keeps backups in {server_path}, not {local}: stop it or use its path"
+        ));
+    }
+    Ok(())
+}
+
 /// `backup [NAME]`: through the running server (it saves first), or straight from the files.
 pub fn backup(dir: &Path, name: Option<&str>) -> Result<(), String> {
-    let made = match Client::open(dir)? {
-        Some(client) => client.call_within(
+    let config = config::Config::load(dir)?;
+    let client = Client::open(dir)?;
+    let shown = if let Some(client) = client {
+        let (_, server_path) = server_backups(&client, &config)?;
+        check_override_against_server(dir, &server_path)?;
+        let reply = client.call_within(
             "POST",
             "/api/v1/backups",
             Some(&json!({ "name": name })),
             Duration::from_secs(3600),
-        )?["name"]
+        )?;
+        let made = reply["name"].as_str().unwrap_or_default().to_owned();
+        reply["path"]
             .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        None => {
-            let _lock = supervisor::lock(dir)?;
-            let config = config::Config::load(dir)?;
-            let file = backup::file_name(std::time::SystemTime::now(), name)?;
-            backup::create(dir, &config, &file)?;
-            file
-        }
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}/{}", server_path.trim_end_matches(['/', '\\']), made))
+    } else {
+        let _lock = supervisor::lock_world(dir)?;
+        let file = backup::file_name(std::time::SystemTime::now(), name)?;
+        backup::create(dir, &config, &file)?;
+        backup::display_path(&config, &file)
     };
-    println!("Backed up to {}/{made}", backup::DIR);
+    println!("Backed up to {shown}");
     Ok(())
 }
 
 /// `backups [--json]`: the backups, newest first.
 pub fn backups(dir: &Path, as_json: bool) -> Result<(), String> {
-    let all = backup::list(dir);
+    let config = config::Config::load(dir)?;
+    let (all, backups_dir) = if let Some(client) = Client::open(dir)? {
+        let (all, server_path) = server_backups(&client, &config)?;
+        check_override_against_server(dir, &server_path)?;
+        (all, dir.join(&server_path))
+    } else {
+        let all = backup::list_checked(dir, &config)?;
+        let dir = backup::checked_directory(dir, &config)?
+            .unwrap_or_else(|| backup::directory(dir, &config));
+        (all, dir)
+    };
     if as_json {
         let list: Vec<Value> = all
             .iter()
             .map(|b| {
-                let modified = std::fs::metadata(dir.join(backup::DIR).join(&b.name))
+                let modified = std::fs::metadata(backups_dir.join(&b.name))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -548,11 +616,26 @@ fn size(bytes: u64) -> String {
 /// `restore NAME [--yes]`: the backup's world in place of the current one (moved aside, not deleted). A
 /// running server restarts with it. With a dimension, only that one comes back and the rest of the world stays.
 pub fn restore(dir: &Path, name: &str, dimension: Option<&str>, yes: bool) -> Result<(), String> {
-    let name = backup::find(dir, name)?;
+    let config = config::Config::load(dir)?;
     let dimension = dimension
         .map(backup::dimension_folder)
         .transpose()?
         .map(|d| d.0);
+    let client = Client::open(dir)?;
+    let (name, label) = if let Some(client) = client.as_ref() {
+        let (list, server_path) = server_backups(client, &config)?;
+        check_override_against_server(dir, &server_path)?;
+        let label = backup::label_for_path(&server_path);
+        let resolved = backup::find_in(&list, &label, name)?;
+        (resolved, label)
+    } else {
+        let backups = backup::checked_directory(dir, &config)?
+            .unwrap_or_else(|| backup::directory(dir, &config));
+        let all = backup::list_in(&backups);
+        let label = backup::label(&config);
+        let resolved = backup::find_in(&all, &label, name)?;
+        (resolved, label)
+    };
     let what = match &dimension {
         Some(d) => format!("the dimension {d} with {name}'s"),
         None => format!("the world with {name}"),
@@ -561,10 +644,7 @@ pub fn restore(dir: &Path, name: &str, dimension: Option<&str>, yes: bool) -> Re
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             return Err("restore replaces the world: pass --yes to confirm".into());
         }
-        print!(
-            "Replace {what}? What it replaces is kept in {}/. [y/N] ",
-            backup::DIR
-        );
+        print!("Replace {what}? What it replaces is kept in {label}. [y/N] ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
@@ -573,7 +653,7 @@ pub fn restore(dir: &Path, name: &str, dimension: Option<&str>, yes: bool) -> Re
             return Ok(());
         }
     }
-    if let Some(client) = Client::open(dir)? {
+    if let Some(client) = client {
         let before = client.call("GET", "/api/v1/status", None)?["engine_pid"].as_u64();
         client.call(
             "POST",
@@ -587,8 +667,7 @@ pub fn restore(dir: &Path, name: &str, dimension: Option<&str>, yes: bool) -> Re
         );
         return Ok(());
     }
-    let _lock = supervisor::lock(dir)?;
-    let config = config::Config::load(dir)?;
+    let _lock = supervisor::lock_world(dir)?;
     let done = match &dimension {
         Some(d) => backup::restore_dimension(dir, &config, &name, d)?,
         None => backup::restore(dir, &config, &name)?,
@@ -601,6 +680,92 @@ pub fn restore(dir: &Path, name: &str, dimension: Option<&str>, yes: bool) -> Re
         None => println!("Restored {name}"),
     }
     Ok(())
+}
+
+/// `convert [--world PATH] --into native|anvil [--verify] [--keep-staging]`:
+/// delegate offline world conversion to the configured game binary so it runs with the
+/// server's own registries, mods and datapacks.
+pub fn convert(dir: &Path, args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: horizon-server [--dir DIR] convert [--world PATH] --into native|anvil [--verify] [--keep-staging]";
+    let mut world = None;
+    let mut into = None;
+    let mut keep_staging = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--world" if world.is_none() => {
+                world = Some(PathBuf::from(iter.next().ok_or(USAGE)?));
+            }
+            "--into" if into.is_none() => {
+                let value = iter.next().ok_or(USAGE)?;
+                match value.as_str() {
+                    "native" | "anvil" => into = Some(value.as_str()),
+                    _ => return Err(format!("--into expects 'native' or 'anvil'\n{USAGE}")),
+                }
+            }
+            "--verify" => {}
+            "--keep-staging" if !keep_staging => keep_staging = true,
+            other => return Err(format!("convert: unknown option {other}\n{USAGE}")),
+        }
+    }
+    let into = into.ok_or(USAGE)?;
+    if Client::open(dir)?.is_some() {
+        return Err(format!(
+            "cannot convert while the server in {} is running; stop it first (`horizon-server stop`)",
+            dir.display()
+        ));
+    }
+    let _lock = supervisor::lock_world(dir)?;
+    let config = config::Config::load(dir)?;
+    let program = horizon_server_launch::program(&config, dir)?;
+    let resources = horizon_server_launch::resources(&config, dir, Some(&program))?;
+    let world = world.unwrap_or_else(|| dir.join(&config.world.name));
+    let mut command = convert_command(&program, dir, &resources, &world, into, keep_staging);
+    let status = command
+        .status()
+        .map_err(|e| format!("running {}: {e}", program.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "world conversion failed ({})",
+            status.code().map_or_else(
+                || "terminated by signal".into(),
+                |code| format!("exit status {code}")
+            )
+        ));
+    }
+    Ok(())
+}
+
+fn convert_command(
+    program: &Path,
+    dir: &Path,
+    resources: &Path,
+    world: &Path,
+    into: &str,
+    keep_staging: bool,
+) -> std::process::Command {
+    // The game changes into its game dir before reading its arguments, so a relative `--dir`
+    // would resolve the other paths below it a second time.
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut command = crate::process::command(program);
+    command
+        .arg("--game-dir")
+        .arg(absolute(dir))
+        .arg("--resources")
+        .arg(absolute(resources))
+        .arg("convert")
+        .arg(absolute(world))
+        .arg("--into")
+        .arg(into)
+        .arg("--server");
+    if keep_staging {
+        command.arg("--keep-staging");
+    }
+    command
 }
 
 /// `logs [-f] [-n N]`: the last lines, from the running server or else from logs/latest.log.
@@ -650,6 +815,23 @@ mod tests {
     }
 
     #[test]
+    fn convert_forwards_absolute_paths_to_the_game_it_moves_into_the_server_folder() {
+        let command = convert_command(
+            Path::new("horizon-engine"),
+            Path::new("srv"),
+            Path::new("srv/resources"),
+            Path::new("srv/world"),
+            "native",
+            false,
+        );
+        let args: Vec<PathBuf> = command.get_args().map(PathBuf::from).collect();
+        for flag in ["--game-dir", "--resources", "convert"] {
+            let at = args.iter().position(|arg| arg == Path::new(flag)).unwrap();
+            assert!(args[at + 1].is_absolute(), "{flag} {:?}", args[at + 1]);
+        }
+    }
+
+    #[test]
     fn report_words_become_the_console_line() {
         assert_eq!(report_line(&[]).unwrap(), (60, "horizon-report 60".into()));
         assert_eq!(
@@ -685,6 +867,32 @@ mod tests {
         let found = capture_files(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, [dir.join("profile-20251107-143844Z.hzperf")]);
+    }
+
+    /// A stopped game says so at once; before, the command waited `START_TIMEOUT`
+    /// (5 minutes) for a game that no one was starting.
+    #[test]
+    fn a_command_on_a_stopped_game_says_so_at_once() {
+        let dir = std::env::temp_dir().join(format!("hz-cli-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        {
+            // The supervisor holds the folder lock for as long as it runs.
+            let _lock = supervisor::lock(&dir).unwrap();
+            let shared = crate::api::Shared::new(&dir);
+            shared.set_phase(crate::api::Phase::Stopped);
+            let _api = crate::api::start(shared).unwrap();
+            let started = Instant::now();
+            let error = command(&dir, &words(&["list"])).unwrap_err();
+            assert!(error.contains("`horizon-server start`"), "{error}");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the refusal took {:?}",
+                started.elapsed()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -731,5 +939,44 @@ mod tests {
             ),
             "Restarting\nUpdating: Starting the game on v2\n"
         );
+    }
+
+    #[test]
+    fn convert_validates_arguments_and_backup_refuses_conversion_journal() {
+        let dir = std::env::temp_dir().join(format!("hz-cli-convert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let world = dir.join("world");
+        std::fs::create_dir_all(&world).unwrap();
+
+        assert!(convert(&dir, &words(&["--help"])).is_ok());
+        assert!(convert(&dir, &[]).is_err());
+        assert!(convert(&dir, &words(&["--into", "bogus"])).is_err());
+        assert!(convert(&dir, &words(&["--unknown"])).is_err());
+
+        std::fs::write(
+            world.join(horizon_platform::world::world_storage::CONVERT_JOURNAL),
+            b"native\n",
+        )
+        .unwrap();
+        let config = config::Config::default();
+        let err = backup::create(&dir, &config, "blocked.zip").unwrap_err();
+        assert!(err.contains("re-run the conversion"), "{err}");
+
+        let cmd = convert_command(
+            Path::new("horizon-engine"),
+            &dir,
+            Path::new("/res"),
+            &world,
+            "native",
+            true,
+        );
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "--server"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--keep-staging"), "{args:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

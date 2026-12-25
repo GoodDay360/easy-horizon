@@ -211,7 +211,6 @@ impl Counts {
 /// PieceLimitedJigsawManager.assembleJigsawStructure and the structure's
 /// postLayoutAdjustments: the start's center and the pieces, or None when
 /// nothing starts. `start` is the chunk's corner at the sampled start height.
-#[allow(clippy::too_many_arguments)]
 pub fn assemble(
     config: &JigsawConfig<'_>,
     limits: &Config,
@@ -531,7 +530,7 @@ fn average_land(
         }
         x += step;
     }
-    let mut average = (n > 0).then(|| sum as f64 / n as f64);
+    let mut average = (n > 0).then_some(sum as f64 / n as f64);
     if average.is_none() {
         average = limits.max_y.or(limits.min_y).map(f64::from);
     }

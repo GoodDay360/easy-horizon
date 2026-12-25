@@ -38,12 +38,19 @@ impl Game<'_> {
             player_entity_id,
             result: &mut result,
         });
-        result.filter(|answer| {
+        let answer = result.filter(|answer| {
             !matches!(
                 answer,
                 mod_api::InteractionResult::Pass | mod_api::InteractionResult::TryWithEmptyHand
             )
-        })
+        });
+        // `ItemStack.useOn`: a consuming answer is a SUCCESS item interaction,
+        // so the server counts one use of the stack, as the broadcast
+        // ItemAfterBlock path does. A remote client only predicts here.
+        if answer.is_some_and(|answer| answer.consumes_action()) && self.remote.is_none() {
+            self.award_stat("used", &stack.item, 1);
+        }
+        answer
     }
 
     /// `Player.interactOn`: Fail skips this interaction, not the hand loop.
@@ -51,8 +58,16 @@ impl Game<'_> {
         if self.spectator() || !mod_api::__private::listened(mod_api::HookId::EntityInteract) {
             return None;
         }
-        let entity = self.level_entity(id)?;
-        let kind = self.target_type(entity);
+        // A remote client holds a general entity outside its level rows.
+        let remote_general = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.general_entities.shown(id))
+            .map(|row| row.kind.clone());
+        let kind = match remote_general {
+            Some(kind) => kind,
+            None => self.target_type(self.level_entity(id)?),
+        };
         let stack = self.with_hand(hand, |g| g.held().cloned());
         let mut result = None;
         let dimension = self.dim.id();

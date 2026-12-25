@@ -80,6 +80,38 @@ impl Game<'_> {
             log::debug!("Horizon: a bad server profile request from {name}");
             return;
         };
+        // Only the server loop owns the recording and drains Served. A resident
+        // game knows the sender's credentials, but not who owns the capture.
+        let permission = guest.permission;
+        let brand = guest.brand.clone();
+        // Ignore foreign clients and refuse non-operators locally via the
+        // usual judge, without putting their traffic on the server queue.
+        if self.region_id().is_some()
+            && horizon_client::perf_net::is_horizon(&brand)
+            && permission >= OPERATOR_LEVEL
+        {
+            self.regions.tasks.region(
+                super::region_tasks::SERVER,
+                move |server| {
+                    if server.perf_player_online(conn) {
+                        server.queue_perf_request(conn, name, &brand, permission, request);
+                    }
+                },
+                self.regions.abandoned.as_deref(),
+            );
+        } else {
+            self.queue_perf_request(conn, name, &brand, permission, request);
+        }
+    }
+
+    fn queue_perf_request(
+        &mut self,
+        conn: u32,
+        name: String,
+        brand: &str,
+        permission: u8,
+        request: Request,
+    ) {
         let served = &mut self.profile.served;
         let held = match &served.requester {
             Some(r) if r.conn == conn => Held::Asker,
@@ -93,7 +125,7 @@ impl Game<'_> {
             }
             None => Held::Nothing,
         };
-        match judge(&guest.brand, guest.permission, &request, held) {
+        match judge(brand, permission, &request, held) {
             Verdict::Ignore => {}
             Verdict::Refuse(why) => {
                 if why == Refusal::Denied {
@@ -101,7 +133,7 @@ impl Game<'_> {
                         "Horizon: {name} asked for a server profile and was refused: operator level {OPERATOR_LEVEL} is required"
                     );
                 }
-                guest.send(&payload(&Reply::Refused(why)));
+                self.perf_refused(conn, why);
             }
             Verdict::Accept => served.asked.push(match request {
                 Request::Start(wanted) => Asked::Start { conn, name, wanted },
@@ -110,24 +142,50 @@ impl Game<'_> {
         }
     }
 
-    /// Sends `reply` to the guest on `conn`, if it is still here.
-    pub(in crate::game) fn perf_reply(&self, conn: u32, reply: &Reply) {
+    /// Whether the player on `conn` is online: in the server's own hub, or away in a resident region, which
+    /// holds them between its ticks. A region's lend is not a leave.
+    fn perf_player_online(&self, conn: u32) -> bool {
+        self.lan
+            .as_ref()
+            .is_some_and(|h| h.hub.guest(conn).is_some() || h.hub.away.contains(&conn))
+    }
+
+    /// Sends `reply` to the player on `conn`, if they are still online: straight away when they are here, else
+    /// to their region, which delivers it before its next tick.
+    pub(in crate::game) fn perf_reply(&mut self, conn: u32, reply: &Reply) {
         if let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
             guest.send(&payload(reply));
+            return;
         }
+        let away = self
+            .away_server_players()
+            .find(|p| p.conn == conn)
+            .map(|p| p.uuid);
+        if let Some(uuid) = away {
+            self.queue_for_away(uuid, payload(reply), true);
+        }
+    }
+
+    /// The bytes sent to the player on `conn` and not framed yet, wherever they are; None once they are gone.
+    fn perf_backlog(&self, conn: u32) -> Option<usize> {
+        if let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(conn)) {
+            return Some(guest.sender.pending.load(Ordering::Relaxed));
+        }
+        self.away_server_players()
+            .find(|p| p.conn == conn)
+            .map(|p| p.sender.pending.load(Ordering::Relaxed))
     }
 
     /// What guests asked since the last tick, and a stop when the guest whose capture runs has left.
     pub(in crate::game) fn take_perf_asked(&mut self) -> Vec<Asked> {
-        let served = &mut self.profile.served;
-        let mut asked = std::mem::take(&mut served.asked);
-        if let Some(r) = served.requester.as_mut()
-            && !r.left
-            && self
-                .lan
-                .as_ref()
-                .is_some_and(|h| h.hub.guest(r.conn).is_none())
-        {
+        let mut asked = std::mem::take(&mut self.profile.served.asked);
+        let gone = self
+            .profile
+            .served
+            .requester
+            .as_ref()
+            .is_some_and(|r| !r.left && !self.perf_player_online(r.conn));
+        if gone && let Some(r) = self.profile.served.requester.as_mut() {
             r.left = true;
             log::info!("Horizon: {} left; their server profile stops", r.name);
             asked.push(Asked::Stop(StopReason::Disconnected));
@@ -164,7 +222,7 @@ impl Game<'_> {
     }
 
     /// The capture `conn` asked for could not begin.
-    pub(in crate::game) fn perf_refused(&self, conn: u32, why: Refusal) {
+    pub(in crate::game) fn perf_refused(&mut self, conn: u32, why: Refusal) {
         self.perf_reply(conn, &Reply::Refused(why));
     }
 
@@ -226,25 +284,28 @@ impl Game<'_> {
     pub(in crate::game) fn pump_perf_files(&mut self) {
         let now = Instant::now();
         let mut sending = std::mem::take(&mut self.profile.served.sending);
+        let mut out = Vec::new();
         sending.retain_mut(|s| {
-            let Some(guest) = self.lan.as_ref().and_then(|h| h.hub.guest(s.conn)) else {
+            let Some(queued) = self.perf_backlog(s.conn) else {
                 return false;
             };
-            let queued = guest.sender.pending.load(Ordering::Relaxed);
             let Some(n) = s.pace.next(now, queued) else {
                 return !s.pace.done();
             };
             let mut chunk = vec![0; n];
             match s.file.read_exact(&mut chunk) {
-                Ok(()) => guest.send(&payload(&Reply::Chunk(chunk))),
+                Ok(()) => out.push((s.conn, Reply::Chunk(chunk))),
                 Err(e) => {
                     log::warn!("Horizon: a server profile could not be read for sending: {e}");
-                    guest.send(&payload(&Reply::Refused(Refusal::Failed)));
+                    out.push((s.conn, Reply::Refused(Refusal::Failed)));
                     return false;
                 }
             }
             !s.pace.done()
         });
+        for (conn, reply) in out {
+            self.perf_reply(conn, &reply);
+        }
         sending.append(&mut self.profile.served.sending);
         self.profile.served.sending = sending;
     }
@@ -260,6 +321,7 @@ impl Game<'_> {
                         continue;
                     }
                     let target = Target::Own {
+                        on_finish: None,
                         options: wanted.options(),
                         trigger: Trigger::Remote,
                         dir: reports_dir(),
@@ -275,5 +337,87 @@ impl Game<'_> {
                 Asked::Stop(reason) => self.stop_server_capture(reason, None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asker_of(game: &mut Game<'_>, conn: u32) {
+        game.profile.served.requester = Some(Requester {
+            conn,
+            name: "guest12".into(),
+            left: false,
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_resident_operator_starts_and_stops_only_their_own_server_capture() {
+        use horizon_client::client_perf::request::StartOptions;
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            crate::game::regions::tests::region_of_two_far_players(|worker, mut server, _, _| {
+                server.regions.tasks = worker.regions.tasks.clone();
+                let host = worker.lan.as_mut().unwrap();
+                let mut home = host.region_shell();
+                home.hub.region_shell = false;
+                home.hub.away.extend([12, 13]);
+                server.lan = Some(home);
+                for conn in [12, 13] {
+                    host.hub
+                        .update_guest(conn, |guest| {
+                            guest.brand = "horizon".into();
+                            guest.permission = OPERATOR_LEVEL;
+                        })
+                        .unwrap();
+                }
+                let start = Request::Start(Wanted::from(&StartOptions::default())).encode();
+                worker.guest_perf(12, &start);
+                server.run_server_tasks();
+                assert!(matches!(
+                    server.take_perf_asked().as_slice(),
+                    [Asked::Start { conn: 12, .. }]
+                ));
+                asker_of(&mut server, 12);
+                worker.guest_perf(13, &Request::Stop.encode());
+                server.run_server_tasks();
+                assert!(server.take_perf_asked().is_empty());
+                worker.guest_perf(12, &Request::Stop.encode());
+                server.run_server_tasks();
+                assert!(matches!(
+                    server.take_perf_asked().as_slice(),
+                    [Asked::Stop(StopReason::Normal)]
+                ));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_profile_stays_with_its_player_while_their_region_has_them_and_stops_when_they_leave() {
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            crate::game::native_guest_turn_tests::with_guests(|game| {
+                asker_of(game, 12);
+                assert!(game.take_perf_asked().is_empty(), "the player is here");
+                // Their region is lent them: they are away, not gone.
+                let host = game.lan.as_mut().unwrap();
+                let lent = host
+                    .hub
+                    .split_guests(1, |conn| (conn == 12).then_some(0))
+                    .remove(0);
+                host.hub.away.insert(12);
+                assert!(host.hub.guest(12).is_none());
+                for _ in 0..3 {
+                    assert!(game.take_perf_asked().is_empty(), "a lend is not a leave");
+                }
+                assert!(!game.profile.served.requester.as_ref().unwrap().left);
+                // They leave from their region.
+                drop(lent);
+                game.lan.as_mut().unwrap().hub.away.remove(&12);
+                let asked = game.take_perf_asked();
+                assert!(matches!(asked[..], [Asked::Stop(StopReason::Disconnected)]));
+            });
+        });
     }
 }

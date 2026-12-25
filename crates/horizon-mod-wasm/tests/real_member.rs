@@ -3,8 +3,6 @@
 #![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
 #[path = "fixture/src/lending.rs"]
 mod lending;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use horizon_mod_package::manifest::Package;
 use horizon_mod_wasm::{WasmPackage, load};
 
@@ -207,7 +205,12 @@ fn real_member() {
                 &mut entity,
             );
             assert_eq!(entity.data, [23]);
-            mod_api::__private::resolve_items(["minecraft:snowball", "minecraft:bow"]).unwrap();
+            mod_api::__private::resolve_items([
+                "minecraft:snowball",
+                "minecraft:bow",
+                "minecraft:paper",
+            ])
+            .unwrap();
             lending::check_death(
                 &mut Quiet,
                 mod_api::__private::item_key("minecraft:bow").unwrap(),

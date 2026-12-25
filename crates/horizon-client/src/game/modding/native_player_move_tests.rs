@@ -31,16 +31,14 @@ impl Hooks for Wall {
 fn hold(game: &mut super::Game<'_>, conn: u32, to: [f64; 3], yaw: f32) {
     let hub = &mut game.lan.as_mut().unwrap().hub;
     let i = hub.guests.iter().position(|g| g.conn == conn).unwrap();
-    let (teleports, dimension) = (
-        hub.guests[i].teleport_counter,
-        hub.guests[i].dimension.clone(),
-    );
+    let (teleports, dimension) = (hub.guests[i].teleport_counter, hub.guests[i].dimension);
     let report = Accepted {
         to,
         yaw,
         pitch: 0.0,
         flags: 1,
         stands: true,
+        vertical_collision: Some((true, true)),
         floating: false,
         hover_excused: false,
         glide_support: false,
@@ -210,8 +208,9 @@ fn a_veto_of_the_first_of_two_reports_in_one_tick_corrects_and_the_second_is_not
             );
             assert_eq!(
                 state(game),
-                ([0.0, 0.0], 0, true),
-                "corrected and not applied; the second report met the unconfirmed teleport"
+                ([20.0, 0.0], 0, true),
+                "corrected and not applied; of the second report, which met the unconfirmed \
+                 teleport, only the rotation (`updateAwaitingTeleport`)"
             );
         });
     });

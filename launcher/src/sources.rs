@@ -135,6 +135,10 @@ pub fn known_folders(os: Os, f: &Folders) -> Vec<(&'static str, PathBuf)> {
                 flatpak("com.atlauncher.ATLauncher", "data/atlauncher"),
             ),
             ("Dawn Client", f.home.join(".dawn")),
+            (
+                "the CurseForge app",
+                f.home.join("Documents/curseforge/minecraft/Install"),
+            ),
         ],
         Os::MacOs => vec![
             (OFFICIAL, f.data.join("minecraft")),
@@ -143,6 +147,10 @@ pub fn known_folders(os: Os, f: &Folders) -> Vec<(&'static str, PathBuf)> {
             ("Modrinth App", f.data.join("ModrinthApp")),
             ("ATLauncher", f.data.join("ATLauncher")),
             ("Dawn Client", f.data.join(".dawn")),
+            (
+                "the CurseForge app",
+                f.home.join("Documents/curseforge/minecraft/Install"),
+            ),
         ],
         Os::Windows => vec![
             (OFFICIAL, f.data.join(".minecraft")),
@@ -150,6 +158,10 @@ pub fn known_folders(os: Os, f: &Folders) -> Vec<(&'static str, PathBuf)> {
             ("Modrinth App", f.data.join("ModrinthApp")),
             ("ATLauncher", f.data.join("ATLauncher")),
             ("Dawn Client", f.data.join(".dawn")),
+            (
+                "the CurseForge app",
+                f.home.join("curseforge/minecraft/Install"),
+            ),
         ],
     };
     // Names every system shares: the Modrinth App before its rename, GDLauncher and its
@@ -246,7 +258,11 @@ pub(crate) fn sha1_file(path: &Path) -> Option<String> {
 /// folders above what players naturally pick.
 fn instance_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
-        .find(|a| a.file_name() == Some(std::ffi::OsStr::new("instances")))
+        .find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("instances"))
+        })
         .and_then(Path::parent)
         .map(Path::to_path_buf)
 }
@@ -272,6 +288,7 @@ fn launcher_of(path: &Path) -> Option<&'static str> {
             "atlauncher" | "ATLauncher" => Some("ATLauncher"),
             "gdlauncher_carbon" | "gdlauncher_next" => Some("GDLauncher"),
             ".dawn" | "dawn" => Some("Dawn Client"),
+            name if name.eq_ignore_ascii_case("curseforge") => Some("the CurseForge app"),
             _ => None,
         })
 }
@@ -287,7 +304,7 @@ pub fn find(dir: &Path, pins: &Pins) -> Result<Found, String> {
     let mut other = None;
     let bases: Vec<PathBuf> = [dir.to_path_buf()]
         .into_iter()
-        .chain(["meta", "data", "datastore", "cache/minecraft"].map(|sub| dir.join(sub)))
+        .chain(["Install", "meta", "data", "datastore", "cache/minecraft"].map(|sub| dir.join(sub)))
         .collect();
     for base in bases.iter().cloned() {
         for jar in client_jars(&base, v) {
@@ -299,8 +316,12 @@ pub fn find(dir: &Path, pins: &Pins) -> Result<Found, String> {
                 other.get_or_insert(client);
                 continue;
             }
-            let manifest = base.join(format!("versions/{v}/{v}.json"));
-            let manifest = pins.manifest_accepted(&manifest).then_some(manifest);
+            let manifest = [
+                base.join(format!("versions/{v}/{v}.json")),
+                base.join(format!("configs/json/minecraft/{v}.json")),
+            ]
+            .into_iter()
+            .find(|path| pins.manifest_accepted(path));
             return Ok(Found {
                 base,
                 client,
@@ -386,11 +407,6 @@ fn missing_library(found: &Found, imported: &Path) -> Option<PathBuf> {
     )
 }
 
-// easy-horizon: an open-source library an official-layout folder lacks is downloaded
-// (launcher/src/easy).
-#[path = "easy/libraries.rs"]
-mod easy_libraries;
-
 /// What Home says when the only folders with the game lack one of its libraries (`file`).
 pub fn incomplete(version: &str, file: &str) -> String {
     crate::i18n::trf(
@@ -425,10 +441,6 @@ pub fn resolve(
     let mut repairable = None;
     let mut look = |name: &'static str, dir: &Path| {
         let found = find(dir, pins)?;
-        // easy-horizon: an open-source library the folder lacks is downloaded into the import.
-        if let Some(imported) = whole {
-            easy_libraries::download_open_libraries(&found, pins, imported, fetch, log);
-        }
         let Some(library) = whole.and_then(|imported| missing_library(&found, imported)) else {
             return Ok(found);
         };

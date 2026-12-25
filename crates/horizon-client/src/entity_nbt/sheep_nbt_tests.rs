@@ -260,7 +260,35 @@ fn a_mannequin_keeps_its_immovable_flag_and_description() {
     assert_eq!(back.extra.description, D::Custom(own));
 }
 
-/// The only lib test that registers mod effects (once per process).
+/// Shared mod-effect registration for `horizon-client-lib` unit tests so every
+/// lib test sees the same process-wide `MOD_EFFECTS` table regardless of test order.
+pub(crate) fn register_test_mod_effects() {
+    crate::brewing::register_mod_effects_full([
+        crate::brewing::ModEffectRegistration {
+            owner: None,
+            id: "testfx:glow".to_owned(),
+            color: 1,
+            category: crate::brewing::Category::Harmful,
+            sort_order: None,
+            attribute_modifiers: Vec::new(),
+        },
+        crate::brewing::ModEffectRegistration {
+            owner: Some("testfx".to_owned()),
+            id: "testfx:slow_bind".to_owned(),
+            color: 2,
+            category: crate::brewing::Category::Harmful,
+            sort_order: None,
+            attribute_modifiers: vec![crate::brewing::ModEffectModifier {
+                attribute: "minecraft:movement_speed".to_owned(),
+                id: "testfx:effect.slow_bind".to_owned(),
+                amount: -0.2,
+                operation: "add_multiplied_total".to_owned(),
+            }],
+        },
+    ]);
+}
+
+/// Registers mod effects (via the shared lib test table) and verifies NBT round-trip.
 #[test]
 fn a_mob_keeps_a_mod_effect() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -275,12 +303,7 @@ fn a_mob_keeps_a_mod_effect() {
         .into_iter()
         .map(|(k, v)| (k, Arc::new(v)))
         .collect();
-    crate::brewing::register_mod_effects([(
-        "testfx:glow".to_owned(),
-        1,
-        crate::brewing::Category::Harmful,
-        None,
-    )]);
+    register_test_mod_effects();
     let mut m = Mob::new(1, types["minecraft:pig"].clone(), Vec3::ZERO, 0.0);
     m.add_effect(crate::brewing::effect("testfx:glow").unwrap().id, 200, 2);
     let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None, |_| None);
@@ -766,12 +789,27 @@ fn mobs_keep_their_variant_puff_state_carried_block_and_conversion_times() {
         assert_eq!(number(tag.get(conversion)), Some(-1));
         assert_eq!((back.extra.counter, back.extra.counter2), (-1, 0));
     }
-    // Zombie villagers and zombified piglins keep Zombie's tracker tags.
+    // Zombie villagers and zombified piglins convert neither in water nor
+    // when freezing: 26.4's Zombie.addAdditionalSaveData saves neither
+    // tracker for them, so none of the four tags is written.
     for kind in ["minecraft:zombie_villager", "minecraft:zombified_piglin"] {
         let (_, tag) = round_trip(&new(kind));
-        assert_eq!(number(tag.get("DrownedConversionTime")), Some(-1), "{kind}");
-        assert_eq!(number(tag.get("InWaterTime")), Some(-1), "{kind}");
+        for key in [
+            "DrownedConversionTime",
+            "InWaterTime",
+            "FrostbiteConversionTime",
+            "FreezingTime",
+        ] {
+            assert_eq!(number(tag.get(key)), None, "{kind} {key}");
+        }
     }
+    // A drowned does not convert in water, so it saves no water tags, but
+    // its freezing tracker is saved.
+    let (_, tag) = round_trip(&new("minecraft:drowned"));
+    assert_eq!(number(tag.get("InWaterTime")), None);
+    assert_eq!(number(tag.get("DrownedConversionTime")), None);
+    assert_eq!(number(tag.get("FreezingTime")), Some(-1));
+    assert_eq!(number(tag.get("FrostbiteConversionTime")), Some(-1));
     // A ticking one that left the snow or the water saves -1 over the times
     // it was loaded with (ConversionTracker.tick: setConverting(false)).
     for (kind, conversion, affliction) in [

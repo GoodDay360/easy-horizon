@@ -59,6 +59,24 @@ pub struct Preprocessed {
 }
 
 impl Preprocessed {
+    /// Why the code/origin lines disagree, if they do: `code` lines and `lines` origins are
+    /// parallel, one per line, and a stage whose counts drift would map its errors onto the
+    /// wrong authored lines. An empty stage (no code and no origins, as for a file that could
+    /// not be read) has no lines to disagree about.
+    pub(crate) fn line_error(&self) -> Option<String> {
+        let code_lines = if self.code.is_empty() && self.lines.is_empty() {
+            0
+        } else {
+            self.code.split('\n').count()
+        };
+        (self.lines.len() != code_lines).then(|| {
+            format!(
+                "its code has {code_lines} lines but {} line origins",
+                self.lines.len()
+            )
+        })
+    }
+
     /// `file:line` of an output line (from 0), for messages.
     pub fn locate(&self, line: usize) -> String {
         let o = self.lines.get(line).copied().unwrap_or_default();
@@ -88,7 +106,15 @@ pub fn preprocess(pack: &Pack, path: &str, macros: &Macros) -> Preprocessed {
             message: "`#if` without `#endif`: read to the end of the file".into(),
         });
     }
-    run.out.code = run.code.join("\n");
+    run.out.code = float_suffixes(&run.code.join("\n"));
+    // `emit` pushes a code line and its origin together, so the counts agree by construction;
+    // say so loudly if a future edit breaks that, rather than mapping errors to wrong lines.
+    if let Some(message) = run.out.line_error() {
+        run.out.diagnostics.push(Diagnostic {
+            origin: Origin::default(),
+            message: format!("internal error: the preprocessed stage {message}"),
+        });
+    }
     run.out
 }
 
@@ -378,6 +404,29 @@ fn strip_comments(text: &str) -> (String, Vec<(usize, String)>) {
     (out, comments)
 }
 
+/// `code` with `.0` inserted before a float suffix on an integer literal (`1f`, `0F`). GL drivers
+/// accept those as float literals, but naga's preprocessor lexer splits them into an integer and
+/// `f`; inserting the point keeps the value and makes naga read the suffix. Tokens with a point or
+/// exponent (`1.f`, `1.0f`, `1e2f`), hex digits (`0x1f`) and identifiers are already whole tokens
+/// and are left as they are, so the line count and line origins are unchanged.
+fn float_suffixes(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for token in crate::macros::lex(code) {
+        if token.len() > 1
+            && token.as_bytes()[0].is_ascii_digit()
+            && token.ends_with(['f', 'F'])
+            && token[..token.len() - 1].bytes().all(|c| c.is_ascii_digit())
+        {
+            out.push_str(&token[..token.len() - 1]);
+            out.push_str(".0");
+            out.push_str(&token[token.len() - 1..]);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +539,29 @@ mod tests {
         assert_eq!(file_slot(0), Some(0));
         assert_eq!(file_slot(usize::from(u16::MAX)), Some(u16::MAX));
         assert_eq!(file_slot(usize::from(u16::MAX) + 1), None);
+    }
+
+    /// Code and origins are parallel: drift either way is named, never silently absorbed.
+    #[test]
+    fn mismatched_code_and_origin_counts_are_named() {
+        let stage = |code: &str, origins: usize| Preprocessed {
+            code: code.to_owned(),
+            lines: vec![Origin::default(); origins],
+            ..Default::default()
+        };
+        assert_eq!(stage("float a;\nfloat b;", 2).line_error(), None);
+        assert_eq!(stage("", 0).line_error(), None);
+        for (code, origins, shown) in [
+            ("float a;\nfloat b;", 1, "has 2 lines but 1 line origins"),
+            ("float a;\nfloat b;", 3, "has 2 lines but 3 line origins"),
+            ("float a;", 0, "has 1 lines but 0 line origins"),
+        ] {
+            let message = stage(code, origins).line_error().expect("drift named");
+            assert!(message.contains(shown), "{message}");
+        }
+        // The preprocessor's own output always agrees.
+        let p = run(&[("program/final.fsh", "float a;\nfloat b;\n")]);
+        assert_eq!(p.line_error(), None, "{:?}", p.diagnostics);
     }
 
     #[test]
@@ -640,6 +712,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn conditions_spend_the_stage_budget() {
         // One condition expands to 30,001 tokens, under the line limit; 600 of them pass the stage's.
         let mut src = format!("#define SUM ({}1)\n", "1+".repeat(15_000));
@@ -662,6 +735,17 @@ mod tests {
     }
 
     #[test]
+    fn float_suffix_on_an_integer_becomes_a_pointed_literal() {
+        let code = "float a = 1f; int b = 0x1f; vec3 c = vec3(0F, 2.f, 3e0f); float d = a1f;";
+        assert_eq!(
+            float_suffixes(code),
+            "float a = 1.0f; int b = 0x1f; vec3 c = vec3(0.0F, 2.f, 3e0f); float d = a1f;"
+        );
+        assert_eq!(float_suffixes("1f\n2f"), "1.0f\n2.0f");
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_continuation_probe_spends_the_stage_budget() {
         // Each call opens `F(` after a 30,001-token expansion and never closes it: the probe
         // expands the growing line up to 64 times, 1.9 million tokens a call.

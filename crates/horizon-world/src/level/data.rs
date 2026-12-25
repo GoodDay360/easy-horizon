@@ -12,12 +12,20 @@ use crate::{
     worldgen::tags::TagDefinitions,
 };
 pub(crate) use cache::keyed as keyed_snapshots;
+use horizon_core::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
+use horizon_core::interned_table::{Interned, InternedBuilder, InternedTable};
 use serde_json::Value;
-use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 #[path = "data/cache.rs"]
 mod cache;
 pub(super) use cache::set_dir as set_cache_dir;
+pub use cache::shared as snapshots;
 
 /// Per-state flags read from vanilla accessors over an empty level.
 pub mod state_flags {
@@ -39,6 +47,21 @@ pub mod state_flags {
     pub const SKYLIGHT_DOWN: u32 = 1 << 15;
     pub const REQUIRES_TOOL: u32 = 1 << 16;
     pub const SHAPE_OCCLUSION: u32 = 1 << 17;
+
+    /// The gameplay export supplies these bits alongside the behaviour table's low seven.
+    pub const GAMEPLAY: [(&str, u32); 11] = [
+        ("replaceable", REPLACEABLE),
+        ("random_ticks", RANDOM_TICKS),
+        ("solid_render", SOLID_RENDER),
+        ("liquid", LIQUID),
+        ("block_entity", BLOCK_ENTITY),
+        ("ignited_by_lava", IGNITED_BY_LAVA),
+        ("can_occlude", CAN_OCCLUDE),
+        ("full_collision", FULL_COLLISION),
+        ("skylight_down", SKYLIGHT_DOWN),
+        ("requires_tool", REQUIRES_TOOL),
+        ("shape_occlusion", SHAPE_OCCLUSION),
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,10 +87,40 @@ pub struct StateFacts {
     pub hardness: f32,
     /// Original properties reaction, retained when a reload removes an override.
     pub push: PushReaction,
-    pub(crate) resolved_push: super::piston_reactions::CachedReaction,
     pub instrument: u8,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
+}
+
+impl Interned for StateFacts {
+    type Key = (u32, u32, u32, u32, FluidState, [u8; 4], u32, i32);
+    fn key(&self) -> Self::Key {
+        // Every field is named, so a field added to the row is a compile error
+        // here until it is part of the key.
+        let Self {
+            flags,
+            sturdy,
+            weak,
+            strong,
+            fluid,
+            emission,
+            dampening,
+            hardness,
+            push,
+            instrument,
+            shape,
+        } = self;
+        (
+            *flags,
+            *sturdy,
+            *weak,
+            *strong,
+            *fluid,
+            [*emission, *dampening, *push as u8, *instrument],
+            hardness.to_bits(),
+            *shape,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -211,12 +264,19 @@ pub struct BlockData {
     pub growing_plant_body: Option<BlockId>,
     pub growing_plant_kelp: bool,
     pub schedule_fluid_ticks: bool,
+    /// Declared boolean `waterlogged` property from a content mod: copies source water
+    /// on default placement and schedules water ticks on default shape updates.
+    pub declared_waterlogged: bool,
     pub weather: u8,
     pub ignite_odds: i32,
     pub burn_odds: i32,
     pub sounds: Arc<Sounds>,
     pub item: Arc<str>,
     pub dynamic_shape: bool,
+    /// `BlockBehaviour.Properties.noLootTable()` (26.3: `BlockBehaviour.drops`
+    /// is `Optional.empty()`): destroying or dropping the block asks for no
+    /// loot table and drops nothing.
+    pub no_loot: bool,
 }
 impl BlockData {
     pub fn is(&self, class: Class) -> bool {
@@ -225,6 +285,37 @@ impl BlockData {
     pub fn implements(&self, interface: Interface) -> bool {
         self.interfaces & interface.mask() != 0
     }
+}
+
+/// Vanilla 26.3 blocks built with `BlockBehaviour.Properties.noLootTable()`:
+/// their `BlockBehaviour.drops` is `Optional.empty()`, so `BlockBehaviour.getDrops`
+/// returns an empty list without consulting the loot-table registry.
+fn is_no_loot_block(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air"
+            | "minecraft:bedrock"
+            | "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:piston_head"
+            | "minecraft:moving_piston"
+            | "minecraft:end_portal"
+            | "minecraft:end_portal_frame"
+            | "minecraft:command_block"
+            | "minecraft:barrier"
+            | "minecraft:light"
+            | "minecraft:end_gateway"
+            | "minecraft:repeating_command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:structure_void"
+            | "minecraft:void_air"
+            | "minecraft:cave_air"
+            | "minecraft:bubble_column"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:test_block"
+            | "minecraft:test_instance_block"
+    )
 }
 
 /// Item-to-block placement bindings (BlockItem and its subclasses).
@@ -274,9 +365,12 @@ named_blocks! {
     obsidian = "obsidian",
     basalt = "basalt",
     soul_soil = "soul_soil",
+    wither_skeleton_skull = "wither_skeleton_skull",
+    wither_skeleton_wall_skull = "wither_skeleton_wall_skull",
     blue_ice = "blue_ice",
     ice = "ice",
     frosted_ice = "frosted_ice",
+    brittle_ice = "brittle_ice",
     snow = "snow",
     snow_block = "snow_block",
     powder_snow = "powder_snow",
@@ -419,6 +513,7 @@ tags! {
     rails = "rails",
     beds = "beds",
     wall_post_override = "wall_post_override",
+    wall_side_shape_override = "wall_side_shape_override",
     replaceable = "replaceable",
     dirt = "dirt",
     sand = "sand",
@@ -481,6 +576,7 @@ tags! {
     copper = "copper",
     copper_chests = "copper_chests",
     copper_golem_statues = "copper_golem_statues",
+    jukebox_containers = "jukebox_containers",
 }
 
 /// Property keys interned at load.
@@ -568,6 +664,7 @@ props! {
     cracked = "cracked",
     has_book = "has_book",
     has_record = "has_record",
+    playlist_mode = "playlist_mode",
     signal_fire = "signal_fire",
     orientation = "orientation",
     crafting = "crafting",
@@ -589,23 +686,25 @@ fn fail(message: &str) -> io::Error {
     invalid(message)
 }
 
-/// From the file's bytes in memory: several times faster than through a
-/// reader on gameplay-facts.json (55 MB), which a first start parses.
-fn read_json(path: &Path) -> io::Result<Value> {
-    serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(e.to_string()))
+fn interned(cache: &mut FxHashMap<String, Arc<str>>, text: &str) -> Arc<str> {
+    if let Some(hit) = cache.get(text) {
+        return hit.clone();
+    }
+    let value: Arc<str> = Arc::from(text);
+    cache.insert(text.to_owned(), value.clone());
+    value
 }
 
-fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
-    cache
-        .entry(text.to_owned())
-        .or_insert_with(|| Arc::from(text))
-        .clone()
-}
-
-fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetType> {
+fn set_type(value: &Value, cache: &mut FxHashMap<String, Arc<str>>) -> Option<SetType> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     Some(SetType {
-        name: value.get("name")?.as_str()?.into(),
+        // 26.4's BlockSetType record has no name component (a blockSoundSet
+        // key instead); nothing reads the name.
+        name: value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
         can_open_by_hand: value.get("canOpenByHand")?.as_bool()?,
         can_open_by_wind_charge: value.get("canOpenByWindCharge")?.as_bool()?,
         arrows: value.get("canButtonBeActivatedByArrows")?.as_bool()?,
@@ -639,6 +738,14 @@ pub fn load_registry_with_flags(root: &Path) -> io::Result<(BlockRegistry, Vec<(
     Ok(loaded)
 }
 
+/// A state's fluid as the behaviour exporter writes it: `FLUID.getId` in 26.4's registry, where
+/// water and lava are one entry for all their levels, the amount and `FlowingFluid.isFalling`. A
+/// source is full and not falling (`isFalling`: not a source, amount 8).
+fn exported_fluid(id: i64, amount: u8, falling: bool) -> Option<FluidState> {
+    let kind = FluidKind::from_registry_id(u8::try_from(id).ok()?, amount == 8 && !falling)?;
+    Some(FluidState::new(kind, amount, falling))
+}
+
 pub(super) fn load(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
     cached(registry, root, || load_uncached(registry, root))
 }
@@ -663,7 +770,33 @@ pub(super) fn load_with_gameplay<G: GameplayStateSource>(
     gameplay_states: &[G],
 ) -> io::Result<Behaviours> {
     cached(registry, root, || {
-        build_with_gameplay(registry, root, behaviour, gameplay_states)
+        build_with_gameplay(registry, root, behaviour, gameplay_states, None)
+    })
+}
+
+/// [`load`] with the collision shapes already read by the caller: the game's
+/// collision registry resolved `cached-collision.nbt` before this load.
+pub(super) fn load_with_shapes(
+    registry: &BlockRegistry,
+    root: &Path,
+    shapes: &CachedCollisionRegistry<'_>,
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        let behaviour = crate::json_file::read(&root.join("block-behaviours.json"))?;
+        build_with_behaviour_json_and_shapes(registry, root, &behaviour, Some(shapes))
+    })
+}
+
+/// [`load_with_gameplay`] with the collision shapes already read by the caller.
+pub(super) fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+    registry: &BlockRegistry,
+    root: &Path,
+    behaviour: &Value,
+    gameplay_states: &[G],
+    shapes: &CachedCollisionRegistry<'_>,
+) -> io::Result<Behaviours> {
+    cached(registry, root, || {
+        build_with_gameplay(registry, root, behaviour, gameplay_states, Some(shapes))
     })
 }
 
@@ -682,7 +815,7 @@ fn cached(
 }
 
 fn load_uncached(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
-    let behaviour = read_json(&root.join("block-behaviours.json"))?;
+    let behaviour = crate::json_file::read(&root.join("block-behaviours.json"))?;
     build_with_behaviour_json(registry, root, &behaviour)
 }
 
@@ -691,11 +824,46 @@ fn build_with_behaviour_json(
     root: &Path,
     behaviour: &Value,
 ) -> io::Result<Behaviours> {
-    let gameplay = read_json(&root.join("gameplay-facts.json"))?;
-    let gameplay_states = gameplay["states"]
-        .as_array()
-        .ok_or_else(|| fail("missing gameplay states"))?;
-    build_with_gameplay(registry, root, behaviour, gameplay_states)
+    build_with_behaviour_json_and_shapes(registry, root, behaviour, None)
+}
+
+fn build_with_behaviour_json_and_shapes(
+    registry: &BlockRegistry,
+    root: &Path,
+    behaviour: &Value,
+    shapes: Option<&CachedCollisionRegistry<'_>>,
+) -> io::Result<Behaviours> {
+    crate::gameplay_facts::with_states(root, false, |states| {
+        build_with_gameplay(registry, root, behaviour, states, shapes)
+    })
+}
+
+/// A fingerprint of a shape's boxes (order-independent): shapes `same_identity` joins
+/// fingerprint alike, and lookalikes only share a bucket to be told apart there, so the
+/// dedup in `build_with_gameplay` assigns ids exactly as the linear scan did.
+fn shape_fingerprint(shape: &VoxelShape) -> u64 {
+    use horizon_core::geometry::Axis;
+    let mut boxes: Vec<u64> = shape
+        .boxes()
+        .iter()
+        .map(|b| {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                for value in [b.min(axis), b.max(axis)] {
+                    hash ^= value.to_bits();
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            hash
+        })
+        .collect();
+    boxes.sort_unstable();
+    let mut hash = (boxes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for value in boxes {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn build_with_gameplay<G: GameplayStateSource>(
@@ -703,6 +871,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     root: &Path,
     behaviour: &Value,
     gameplay_states: &[G],
+    shared_shapes: Option<&CachedCollisionRegistry<'_>>,
 ) -> io::Result<Behaviours> {
     let mut table = StateTable::new(registry)?;
     let props = Props::resolve(&mut table);
@@ -729,7 +898,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     if fluids
         .iter()
         .copied()
-        .ne(FluidKind::ALL.iter().map(|k| k.name()))
+        .ne(FluidKind::REGISTRY.iter().map(|k| k.name()))
     {
         return Err(fail("fluid registry order differs from Horizon's"));
     }
@@ -737,7 +906,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let fluid_state_definitions = crate::fluid_definitions::load(behaviour, &fluids)?;
 
     // Tags.
-    let bundle = read_json(&root.join("block-tags.json"))?;
+    let bundle: Value = crate::json_file::read(&root.join("block-tags.json"))?;
     let mut definitions = TagDefinitions::default();
     for (name, text) in bundle
         .as_object()
@@ -755,15 +924,15 @@ fn build_with_gameplay<G: GameplayStateSource>(
     let built = definitions
         .build(|name, _| table.block_by_name(name).map(|_| name.to_owned()))
         .map_err(|e| invalid(e.to_string()))?;
-    let mut all_tags = HashMap::new();
-    for (name, members) in &built.tags {
+    let mut all_tags = HashMap::with_capacity(built.tags.len());
+    for (name, members) in built.tags {
         let mut set = BlockSet::with_capacity(table.block_count());
-        for member in members {
+        for member in &members {
             if let Some(block) = table.block_by_name(member) {
                 set.insert(block);
             }
         }
-        all_tags.insert(name.clone(), Arc::new(set));
+        all_tags.insert(name, Arc::new(set));
     }
     let tags = Tags::resolve(&all_tags);
     let hot_tags = HotTags::resolve(&all_tags);
@@ -773,21 +942,54 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .cloned()
     };
 
-    // Collision shapes.
-    let collision_file = BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
-    let cached = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
+    // Collision shapes: the game's own registry when it already resolved
+    // them, else this root's table.
+    let loaded;
+    let cached = match shared_shapes {
+        Some(shapes) => shapes,
+        None => {
+            let collision_file =
+                BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
+            loaded = CachedCollisionRegistry::from_table(collision_file.table("collision")?)?;
+            &loaded
+        }
+    };
     let mut shapes: Vec<VoxelShape> = Vec::new();
     let mut shape_ids = Vec::with_capacity(table.state_count());
+    // `cached_shape` returns a reference into the collision table, so every
+    // state using one entry yields the same pointer, and a clone of that
+    // entry keeps its identity. Memoize the dedup result per entry pointer
+    // so repeats skip even the fingerprint; a first-seen entry still takes
+    // the fingerprint bucket scan below, which assigns ids exactly as the
+    // linear scan did.
+    let mut by_entry: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut by_fingerprint: HashMap<u64, Vec<usize>> = HashMap::new();
     for id in 0..table.state_count() {
         let Some(shape) = cached.cached_shape(BlockStateId(id as u32))? else {
             shape_ids.push(-1);
             continue;
         };
-        let index = match shapes.iter().position(|s| s.same_identity(shape)) {
-            Some(index) => index,
+        let entry = shape as *const VoxelShape as usize;
+        let index = match by_entry.get(&entry) {
+            Some(&index) => index,
             None => {
-                shapes.push(shape.clone());
-                shapes.len() - 1
+                let fingerprint = shape_fingerprint(shape);
+                let index = match by_fingerprint.get(&fingerprint).and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|&index| shapes[index].same_identity(shape))
+                }) {
+                    Some(index) => index,
+                    None => {
+                        let index = shapes.len();
+                        shapes.push(shape.clone());
+                        by_fingerprint.entry(fingerprint).or_default().push(index);
+                        index
+                    }
+                };
+                by_entry.insert(entry, index);
+                index
             }
         };
         shape_ids.push(index as i32);
@@ -799,76 +1001,73 @@ fn build_with_gameplay<G: GameplayStateSource>(
         .collect::<io::Result<Vec<_>>>()?;
 
     // Fluid tags.
-    let mut fluid_definitions = TagDefinitions::default();
-    let fluid_dir = root.join("data/minecraft/tags/fluid");
-    for entry in fs::read_dir(&fluid_dir)? {
-        let path = entry?.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        fluid_definitions
-            .apply_json(
-                &format!("minecraft:{stem}"),
-                "vanilla",
-                &fs::read_to_string(&path)?,
-            )
-            .map_err(|e| invalid(e.to_string()))?;
+    let fluid_tags = load_fluid_tags(root)?;
+
+    // Item tags, read like the fluid ones from the prepared data (nested tag
+    // files included). A root without them (synthetic fixtures) leaves every
+    // tag empty instead of failing the load.
+    let mut item_definitions = TagDefinitions::default();
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut pending = vec![(item_dir.clone(), PathBuf::new())];
+        while let Some((dir, relative)) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    let Some(file_name) = path.file_name() else {
+                        continue;
+                    };
+                    let mut nested = relative.clone();
+                    nested.push(file_name);
+                    pending.push((path, nested));
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let mut id = relative.clone();
+                id.push(stem);
+                // Join with `/`: identifiers reject the platform separator
+                // (`\` on Windows) that `to_string_lossy` would produce for
+                // nested tags like `enchantable/weapon`.
+                let name = id
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                item_definitions
+                    .apply_json(
+                        &format!("minecraft:{name}"),
+                        "vanilla",
+                        &fs::read_to_string(&path)?,
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+        }
     }
-    let fluid_built = fluid_definitions
-        .build(|name, _| FluidKind::from_name(name).and_then(FluidKind::vanilla_index))
+    let item_built = item_definitions
+        .build(|name, _| Some(name.to_owned()))
         .map_err(|e| invalid(e.to_string()))?;
-    let fluid_mask = |name: &str| -> u8 {
-        fluid_built
-            .tags
-            .get(name)
-            .into_iter()
-            .flatten()
-            .fold(0, |mask, kind| mask | 1 << kind)
-    };
-    let fluid_tags = FluidTags {
-        water: fluid_mask("minecraft:water"),
-        lava: fluid_mask("minecraft:lava"),
-        supports_frogspawn: fluid_mask("minecraft:supports_frogspawn"),
-        supports_lily_pad: fluid_mask("minecraft:supports_lily_pad"),
-        supports_sugar_cane_adjacently: fluid_mask("minecraft:supports_sugar_cane_adjacently"),
-        bubble_column_can_occupy: fluid_mask("minecraft:bubble_column_can_occupy"),
-    };
+    let item_tags: HashMap<String, HashSet<String>> = item_built
+        .tags
+        .into_iter()
+        .map(|(name, members)| (name, members.into_iter().collect()))
+        .collect();
 
     // Per-state facts.
-    let mut facts = Vec::with_capacity(table.state_count());
+    let mut facts = InternedBuilder::with_capacity(table.state_count());
     for (id, (exported, game)) in states_json.iter().zip(gameplay_states).enumerate() {
         let row = exported
             .as_array()
             .ok_or_else(|| fail("invalid behaviour state row"))?;
         let int = |i: usize| row.get(i).and_then(Value::as_i64).unwrap_or(0);
-        let gb = |key: &str| game.flag(key);
-        let mut flags = int(1) as u32 & 0x7f;
-        for (key, bit) in [
-            ("replaceable", state_flags::REPLACEABLE),
-            ("random_ticks", state_flags::RANDOM_TICKS),
-            ("solid_render", state_flags::SOLID_RENDER),
-            ("liquid", state_flags::LIQUID),
-            ("block_entity", state_flags::BLOCK_ENTITY),
-            ("ignited_by_lava", state_flags::IGNITED_BY_LAVA),
-            ("can_occlude", state_flags::CAN_OCCLUDE),
-            ("full_collision", state_flags::FULL_COLLISION),
-            ("skylight_down", state_flags::SKYLIGHT_DOWN),
-            ("requires_tool", state_flags::REQUIRES_TOOL),
-            ("shape_occlusion", state_flags::SHAPE_OCCLUSION),
-        ] {
-            if gb(key) {
-                flags |= bit;
-            }
-        }
-        let fluid_kind = FluidKind::ALL
-            .get(int(2) as usize)
-            .copied()
-            .ok_or_else(|| fail("invalid exported fluid"))?;
-        let fluid = FluidState::new(
-            fluid_kind,
+        let flags = (int(1) as u32 & 0x7f) | game.gameplay_flags();
+        let fluid = exported_fluid(
+            int(2),
             int(3) as u8,
             row.get(4).and_then(Value::as_bool).unwrap_or(false),
-        );
+        )
+        .ok_or_else(|| fail("invalid exported fluid"))?;
         let fluid = registry
             .state(BlockStateId(id as u32))
             .map(crate::fluid::mod_fluid_of_block)
@@ -883,7 +1082,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             _ => PushReaction::PushPull,
         };
         facts.push(StateFacts {
-            resolved_push: super::piston_reactions::CachedReaction::new(push),
             flags,
             sturdy: int(0) as u32,
             weak: int(5) as u32,
@@ -906,7 +1104,10 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32
     };
-    let mut strings = HashMap::new();
+    let mut strings = FxHashMap::with_capacity_and_hasher(
+        table.block_count().saturating_mul(2),
+        Default::default(),
+    );
     let mut blocks = Vec::with_capacity(table.block_count());
     for (index, json) in blocks_json.iter().enumerate() {
         let block = BlockId(index as u16);
@@ -954,7 +1155,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             None => field("type").and_then(|t| set_type(t, &mut strings)),
         }
         .map(Arc::new);
-        let text = |value: Option<&Value>, strings: &mut HashMap<String, Arc<str>>| {
+        let text = |value: Option<&Value>, strings: &mut FxHashMap<String, Arc<str>>| {
             value.and_then(Value::as_str).map(|s| interned(strings, s))
         };
         let gate_open = text(wood.and_then(|w| w.get("fenceGateOpen")), &mut strings);
@@ -1040,6 +1241,9 @@ fn build_with_gameplay<G: GameplayStateSource>(
             schedule_fluid_ticks: field("scheduleFluidTicks")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            declared_waterlogged: field("declaredWaterlogged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             // `WeatheringCopper.getAge`: copper golem statues name the field
             // `weatheringState`.
             weather: match field("weatherState")
@@ -1059,15 +1263,16 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 json["item"].as_str().unwrap_or("minecraft:air"),
             ),
             dynamic_shape: json["dynamic_shape"].as_bool().unwrap_or(false),
+            no_loot: is_no_loot_block(name),
         });
     }
 
     // Item bindings.
-    let mut items = HashMap::new();
-    for (item, binding) in behaviour["items"]
+    let item_bindings = behaviour["items"]
         .as_object()
-        .ok_or_else(|| fail("missing item bindings"))?
-    {
+        .ok_or_else(|| fail("missing item bindings"))?;
+    let mut items = HashMap::with_capacity(item_bindings.len());
+    for (item, binding) in item_bindings {
         let fields = &binding["fields"];
         let Some(block) = fields
             .get("block")
@@ -1121,13 +1326,16 @@ fn build_with_gameplay<G: GameplayStateSource>(
 
     let potted_by_content = potted_by_content(&blocks, &table);
     let liquid_blocks = FluidBlockBindings::new(registry)?;
+    let facts = facts.finish();
+    let resolved_push = facts
+        .iter()
+        .map(|fact| super::piston_reactions::CachedReaction::new(fact.push))
+        .collect();
     let mut dynamic = HashMap::new();
     for (id, fact) in facts.iter().enumerate() {
         if fact.shape < 0 {
             let state = BlockStateId(id as u32);
-            if let Some(support) =
-                crate::dynamic_support::DynamicSupport::from_state(registry.state(state).unwrap())?
-            {
+            if let Some(support) = crate::dynamic_support::DynamicSupport::of(registry, state)? {
                 dynamic.insert(state, support);
             }
         }
@@ -1140,18 +1348,40 @@ fn build_with_gameplay<G: GameplayStateSource>(
         all_tags,
         hot_tags,
         facts,
+        resolved_push,
         shapes,
         shape_info,
         fluid_tags,
         fluid_definitions: fluid_state_definitions,
         blocks,
         items,
+        item_tags,
         potted_by_content,
         liquid_blocks,
         dynamic,
         occlusion_cache: Default::default(),
         growth: Default::default(),
         block_maps: Default::default(),
+    })
+}
+
+fn load_fluid_tags(root: &Path) -> io::Result<FluidTags> {
+    let resolved = crate::tag_layers::load(root, "fluid", |_| true)?;
+    let fluid_mask = |name: &str| -> u8 {
+        resolved
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|fluid| FluidKind::from_name(fluid).and_then(FluidKind::vanilla_index))
+            .fold(0, |mask, kind| mask | 1 << kind)
+    };
+    Ok(FluidTags {
+        water: fluid_mask("minecraft:water"),
+        lava: fluid_mask("minecraft:lava"),
+        supports_frogspawn: fluid_mask("minecraft:supports_frogspawn"),
+        supports_lily_pad: fluid_mask("minecraft:supports_lily_pad"),
+        supports_sugar_cane_adjacently: fluid_mask("minecraft:supports_sugar_cane_adjacently"),
+        bubble_column_can_occupy: fluid_mask("minecraft:bubble_column_can_occupy"),
     })
 }
 
@@ -1240,3 +1470,29 @@ impl GameplayStateSource for Value {
             .unwrap_or("")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 26.4's water (fluid id 1) and lava (2) at their levels: `water[level=0]` is a full source,
+    /// `level=3` flows with amount 5, `level=8` falls with amount 8 (`LiquidBlock.getFluidState`,
+    /// `FlowingFluid.isFalling`).
+    #[test]
+    fn exported_fluids_split_sources_from_flowing_levels() {
+        let kind = |id, amount, falling| {
+            let state = exported_fluid(id, amount, falling).unwrap();
+            (state.kind(), state.amount(), state.falling())
+        };
+        assert_eq!(kind(0, 0, false), (FluidKind::Empty, 0, false));
+        assert_eq!(kind(1, 8, false), (FluidKind::Water, 8, false));
+        assert_eq!(kind(1, 5, false), (FluidKind::FlowingWater, 5, false));
+        assert_eq!(kind(1, 8, true), (FluidKind::FlowingWater, 8, true));
+        assert_eq!(kind(2, 8, false), (FluidKind::Lava, 8, false));
+        assert_eq!(kind(2, 2, false), (FluidKind::FlowingLava, 2, false));
+        assert_eq!(exported_fluid(3, 8, false), None);
+    }
+}
+
+#[cfg(test)]
+mod fluid_tag_tests;

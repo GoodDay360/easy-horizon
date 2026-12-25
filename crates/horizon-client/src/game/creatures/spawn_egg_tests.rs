@@ -7,9 +7,9 @@ use horizon_core::nbt::Tag;
 use horizon_core::random::{EntityRandom, LegacyRandom, RandomSource};
 use horizon_world::food::Difficulty;
 
-fn game() -> Option<Game<'static>> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Option<Game<'a>> {
     std::env::var_os("HORIZON_TEST_RESOURCES")?;
-    let mut game = crate::game::native_machines::tests::server_game();
+    let mut game = crate::game::native_machines::tests::server_game(resources);
     game.build_registries();
     game.set_allow_commands(true);
     game.player = None;
@@ -23,7 +23,10 @@ fn spawn(game: &mut Game<'_>, kind: &str) -> u32 {
 
 #[test]
 fn an_egg_child_takes_the_stacks_name_and_data() {
-    let Some(mut game) = game() else { return };
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
+        return;
+    };
     let parent = spawn(&mut game, "minecraft:pig");
     let index = game.mobs.iter().position(|m| m.id == parent).unwrap();
     let mut egg = ItemStack::new("minecraft:pig_spawn_egg", 1);
@@ -47,9 +50,43 @@ fn an_egg_child_takes_the_stacks_name_and_data() {
     );
 }
 
+/// `SpawnEggItem.spawnOffspringFromSpawnEgg` breeds the parent with itself:
+/// a villager parent's custom (datapack) type travels with its variant
+/// index into the egg's offspring and out of its save.
+#[test]
+fn an_egg_child_inherits_a_parents_custom_villager_type() {
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
+        return;
+    };
+    let parent = spawn(&mut game, "minecraft:villager");
+    let index = game.mobs.iter().position(|m| m.id == parent).unwrap();
+    game.mobs[index].extra.villager_type = Some("example:mars".into());
+    *game.held_mut() = Some(ItemStack::new("minecraft:villager_spawn_egg", 1));
+    assert!(game.spawn_egg_offspring(index));
+    let child = game
+        .mobs
+        .iter()
+        .position(|m| m.id != parent && m.species() == Species::Villager)
+        .unwrap();
+    assert_eq!(
+        game.mobs[child].extra.villager_type.as_deref(),
+        Some("example:mars")
+    );
+    let saved =
+        horizon_client::entity_nbt::mob_to_nbt(&game.mobs[child], [0; 4], None, None, |_| None);
+    assert_eq!(
+        saved.get("VillagerData").and_then(|data| data.get("type")),
+        Some(&Tag::String("example:mars".into()))
+    );
+}
+
 #[test]
 fn a_block_egg_spawns_on_the_block_surface() {
-    let Some(mut game) = game() else { return };
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
+        return;
+    };
     let slab = game
         .pack
         .assets
@@ -97,8 +134,11 @@ fn a_block_egg_spawns_on_the_block_surface() {
 
 #[test]
 fn an_egg_born_zombie_rolls_can_pick_up_loot_from_the_parent() {
-    let Some(mut game) = game() else { return };
-    game.world.health_rules.difficulty = Difficulty::Hard;
+    let mut resources = None;
+    let Some(mut game) = game(&mut resources) else {
+        return;
+    };
+    game.set_difficulty_forced(Difficulty::Hard as u8);
     let parent = spawn(&mut game, "minecraft:zombie");
     let index = game.mobs.iter().position(|m| m.id == parent).unwrap();
     let at = [

@@ -5,10 +5,13 @@
 //! versions, corrupt payloads and write failures always use the normal loader.
 //! Snapshots live in the game's own cache folder ([`set_dir`]), never in the
 //! resource folder: that one is shared by worktrees and copied between installed
-//! versions by the launcher. Its key includes a hash of the code that resolves
-//! the tables (this crate, `horizon-core`, their dependencies; see `build.rs`),
-//! so a build that resolves them differently never reads another build's
-//! snapshot, while a rebuild that only touched other crates keeps them.
+//! versions by the launcher. A snapshot's key is its format version plus
+//! digests of exactly the resource files and registry it is resolved from —
+//! never a build or lockfile hash — so unrelated code or dependency edits keep
+//! the snapshots, while changed resources miss. Loader or layout changes must
+//! therefore bump the format version (`VERSION`, `REGISTRY_VERSION`, and the
+//! caller versions of the `shared`/`keyed` snapshots): no build hash catches
+//! them any more, and a forgotten bump would silently reuse a stale snapshot.
 use super::*;
 use crate::registry::snapshot as registry_snapshot;
 use serde::{Deserialize, Serialize};
@@ -24,11 +27,11 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 3;
-const FILE_NAME: &str = "behaviours-v3.bin";
+const VERSION: u32 = 8;
+const FILE_NAME: &str = "behaviours-v8.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
-const REGISTRY_VERSION: u32 = 1;
-const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
+const REGISTRY_VERSION: u32 = 3;
+const REGISTRY_FILE_NAME: &str = "registry-v3.bin";
 const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
@@ -51,6 +54,7 @@ struct Snapshot {
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<Block>,
     items: HashMap<String, Item>,
+    item_tags: HashMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,19 +130,18 @@ struct Block {
     feature: Option<String>,
     grow_probability: f64,
     growth_direction: u8,
-    #[serde(default)]
     growing_plant_head: Option<u16>,
-    #[serde(default)]
     growing_plant_body: Option<u16>,
-    #[serde(default)]
     growing_plant_kelp: bool,
     schedule_fluid_ticks: bool,
+    declared_waterlogged: bool,
     weather: u8,
     ignite_odds: i32,
     burn_odds: i32,
     sounds: SoundsSnapshot,
     item: String,
     dynamic_shape: bool,
+    no_loot: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,18 +153,23 @@ struct Item {
     game_master: bool,
 }
 
-/// The build that resolves the tables: a hash of this crate's and
-/// `horizon-core`'s sources, `Cargo.lock` and the profile (`build.rs`). The
-/// version constant alone misses loader changes that keep a snapshot's layout.
-fn hash_build(hasher: &mut Sha256) {
-    hash_str(hasher, env!("HORIZON_WORLD_SOURCES"));
+fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
+    keyed_fingerprint(b"horizon resolved behaviours 2", VERSION, registry, root)
 }
 
-fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
+/// A snapshot key over `label`, the snapshot format `version`, the block-table
+/// sources ([`sources_digest`]) and `registry`. Nothing about the build — no
+/// source, manifest, profile or lockfile hash — so only a format-version bump
+/// or a change to the resources or registry moves a key.
+fn keyed_fingerprint(
+    label: &[u8],
+    version: u32,
+    registry: &BlockRegistry,
+    root: &Path,
+) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"horizon resolved behaviours 2");
-    // The build that resolved the tables.
-    hash_build(&mut hasher);
+    hasher.update(label);
+    hasher.update(version.to_le_bytes());
     hasher.update(sources_digest(root)?);
     // The registry argument may be modified independently of facts.json.
     hasher.update((registry.len() as u64).to_le_bytes());
@@ -188,9 +196,13 @@ fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// The source files the snapshot is resolved from, as their lengths and
-/// modification times, and the hash of their contents.
-type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
+/// The source files a snapshot is resolved from, as their paths, lengths and
+/// modification times: cheap to take (metadata only, no hashing), so a caller
+/// that loads its tables from those sources can stamp them first and a
+/// background store can skip its write if they changed while it loaded.
+pub type SourceStamps = Vec<(PathBuf, u64, Option<SystemTime>)>;
+/// Source stamps and the hash of their contents.
+type Sources = (SourceStamps, [u8; 32]);
 /// Source hashes already computed by this process: the client's tables and
 /// the world generator's are loaded from the same folder, and hashing its
 /// 70 MB again took a third of a second on a 4-thread laptop. A file whose
@@ -198,6 +210,12 @@ type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
 static SOURCES: Mutex<Vec<Sources>> = Mutex::new(Vec::new());
 
 fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
+    paths_digest(root, &source_paths(root)?)
+}
+
+/// The files [`sources_digest`] hashes: the block-table sources under `root`
+/// and every fluid tag beside them.
+pub(super) fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = [
         "facts.json",
         "block-behaviours.json",
@@ -208,12 +226,39 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
     .iter()
     .map(|relative| root.join(relative))
     .collect();
-    let mut fluids: Vec<PathBuf> = fs::read_dir(root.join("data/minecraft/tags/fluid"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<_>>()?;
-    fluids.sort();
-    paths.extend(fluids);
-    paths_digest(root, &paths)
+    paths.extend(crate::tag_layers::paths(root, "fluid")?);
+    // The item tags the loader resolves (nested tag files included), like
+    // the fluid ones. A root without them resolves none, so a missing
+    // folder contributes no files instead of failing the digest.
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut items = Vec::new();
+        let mut pending = vec![item_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    items.push(path);
+                }
+            }
+        }
+        items.sort();
+        paths.extend(items);
+    }
+    Ok(paths)
+}
+
+/// `paths` as their lengths and modification times.
+fn path_stamps(paths: &[PathBuf]) -> io::Result<SourceStamps> {
+    paths
+        .iter()
+        .map(|path| {
+            let meta = fs::metadata(path)?;
+            Ok((path.clone(), meta.len(), meta.modified().ok()))
+        })
+        .collect()
 }
 
 /// `paths` as the hash of their names (relative to `root`), lengths and
@@ -221,13 +266,7 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
 /// lengths and modification times in [`SOURCES`]: a file that changed is read
 /// again.
 fn paths_digest(root: &Path, paths: &[PathBuf]) -> io::Result<[u8; 32]> {
-    let stamps = paths
-        .iter()
-        .map(|path| {
-            let meta = fs::metadata(path)?;
-            Ok((path.clone(), meta.len(), meta.modified().ok()))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let stamps = path_stamps(paths)?;
     let known = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, digest)) = known.iter().find(|(s, _)| *s == stamps) {
         return Ok(*digest);
@@ -254,7 +293,14 @@ fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
     let relative = path
         .strip_prefix(root)
         .map_err(|e| invalid(e.to_string()))?;
-    hash_str(hasher, &relative.to_string_lossy());
+    hash_str(
+        hasher,
+        &relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
     let bytes = fs::read(path)?;
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(hash_contents(&bytes));
@@ -556,12 +602,14 @@ impl Snapshot {
                 growing_plant_body: block.growing_plant_body.map(|v| v.0),
                 growing_plant_kelp: block.growing_plant_kelp,
                 schedule_fluid_ticks: block.schedule_fluid_ticks,
+                declared_waterlogged: block.declared_waterlogged,
                 weather: block.weather,
                 ignite_odds: block.ignite_odds,
                 burn_odds: block.burn_odds,
                 sounds: SoundsSnapshot::from(block.sounds.as_ref()),
                 item: block.item.to_string(),
                 dynamic_shape: block.dynamic_shape,
+                no_loot: block.no_loot,
             })
             .collect();
         let items = behaviours
@@ -580,6 +628,16 @@ impl Snapshot {
                 )
             })
             .collect();
+        let item_tags = behaviours
+            .item_tags
+            .iter()
+            .map(|(name, members)| {
+                (
+                    name.clone(),
+                    members.iter().cloned().collect::<Vec<String>>(),
+                )
+            })
+            .collect();
         Self {
             tags,
             facts,
@@ -589,6 +647,7 @@ impl Snapshot {
             fluid_definitions: behaviours.fluid_definitions.clone(),
             blocks,
             items,
+            item_tags,
         }
     }
 
@@ -651,14 +710,15 @@ impl Snapshot {
                     dampening: wire.dampening,
                     hardness: wire.hardness,
                     push: push(wire.push)?,
-                    resolved_push: super::super::piston_reactions::CachedReaction::new(push(
-                        wire.push,
-                    )?),
                     instrument: wire.instrument,
                     shape: wire.shape,
                 })
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<InternedTable<StateFacts>>>()?;
+        let resolved_push = facts
+            .iter()
+            .map(|fact| super::super::piston_reactions::CachedReaction::new(fact.push))
+            .collect();
         let f = self.fluid_tags;
         let fluid_tags = FluidTags {
             water: f[0],
@@ -710,12 +770,14 @@ impl Snapshot {
                     growing_plant_body: wire.growing_plant_body.map(BlockId),
                     growing_plant_kelp: wire.growing_plant_kelp,
                     schedule_fluid_ticks: wire.schedule_fluid_ticks,
+                    declared_waterlogged: wire.declared_waterlogged,
                     weather: wire.weather,
                     ignite_odds: wire.ignite_odds,
                     burn_odds: wire.burn_odds,
                     sounds: Arc::new(Sounds::from(wire.sounds)),
                     item: Arc::from(wire.item),
                     dynamic_shape: wire.dynamic_shape,
+                    no_loot: wire.no_loot,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -747,9 +809,8 @@ impl Snapshot {
         for (id, fact) in facts.iter().enumerate() {
             if fact.shape < 0 {
                 let state = BlockStateId(id as u32);
-                if let Some(support) = crate::dynamic_support::DynamicSupport::from_state(
-                    registry.state(state).unwrap(),
-                )? {
+                if let Some(support) = crate::dynamic_support::DynamicSupport::of(registry, state)?
+                {
                     dynamic.insert(state, support);
                 }
             }
@@ -763,12 +824,18 @@ impl Snapshot {
             all_tags,
             hot_tags,
             facts,
+            resolved_push,
             shapes,
             shape_info,
             fluid_tags,
             fluid_definitions: self.fluid_definitions,
             blocks,
             items,
+            item_tags: self
+                .item_tags
+                .into_iter()
+                .map(|(name, members)| (name, members.into_iter().collect()))
+                .collect(),
             potted_by_content,
             liquid_blocks,
             dynamic,
@@ -851,8 +918,9 @@ fn write_snapshot(
 
 /// Snapshots of other tables this crate resolves from the prepared resources
 /// (the world generator's block tables, `worldgen::generator_blocks`): the
-/// same folder ([`set_dir`]), format, checks and build hash as the behaviour
-/// snapshot. Every miss or error is `None` or a skipped write.
+/// same folder ([`set_dir`]), format and checks as the behaviour snapshot,
+/// keyed the same way (format version plus resource and registry digests).
+/// Every miss or error is `None` or a skipped write.
 pub(crate) mod keyed {
     use super::*;
     pub(crate) use super::{Shape, shape_from_wire, shape_wire};
@@ -873,17 +941,20 @@ pub(crate) mod keyed {
     }
 
     /// The key of a snapshot resolved from `registry` and the `files` under
-    /// `root` (the resource root): `label` (the table and its layout), this
-    /// build and the behaviour key ([`fingerprint`]: the block sources and
-    /// every registry state), and the files' contents.
+    /// `root` (the resource root): `label` (the table and its layout), the
+    /// snapshot format `version`, the behaviour key ([`fingerprint`]: the
+    /// behaviour format version, the block sources and every registry state),
+    /// and the files' contents.
     pub(crate) fn key(
         label: &str,
+        version: u32,
         registry: &BlockRegistry,
         root: &Path,
         files: &[PathBuf],
     ) -> io::Result<[u8; 32]> {
         let mut hasher = Sha256::new();
         hash_str(&mut hasher, label);
+        hasher.update(version.to_le_bytes());
         hasher.update(fingerprint(registry, root)?);
         hasher.update(paths_digest(root, files)?);
         Ok(hasher.finalize().into())
@@ -946,11 +1017,12 @@ fn write(
     write_snapshot(dir, FILE_NAME, MAGIC, VERSION, &fingerprint, &serialized)
 }
 
-/// `facts.json` is the registry's only source.
+/// `facts.json` is the registry's only source: the key is the registry
+/// format version plus that file's digest.
 fn registry_fingerprint(root: &Path) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"horizon block registry 1");
-    hash_build(&mut hasher);
+    hasher.update(b"horizon block registry 2");
+    hasher.update(REGISTRY_VERSION.to_le_bytes());
     hasher.update(paths_digest(root, &[root.join("facts.json")])?);
     Ok(hasher.finalize().into())
 }
@@ -998,321 +1070,71 @@ fn write_registry(
     )
 }
 
-#[cfg(test)]
-mod tests {
+/// Snapshots that crates above this one keep of their own tables resolved
+/// from the same block sources (`horizon-items`' block facts), in the same
+/// folder, with the same format, key and checks as the behaviour snapshot.
+/// Every miss, mismatch or error is `None` (or a skipped write): the caller
+/// then uses its source loader.
+pub mod shared {
+    pub use super::SourceStamps;
     use super::*;
-    use std::sync::atomic::AtomicU32;
 
-    static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
-
-    struct FixtureDir(PathBuf);
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    /// The cache folder ([`super::set_dir`]), if one was set. Without it the
+    /// caller uses its source loader and stores nothing.
+    pub fn dir() -> Option<&'static Path> {
+        DIR.get().map(PathBuf::as_path)
     }
 
-    fn fixture() -> Option<FixtureDir> {
-        let source = std::env::var_os("HORIZON_RESOURCES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !source.join("block-behaviours.json").exists() {
-            eprintln!("skipping behaviour cache tests: no client resources");
-            return None;
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-behaviour-cache-test-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir_all(dir.join("data/minecraft/tags/fluid")).unwrap();
-        for file in [
-            "facts.json",
-            "block-behaviours.json",
-            "gameplay-facts.json",
-            "block-tags.json",
-            "cached-collision.nbt",
-        ] {
-            fs::copy(source.join(file), dir.join(file)).unwrap();
-        }
-        for entry in fs::read_dir(source.join("data/minecraft/tags/fluid")).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                fs::copy(
-                    entry.path(),
-                    dir.join("data/minecraft/tags/fluid")
-                        .join(entry.file_name()),
-                )
-                .unwrap();
-            }
-        }
-        Some(FixtureDir(dir))
+    /// The key of a snapshot resolved from `registry` and the block sources
+    /// under `root`: `label` names the table and its layout, and `version` is
+    /// the snapshot's format version, which the caller must bump whenever its
+    /// loader or layout changes.
+    pub fn fingerprint(
+        label: &str,
+        version: u32,
+        registry: &BlockRegistry,
+        root: &Path,
+    ) -> io::Result<[u8; 32]> {
+        keyed_fingerprint(label.as_bytes(), version, registry, root)
     }
 
-    #[test]
-    fn resolved_snapshot_roundtrips_all_fields() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        let registry = super::super::load_registry(&root.0).unwrap();
-        let original = super::super::load_uncached(&registry, &root.0).unwrap();
-        let captured = Snapshot::capture(&original);
-        let restored = captured.restore(&registry).unwrap();
-        assert_eq!(
-            serde_json::to_value(Snapshot::capture(&original)).unwrap(),
-            serde_json::to_value(Snapshot::capture(&restored)).unwrap(),
-            "all resolved fields, shape grids and identities should roundtrip",
-        );
+    /// The block sources under `root` as their paths, lengths and
+    /// modification times ([`SourceStamps`]): the same files
+    /// [`fingerprint`] hashes, without hashing them. Take them before
+    /// loading tables from `root`; a store that recomputes them (cheaply,
+    /// on its own thread) and finds them changed must not write, or its
+    /// key would describe sources other than the ones its facts came from.
+    pub fn source_stamps(root: &Path) -> io::Result<SourceStamps> {
+        path_stamps(&source_paths(root)?)
     }
 
-    #[test]
-    fn resolved_hot_tag_predicates_match_named_queries_on_fresh_and_cached_loads() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        let registry = super::super::load_registry(&root.0).unwrap();
-        let dir = root.0.join("game/.horizon-cache");
-        let bindings = [
-            ("minecraft:fire", "minecraft:fire"),
-            ("minecraft:blocks_lava_fire_spread", "minecraft:stone"),
-            ("minecraft:all_hanging_signs", "minecraft:redstone_torch"),
-            (
-                "minecraft:wall_hanging_signs",
-                "minecraft:redstone_wall_torch",
-            ),
-            ("minecraft:speleothems", "minecraft:pointed_dripstone"),
-            ("minecraft:nether_portal_frame", "minecraft:obsidian"),
-        ];
-        let stone = registry.default_state("minecraft:stone").unwrap();
-        for present in [true, false] {
-            let mut definitions = serde_json::Map::new();
-            let mut define = |name: &str, member: &str| {
-                let tag = serde_json::json!({ "values": [member] }).to_string();
-                definitions.insert(name.into(), tag.into());
-            };
-            define("test:arbitrary", "minecraft:stone");
-            if present {
-                for (tag, member) in bindings {
-                    define(tag, member);
-                }
-            }
-            fs::write(
-                root.0.join("block-tags.json"),
-                serde_json::to_vec(&definitions).unwrap(),
-            )
-            .unwrap();
-
-            assert!(load_from(&dir, &registry, &root.0).is_none());
-            let fresh = super::super::load_uncached(&registry, &root.0).unwrap();
-            write(&dir, &registry, &root.0, &fresh).unwrap();
-            let cached = load_from(&dir, &registry, &root.0).expect("cache hit");
-
-            for b in [&fresh, &cached] {
-                let hot = &b.hot_tags;
-                let handles = [
-                    hot.fire.as_deref(),
-                    hot.lava_fire_spread.as_deref(),
-                    hot.all_hanging_signs.as_deref(),
-                    hot.wall_hanging_signs.as_deref(),
-                    hot.speleothems.as_deref(),
-                    hot.nether_portal_frame.as_deref(),
-                ];
-                let predicate =
-                    |state, tag: Option<&BlockSet>| tag.is_some_and(|set| b.in_set(state, set));
-                for ((name, member), handle) in bindings.into_iter().zip(handles) {
-                    let state = registry.default_state(member).unwrap();
-                    for tag in [handle, b.tag(name)] {
-                        assert_eq!(tag.is_some(), present, "{name}");
-                        assert_eq!(predicate(state, tag), present, "{name} member");
-                        assert!(!predicate(b.air(), tag), "{name} nonmember");
-                    }
-                }
-                assert!(predicate(stone, b.tag("test:arbitrary")));
-            }
-        }
+    /// The decompressed payload of `dir/file_name` when it is a
+    /// `magic`/`version` snapshot made for the key `fingerprint` returns.
+    /// The key is only computed when the file exists.
+    pub fn read(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        fingerprint: impl FnOnce() -> io::Result<[u8; 32]>,
+    ) -> Option<Vec<u8>> {
+        let bytes = fs::read(dir.join(file_name)).ok()?;
+        decode_snapshot(&bytes, magic, version, &fingerprint().ok()?)
     }
 
-    /// A folder's sources are hashed once while they stay as they are; a
-    /// file rewritten at the same length is hashed again.
-    #[test]
-    fn sources_are_hashed_once_until_a_file_changes() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        let entries = || {
-            SOURCES
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(stamps, _)| stamps[0].0.starts_with(&root.0))
-                .count()
-        };
-        let first = sources_digest(&root.0).unwrap();
-        assert_eq!(sources_digest(&root.0).unwrap(), first);
-        assert_eq!(entries(), 1);
-        let tags = root.0.join("block-tags.json");
-        let mut bytes = fs::read(&tags).unwrap();
-        bytes[0] ^= 1;
-        fs::write(&tags, bytes).unwrap();
-        assert_ne!(sources_digest(&root.0).unwrap(), first);
-        assert_eq!(entries(), 2);
-    }
-
-    #[test]
-    fn cache_invalidates_sources_and_recovers_from_corruption() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        // The game's cache folder, apart from the resources.
-        let dir = root.0.join("game/.horizon-cache");
-        let registry = super::super::load_registry(&root.0).unwrap();
-        // What `data::load` does once `set_dir` gave it a folder.
-        let load_or_build = || {
-            load_from(&dir, &registry, &root.0).unwrap_or_else(|| {
-                let built = super::super::load_uncached(&registry, &root.0).unwrap();
-                write(&dir, &registry, &root.0, &built).unwrap();
-                built
-            })
-        };
-        assert!(load_from(&dir, &registry, &root.0).is_none());
-        let initial = load_or_build();
-        assert!(dir.join(FILE_NAME).is_file());
-        assert!(
-            !root.0.join(FILE_NAME).exists(),
-            "the resource folder stays untouched"
-        );
-        let hit = load_from(&dir, &registry, &root.0).expect("cache hit");
-        assert_eq!(initial.table.state_count(), hit.table.state_count());
-        let tags = root.0.join("block-tags.json");
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&tags)
-            .unwrap()
-            .write_all(b"\n")
-            .unwrap();
-        assert!(
-            load_from(&dir, &registry, &root.0).is_none(),
-            "changed resource must invalidate"
-        );
-        load_or_build();
-        assert!(
-            load_from(&dir, &registry, &root.0).is_some(),
-            "fallback should replace cache"
-        );
-        let cache_file = dir.join(FILE_NAME);
-        let mut bytes = fs::read(&cache_file).unwrap();
-        bytes[80] ^= 0x80;
-        fs::write(&cache_file, bytes).unwrap();
-        assert!(
-            load_from(&dir, &registry, &root.0).is_none(),
-            "checksum failure must invalidate"
-        );
-        load_or_build();
-        assert!(load_from(&dir, &registry, &root.0).is_some());
-        // A snapshot written under another key (another build of the game,
-        // other resources) is never trusted.
-        let mut other = fs::read(&cache_file).unwrap();
-        other[12] ^= 1;
-        fs::write(&cache_file, other).unwrap();
-        assert!(load_from(&dir, &registry, &root.0).is_none());
-    }
-
-    /// The content digest depends on the bytes alone: a small file is its
-    /// SHA-256, a bigger one the digest of its 4 MB pieces' digests — the same
-    /// on any machine and thread count.
-    #[test]
-    fn content_hash_pieces_in_order() {
-        assert_eq!(
-            hash_contents(b"abc"),
-            <[u8; 32]>::from(Sha256::digest(b"abc"))
-        );
-        let bytes = vec![7u8; HASH_PIECE * 2 + 3];
-        let mut hasher = Sha256::new();
-        for piece in bytes.chunks(HASH_PIECE) {
-            hasher.update(Sha256::digest(piece));
-        }
-        assert_eq!(hash_contents(&bytes), <[u8; 32]>::from(hasher.finalize()));
-    }
-
-    /// `facts.json` alone is a registry fixture's whole resource root.
-    fn facts_fixture() -> Option<FixtureDir> {
-        let source = std::env::var_os("HORIZON_RESOURCES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !source.join("facts.json").exists() {
-            eprintln!("skipping registry cache test: no client resources");
-            return None;
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-registry-cache-test-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        fs::copy(source.join("facts.json"), dir.join("facts.json")).unwrap();
-        Some(FixtureDir(dir))
-    }
-
-    #[test]
-    fn registry_snapshot_roundtrips_and_recovers_from_corruption() {
-        let Some(root) = facts_fixture() else {
-            return;
-        };
-        let (registry, flags) = BlockRegistry::from_facts_json_with_flags(
-            std::fs::File::open(root.0.join("facts.json")).unwrap(),
-        )
-        .unwrap();
-        // The game's cache folder, apart from the resources.
-        let dir = root.0.join("game/.horizon-cache");
-        assert!(load_registry_from(&dir, &root.0).is_none());
-        write_registry(&dir, &root.0, &registry, &flags).unwrap();
-        assert!(
-            !root.0.join(REGISTRY_FILE_NAME).exists(),
-            "the resource folder stays untouched"
-        );
-        let (hit, hit_flags) = load_registry_from(&dir, &root.0).expect("cache hit");
-        assert_eq!(hit.len(), registry.len());
-        assert_eq!(hit_flags, flags);
-        let mut names = std::collections::BTreeSet::new();
-        for i in 0..registry.len() as u32 {
-            let id = BlockStateId(i);
-            assert_eq!(hit.state(id), registry.state(id));
-            assert_eq!(hit.id(registry.state(id).unwrap()), Some(id));
-            names.insert(&registry.state(id).unwrap().name);
-        }
-        for name in names {
-            assert_eq!(hit.default_state(name), registry.default_state(name));
-        }
-        // A changed source invalidates; the loader rebuilds and replaces it.
-        fs::OpenOptions::new()
-            .append(true)
-            .open(root.0.join("facts.json"))
-            .unwrap()
-            .write_all(b"\n")
-            .unwrap();
-        assert!(
-            load_registry_from(&dir, &root.0).is_none(),
-            "changed resource must invalidate"
-        );
-        write_registry(&dir, &root.0, &registry, &flags).unwrap();
-        assert!(load_registry_from(&dir, &root.0).is_some());
-        let cache_file = dir.join(REGISTRY_FILE_NAME);
-        let mut bytes = fs::read(&cache_file).unwrap();
-        bytes[80] ^= 0x80;
-        fs::write(&cache_file, bytes).unwrap();
-        assert!(
-            load_registry_from(&dir, &root.0).is_none(),
-            "checksum failure must invalidate"
-        );
-        // A snapshot written under another key is never trusted.
-        write_registry(&dir, &root.0, &registry, &flags).unwrap();
-        let mut other = fs::read(&cache_file).unwrap();
-        other[12] ^= 1;
-        fs::write(&cache_file, other).unwrap();
-        assert!(load_registry_from(&dir, &root.0).is_none());
+    /// Replace `dir/file_name`, atomically, with a snapshot of `serialized`.
+    pub fn write(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        fingerprint: &[u8; 32],
+        serialized: &[u8],
+    ) -> io::Result<()> {
+        write_snapshot(dir, file_name, magic, version, fingerprint, serialized)
     }
 }
+
+#[cfg(test)]
+#[path = "cache/tests.rs"]
+mod tests;

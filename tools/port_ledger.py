@@ -137,6 +137,7 @@ JAVA_ID = re.compile(r"\b(" + "|".join(sorted(ID_HOLDERS)) + r")\.([A-Z][A-Z0-9_
 NUMBER = re.compile(r"(?<![\w.])-?(?:0[xX][0-9a-fA-F_]+|\d[\d_]*\.\d[\d_]*(?:[eE][-+]?\d+)?|\d[\d_]*(?:[eE][-+]?\d+)?)"
                     r"(?:_?(?:f32|f64|i32|i64|u8|u16|u32|u64|usize|isize|[fFdDL]))?(?![\w.])")
 RUST_FN = re.compile(r"\bfn\s+([A-Za-z_]\w*)")
+RUST_ATTR_PREFIX = re.compile(r"^(?:#\[[^\]]*\]\s*)+")
 RUST_IMPL = re.compile(r"^\s*(?:unsafe\s+)?impl\b(?:\s*<.*?>)?\s+(?:(?:[\w:]+)(?:<.*?>)?\s+for\s+)?([\w:]+)")
 RUST_TRAIT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)")
 RUST_MOD = re.compile(r"(?:^|\]\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*$")
@@ -299,8 +300,11 @@ def line_of(starts, offset):
     return lo + 1
 
 
-def number_token(raw):
-    """A numeric literal's value as a canonical token, or None for a trivial one."""
+def number_token(raw, argb=True):
+    """A numeric literal's value as a canonical token, or None for a trivial one.
+
+    `argb` folds an int in 2**31..2**32 to its signed form (a colour constant);
+    a float or double constant is no colour, however large."""
     s = raw.replace("_", "")
     if re.match(r"-?0[xX]", s):
         s = re.sub(r"(i32|i64|u8|u16|u32|u64|usize|isize|L)$", "", s)
@@ -310,6 +314,9 @@ def number_token(raw):
             return None
         s = str(int(v))
     else:
+        # A floating literal (a point, an exponent or a float suffix) is no colour, from either side's source.
+        if re.search(r"[.eE]|(f32|f64|[fFdD])$", s):
+            argb = False
         s = re.sub(r"(f32|f64|i32|i64|u8|u16|u32|u64|usize|isize|[fFdDL])$", "", s)
     try:
         v = float(s)
@@ -317,7 +324,7 @@ def number_token(raw):
         return None
     if not math.isfinite(v) or abs(v) >= 1e9 and not v.is_integer():
         return None  # NaN, infinities, Float.MAX_VALUE
-    if v.is_integer() and 2 ** 31 <= v < 2 ** 32:
+    if argb and v.is_integer() and 2 ** 31 <= v < 2 ** 32:
         v -= 2 ** 32  # an ARGB colour: Java's int is Rust's u32 (0xFF000000 is -16777216)
         s = str(int(v))
     if not v.is_integer() and any(abs(v * k / math.pi - round(v * k / math.pi)) < 1e-5 and round(v * k / math.pi) != 0
@@ -339,6 +346,7 @@ def canonical_float(v):
 
 
 MAP_DIR = ROOT / "tools" / "port_map"
+MAP_STALE_BASELINE = MAP_DIR / "known-stale.txt"
 # Why a vanilla method or class needs no port of its own (`skip:<reason>` in the verdict map).
 SKIP_REASONS = {
     "java": "Java plumbing Rust doesn't need: codecs, builders, collections, caches, JIT-minded optimisations",
@@ -710,7 +718,7 @@ def parse_class_bytes(item):
                 elif rest.startswith("f:"):
                     import struct as _s
                     v = _s.unpack(">f", bytes.fromhex(rest[2:]))[0]
-                    t2 = number_token(canonical_float(v))
+                    t2 = number_token(canonical_float(v), argb=False)
                     if t2:
                         m["tokens"].add(t2)
                 elif rest.startswith("d:"):
@@ -725,7 +733,7 @@ def parse_class_bytes(item):
                                        if _s.unpack(">f", _s.pack(">f", float(t)))[0] == v)
                         if float(spelled) != v:
                             m["promoted"].add(canonical_float(float(spelled)).lstrip("-"))  # `y - 0.04`: no sign
-                    t2 = number_token(canonical_float(v))
+                    t2 = number_token(canonical_float(v), argb=False)
                     if t2:
                         m["tokens"].add(t2)
                 elif rest.startswith(("i:", "l:")):
@@ -761,8 +769,15 @@ def default_jars():
 # ---- Rust ---------------------------------------------------------------------------------------------
 
 
+def rust_path(path, root=None):
+    """Keep ledger paths as UTF-8 strings; round-trip Git's bytes for POSIX file access."""
+    if os.name != "nt":
+        path = os.fsdecode(path.encode("utf-8", errors="surrogateescape"))
+    return (ROOT if root is None else Path(root)) / path
+
+
 def parse_rust(path):
-    text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+    text = rust_path(path).read_text(encoding="utf-8", errors="replace")
     code, comments, strings = blank_rust(text)
     starts = line_starts(text)
     lines_raw = text.split("\n")
@@ -783,6 +798,7 @@ def parse_rust(path):
             paren = max(0, paren - 1)
         elif c == "{":
             header = " ".join(code[seg_start:i].split())
+            header_no_attr = RUST_ATTR_PREFIX.sub("", header)
             m = RUST_FN.search(header)
             impl_type = next((s[1] for s in reversed(scopes) if s[0] in ("impl", "trait")), None)
             if m and "=" not in header[:m.start()]:
@@ -808,15 +824,15 @@ def parse_rust(path):
                 }
                 fns.append(fn)
                 scopes.append(("fn", fn))
-            elif RUST_IMPL.match(header) and "fn " not in header:
-                scopes.append(("impl", RUST_IMPL.match(header).group(1).split("::")[-1]))
-                pair = RUST_IMPL_FOR.match(header)
+            elif RUST_IMPL.match(header_no_attr) and "fn " not in header_no_attr:
+                scopes.append(("impl", RUST_IMPL.match(header_no_attr).group(1).split("::")[-1]))
+                pair = RUST_IMPL_FOR.match(header_no_attr)
                 if pair:
                     trait_impls.append((pair.group(1).split("::")[-1], pair.group(2).split("::")[-1]))
             elif RUST_STRUCT.search(header) and "fn " not in header and not any(s[0] == "fn" for s in scopes):
                 scopes.append(("struct", (RUST_STRUCT.search(header).group(1), i)))
-            elif RUST_TRAIT.match(header):
-                scopes.append(("trait", RUST_TRAIT.match(header).group(1)))
+            elif RUST_TRAIT.match(header_no_attr):
+                scopes.append(("trait", RUST_TRAIT.match(header_no_attr).group(1)))
             elif RUST_MOD.match(header):
                 scopes.append(("mod", RUST_MOD.match(header).group(1)))
             else:
@@ -1001,8 +1017,9 @@ def parse_rust(path):
 
 
 def rust_files():
-    out = subprocess.run(["git", "ls-files", "crates/*.rs", "launcher/*.rs"], cwd=ROOT, capture_output=True, text=True).stdout
-    return [f for f in out.split() if f.endswith(".rs")]
+    out = subprocess.run(["git", "ls-files", "-z", "crates/*.rs", "launcher/*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    return [f for f in out.split("\0") if f.endswith(".rs")]
 
 
 # ---- Build --------------------------------------------------------------------------------------------
@@ -1339,7 +1356,7 @@ def build(sources, jars, jobs):
                     if not cp:
                         # Only the pinned version can call a citation stale. An unknown class is no evidence
                         # of a rename: Java's Math/Number/UUID, JOML's Matrix4f/Quaternion, authlib and
-                        # Horizon's own types (Ranges, Game, its snake_case helpers) are not vanilla 26.3
+                        # Horizon's own types (Ranges, Game, its snake_case helpers) are not vanilla
                         # classes, so citing one says nothing about whether vanilla had it. When its class
                         # is in the index but the method is not, the method is a real rename candidate.
                         continue
@@ -1657,7 +1674,7 @@ def build(sources, jars, jobs):
         verdict = row["verdict"]
         if verdict == "home":
             files_ = [f.strip() for f in row["where"].split(",") if f.strip()]
-            bad = [f for f in files_ if not (ROOT / f).is_file()]
+            bad = [f for f in files_ if not rust_path(f).is_file()]
             if bad:
                 map_problems.append({**row, "problem": "no file " + ", ".join(bad)})
             map_homes[cp] += [f for f in files_ if f not in bad]
@@ -2712,25 +2729,27 @@ def changed_ranges(base):
     mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if mb.returncode:
         sys.exit(f"No merge base with {base}: {mb.stderr.strip()}")
-    diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
-                          cwd=ROOT, capture_output=True, text=True).stdout
+    diff = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
+        cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+    ).stdout
     ranges, path = defaultdict(list), None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            path = line[6:].removesuffix("\t") if line.startswith("+++ b/") else None
         elif line.startswith("@@") and path and path.endswith(".rs"):
             m = re.search(r"\+(\d+)(?:,(\d+))?", line)
             start, n = int(m.group(1)), int(m.group(2) or 1)
             ranges[path].append((start, start + max(n, 1) - 1))
     # A brand-new, untracked source file is uncommitted work too: cover the whole file so cmd_check
     # sees every fn in it. Keep the same crates/launcher scope as the diff above.
-    new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "*.rs"],
-                         cwd=ROOT, capture_output=True, text=True).stdout
-    for path in new.splitlines():
+    new = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    for path in new.split("\0"):
         if not path.endswith(".rs") or not (path.startswith("crates/") or path.startswith("launcher/")):
             continue
         try:
-            count = len((ROOT / path).read_text(encoding="utf-8").splitlines())
+            count = len(rust_path(path).read_text(encoding="utf-8").splitlines())
         except OSError:
             continue
         ranges[path].append((1, max(count, 1)))
@@ -2758,7 +2777,7 @@ def build_at(rev, led):
 def cmd_check(led, base, compare, as_json):
     mb, ranges = changed_ranges(base)
     changed = {p for p in ranges}
-    newest = max(((ROOT / p).stat().st_mtime for p in changed if (ROOT / p).exists()), default=0)
+    newest = max((p.stat().st_mtime for p in map(rust_path, changed) if p.exists()), default=0)
     if newest > LEDGER.stat().st_mtime:
         print("The ledger is older than your changes; rebuilding...", file=sys.stderr)
         led = build(led["sources"], led.get("jars", []), os.cpu_count())
@@ -2910,6 +2929,212 @@ function cov() {
 cov(); search();
 </script></body></html>
 """
+
+
+def _parse_rust_decls_at(root_and_path):
+    """Lightweight Rust fn-declaration scan for map-check --rust-only: returns (rel_path, set[(owner, name)]).
+
+    Uses the same brace/header scan as parse_rust without analyzing function bodies, and records both the
+    target type and trait name for `impl Trait for Type` blocks so either owner spelling matches.
+    """
+    root_str, rel_path = root_and_path
+    text = rust_path(rel_path, root_str).read_text(encoding="utf-8", errors="replace")
+    code, _, _ = blank_rust(text)
+    decls = set()
+    scopes = []
+    seg_start = 0
+    paren = 0
+    i, n = 0, len(code)
+    while i < n:
+        c = code[i]
+        if c == "(" or c == "[":
+            paren += 1
+        elif c == ")" or c == "]":
+            paren = max(0, paren - 1)
+        elif c == "{":
+            header = " ".join(code[seg_start:i].split())
+            header_no_attr = RUST_ATTR_PREFIX.sub("", header)
+            m = RUST_FN.search(header)
+            impl_owners = next((s[1] for s in reversed(scopes) if s[0] in ("impl", "trait")), ())
+            if m and "=" not in header[:m.start()]:
+                fname = m.group(1)
+                if impl_owners:
+                    for ow in impl_owners:
+                        decls.add((ow, fname))
+                else:
+                    decls.add(("", fname))
+                scopes.append(("fn", fname))
+            elif RUST_IMPL.match(header_no_attr) and "fn " not in header_no_attr:
+                owners = [RUST_IMPL.match(header_no_attr).group(1).split("::")[-1]]
+                pair = RUST_IMPL_FOR.match(header_no_attr)
+                if pair:
+                    trait_name = pair.group(1).split("::")[-1]
+                    if trait_name not in owners:
+                        owners.append(trait_name)
+                scopes.append(("impl", tuple(owners)))
+            elif RUST_TRAIT.match(header_no_attr):
+                scopes.append(("trait", (RUST_TRAIT.match(header_no_attr).group(1),)))
+            else:
+                scopes.append(("block", None))
+            seg_start = i + 1
+        elif c == "}":
+            if scopes:
+                scopes.pop()
+            seg_start = i + 1
+        elif c == ";" and paren == 0:
+            seg_start = i + 1
+        i += 1
+    return rel_path, decls
+
+
+def read_stale_baseline(path):
+    """Read known-stale verdict-map rows: `<rel_tsv_path>\\t<vanilla>\\t<where>`, ignoring blank/comment lines."""
+    entries = set()
+    if path is None or not Path(path).is_file():
+        return entries
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = [x.strip() for x in line.split("\t")]
+        if len(parts) >= 3:
+            entries.add((parts[0], parts[1], parts[2]))
+    return entries
+
+
+def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
+    """Verify verdict-map rows point at existing Rust files that declare the named fn, without a built ledger.
+
+    Respects the impl/trait owner when `file::Owner::fn` gives one; `file::fn` matches any fn of that name
+    in `file`. Returns a dict with `rows`, `errors`, `warnings`, and `stale_baseline`.
+    """
+    checking_all = not paths
+    tsv_paths = [Path(p) for p in paths] if paths else (sorted(MAP_DIR.glob("*.tsv")) if MAP_DIR.is_dir() else [])
+    root_resolved = ROOT.resolve()
+
+    def rel_tsv(p):
+        resolved = p.resolve()
+        try:
+            return resolved.relative_to(root_resolved).as_posix()
+        except ValueError:
+            return p.as_posix()
+
+    parsed_rows = []
+    files_needed = set()
+    checked_files = set()
+    for path in tsv_paths:
+        src_file = rel_tsv(path)
+        checked_files.add(src_file)
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = [x.strip() for x in line.split("\t")] + ["", "", ""]
+            vanilla, verdict, where = parts[0], parts[1], parts[2]
+            parsed_rows.append((src_file, n, vanilla, verdict, where))
+            if verdict in ("port", "inline"):
+                file_, sep, rest = where.partition("::")
+                if sep and file_ and rest and rust_path(file_).is_file():
+                    files_needed.add(file_)
+
+    decls_by_file = {}
+    if files_needed:
+        work = [(str(ROOT), f) for f in sorted(files_needed)]
+        worker_count = jobs if jobs is not None else (os.cpu_count() or 1)
+        if len(work) >= 32 and worker_count > 1:
+            with ProcessPoolExecutor(max_workers=worker_count) as ex:
+                for rel_path, decls in ex.map(_parse_rust_decls_at, work):
+                    decls_by_file[rel_path] = decls
+        else:
+            for item in work:
+                rel_path, decls = _parse_rust_decls_at(item)
+                decls_by_file[rel_path] = decls
+
+    baseline = read_stale_baseline(baseline_path)
+    matched_baseline = set()
+    errors, warnings = [], []
+
+    def record(src_file, line_no, vanilla, where, problem):
+        key_tuple = (src_file, vanilla, where)
+        item = {"src": f"{src_file}:{line_no}", "file": src_file, "line": line_no,
+                "vanilla": vanilla, "where": where, "problem": problem}
+        if key_tuple in baseline:
+            matched_baseline.add(key_tuple)
+            warnings.append(item)
+        else:
+            errors.append(item)
+
+    for src_file, n, vanilla, verdict, where in parsed_rows:
+        valid_verdict = (
+            verdict in ("port", "inline", "missing", "home")
+            or (verdict.startswith("skip:") and verdict[5:] in SKIP_REASONS)
+        )
+        if not valid_verdict:
+            record(src_file, n, vanilla, where, f"unknown verdict {verdict!r}")
+            continue
+        if verdict == "home":
+            files_ = [f.strip() for f in where.split(",") if f.strip()]
+            if not files_:
+                record(src_file, n, vanilla, where, "empty home file list")
+                continue
+            bad = [f for f in files_ if not rust_path(f).is_file()]
+            if bad:
+                record(src_file, n, vanilla, where, "missing file " + ", ".join(bad))
+            continue
+        if verdict not in ("port", "inline"):
+            continue
+        file_, sep, rest = where.partition("::")
+        if not sep or not file_ or not rest:
+            record(src_file, n, vanilla, where, f"malformed where {where!r}")
+            continue
+        owner, _, fname = rest.rpartition("::")
+        if not fname:
+            record(src_file, n, vanilla, where, f"malformed where {where!r}")
+            continue
+        if not rust_path(file_).is_file():
+            record(src_file, n, vanilla, where, f"missing file {file_}")
+            continue
+        decls = decls_by_file.get(file_, set())
+        if owner:
+            if (owner, fname) not in decls:
+                actual_owners = sorted({ow for ow, fn in decls if fn == fname})
+                if actual_owners:
+                    found = ", ".join(ow or "<free>" for ow in actual_owners)
+                    record(src_file, n, vanilla, where, f"no fn {owner}::{fname} in {file_} (found under: {found})")
+                else:
+                    record(src_file, n, vanilla, where, f"no fn {fname} in {file_}")
+        else:
+            if not any(fn == fname for _, fn in decls):
+                record(src_file, n, vanilla, where, f"no fn {fname} in {file_}")
+
+    stale_baseline = []
+    for entry in sorted(baseline):
+        if (checking_all or entry[0] in checked_files) and entry not in matched_baseline:
+            stale_baseline.append({"file": entry[0], "vanilla": entry[1], "where": entry[2]})
+
+    return {
+        "rows": len(parsed_rows),
+        "errors": errors,
+        "warnings": warnings,
+        "stale_baseline": stale_baseline,
+    }
+
+
+def cmd_map_rust_check(paths, baseline=None, no_baseline=False, as_json=False, jobs=None):
+    baseline_path = None if no_baseline else (Path(baseline) if baseline else (MAP_STALE_BASELINE if MAP_STALE_BASELINE.is_file() else None))
+    result = check_port_map_rust(paths, baseline_path=baseline_path, jobs=jobs)
+    if as_json:
+        print(json.dumps(result, indent=1))
+    else:
+        for w in result["warnings"]:
+            print(f"warning: {w['src']} {w['vanilla']}: {w['problem']} (known stale)", file=sys.stderr)
+        for e in result["errors"]:
+            print(f"error: {e['src']} {e['vanilla']}: {e['problem']}", file=sys.stderr)
+        for s in result["stale_baseline"]:
+            print(f"error: stale baseline entry (now passes or removed): {s['file']}\t{s['vanilla']}\t{s['where']}",
+                  file=sys.stderr)
+        print(f"{result['rows']} rows checked: {len(result['errors'])} errors, "
+              f"{len(result['warnings'])} known-stale warnings, "
+              f"{len(result['stale_baseline'])} stale baseline entries.")
+    return 1 if (result["errors"] or result["stale_baseline"]) else 0
 
 
 def cmd_map_check(led, paths):
@@ -3108,8 +3333,14 @@ def main():
     g.add_argument("--package")
     g.add_argument("--limit", type=int, default=50)
     sub.add_parser("report")
-    mc = sub.add_parser("map-check", help="check verdict-map files against the last build, without rebuilding")
-    mc.add_argument("paths", nargs="+")
+    mc = sub.add_parser("map-check", parents=[query_flags],
+                        help="check verdict-map files against the last build, or against Rust files alone (--rust-only)")
+    mc.add_argument("paths", nargs="*", help="verdict-map .tsv files (default: tools/port_map/*.tsv)")
+    mc.add_argument("--rust-only", action="store_true",
+                    help="verify each row's Rust file exists and declares the named fn, without a built ledger")
+    mc.add_argument("--baseline", help="known-stale baseline file (default: tools/port_map/known-stale.txt if present)")
+    mc.add_argument("--no-baseline", action="store_true", help="ignore the known-stale baseline and fail on every problem")
+    mc.add_argument("--jobs", type=int, default=os.cpu_count())
     t = sub.add_parser("todo", parents=[query_flags], help="the next methods with no answer, for the verdict map (tools/port_map)")
     t.add_argument("--package", help="e.g. world/entity/animal")
     t.add_argument("--limit", type=int, default=150, help="about this many methods, whole classes at a time")
@@ -3143,6 +3374,9 @@ def main():
               + ", ".join(f"{k} {v}" for k, v in Counter(gg['kind'] for gg in led['gaps']).most_common())
               + f" -> {LEDGER}")
         return
+    if args.cmd == "map-check" and args.rust_only:
+        sys.exit(cmd_map_rust_check(args.paths, baseline=args.baseline, no_baseline=args.no_baseline,
+                                    as_json=args.json, jobs=args.jobs))
     led = load()
     if args.cmd == "where":
         cmd_where(led, args.query, args.json)
@@ -3163,7 +3397,7 @@ def main():
     elif args.cmd == "diff":
         cmd_diff(led, args.other, args.json)
     elif args.cmd == "map-check":
-        cmd_map_check(led, args.paths)
+        cmd_map_check(led, args.paths or [str(p) for p in sorted(MAP_DIR.glob("*.tsv"))])
     elif args.cmd == "todo":
         cmd_todo(led, args.package, args.limit, args.after, args.json)
     elif args.cmd == "check":

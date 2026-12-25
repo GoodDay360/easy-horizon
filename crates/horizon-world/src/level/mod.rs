@@ -57,7 +57,7 @@
 //! # Integration sketch
 //!
 //! ```ignore
-//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, Ticks, flags};
+//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, PlacementSource, Ticks, flags};
 //!
 //! struct GameLevel { chunks: Chunks, random: LegacyRandom, time: i64, events: Vec<LevelEvent> }
 //! impl level::BlockEntityNeighbors for GameLevel {}
@@ -95,7 +95,7 @@
 //!
 //! // Player actions:
 //! behaviours.place_block(&mut level, &mut ticks, &PlaceContext { clicked_pos, face, hit, inside: false,
-//!     yaw, pitch, sneaking, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
+//!     source: PlacementSource::Player { yaw, pitch, sneaking }, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
 //! let state = level.block_state(pos);
 //! let block_hit = horizon_core::geometry::BlockHit { block: pos, direction: face, location: hit, inside: false };
 //! behaviours.use_without_item(&mut level, &mut ticks, state, block_hit, player_context);
@@ -118,7 +118,7 @@ use horizon_core::{
     connection_kind::ConnectionKind, dimension::Dimension, neighbour_update::NeighbourUpdate,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     path::Path,
     sync::Arc,
@@ -134,9 +134,11 @@ pub mod ticks;
 mod block_maps;
 mod bonemeal;
 mod buckets;
+pub mod change_cause;
 mod creaking;
 mod falling;
 mod feature_world;
+pub mod flip;
 mod fluids;
 mod growth;
 mod hooks;
@@ -164,6 +166,8 @@ mod timeline;
 mod update;
 mod weather;
 
+#[cfg(test)]
+mod client_write_tests;
 #[cfg(test)]
 #[path = "tests/connections.rs"]
 mod connection_tests;
@@ -230,7 +234,7 @@ pub enum LandingWrite {
 }
 pub use interact::{InteractionResult, PlayerContext, PlayerEffect, UseBranch, hit_slot};
 pub use pistons::{BlockEventData, MovingPiston};
-pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview};
+pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview, PlacementSource};
 pub use portal::PortalShape;
 pub use states::{BlockId, PropKey, StateTable};
 pub use tick::{Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate};
@@ -286,6 +290,15 @@ pub fn register_sea_level(level: LevelKey, sea_level: i32) {
         .insert(level, sea_level);
 }
 
+/// Removes one level's registered sea level, as a runtime level is unpublished: a later
+/// open of the same id must not inherit the previous generator's sea level.
+pub fn remove_sea_level(level: LevelKey) {
+    SEA_LEVELS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&level);
+}
+
 /// The sea level a mod's level was registered with, if it has one.
 pub fn registered_sea_level(level: LevelKey) -> Option<i32> {
     SEA_LEVELS
@@ -315,6 +328,8 @@ pub struct GameRules {
     /// `fire_spread_radius_around_player`: -1 spreads everywhere.
     pub fire_spread_radius_around_player: i32,
     pub spread_vines: bool,
+    /// `tnt_explodes`: off, `TntBlock.prime` lights no fuse.
+    pub tnt_explodes: bool,
 }
 impl Default for GameRules {
     fn default() -> Self {
@@ -329,6 +344,7 @@ impl Default for GameRules {
             spawn_monsters: true,
             fire_spread_radius_around_player: 128,
             spread_vines: true,
+            tnt_explodes: true,
         }
     }
 }
@@ -407,18 +423,22 @@ pub enum LevelEvent {
         state: BlockStateId,
         feature: Arc<str>,
     },
-    /// `TntBlock.prime`: spawn primed TNT at `pos`. The push angle is drawn
-    /// by `new PrimedTnt` only on the successful path, so it belongs to the
-    /// client handler after the rule check, not here.
-    PrimeTnt { pos: BlockPos },
+    /// `TntBlock.prime`: spawn primed TNT at `pos`, pushed along `rot`
+    /// (radians, drawn from the level random by `new PrimedTnt` as the prime
+    /// happens, after the rule check). The primed sound and
+    /// game event follow as their own events. Only a prime that succeeded is
+    /// announced; each caller removes the block as vanilla's does.
+    PrimeTnt { pos: BlockPos, rot: f64 },
     /// Block-entity or entity side effects the caller implements: `"dispense"`
     /// (dispenser/dropper/crafter scheduled tick), `"brushable"` (a suspicious
     /// block's scheduled tick: `checkReset`), `"hatch"` (frogspawn
     /// hatched into tadpoles; the block is already destroyed), `"portal_spawn"`
     /// (a nether portal won its zombified piglin roll; the caller checks
     /// `anyPlayerCloseEnoughForSpawning` and spawns below the portal),
-    /// `"golem"` (a carved pumpkin was placed; the caller builds the golem
-    /// its blocks complete).
+    /// `"golem"` (a carved pumpkin or `#horizon:golem_heads` block was placed;
+    /// the caller builds the golem its blocks complete), `"wither"` (a wither
+    /// skeleton skull was placed by a placement; the caller checks the
+    /// wither pattern).
     BlockEvent {
         pos: BlockPos,
         state: BlockStateId,
@@ -487,12 +507,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         vanilla
     }
-
     /// `WorldBorder.isWithinBounds(BlockPos)` for block movement.
     fn within_world_border(&self, _pos: BlockPos) -> bool {
         true
     }
-
     /// Whether a hopper may pick up this dropped item stack. The default allows.
     fn allow_hopper_pickup_item(&self, _pos: BlockPos, _item: &str, _count: u32) -> bool {
         true
@@ -546,6 +564,17 @@ pub trait LevelAccess: BlockEntityNeighbors {
         true
     }
     fn allow_block_burn(&self, _pos: BlockPos) -> bool {
+        true
+    }
+    /// Whether the big dripleaf `state` at `pos` may take `tilt` (`unstable` under an entity
+    /// standing on it, `full` from a projectile) because of the entity with id `entity`.
+    fn allow_big_dripleaf_tilt(
+        &self,
+        _pos: BlockPos,
+        _state: BlockStateId,
+        _tilt: &'static str,
+        _entity: u32,
+    ) -> bool {
         true
     }
     /// Select or cancel the feature a block is about to grow into; `None` when
@@ -658,6 +687,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> bool {
         true
     }
+    /// Whether piston moves disable vanilla rail duplication (`server.toml` `[exploits]
+    /// disable_rail_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_rail_duplication(&self) -> bool {
+        false
+    }
+    /// Whether piston moves disable vanilla carpet duplication (`server.toml` `[exploits]
+    /// disable_carpet_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_carpet_duplication(&self) -> bool {
+        false
+    }
+    /// Whether piston moves disable vanilla TNT entity duplication (`server.toml` `[exploits]
+    /// disable_tnt_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_tnt_duplication(&self) -> bool {
+        false
+    }
     /// Observe the piston at `piston` having pushed the blocks `push` one step
     /// `direction` and destroyed `destroy`, at the end of
     /// `PistonBaseBlock.moveBlocks`, after the neighbour updates. The default
@@ -708,17 +752,22 @@ pub trait LevelAccess: BlockEntityNeighbors {
         false
     }
     /// Observe `BlockState.handleNeighborChanged` before the block handles it,
-    /// with the level's `ticks`, as vanilla's `neighborChanged` gets the level
-    /// itself (a diode schedules its tick there). The default does nothing;
-    /// implementations must not alter the update queue.
+    /// with the level's `ticks`, as vanilla's `neighborChanged` gets the mutable
+    /// level itself (a part may read signals, schedule ticks, or write blocks
+    /// immediately). Any follow-up neighbour updates from `Behaviours::set_block`
+    /// queue onto the active `NeighborUpdater` and stay bounded by `updater.max`.
+    /// Returns `true` when a listener ran so the caller can re-check whether the
+    /// block at `pos` changed before running vanilla handling on `state`. The
+    /// default does nothing and returns `false`.
     fn observe_neighbor_changed(
-        &self,
+        &mut self,
         _ticks: &mut Ticks,
         _pos: BlockPos,
         _state: BlockStateId,
         _changed: BlockId,
         _moved: bool,
-    ) {
+    ) -> bool {
+        false
     }
     /// Whether the block `state` must not run its template's own behaviour now: a mod block
     /// whose mod is installed and switched off. Its hooks are off, and the template's ticks,
@@ -740,6 +789,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _ticks: &mut Ticks,
         _pos: BlockPos,
         _state: &mut BlockStateId,
+        _handled: &mut bool,
+    ) {
+    }
+    /// `BlockBehaviour.onPlace` from `LevelChunk.setBlockState` on a server, before the placed
+    /// block's own `onPlace` runs. The level may change blocks (`Behaviours::set_block` with
+    /// `ticks`); setting `handled` skips the block's own `onPlace`. A level that changed the block
+    /// without setting `handled` must put the block's state as it is now in `state`: the block's
+    /// own `onPlace` then runs only if it is still the placed block. The default does nothing.
+    fn before_on_place(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: &mut BlockStateId,
+        _old: BlockStateId,
+        _moved: bool,
         _handled: &mut bool,
     ) {
     }
@@ -812,6 +876,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _new: &mut Option<BlockStateId>,
     ) {
     }
+    /// An item's placement source override, before `BlockPlaceContext` resolves
+    /// the target. `None` retains the source of the original click.
+    fn placement_source(&self, _context: &PlacementContext) -> Option<PlacementSource> {
+        None
+    }
     /// `Block.getStateForPlacement(BlockPlaceContext)` for the block whose
     /// default state is `state`, before the block computes the state it is
     /// placed in: a native mod chooses it for its own blocks (a block that
@@ -825,6 +894,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
     #[allow(clippy::option_option)]
     fn before_state_for_placement(
         &self,
+        _ticks: &Ticks,
         _state: BlockStateId,
         _context: &PlacementContext,
         _fluid: FluidState,
@@ -839,6 +909,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// default does nothing.
     fn before_can_survive(
         &self,
+        _ticks: &Ticks,
         _pos: BlockPos,
         _state: BlockStateId,
         _survives: &mut Option<bool>,
@@ -957,6 +1028,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn before_smoke_source(&self, _state: BlockStateId, _smoke: &mut Option<bool>) {}
     /// `getBlockState`. Unloaded or out-of-bounds positions read as air.
     fn block_state(&self, pos: BlockPos) -> BlockStateId;
+    /// The six cardinal neighbour block states of `pos` in [`Direction::ALL`] order.
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        Direction::ALL.map(|d| self.block_state(update::rel(pos, d)))
+    }
     /// Storage write (`LevelChunkSection.setBlockState`). Returns the previous
     /// state, or None when nothing could be stored (unloaded chunk).
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId>;
@@ -1022,6 +1097,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn infiniburn(&self) -> Option<&data::BlockSet> {
         None
     }
+    /// `#horizon:golem_heads` resolved once for this level; `None` leaves vanilla carved pumpkins as the only heads.
+    fn golem_heads(&self) -> Option<&data::BlockSet> {
+        None
+    }
     /// The level's dimension type.
     fn dimension_type(&self) -> &DimensionFacts {
         DimensionFacts::of_level(self.level_key())
@@ -1041,6 +1120,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// attribute).
     fn increased_fire_burnout(&self, _pos: BlockPos) -> bool {
         false
+    }
+    /// The `CREAKING_ACTIVE` environment attribute at `pos`
+    /// (`Level.environmentAttributes().getValue(CREAKING_ACTIVE, pos)`), sampled
+    /// through the dimension, biome and timeline layers. None when the level
+    /// samples no environment attributes: the caller then reads the built-in
+    /// day timeline's window.
+    fn creaking_active(&self, _pos: BlockPos) -> Option<bool> {
+        None
     }
     /// `Level.isUnobstructed(state, pos, context)`: whether the state's
     /// collision shape at `pos` would intersect an entity.
@@ -1068,6 +1155,12 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// the container at `pos`: someone has it open (a double chest's menu
     /// counts for both halves; a copper golem's open chest too).
     fn container_open(&self, _pos: BlockPos) -> bool {
+        false
+    }
+    /// `Level.getBlockEntity(pos) instanceof Container`
+    /// (`JukeboxBlockEntity.isInPlaylistMode`): whether a container block
+    /// entity lives at `pos`. The default has none.
+    fn block_entity_is_container(&self, _pos: BlockPos) -> bool {
         false
     }
     /// `ContainerOpenersCounter.recheckOpenCount` for the chest or ender chest
@@ -1314,6 +1407,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// LevelChunk.setBlockState does. The actual state is supplied; an existing
     /// valid same-block instance must survive. Defaults to no additional factory.
     fn ensure_block_entity(&mut self, _pos: BlockPos, _state: BlockStateId) {}
+    /// The block entity of the second half `Block.setPlacedBy` puts beside a placed block (a door's
+    /// upper half), which `LevelChunk.setBlockState` makes as for any `EntityBlock`. The placed
+    /// position's own is made by the caller of the placement.
+    fn ensure_companion_block_entity(&mut self, _pos: BlockPos, _state: BlockStateId) {}
     /// EntityBlock class identity, independent of whether this particular
     /// state's factory creates an instance (e.g. an empty machine cage).
     fn has_native_block_entity(&self, _state: BlockStateId) -> bool {
@@ -1322,13 +1419,17 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// Whether a block entity a mod made lives at `pos` (`native_block_entity`),
     /// whatever its block's template: it is removed with its block, as for a
     /// template that has one, and a piston moves it only when the block's
-    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]).
+    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]),
+    /// except a push-only block pushed in line, which moves with it unasked
+    /// when it can be carried ([`Self::piston_block_entity_carriable`]).
     fn has_mod_block_entity(&self, _pos: BlockPos) -> bool {
         false
     }
     /// The `piston_carries_block_entity` hook (Horizon's own) for the block
-    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, for a block that got
-    /// past its push reaction: `Some(false)` keeps it in place, `Some(true)`
+    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, only on the
+    /// tableswitch's default branch (IMMOVEABLE, POPPED and PUSH return before it; PUSH
+    /// in line still meets [`Self::piston_block_entity_carriable`]): `Some(false)`
+    /// keeps it in place, `Some(true)`
     /// lets a piston move it with its block entity, and `None` keeps
     /// vanilla's rule (a block with a block entity does not move). The default
     /// answers `None`.
@@ -1338,6 +1439,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _state: BlockStateId,
     ) -> Option<bool> {
         None
+    }
+    /// Whether the block entity at `pos` can be taken out and carried by a
+    /// moving piston without losing position-owned data: a live owned
+    /// payload that is not out for its own tick. This is the guard behind a
+    /// `Some(true)` answer above, and it is also applied to a push-only
+    /// block pushed in line, which moves without the carries hook being
+    /// asked. The default is `true`: levels that hold no block entities, or
+    /// hold them live, have nothing the carry would lose.
+    fn piston_block_entity_carriable(&self, _pos: BlockPos, _state: BlockStateId) -> bool {
+        true
     }
     /// Take the block entity at `from` out of the level with its
     /// attachments, running none of its removal side effects, for the moving
@@ -1372,6 +1483,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn biome_name(&self, _pos: BlockPos) -> Option<&str> {
         None
     }
+    /// The climate of the biome at `pos` from the level's own biomes. A client on a server has
+    /// no worldgen features to look it up in and answers rain and snow from this.
+    fn biome_temperature(
+        &self,
+        _pos: BlockPos,
+    ) -> Option<crate::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        None
+    }
     /// World seed (`WorldGenLevel.getSeed`) for seed-derived feature noise.
     fn world_seed(&self) -> i64 {
         0
@@ -1381,6 +1500,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn day_time(&self) -> i64 {
         6000
     }
+    /// `EnvironmentAttributes.EYEBLOSSOM_OPEN` at `pos`
+    /// (`EyeblossomBlock.tryChangingState`, `FlowerPotBlock.randomTick`):
+    /// `Some(true)` opens, `Some(false)` closes, `None` (`TriState.DEFAULT`,
+    /// outside the day timeline) leaves the flower as it is. The default is
+    /// the built-in `minecraft:day` timeline's window (12600..23401); a level
+    /// sampling its own environment attributes — a data pack's timeline,
+    /// biome or dimension layer included — overrides it.
+    fn eyeblossom_open(&self, _pos: BlockPos) -> Option<bool> {
+        eyeblossom_open_window(self.dimension_type(), self.day_time())
+    }
+}
+
+/// The built-in `minecraft:day` timeline's `EYEBLOSSOM_OPEN` window (open
+/// from 12600 to 23400), `None` where the timeline is absent: the answer
+/// [`LevelAccess::eyeblossom_open`]'s default gives.
+pub(crate) fn eyeblossom_open_window(facts: &DimensionFacts, day_time: i64) -> Option<bool> {
+    facts
+        .has_timeline("minecraft:day")
+        .then(|| (12600..23401).contains(&day_time.rem_euclid(24000)))
 }
 
 /// Raw brightness as `Level.getRawBrightness(pos, skyDarken)`.
@@ -1389,9 +1527,19 @@ pub fn raw_brightness<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos, sky_dar
 }
 
 /// Access only the gameplay fields needed by level behaviour tables.
-/// Both the JSON fallback and the client's typed decoder implement this.
+/// Accepted sources include the shared gameplay decoder and the client's compact projection.
 pub trait GameplayStateSource {
     fn flag(&self, name: &str) -> bool;
+    /// Deferred loaders can keep the final bit layout through to the world load.
+    fn gameplay_flags(&self) -> u32 {
+        let mut flags = 0;
+        for (name, bit) in data::state_flags::GAMEPLAY {
+            if self.flag(name) {
+                flags |= bit;
+            }
+        }
+        flags
+    }
     fn unsigned(&self, name: &str) -> u64;
     fn number(&self, name: &str) -> f64;
     fn text(&self, name: &str) -> &str;
@@ -1432,13 +1580,20 @@ pub struct Behaviours {
     pub tags: Tags,
     all_tags: HashMap<String, Arc<data::BlockSet>>,
     hot_tags: HotTags,
-    facts: Vec<StateFacts>,
+    /// Per state, equal rows kept once (see [`horizon_core::interned_table`]).
+    facts: horizon_core::interned_table::InternedTable<StateFacts>,
+    /// Per state, the reaction a piston reads: the facts' `push`, or a part's answer.
+    resolved_push: Vec<piston_reactions::CachedReaction>,
     shapes: Vec<VoxelShape>,
     shape_info: Vec<data::ShapeInfo>,
     pub fluid_tags: data::FluidTags,
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<BlockData>,
     items: HashMap<String, ItemBinding>,
+    /// Item tags (`data/minecraft/tags/item`), by tag id, for the
+    /// `ItemStack.is(TagKey)` checks block behaviour makes (the statue's
+    /// `#minecraft:axes`).
+    pub(crate) item_tags: HashMap<String, HashSet<String>>,
     potted_by_content: HashMap<BlockId, BlockId>,
     liquid_blocks: FluidBlockBindings,
     /// Uncached (position- or block-entity-dependent) collision shapes.
@@ -1468,6 +1623,25 @@ impl Behaviours {
     ) -> io::Result<Self> {
         data::load_with_gameplay(registry, resources_dir, behaviour, gameplay)
     }
+    /// [`Self::load`] with the collision shapes the game's collision registry
+    /// already resolved from `cached-collision.nbt`.
+    pub fn load_with_shapes(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_shapes(registry, resources_dir, shapes)
+    }
+    /// [`Self::load_with_gameplay`] with the collision shapes already resolved.
+    pub fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        behaviour: &serde_json::Value,
+        gameplay: &[G],
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_gameplay_and_shapes(registry, resources_dir, behaviour, gameplay, shapes)
+    }
 
     pub fn load_with_behaviour_json(
         registry: &BlockRegistry,
@@ -1493,6 +1667,18 @@ impl Behaviours {
     pub fn data(&self, state: BlockStateId) -> &BlockData {
         self.block_data(self.table.block(state))
     }
+    /// Java's `instanceof AnvilBlock` (the falling block's impact and wear;
+    /// `BlockTags.ANVIL` holds exactly vanilla's three anvils).
+    pub fn is_anvil(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::Anvil)
+    }
+    /// Java's `state.is(BlockTags.ANVIL)`: the datapack tag, which a content
+    /// block joins only by adding itself to it. Vanilla reads the tag for a
+    /// falling block's saved `HurtEntities` default and for its wear chance.
+    pub fn is_anvil_tag(&self, state: BlockStateId) -> bool {
+        self.tag("minecraft:anvil")
+            .is_some_and(|anvils| anvils.contains(self.block(state)))
+    }
     pub fn block(&self, state: BlockStateId) -> BlockId {
         self.table.block(state)
     }
@@ -1511,10 +1697,22 @@ impl Behaviours {
     pub fn item_binding(&self, item: &str) -> Option<&ItemBinding> {
         self.items.get(item)
     }
+    /// `ItemStack.is(..)` against the loaded item tags.
+    pub(crate) fn item_in_tag(&self, tag: &str, item: &str) -> bool {
+        self.item_tags
+            .get(tag)
+            .is_some_and(|members| members.contains(item))
+    }
     /// FlowerPotBlock.POTTED_BY_CONTENT: the potted flower pot block that
     /// holds plant, if any.
     pub fn potted_block(&self, plant: BlockId) -> Option<BlockId> {
         self.potted_by_content.get(&plant).copied()
+    }
+    /// Java's `state.getBlock() instanceof ChestBlock`: the class, never the
+    /// name, so a content block of a chest's template answers true and a block
+    /// whose id only ends in a chest's name does not.
+    pub fn is_chest_block(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::Chest)
     }
     pub fn tag(&self, name: &str) -> Option<&data::BlockSet> {
         self.all_tags.get(name).map(|s| &**s)
@@ -1555,6 +1753,11 @@ impl Behaviours {
     }
     pub fn is_randomly_ticking(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::RANDOM_TICKS)
+    }
+    /// Java's `instanceof ShulkerBoxBlock` (`ShulkerBoxBlockEntity`'s slots,
+    /// the dropped box's contents).
+    pub fn is_shulker_box(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::ShulkerBox)
     }
     /// Whether the exported vanilla support cache can answer for this state.
     pub fn has_cached_support(&self, state: BlockStateId) -> bool {
@@ -1625,6 +1828,19 @@ impl Behaviours {
         self.sim(level, ticks)
             .destroy_block(pos, drop, flags::UPDATE_LIMIT)
     }
+    /// `Level.destroyBlock(pos, dropResources, entity)`: [`Self::destroy_block`]
+    /// with an optional breaking entity attributed on the `minecraft:block_destroy` game event.
+    pub fn destroy_block_with_entity<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        drop: bool,
+        has_entity: bool,
+    ) -> bool {
+        self.sim(level, ticks)
+            .destroy_block_with_entity(pos, drop, has_entity, flags::UPDATE_LIMIT)
+    }
     /// `Block.dropResources(state, level, pos)`: the loot of `state` at `pos`, with what the
     /// block entity there copies into it, as `destroy_block` drops it (nothing under
     /// `doTileDrops` false), without touching the block.
@@ -1650,7 +1866,29 @@ impl Behaviours {
         source: Option<LevelEventPlayer>,
     ) -> bool {
         self.sim(level, ticks)
-            .player_destroy(pos, creative, correct_tool, source)
+            .player_destroy(pos, None, creative, correct_tool, source)
+    }
+    /// [`Self::player_destroy_block`] after the caller ran a block's own `playerWillDestroy`
+    /// steps: `will_destroy` is the state they hand on to `Block.playerWillDestroy` (the original
+    /// tripwire that shears disarmed in the world, a decorated pot cracked), which its particles
+    /// and `block_destroy` game event carry instead of the block now in the world.
+    pub fn player_destroy_block_as<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        will_destroy: BlockStateId,
+        creative: bool,
+        correct_tool: bool,
+        source: Option<LevelEventPlayer>,
+    ) -> bool {
+        self.sim(level, ticks).player_destroy(
+            pos,
+            Some(will_destroy),
+            creative,
+            correct_tool,
+            source,
+        )
     }
     /// `IceBlock.playerDestroy` after the drops: mined ice melts into water
     /// unless the tool prevents ice melting (silk touch). `destroyed` is the
@@ -1665,6 +1903,15 @@ impl Behaviours {
     ) {
         self.sim(level, ticks)
             .ice_destroyed_by_player(pos, destroyed, prevents_melting);
+    }
+    /// `BrittleIceBlock.stepOn` for an entity that may crack the ice at `pos`.
+    pub fn brittle_ice_step<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) {
+        self.sim(level, ticks).brittle_ice_step(pos);
     }
     /// `TurtleEggBlock.playerDestroy` after the drops: a mined stack of eggs
     /// loses one egg and the rest stay. `destroyed` is the state that was broken.
@@ -1742,7 +1989,6 @@ impl Behaviours {
     /// `BlockState.updateShape(level, ticks, pos, direction, neighbourPos,
     /// neighbourState, random)`: the state `state` at `pos` would take after its
     /// neighbour in `direction` became `neighbour` (ticks it requests are queued).
-    #[allow(clippy::too_many_arguments)]
     pub fn update_shape<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -1959,6 +2205,7 @@ impl Behaviours {
     }
     /// `BigDripleafBlock.entityInside` for an entity whose box is inside
     /// `pos`: whether it is on the ground and its feet's y (`canEntityTilt`).
+    /// `entity` is its id.
     pub fn entity_on_big_dripleaf<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -1966,19 +2213,22 @@ impl Behaviours {
         pos: BlockPos,
         on_ground: bool,
         feet_y: f64,
+        entity: u32,
     ) {
         self.sim(level, ticks)
-            .big_dripleaf_entity_inside(pos, on_ground, feet_y);
+            .big_dripleaf_entity_inside(pos, on_ground, feet_y, entity);
     }
     /// `BigDripleafBlock.onProjectileHit`: true when a projectile hit a leaf.
-    /// Unlike entityInside, this tilts powered leaves too.
+    /// Unlike entityInside, this tilts powered leaves too. `projectile` is its id.
     pub fn big_dripleaf_projectile_hit<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        projectile: u32,
     ) -> bool {
-        self.sim(level, ticks).big_dripleaf_projectile_hit(pos)
+        self.sim(level, ticks)
+            .big_dripleaf_projectile_hit(pos, projectile)
     }
     /// `BellBlock.onProjectileHit` for a projectile that hit `face` of the
     /// block at `pos` at height `hit_y`. False when the block is not a bell
@@ -2030,6 +2280,14 @@ impl Behaviours {
     ) -> i32 {
         self.sim(level, ticks).best_neighbor_signal(pos)
     }
+    pub fn best_own_or_neighbor_signal<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) -> i32 {
+        self.sim(level, ticks).best_own_or_neighbor_signal(pos)
+    }
     /// `BlockState.onProjectileHit` of a target block (`TargetBlock`) hit by
     /// a projectile at `location` on the face with normal `face`; `arrow`
     /// for an `AbstractArrow`. Returns the output strength, or None when the
@@ -2053,9 +2311,20 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     pub b: &'a Behaviours,
     pub level: &'a mut L,
     pub ticks: &'a mut Ticks,
+    /// Optional read-only ticks used for signal inputs (`comparator_outputs`,
+    /// `moving_pistons`) when a dry-run query borrows live signal state while
+    /// writing any scheduled ticks into a separate scratch `Ticks`.
+    pub(crate) signal_ticks: Option<&'a Ticks>,
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `ScaffoldingBlockItem.updatePlacementContext` stepped out of bounds
+    /// above the build limit during this placement, so vanilla would have
+    /// told the placing server player (`sendBuildLimitMessage`).
+    pub scaffolding_too_high: bool,
+    /// Where `set_placed_by` is writing the second half of a placed block, whose
+    /// block entity the write makes too (`LevelAccess::ensure_companion_block_entity`).
+    pub(crate) companion: Option<BlockPos>,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2075,7 +2344,7 @@ impl<'a, L: LevelAccess + ?Sized> Sim<'a, L> {
         Signals {
             b: self.b,
             level: &*self.level,
-            ticks: &*self.ticks,
+            ticks: self.signal_ticks.unwrap_or(&*self.ticks),
             wire_signal_off: self.wire_signal_off.get(),
         }
     }
@@ -2103,7 +2372,10 @@ impl Behaviours {
             b: self,
             level,
             ticks,
+            signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
+            scaffolding_too_high: false,
+            companion: None,
         }
     }
 }
@@ -2184,8 +2456,6 @@ mod dimension_key_tests {
         assert_eq!(vanilla_sea_level(custom), 63);
     }
 }
-
 #[cfg(test)]
 mod block_entity_neighbor_tests;
-
 mod piston_reactions;

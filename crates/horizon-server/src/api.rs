@@ -8,12 +8,9 @@ use crate::{
     admin::{self, Action},
     backup, engine,
     http::{self, Request, Response},
-    panel, settings, update,
+    management_tls, panel, settings, update,
 };
-use horizon_server_launch::{
-    Install,
-    config::{self, Config},
-};
+use horizon_server_launch::{Install, config::Config};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -21,13 +18,19 @@ use std::{
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 const ENDPOINT: &str = ".horizon/api.json";
+/// Environment variable overriding `[api] tls_keystore_password`.
+pub const TLS_PASSWORD_VARIABLE: &str = "HORIZON_API_TLS_KEYSTORE_PASSWORD";
+/// Where a self-signed control API keystore goes, relative to the server's folder.
+pub const GENERATED_KEYSTORE: &str = ".horizon/api-keystore.p12";
+/// The generated keystore's password, readable only by the server's own user.
+pub const GENERATED_KEYSTORE_PASSWORD: &str = ".horizon/api-keystore-password";
 /// The log lines kept for `logs` and the panel's console.
 const LOG_LINES: usize = 2000;
 /// The samples kept for the panel's graphs: 10 minutes, one a second.
@@ -74,9 +77,9 @@ pub const ROUTES: [Route; 32] = [
     Route {
         method: "GET",
         path: "/api/v1/events",
-        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default)",
+        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default; `chat_filtered` is still accepted but no longer sent: chat filtering is the chat_guard server mod's)",
         answers: "with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{\"next\": N, \"events\": [...]}`",
-        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat, messages the chat filter refused (`chat_filtered`, without their text) and deaths (the last 2000 kept)",
+        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept)",
     },
     Route {
         method: "POST",
@@ -110,14 +113,14 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/backups",
         takes: "",
-        answers: "`{\"backups\": [{\"name\", \"bytes\"}]}`",
+        answers: "`{\"backups\": [{\"name\", \"bytes\"}], \"path\": \"<folder>\"}`",
         what: "List the backups",
     },
     Route {
         method: "POST",
         path: "/api/v1/backups",
         takes: "`{\"name\": \"...\"}` (optional)",
-        answers: "`{\"name\": \"<file>\"}`",
+        answers: "`{\"name\": \"<file>\", \"path\": \"<file path>\"}`",
         what: "Back up now (a running game saves first and stays up)",
     },
     Route {
@@ -153,7 +156,7 @@ pub const ROUTES: [Route; 32] = [
         path: "/api/v1/restore",
         takes: "`{\"name\": \"<backup>\", \"dimension\": \"minecraft:the_nether\"}` (`name` must be a nonblank string; `dimension` is optional)",
         answers: "`{\"name\": \"<backup>\", \"dimension\": \"<id>\" or null}`; `400` if no backup name is given",
-        what: "Restart the game with that backup's world, or only one dimension of it (what it replaces is kept in backups/)",
+        what: "Restart the game with that backup's world, or only one dimension of it (what it replaces is kept in the backups folder)",
     },
     Route {
         method: "POST",
@@ -257,7 +260,7 @@ pub const ROUTES: [Route; 32] = [
         method: "GET",
         path: "/api/v1/config",
         takes: "",
-        answers: "`{\"config\": {...}}`: server.toml's settings by section (`api.token` hidden)",
+        answers: "`{\"config\": {...}}`: server.toml's settings by section (`api.token` and `api.tls_keystore_password` hidden)",
         what: "The settings",
     },
     Route {
@@ -306,6 +309,11 @@ pub struct State {
     pub engine_started: Option<Instant>,
     pub crashes: u32,
     pub last_crash: Option<String>,
+    /// The current engine logged vanilla's `Done (...)` line but has not passed the readiness probe yet:
+    /// it is inside the post-`Done` initial save / startup-control handover, answering only the startup
+    /// stub. Management dispatch in this window waits for the phase to flip (management.rs); before
+    /// `Done` it is refused at once. Set by the supervisor's log pump, cleared on every phase change.
+    pub done_seen: bool,
     /// The latest sample (`sample`): the game's status, RAM and CPU.
     pub sample: Value,
 }
@@ -355,6 +363,32 @@ pub struct Updates {
 }
 
 /// What the supervisor and the API threads share.
+/// Where players connect, decided once when the supervisor starts: the proxy's
+/// listener or the game's own address. A pending `server.toml` edit is applied
+/// by a restart, so it must not be advertised before that.
+#[derive(Clone, Debug)]
+pub struct Hosting {
+    /// `[server] bind`; empty means every address.
+    pub ip: String,
+    pub port: u16,
+}
+
+/// A restore accepted before it runs: the backup name, its dimension, and the checked backup folder
+/// chosen at acceptance so a later path setting cannot retarget it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRestore {
+    pub name: String,
+    pub dimension: Option<String>,
+    pub backups: PathBuf,
+}
+
+/// A backup just made and the configuration/folder that made it (for pruning the same folder).
+#[derive(Clone, Debug)]
+pub(crate) struct MadeBackup {
+    pub path: PathBuf,
+    pub config: Config,
+}
+
 pub struct Shared {
     pub dir: PathBuf,
     pub state: Mutex<State>,
@@ -363,9 +397,8 @@ pub struct Shared {
     pub restart: AtomicBool,
     /// Stop the supervisor after the engine exits; a game-issued stop leaves the API available.
     pub shutdown: AtomicBool,
-    /// The backup (and, when only one dimension comes back, its id) to put in place before the game starts
-    /// again (`restore`).
-    pub restore: Mutex<Option<(String, Option<String>)>>,
+    /// The backup selected for the next start (`restore`).
+    pub restore: Mutex<Option<PendingRestore>>,
     /// Held while a backup is written: one at a time.
     pub backing_up: Mutex<()>,
     pub started: Instant,
@@ -379,10 +412,18 @@ pub struct Shared {
     /// The event stream's events (events.rs), and the streams' wake-up.
     pub events: Mutex<crate::events::Events>,
     pub event_added: std::sync::Condvar,
+    /// Woken whenever `state.phase` changes (and notified by `set_phase` / `mark_running`), so a
+    /// management dispatch waiting out the post-`Done` startup window proceeds the moment the game
+    /// is ready instead of polling. Guarded by `state`.
+    pub phase_changed: std::sync::Condvar,
     /// The management protocol's connections, which its notifications go to (management.rs).
     pub management: crate::management::Clients,
     /// `[proxy]`'s listener, when it is on (proxy/mod.rs).
     pub proxy: Mutex<Option<crate::proxy::Proxy>>,
+    /// The address players connect to, once the supervisor starts it.
+    pub hosting: Mutex<Option<Hosting>>,
+    /// The thread that runs the supervise loop, for [`Self::wake`].
+    pub supervisor: OnceLock<std::thread::Thread>,
 }
 
 impl Shared {
@@ -399,6 +440,7 @@ impl Shared {
                 engine_started: None,
                 crashes: 0,
                 last_crash: None,
+                done_seen: false,
                 sample: Value::Null,
             }),
             log: Mutex::new(Log::default()),
@@ -414,9 +456,19 @@ impl Shared {
             update: Mutex::new(Updates::default()),
             events: Mutex::default(),
             event_added: std::sync::Condvar::new(),
+            phase_changed: std::sync::Condvar::new(),
             management: crate::management::Clients::default(),
             proxy: Mutex::new(None),
+            hosting: Mutex::new(None),
+            supervisor: OnceLock::new(),
         })
+    }
+
+    /// Cuts the supervise loop's wait short: something it looks after has changed.
+    pub fn wake(&self) {
+        if let Some(thread) = self.supervisor.get() {
+            thread.unpark();
+        }
     }
 
     /// What `[proxy]` is told as the game starts, stops and ends (proxy/mod.rs); nothing when it is off.
@@ -441,11 +493,21 @@ impl Shared {
         crate::supervisor::note(self, if ok { "INFO" } else { "ERROR" }, &message);
     }
 
+    /// The running supervisor can predate the engine on disk. Check the
+    /// configuration with the parser that will have to start the next game.
+    pub fn check_restart(&self) -> Result<(), String> {
+        Config::load(&self.dir)
+            .map(|_| ())
+            .map_err(|error| format!("Restart refused: {error}"))
+    }
+
     /// Asks for a restart on the installed release `tag` (the supervisor switches when the game stops).
     fn switch_to(&self, tag: String, timeout: Duration) {
-        self.update.lock().unwrap().busy = Some(format!("Restarting the game on {tag}"));
-        self.update.lock().unwrap().pending = Some((tag, timeout));
+        let mut update = self.update.lock().unwrap();
+        update.busy = Some(format!("Restarting the game on {tag}"));
+        update.pending = Some((tag, timeout));
         self.restart.store(true, Ordering::SeqCst);
+        self.wake();
     }
 
     /// `POST /api/v1/update`: switches to `tag`, or downloads the newest release first.
@@ -518,8 +580,23 @@ impl Shared {
         metrics.push_back(sample);
     }
     pub fn set_phase(&self, phase: Phase) {
-        self.state.lock().unwrap().phase = phase;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.phase = phase;
+            // A new startup (or leaving `Starting`) starts a run that has not logged `Done` yet.
+            state.done_seen = false;
+        }
         self.emit("phase", json!({ "phase": phase.name() }));
+        self.phase_changed.notify_all();
+    }
+    /// The engine `pid` logged `Done (...)`: the back half of startup (the initial save, then the
+    /// startup-control handover) is still ahead of it, so a management dispatch from here waits for
+    /// readiness instead of failing pre-initialization (management.rs).
+    pub fn note_done_seen(&self, pid: u32) {
+        let mut state = self.state.lock().unwrap();
+        if state.engine_pid == Some(pid) && state.phase == Phase::Starting {
+            state.done_seen = true;
+        }
     }
     pub(crate) fn phase(&self) -> Phase {
         self.state.lock().unwrap().phase
@@ -530,50 +607,78 @@ impl Shared {
     pub fn shut_down(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
+        self.wake();
     }
 
-    /// A backup while the server runs: the game saves everything and stops writing while the zip is made.
+    /// For a live Anvil backup, the game saves everything and pauses autosaving.
+    #[cfg(test)]
     pub fn back_up(&self, file_name: &str) -> Result<PathBuf, String> {
+        self.back_up_with_config(file_name).map(|made| made.path)
+    }
+
+    /// [`Self::back_up`] returning the configuration that chose the folder, so the caller can prune
+    /// exactly the folder that received the backup even if the setting changed meanwhile.
+    pub(crate) fn back_up_with_config(&self, file_name: &str) -> Result<MadeBackup, String> {
         let _one = self.backing_up.lock().unwrap();
         let config = Config::load(&self.dir)?;
-        let mut game = match self.phase() {
-            Phase::Running => Some(
-                engine::Control::connect(&self.dir)
-                    .map_err(|e| format!("the game didn't answer: {e}"))?,
-            ),
-            // Between game runs nothing writes the world.
-            Phase::Stopped | Phase::Restarting => None,
-            Phase::Starting | Phase::Stopping => {
-                return Err("the game is starting or stopping: try again in a moment".into());
+        let world = self.dir.join(&config.world.name);
+        let phase = self.phase();
+        let path = if phase == Phase::Stopped {
+            backup::create(&self.dir, &config, file_name)?
+        } else {
+            if horizon_platform::world::world_storage::is_native(&world) {
+                return Err(
+                    "Native Horizon worlds can only be backed up with the server stopped".into(),
+                );
+            }
+            let mut game = match phase {
+                Phase::Running => Some(
+                    engine::Control::connect(&self.dir)
+                        .map_err(|e| format!("the game didn't answer: {e}"))?,
+                ),
+                // Between game runs nothing writes the world. A restart is not between
+                // them yet: the old game is still saving until its process ends.
+                Phase::Restarting if self.state.lock().unwrap().engine_pid.is_some() => {
+                    return Err(RESTARTING.into());
+                }
+                Phase::Stopped | Phase::Restarting => None,
+                Phase::Starting | Phase::Stopping => {
+                    return Err("the game is starting or stopping: try again in a moment".into());
+                }
+            };
+            if let Some(game) = game.as_mut() {
+                let saved = game
+                    .ask("console save-off")
+                    .and_then(reject_control_error)
+                    .and_then(|_| {
+                        // A big world's flush can take longer than an ordinary reply.
+                        game.set_reply_timeout(FLUSH_TIMEOUT)?;
+                        let flushed = game
+                            .ask("console save-all flush")
+                            .and_then(reject_control_error);
+                        let _ = game.set_reply_timeout(engine::REPLY_TIMEOUT);
+                        flushed
+                    });
+                if let Err(e) = saved {
+                    // Saving may be off already (a save-off whose reply was lost counts): it goes back
+                    // on, or the game would run without autosaving until the next backup.
+                    save_on(&self.dir, None);
+                    return Err(format!("the game didn't save: {e}"));
+                }
+                let result = backup::create_live_anvil(&self.dir, &config, file_name);
+                save_on(&self.dir, Some(game));
+                result?
+            } else {
+                backup::create(&self.dir, &config, file_name)?
             }
         };
-        if let Some(game) = game.as_mut() {
-            let saved = game
-                .ask("console save-off")
-                .and_then(reject_control_error)
-                .and_then(|_| {
-                    // A big world's flush can take longer than an ordinary reply.
-                    game.set_reply_timeout(FLUSH_TIMEOUT)?;
-                    let flushed = game
-                        .ask("console save-all flush")
-                        .and_then(reject_control_error);
-                    let _ = game.set_reply_timeout(engine::REPLY_TIMEOUT);
-                    flushed
-                });
-            if let Err(e) = saved {
-                // Saving may be off already (a save-off whose reply was lost counts): it goes back
-                // on, or the game would run without autosaving until the next backup.
-                save_on(&self.dir, None);
-                return Err(format!("the game didn't save: {e}"));
-            }
-        }
-        let result = backup::create(&self.dir, &config, file_name);
-        if let Some(game) = game.as_mut() {
-            save_on(&self.dir, Some(game));
-        }
-        result
+        Ok(MadeBackup { path, config })
     }
 }
+
+/// What `back_up` says while a restart still has the old game saving: the
+/// automatic backup tries again at its next tick instead of the next interval.
+pub(crate) const RESTARTING: &str = "the game is restarting: try again in a moment";
 
 /// A JSON error is a reply, but it does not mean the requested save command ran.
 fn reject_control_error(reply: Value) -> std::io::Result<Value> {
@@ -658,48 +763,119 @@ impl Drop for Endpoint {
     }
 }
 
-/// Starts the API where `[api]` says (a free port of 127.0.0.1 by default) and writes where it is and its
-/// token (`[api] token`, or a random one).
+fn load_tls(
+    dir: &Path,
+    settings: &horizon_server_launch::config::Api,
+    host: &str,
+) -> Result<management_tls::Tls, String> {
+    load_tls_with_env(dir, settings, host, |var| std::env::var(var).ok())
+}
+
+fn load_tls_with_env(
+    dir: &Path,
+    settings: &horizon_server_launch::config::Api,
+    host: &str,
+    env_var: impl FnOnce(&str) -> Option<String>,
+) -> Result<management_tls::Tls, String> {
+    let (keystore, password) = if !settings.tls_keystore.trim().is_empty() {
+        (
+            settings.tls_keystore.trim().to_owned(),
+            env_var(TLS_PASSWORD_VARIABLE)
+                .unwrap_or_else(|| settings.tls_keystore_password.clone()),
+        )
+    } else {
+        let p12 = dir.join(GENERATED_KEYSTORE);
+        let pw_file = dir.join(GENERATED_KEYSTORE_PASSWORD);
+        let present = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        if present(&p12) && !p12.is_file() {
+            return Err(format!(
+                "{GENERATED_KEYSTORE} exists but is not a regular file"
+            ));
+        }
+        if present(&pw_file) && !pw_file.is_file() {
+            return Err(format!(
+                "{GENERATED_KEYSTORE_PASSWORD} exists but is not a regular file"
+            ));
+        }
+        if p12.is_file() && pw_file.is_file() {
+            let pw = std::fs::read_to_string(&pw_file)
+                .map_err(|e| format!("{GENERATED_KEYSTORE_PASSWORD}: {e}"))?;
+            (
+                GENERATED_KEYSTORE.to_owned(),
+                pw.trim_end_matches(['\r', '\n']).to_owned(),
+            )
+        } else if p12.is_file() {
+            return Err(format!(
+                "{GENERATED_KEYSTORE} exists without {GENERATED_KEYSTORE_PASSWORD}; \
+                 remove {GENERATED_KEYSTORE} to regenerate it or configure api.tls_keystore"
+            ));
+        } else {
+            let pw = management_tls::generate_at(dir, GENERATED_KEYSTORE, host)?;
+            if let Err(e) = write_private(&pw_file, &pw) {
+                let _ = std::fs::remove_file(&p12);
+                return Err(format!("{GENERATED_KEYSTORE_PASSWORD}: {e}"));
+            }
+            (GENERATED_KEYSTORE.to_owned(), pw)
+        }
+    };
+    management_tls::load(dir, &keystore, &password)
+}
+
+/// Starts the API where `[api]` says (a free port of 127.0.0.1 by default) and writes where it is, its
+/// token (`[api] token`, or a random one), and when TLS is on, `tls: true` and its SHA-256 fingerprint.
 pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
     let settings = Config::load(&shared.dir)?.api;
-    let listener =
-        TcpListener::bind(settings.address()?).map_err(|e| format!("control API: {e}"))?;
+    let bind_address = settings.address()?;
+    let tls = if settings.tls {
+        Some(load_tls(
+            &shared.dir,
+            &settings,
+            &bind_address.ip().to_string(),
+        )?)
+    } else {
+        None
+    };
+    let listener = TcpListener::bind(bind_address).map_err(|e| format!("control API: {e}"))?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     let token = match settings.token.trim() {
         "" => random_token(),
         token => token.to_owned(),
     };
-    let public = !config::private(address.ip());
-    if public {
+    if let Some(tls) = &tls {
         crate::supervisor::note(
             &shared,
-            "WARN",
-            &format!(
-                "The control API listens on {address}, beyond this computer and the tailnet (api.allow_public): \
-                 only its token guards the server"
-            ),
+            "INFO",
+            &format!("Control API TLS certificate SHA-256: {}", tls.fingerprint),
         );
     }
     let path = shared.dir.join(ENDPOINT);
-    write_private(
-        &path,
-        json!({ "address": address.to_string(), "token": token, "pid": std::process::id() })
-            .to_string(),
-    )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
-    http::serve(listener, move |request| {
+    let mut endpoint = json!({
+        "address": address.to_string(),
+        "token": token,
+        "pid": std::process::id(),
+    });
+    if let Some(tls) = &tls {
+        endpoint["tls"] = json!(true);
+        endpoint["fingerprint"] = json!(tls.fingerprint);
+    }
+    write_private(&path, endpoint.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let failures = Mutex::new(VecDeque::new());
+    let handle = move |request: &Request| {
         // A page in a browser can't send the token, and a rebound DNS name can't pass as this address.
         let authorised = request
             .header("authorization")
             .and_then(|h| h.strip_prefix("Bearer "))
             .is_some_and(|t| same_token(t.trim(), &token));
         if !authorised {
+            // Only wrong tokens are slowed: a stranger's guesses must not lock the owner out.
+            if !note_failure(&mut failures.lock().unwrap(), Instant::now()) {
+                return Response::error(429, "too many wrong tokens: wait a minute");
+            }
             return Response::error(401, "missing or wrong token (see .horizon/api.json)");
         }
-        if !public
-            && !request
-                .header("host")
-                .is_some_and(|h| panel::host_allowed(h, address))
+        if !request
+            .header("host")
+            .is_some_and(|h| panel::host_allowed(h, address))
         {
             return Response::error(403, "wrong Host");
         }
@@ -713,9 +889,23 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
             };
         }
         route(&shared, request)
-    })
-    .map_err(|e| e.to_string())?;
+    };
+    let served = match tls {
+        Some(tls) => http::serve_tls(listener, tls.config, handle),
+        None => http::serve(listener, handle),
+    };
+    served.map_err(|e| e.to_string())?;
     Ok(Endpoint(path))
+}
+
+/// Counts a wrong token; false once [`panel::FAILURES_PER_MINUTE`] of them came in the last minute.
+fn note_failure(failures: &mut VecDeque<Instant>, now: Instant) -> bool {
+    failures.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+    if failures.len() >= panel::FAILURES_PER_MINUTE {
+        return false;
+    }
+    failures.push_back(now);
+    true
 }
 
 /// The API's routes, for the CLI (with the token) and the panel (with a session).
@@ -757,6 +947,16 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             if shared.state.lock().unwrap().phase != Phase::Running {
                 return Response::error(409, "the game isn't running right now");
             }
+            if line
+                .trim()
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                == Some("restart")
+                && let Err(error) = shared.check_restart()
+            {
+                return Response::error(409, &error);
+            }
             match engine::Control::connect(&shared.dir)
                 .and_then(|mut c| c.ask(&format!("console {}", line.trim_start_matches('/'))))
             {
@@ -773,27 +973,46 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
                 return Response::error(409, "the game isn't stopped right now");
             }
             shared.restart.store(true, Ordering::SeqCst);
+            shared.wake();
             Response::json(200, &json!({ "ok": true }))
         }
         ("POST", "/api/v1/restart") => {
+            if let Err(error) = shared.check_restart() {
+                return Response::error(409, &error);
+            }
             shared.restart.store(true, Ordering::SeqCst);
+            shared.wake();
             Response::json(200, &json!({ "ok": true }))
         }
         ("GET", "/api/v1/backups") => {
-            let list: Vec<Value> = backup::list(&shared.dir)
+            let config = match Config::load(&shared.dir) {
+                Ok(config) => config,
+                Err(e) => return Response::error(409, &e),
+            };
+            let all = match backup::list_checked(&shared.dir, &config) {
+                Ok(all) => all,
+                Err(e) => return Response::error(409, &e),
+            };
+            let list: Vec<Value> = all
                 .into_iter()
                 .map(|b| json!({ "name": b.name, "bytes": b.bytes }))
                 .collect();
-            Response::json(200, &json!({ "backups": list }))
+            Response::json(
+                200,
+                &json!({ "backups": list, "path": backup::path_text(&config) }),
+            )
         }
         ("POST", "/api/v1/backups") => {
             let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
             let made = backup::file_name(std::time::SystemTime::now(), body["name"].as_str())
-                .and_then(|name| shared.back_up(&name));
+                .and_then(|name| shared.back_up_with_config(&name));
             match made {
-                Ok(path) => Response::json(
+                Ok(made) => Response::json(
                     200,
-                    &json!({ "name": path.file_name().map(|n| n.to_string_lossy()) }),
+                    &json!({
+                        "name": made.path.file_name().map(|n| n.to_string_lossy()),
+                        "path": made.path.display().to_string(),
+                    }),
                 ),
                 Err(e) => Response::error(409, &e),
             }
@@ -807,8 +1026,12 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             else {
                 return Response::error(400, "a backup name is required");
             };
-            match backup::find(&shared.dir, name) {
-                Ok(name) => {
+            let config = match Config::load(&shared.dir) {
+                Ok(config) => config,
+                Err(e) => return Response::error(409, &e),
+            };
+            match backup::find_checked(&shared.dir, &config, name) {
+                Ok((name, backups)) => {
                     let dimension = match body["dimension"].as_str() {
                         None => None,
                         Some(d) => match backup::dimension_folder(d) {
@@ -816,8 +1039,17 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
                             Err(e) => return Response::error(400, &e),
                         },
                     };
-                    *shared.restore.lock().unwrap() = Some((name.clone(), dimension.clone()));
+                    if let Err(error) = shared.check_restart() {
+                        return Response::error(409, &error);
+                    }
+                    let mut restore = shared.restore.lock().unwrap();
+                    *restore = Some(PendingRestore {
+                        name: name.clone(),
+                        dimension: dimension.clone(),
+                        backups,
+                    });
                     shared.restart.store(true, Ordering::SeqCst);
+                    shared.wake();
                     Response::json(200, &json!({ "name": name, "dimension": dimension }))
                 }
                 Err(e) => Response::error(404, &e),
@@ -854,10 +1086,24 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         }
         ("DELETE", "/api/v1/backups") => {
             let name = request.param("name").unwrap_or_default();
-            if !backup::list(&shared.dir).iter().any(|b| b.name == name) {
+            let config = match Config::load(&shared.dir) {
+                Ok(config) => config,
+                Err(e) => return Response::error(409, &e),
+            };
+            let backups = match backup::checked_directory(&shared.dir, &config) {
+                Ok(Some(backups)) => backups,
+                Ok(None) => {
+                    return Response::error(
+                        404,
+                        "no such backup (`GET /api/v1/backups` lists them)",
+                    );
+                }
+                Err(e) => return Response::error(409, &e),
+            };
+            if !backup::list_in(&backups).iter().any(|b| b.name == name) {
                 return Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
             }
-            match std::fs::remove_file(shared.dir.join(backup::DIR).join(name)) {
+            match std::fs::remove_file(backups.join(name)) {
                 Ok(()) => {
                     crate::supervisor::note(
                         shared,
@@ -871,10 +1117,24 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         }
         ("GET", "/api/v1/backups/download") => {
             let name = request.param("name").unwrap_or_default();
-            if !backup::list(&shared.dir).iter().any(|b| b.name == name) {
+            let config = match Config::load(&shared.dir) {
+                Ok(config) => config,
+                Err(e) => return Response::error(409, &e),
+            };
+            let backups = match backup::checked_directory(&shared.dir, &config) {
+                Ok(Some(backups)) => backups,
+                Ok(None) => {
+                    return Response::error(
+                        404,
+                        "no such backup (`GET /api/v1/backups` lists them)",
+                    );
+                }
+                Err(e) => return Response::error(409, &e),
+            };
+            if !backup::list_in(&backups).iter().any(|b| b.name == name) {
                 return Response::error(404, "no such backup (`GET /api/v1/backups` lists them)");
             }
-            Response::file(shared.dir.join(backup::DIR).join(name), name)
+            Response::file(backups.join(name), name)
         }
         ("GET", "/api/v1/crash-reports") => {
             let list: Vec<Value> = crash_reports(&shared.dir)
@@ -994,10 +1254,25 @@ fn endpoint_wait() -> Duration {
     Duration::from_secs(5)
 }
 
+/// A local address to dial when the listener is bound to every interface (`0.0.0.0` or `::`).
+fn connect_address(address: SocketAddr) -> SocketAddr {
+    if address.ip().is_unspecified() {
+        let loopback = if address.is_ipv4() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        };
+        SocketAddr::new(loopback, address.port())
+    } else {
+        address
+    }
+}
+
 /// The API of the server running in a folder, for the CLI.
 pub struct Client {
     address: SocketAddr,
     token: String,
+    tls_fingerprint: Option<String>,
 }
 
 impl Client {
@@ -1025,7 +1300,21 @@ impl Client {
             .and_then(|a| a.parse().ok())
             .ok_or_else(|| format!("{}: no address", path.display()))?;
         let token = v["token"].as_str().unwrap_or_default().to_owned();
-        Ok(Some(Self { address, token }))
+        let tls_fingerprint = if v["tls"].as_bool().unwrap_or(false) {
+            let fp = v["fingerprint"]
+                .as_str()
+                .filter(|fp| !fp.is_empty())
+                .ok_or_else(|| format!("{}: TLS enabled without fingerprint", path.display()))?;
+            management_tls::client_config_pinned(fp)?;
+            Some(fp.to_owned())
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            address,
+            token,
+            tls_fingerprint,
+        }))
     }
 
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -1036,19 +1325,21 @@ impl Client {
     /// it (`Ok`) or stops answering.
     pub fn follow(&self, path: &str, mut each: impl FnMut(&Value)) -> Result<(), String> {
         use std::io::BufRead;
-        let mut stream =
-            std::net::TcpStream::connect_timeout(&self.address, Duration::from_secs(5))
-                .map_err(|e| e.to_string())?;
+        let address = connect_address(self.address);
         // The stream sends a comment every 15 s: a minute of silence is a server gone.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .map_err(|e| e.to_string())?;
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-            self.address, self.token
+        let mut stream = http::ClientStream::connect(
+            address,
+            self.tls_fingerprint.as_deref(),
+            Duration::from_secs(60),
         )
         .map_err(|e| e.to_string())?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            self.token
+        )
+        .map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
         let mut lines = std::io::BufReader::new(stream).lines();
         let status = lines.next().and_then(Result::ok).unwrap_or_default();
         if status.split_whitespace().nth(1) != Some("200") {
@@ -1074,8 +1365,26 @@ impl Client {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let (status, text) = http::request(self.address, &self.token, method, path, body, timeout)
-            .map_err(|e| format!("the server didn't answer: {e}"))?;
+        let result = match self.tls_fingerprint.as_deref() {
+            Some(fp) => http::request_with_tls(
+                connect_address(self.address),
+                Some(fp),
+                &self.token,
+                method,
+                path,
+                body,
+                timeout,
+            ),
+            None => http::request(
+                connect_address(self.address),
+                &self.token,
+                method,
+                path,
+                body,
+                timeout,
+            ),
+        };
+        let (status, text) = result.map_err(|e| format!("the server didn't answer: {e}"))?;
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status == 200 {
             Ok(value)
@@ -1088,6 +1397,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_server_launch::config;
 
     #[cfg(unix)]
     #[test]
@@ -1121,6 +1431,19 @@ mod tests {
             Some("v2")
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn wrong_tokens_are_limited_per_minute() {
+        let (mut failures, start) = (VecDeque::new(), Instant::now());
+        for _ in 0..10 {
+            assert!(note_failure(&mut failures, start));
+        }
+        assert!(!note_failure(
+            &mut failures,
+            start + Duration::from_secs(59)
+        ));
+        assert!(note_failure(&mut failures, start + Duration::from_secs(60)));
     }
 
     #[test]
@@ -1248,6 +1571,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn test_request(method: &str, path: &str, query: impl Into<String>, body: Vec<u8>) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
     fn observability_reply(mut response: Response, dynamic: &[&str]) -> Value {
         assert!(response.stream.is_none());
         let mut body = serde_json::from_str::<Value>(&response.body)
@@ -1320,16 +1653,7 @@ mod tests {
 
         let call = |path: &str, query: &str, dynamic: &[&str]| {
             observability_reply(
-                route(
-                    &shared,
-                    &Request {
-                        method: "GET".into(),
-                        path: path.into(),
-                        query: query.into(),
-                        headers: Vec::new(),
-                        body: Vec::new(),
-                    },
-                ),
+                route(&shared, &test_request("GET", path, query, Vec::new())),
                 dynamic,
             )
         };
@@ -1399,8 +1723,14 @@ mod tests {
     #[test]
     fn lifecycle_replies_match_api_v1_goldens() {
         let cases: Value = serde_json::from_str(LIFECYCLE_GOLDENS).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-lifecycle-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
         for case in cases.as_array().unwrap() {
-            let shared = Shared::with_install(Path::new("unused"), None);
+            let shared = Shared::with_install(&dir, None);
             let sample = json!({ "t": 200, "tps": 20, "players": 2 });
             {
                 let mut state = shared.state.lock().unwrap();
@@ -1420,19 +1750,14 @@ mod tests {
             let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
             let response = route(
                 &shared,
-                &Request {
-                    method: case["method"].as_str().unwrap().into(),
-                    path: path.into(),
-                    query: query.into(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                },
+                &test_request(case["method"].as_str().unwrap(), path, query, Vec::new()),
             );
             let mut body: Value = serde_json::from_str(&response.body).unwrap();
             normalize_lifecycle_reply(path, &mut body);
             assert_eq!(response.status, case["status"], "{}", case["name"]);
             assert_eq!(body, case["body"], "{}", case["name"]);
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1463,15 +1788,100 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    /// A restart marks the phase before the old game stops saving, so a backup
+    /// then would zip files it is still writing.
     #[test]
-    #[ignore = "daily"]
-    fn a_backup_whose_flush_fails_turns_saving_back_on() {
-        let dir = std::env::temp_dir().join(format!("horizon-server-flush-{}", std::process::id()));
+    fn a_backup_while_the_game_is_still_restarting_waits() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-restart-backup-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".horizon")).unwrap();
         std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
-        // A game that answers everything but drops the connection on the flush, as a reply that
-        // timed out leaves it.
+        let shared = Shared::new(&dir);
+        shared.set_phase(Phase::Restarting);
+        shared.state.lock().unwrap().engine_pid = Some(4242);
+        let said = shared.back_up("test.zip").unwrap_err();
+        assert!(said.contains("restarting"), "{said}");
+        assert!(
+            backup::list(&dir, &Config::load(&dir).unwrap_or_default()).is_empty(),
+            "a refused backup writes nothing"
+        );
+        // The game is gone (crash backoff): nothing writes the world any more.
+        shared.state.lock().unwrap().engine_pid = None;
+        let after = shared.back_up("test.zip");
+        assert!(
+            after
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.contains("restarting")),
+            "{after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_backup_requires_the_server_to_be_stopped() {
+        use horizon_platform::world::world_storage::NATIVE_LEVEL;
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-native-backup-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        std::fs::write(dir.join("world").join(NATIVE_LEVEL), b"native metadata").unwrap();
+        let shared = Shared::new(&dir);
+        for phase in [Phase::Running, Phase::Restarting] {
+            shared.set_phase(phase);
+            let error = shared.back_up("native.zip").unwrap_err();
+            assert!(error.contains("with the server stopped"), "{error}");
+            assert!(!dir.join(backup::DIR).exists());
+        }
+        shared.set_phase(Phase::Stopped);
+        let world = dir.join("world");
+        let converter =
+            horizon_platform::world::session_lock::SessionLock::acquire(&world).unwrap();
+        let err = shared.back_up("native.zip").unwrap_err();
+        assert!(err.contains("already open"), "{err}");
+        assert!(!dir.join(backup::DIR).join("native.zip").exists());
+        assert!(!dir.join(backup::DIR).join("native.zip.part").exists());
+        drop(converter);
+        let backup = shared.back_up("native.zip").unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(backup).unwrap()).unwrap();
+        assert_eq!(
+            archive
+                .by_name(&format!("world/{NATIVE_LEVEL}"))
+                .unwrap()
+                .size(),
+            15
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_backup_whose_flush_fails_turns_saving_back_on() {
+        check_live_backup_failure(true);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_backup_whose_list_is_unreadable_turns_saving_back_on() {
+        check_live_backup_failure(false);
+    }
+
+    fn check_live_backup_failure(drop_flush: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-backup-{drop_flush}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        if !drop_flush {
+            std::fs::create_dir(dir.join("ops.json")).unwrap();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::fs::write(
@@ -1490,17 +1900,27 @@ mod tests {
                     let asked = line.trim().to_owned();
                     line.clear();
                     heard.lock().unwrap().push(asked.clone());
-                    if asked == "console save-all flush" {
+                    if drop_flush && asked == "console save-all flush" {
                         break;
                     }
                     let _ = std::io::Write::write_all(&mut writer, b"{\"ok\":true}\n");
+                    if asked == "console save-on" {
+                        return;
+                    }
                 }
             }
         });
         let shared = Shared::new(&dir);
         shared.set_phase(Phase::Running);
         let said = shared.back_up("test.zip").unwrap_err();
-        assert!(said.contains("didn't save"), "{said}");
+        let reason = if drop_flush {
+            "didn't save"
+        } else {
+            "ops.json"
+        };
+        assert!(said.contains(reason), "{said}");
+        assert!(!dir.join(backup::DIR).join("test.zip").exists());
+        assert!(!dir.join(backup::DIR).join("test.zip.part").exists());
         let asked = asked.lock().unwrap().clone();
         let commands: Vec<&str> = asked
             .iter()
@@ -1514,7 +1934,7 @@ mod tests {
                 "console save-all flush",
                 "console save-on"
             ],
-            "saving goes back on, over a connection of its own"
+            "saving goes back on after either failure"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1561,6 +1981,8 @@ mod tests {
                 while handlers.len() < 2 && std::time::Instant::now() < deadline {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // On macOS it takes over the listener's non-blocking mode.
+                            stream.set_nonblocking(false).unwrap();
                             let heard = heard.clone();
                             let failed_command = failed_command.clone();
                             handlers.push(std::thread::spawn(move || {
@@ -1615,7 +2037,10 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             assert_eq!(commands, expected_commands, "{case}");
-            assert!(backup::list(&dir).is_empty(), "{case} made a backup");
+            assert!(
+                backup::list(&dir, &Config::load(&dir).unwrap_or_default()).is_empty(),
+                "{case} made a backup"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -1730,16 +2155,7 @@ mod tests {
         std::fs::write(dir.join("crash-reports/notes.log"), "skipped").unwrap();
         let shared = Shared::with_install(&dir, None);
         let get = |path: &str, query: &str| {
-            let r = route(
-                &shared,
-                &Request {
-                    method: "GET".into(),
-                    path: path.into(),
-                    query: query.into(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                },
-            );
+            let r = route(&shared, &test_request("GET", path, query, Vec::new()));
             (r.status, r.body)
         };
         let (status, body) = get("/api/v1/crash-reports", "");
@@ -1788,13 +2204,7 @@ mod tests {
         let call = |method: &str, path: &str, query: &str, body: Value| {
             let response = route(
                 &shared,
-                &Request {
-                    method: method.into(),
-                    path: path.into(),
-                    query: query.into(),
-                    headers: Vec::new(),
-                    body: body.to_string().into_bytes(),
-                },
+                &test_request(method, path, query, body.to_string().into_bytes()),
             );
             (
                 response.status,
@@ -1851,13 +2261,12 @@ mod tests {
         let name = "2026-10-31T12-00-00Z-manual.zip";
         let response = route(
             &shared,
-            &Request {
-                method: "GET".into(),
-                path: "/api/v1/backups/download".into(),
-                query: format!("name={name}"),
-                headers: Vec::new(),
-                body: Vec::new(),
-            },
+            &test_request(
+                "GET",
+                "/api/v1/backups/download",
+                format!("name={name}"),
+                Vec::new(),
+            ),
         );
         assert!(response.stream.is_some());
         assert!(response.headers.contains(&("Content-Length", "7".into())));
@@ -1878,7 +2287,7 @@ mod tests {
             .0,
             200
         );
-        assert!(backup::list(&dir).is_empty());
+        assert!(backup::list(&dir, &Config::load(&dir).unwrap_or_default()).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1903,13 +2312,7 @@ mod tests {
         ] {
             let response = route(
                 &shared,
-                &Request {
-                    method: "POST".into(),
-                    path: "/api/v1/restore".into(),
-                    query: String::new(),
-                    headers: Vec::new(),
-                    body: body.as_bytes().to_vec(),
-                },
+                &test_request("POST", "/api/v1/restore", "", body.as_bytes().to_vec()),
             );
             assert_eq!(response.status, 400, "{body:?}");
             assert!(shared.restore.lock().unwrap().is_none(), "{body:?}");
@@ -1918,12 +2321,118 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn backups_api_follows_the_configured_backup_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-server-api-backup-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("server");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"level").unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        crate::config::update(
+            &dir,
+            "backups",
+            "path",
+            toml::Value::String(archive.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let request = |method: &str, path: &str, query: &str, body: &[u8]| {
+            route(&shared, &test_request(method, path, query, body.to_vec()))
+        };
+        let response = request("POST", "/api/v1/backups", "", br#"{"name":"custom"}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body = serde_json::from_str::<Value>(&response.body).unwrap();
+        let made = body["name"].as_str().unwrap().to_owned();
+        assert_eq!(
+            body["path"],
+            archive.join(&made).display().to_string(),
+            "the reply names the folder the backup was actually written to"
+        );
+        assert!(archive.join(&made).is_file());
+        assert!(!dir.join("backups").exists());
+
+        let response = request("GET", "/api/v1/backups", "", &[]);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let list = serde_json::from_str::<Value>(&response.body).unwrap();
+        assert_eq!(list["backups"][0]["name"], made);
+        assert_eq!(list["path"], archive.to_string_lossy().as_ref());
+        let response = request(
+            "POST",
+            "/api/v1/restore",
+            "",
+            format!(r#"{{"name":"{made}"}}"#).as_bytes(),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let pending = shared.restore.lock().unwrap().clone().unwrap();
+        assert_eq!(pending.name, made);
+        assert_eq!(
+            pending.backups,
+            archive.canonicalize().unwrap(),
+            "the accepted restore keeps the folder chosen at acceptance"
+        );
+        let download = backup_reply(request(
+            "GET",
+            "/api/v1/backups/download",
+            &format!("name={made}"),
+            &[],
+        ));
+        assert_eq!(download["status"], 200);
+        assert!(download["body"].is_string());
+        let response = request("DELETE", "/api/v1/backups", &format!("name={made}"), &[]);
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(!archive.join(&made).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn backups_inside_the_world_are_refused_for_list_download_and_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-server-api-backup-inside-world-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("server");
+        let datapacks = dir.join("world/datapacks");
+        std::fs::create_dir_all(&datapacks).unwrap();
+        std::fs::write(datapacks.join("pack.zip"), b"not a backup").unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        crate::config::update(
+            &dir,
+            "backups",
+            "path",
+            toml::Value::String(datapacks.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let request = |method: &str, path: &str, query: &str| {
+            route(&shared, &test_request(method, path, query, Vec::new()))
+        };
+        assert_eq!(request("GET", "/api/v1/backups", "").status, 409);
+        assert_eq!(
+            request("GET", "/api/v1/backups/download", "name=pack.zip").status,
+            409
+        );
+        assert_eq!(
+            request("DELETE", "/api/v1/backups", "name=pack.zip").status,
+            409
+        );
+        assert!(datapacks.join("pack.zip").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn backup_reply(mut response: Response) -> Value {
         let body = if let Some(write) = response.stream.take() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (server, _) = listener.accept().unwrap();
-            write(&server);
+            write(&mut http::Body::Plain(&server));
             server.shutdown(std::net::Shutdown::Write).unwrap();
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut client, &mut bytes).unwrap();
@@ -1972,13 +2481,7 @@ mod tests {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             route(
                 &shared,
-                &Request {
-                    method: method.into(),
-                    path: path.into(),
-                    query: query.into(),
-                    headers: Vec::new(),
-                    body: body.to_string().into_bytes(),
-                },
+                &test_request(method, path, query, body.to_string().into_bytes()),
             )
         };
         let check = |case: &str, response: Response| {
@@ -2040,6 +2543,7 @@ mod tests {
         assert!(created_name.ends_with("-created.zip"));
         assert!(dir.join("backups").join(created_name).is_file());
         created["body"]["name"] = json!("$BACKUP");
+        created["body"]["path"] = json!("$BACKUP_PATH");
         assert_eq!(created, golden["create"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2055,16 +2559,7 @@ mod tests {
         let shared = Shared::with_install(&dir, None);
         shared.set_phase(Phase::Stopped);
         let request = |method: &str, path: &str, body: &[u8]| {
-            route(
-                &shared,
-                &Request {
-                    method: method.into(),
-                    path: path.into(),
-                    query: String::new(),
-                    headers: Vec::new(),
-                    body: body.to_vec(),
-                },
-            )
+            route(&shared, &test_request(method, path, "", body.to_vec()))
         };
         let response = request("POST", "/api/v1/players/op", br#"{"name":"Alex"}"#);
         assert_eq!(response.status, 200, "{}", response.body);
@@ -2107,13 +2602,7 @@ mod tests {
         let call = |method: &str, body: &[u8]| {
             config_reply(route(
                 &shared,
-                &Request {
-                    method: method.into(),
-                    path: "/api/v1/config".into(),
-                    query: String::new(),
-                    headers: Vec::new(),
-                    body: body.to_vec(),
-                },
+                &test_request(method, "/api/v1/config", "", body.to_vec()),
             ))
         };
         let check = |case: &str, method: &str, body: &[u8]| {
@@ -2164,6 +2653,298 @@ mod tests {
             ),
             ("hard", 50, 25566, 7)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn tls_test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-server-api-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_api_config(dir: &Path, api_section: &str) {
+        let toml = format!("{}\n", config::TEMPLATE.split("[api]").next().unwrap()) + api_section;
+        // Keep everything after `[api]` (sections like `[transfer]`, `[discord]`) intact.
+        let rest = config::TEMPLATE
+            .split("[transfer]")
+            .nth(1)
+            .map(|s| format!("\n[transfer]{s}"))
+            .unwrap_or_default();
+        std::fs::write(dir.join(config::FILE), format!("{toml}{rest}")).unwrap();
+    }
+
+    #[test]
+    fn tls_false_serves_plain_http_and_refuses_public_bind() {
+        let dir = tls_test_dir("tls-off");
+        write_api_config(
+            &dir,
+            "[api]\nbind = \"0.0.0.0:0\"\ntoken = \"a-token-for-tls-testing\"\ntls = false\nallow_public = true\n",
+        );
+        let err = start(Shared::new(&dir))
+            .err()
+            .expect("0.0.0.0 without TLS must fail");
+        assert!(
+            err.contains("plain HTTP") && err.contains("tls = true"),
+            "{err}"
+        );
+
+        write_api_config(
+            &dir,
+            "[api]\nbind = \"127.0.0.1:0\"\ntoken = \"a-token-for-tls-testing\"\ntls = false\n",
+        );
+        let _lock = crate::supervisor::lock(&dir).unwrap();
+        let _endpoint = start(Shared::new(&dir)).unwrap();
+        let info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        assert!(info.get("tls").is_none(), "{info}");
+        assert!(info.get("fingerprint").is_none(), "{info}");
+        let address: SocketAddr = info["address"].as_str().unwrap().parse().unwrap();
+        let (status, _) = http::request(
+            address,
+            "a-token-for-tls-testing",
+            "GET",
+            "/api/v1/status",
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        let client = Client::open(&dir).unwrap().unwrap();
+        assert_eq!(
+            client.call("GET", "/api/v1/status", None).unwrap()["pid"],
+            std::process::id()
+        );
+        drop(_endpoint);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tls_true_with_no_keystore_generates_reuses_and_pins() {
+        use std::io::Read;
+        let dir = tls_test_dir("tls-self-signed");
+        let token = "a-token-for-tls-testing-on-a-public-bind";
+        write_api_config(
+            &dir,
+            &format!("[api]\nbind = \"0.0.0.0:0\"\ntoken = \"{token}\"\ntls = true\n"),
+        );
+        let _lock = crate::supervisor::lock(&dir).unwrap();
+        let shared = Shared::new(&dir);
+        let endpoint = start(shared.clone()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [GENERATED_KEYSTORE, GENERATED_KEYSTORE_PASSWORD, ENDPOINT] {
+                let mode = std::fs::metadata(dir.join(file))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{file}");
+            }
+        }
+
+        let info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        assert_eq!(info["tls"], true);
+        let fp = info["fingerprint"].as_str().unwrap().to_owned();
+        assert_eq!(fp.len(), 32 * 3 - 1, "{fp}");
+        let (_, logs) = shared.log.lock().unwrap().since(0);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains(&format!("Control API TLS certificate SHA-256: {fp}"))),
+            "{logs:?}"
+        );
+
+        let bound: SocketAddr = info["address"].as_str().unwrap().parse().unwrap();
+        assert!(bound.ip().is_unspecified(), "{bound}");
+        let connect = connect_address(bound);
+
+        // Pinned request succeeds with the token.
+        let (status, body) = http::request_with_tls(
+            connect,
+            Some(&fp),
+            token,
+            "GET",
+            "/api/v1/status",
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            Client::open(&dir)
+                .unwrap()
+                .unwrap()
+                .call("GET", "/api/v1/status", None)
+                .unwrap()["pid"],
+            std::process::id()
+        );
+
+        // Wrong token and wrong Host stay enforced over TLS.
+        let (status, _) = http::request_with_tls(
+            connect,
+            Some(&fp),
+            "wrong-token-value",
+            "GET",
+            "/api/v1/status",
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 401);
+        let mut wrong_host =
+            http::ClientStream::connect(connect, Some(&fp), Duration::from_secs(5)).unwrap();
+        write!(
+            wrong_host,
+            "GET /api/v1/status HTTP/1.1\r\nHost: evil.example:{}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+            bound.port()
+        )
+        .unwrap();
+        wrong_host.flush().unwrap();
+        let mut wrong_host_text = String::new();
+        wrong_host.read_to_string(&mut wrong_host_text).unwrap();
+        assert!(
+            wrong_host_text.starts_with("HTTP/1.1 403 "),
+            "{wrong_host_text}"
+        );
+
+        // Wrong fingerprint is rejected during handshake.
+        let wrong_fp = "00:".repeat(31) + "00";
+        assert!(
+            http::request_with_tls(
+                connect,
+                Some(&wrong_fp),
+                token,
+                "GET",
+                "/api/v1/status",
+                None,
+                Duration::from_secs(5),
+            )
+            .is_err()
+        );
+
+        // Plain HTTP to the TLS listener gets no HTTP reply.
+        let mut plain = std::net::TcpStream::connect(connect).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = write!(
+            plain,
+            "GET /api/v1/status HTTP/1.1\r\nHost: {connect}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let mut raw = Vec::new();
+        let _ = plain.read_to_end(&mut raw);
+        assert!(!raw.starts_with(b"HTTP"), "{raw:?}");
+
+        // Restarting reuses the generated keystore and fingerprint.
+        drop(endpoint);
+        let endpoint2 = start(Shared::new(&dir)).unwrap();
+        let info2: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        assert_eq!(info2["fingerprint"], fp);
+        drop(endpoint2);
+
+        // A keystore without its password file fails cleanly instead of replacing the cert.
+        std::fs::remove_file(dir.join(GENERATED_KEYSTORE_PASSWORD)).unwrap();
+        let err = start(Shared::new(&dir))
+            .err()
+            .expect("missing password file must fail");
+        assert!(err.contains(GENERATED_KEYSTORE_PASSWORD), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tls_true_with_keystore_and_env_password_precedence() {
+        let dir = tls_test_dir("tls-keystore");
+        let token = "a-token-for-tls-testing";
+        let keystore_pw = management_tls::generate_at(&dir, "custom.p12", "127.0.0.1").unwrap();
+        let expected_fp = management_tls::load(&dir, "custom.p12", &keystore_pw)
+            .unwrap()
+            .fingerprint;
+
+        // Config password works when env var is not set.
+        write_api_config(
+            &dir,
+            &format!(
+                "[api]\nbind = \"127.0.0.1:0\"\ntoken = \"{token}\"\ntls = true\ntls_keystore = \"custom.p12\"\ntls_keystore_password = \"{keystore_pw}\"\n"
+            ),
+        );
+        let _lock = crate::supervisor::lock(&dir).unwrap();
+        let _endpoint = start(Shared::new(&dir)).unwrap();
+        let info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        assert_eq!(info["fingerprint"], expected_fp);
+        let address: SocketAddr = info["address"].as_str().unwrap().parse().unwrap();
+        let (status, _) = http::request_with_tls(
+            address,
+            Some(&expected_fp),
+            token,
+            "GET",
+            "/api/v1/status",
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        drop(_endpoint);
+
+        // Env var overrides a wrong config password.
+        write_api_config(
+            &dir,
+            &format!(
+                "[api]\nbind = \"127.0.0.1:0\"\ntoken = \"{token}\"\ntls = true\ntls_keystore = \"custom.p12\"\ntls_keystore_password = \"wrong-config-password\"\n"
+            ),
+        );
+        assert!(start(Shared::new(&dir)).is_err());
+
+        let wrong_cfg = Config::load(&dir).unwrap().api;
+        assert!(load_tls_with_env(&dir, &wrong_cfg, "127.0.0.1", |_| None).is_err());
+        let overridden = load_tls_with_env(&dir, &wrong_cfg, "127.0.0.1", |var| {
+            assert_eq!(var, TLS_PASSWORD_VARIABLE);
+            Some(keystore_pw.clone())
+        })
+        .unwrap();
+        assert_eq!(overridden.fingerprint, expected_fp);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tls_true_streams_backup_download() {
+        let dir = tls_test_dir("tls-stream");
+        let token = "a-token-for-tls-testing";
+        std::fs::create_dir_all(dir.join("backups")).unwrap();
+        let payload = "PK\x03\x04".repeat(4096);
+        std::fs::write(
+            dir.join("backups/2026-12-19T00-00-00Z-tls.zip"),
+            payload.as_bytes(),
+        )
+        .unwrap();
+        write_api_config(
+            &dir,
+            &format!("[api]\nbind = \"127.0.0.1:0\"\ntoken = \"{token}\"\ntls = true\n"),
+        );
+        let _endpoint = start(Shared::new(&dir)).unwrap();
+        let info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        let address: SocketAddr = info["address"].as_str().unwrap().parse().unwrap();
+        let fp = info["fingerprint"].as_str().unwrap();
+        let (status, body) = http::request_with_tls(
+            address,
+            Some(fp),
+            token,
+            "GET",
+            "/api/v1/backups/download?name=2026-12-19T00-00-00Z-tls.zip",
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.as_bytes(), payload.as_bytes());
+        drop(_endpoint);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

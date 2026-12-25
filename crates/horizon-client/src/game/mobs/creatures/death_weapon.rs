@@ -6,7 +6,7 @@ impl Game<'_> {
     pub(in crate::game) fn projectile_damage_kind(&self, shot: &Projectile) -> DamageKind {
         match shot.kind {
             ProjectileKind::Arrow { .. } => DamageKind::Arrow,
-            ProjectileKind::Trident => DamageKind::Trident,
+            ProjectileKind::Trident { .. } => DamageKind::Trident,
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
                 DamageKind::Fireball
             }
@@ -17,6 +17,13 @@ impl Game<'_> {
         let mut attack = match shot.owner {
             Some(Who::Player) => self
                 .player_entity_id_by_connection(shot.guest)
+                // The host's shot landing in a guest's turn: the host is set aside.
+                .or_else(|| {
+                    let host = self.lan_outer_players.iter().find(|o| o.uuid.is_none())?;
+                    shot.guest
+                        .is_none()
+                        .then(|| host.player.as_ref().map(|p| p.entity_id))?
+                })
                 .map_or_else(Attack::default, |entity| self.attack_of(entity)),
             Some(Who::Mob(entity)) => self.attack_of(entity as i32),
             None => Attack::default(),
@@ -24,15 +31,30 @@ impl Game<'_> {
         Self::set_projectile_attack(&mut attack, shot);
         attack
     }
+    /// [`Attack::direct_nbt`] of the projectile `shot`: its compound while a
+    /// criterion may test `nbt`.
+    pub(in crate::game) fn projectile_attack_nbt(
+        &mut self,
+        shot: &Projectile,
+    ) -> Option<std::sync::Arc<horizon_core::nbt::Tag>> {
+        self.predicate_nbt(|g| g.projectile_nbt(shot))
+            .map(std::sync::Arc::new)
+    }
     /// The actual direct projectile's family and saved weapon, also for explicit damage sources.
     pub(in crate::game) fn set_projectile_attack(attack: &mut Attack, shot: &Projectile) {
         attack.projectile = Some(shot.id as i32);
+        attack.projectile_entity = Some((
+            shot.entity_type(),
+            [shot.position.x, shot.position.y, shot.position.z],
+        ));
+        attack.projectile_is_large_fireball =
+            matches!(shot.kind, ProjectileKind::LargeFireball { .. });
         attack.projectile_is_arrow = matches!(
             shot.kind,
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
         );
         let weapon = shot.arrow.as_ref().and_then(|arrow| {
-            if matches!(shot.kind, ProjectileKind::Trident) {
+            if matches!(shot.kind, ProjectileKind::Trident { .. }) {
                 Some(&arrow.pickup_item)
             } else {
                 arrow.fired_from_weapon.as_ref()
@@ -59,12 +81,14 @@ impl Game<'_> {
         aim: Option<horizon_client::mobs::Aim>,
     ) -> bool {
         if self.combat.attack().projectile != Some(projectile.id as i32) {
-            let attack = self.projectile_attack(projectile);
+            let mut attack = self.projectile_attack(projectile);
+            attack.direct_nbt = self.projectile_attack_nbt(projectile);
             return self.with_attack(attack, |game| {
                 game.damage_projectile_with_weapon(projectile, id, amount, source, aim)
             });
         }
-        self.mobs
+        let hurt = self
+            .mobs
             .iter_mut()
             .find(|mob| mob.id == id)
             .is_some_and(|mob| {
@@ -75,7 +99,21 @@ impl Game<'_> {
                     aim,
                     [projectile.velocity.x, projectile.velocity.z],
                 )
-            })
+            });
+        // The hurt's own sounds and events (a primed sulfur cube's
+        // `entity.tnt.primed` and `PRIME_FUSE`) go out now, inside the
+        // hurt, before the caller's post-hurt effects and the projectile's
+        // hit sound — not at the mob tick's deferred outbox drain. This is
+        // unconditional on `hurt`: a cube with a block primes and is only
+        // knocked about, so its hurt answers false with the priming queued.
+        if let Some(index) = self.mobs.iter().position(|mob| mob.id == id)
+            && !self.mobs[index].outbox.is_empty()
+        {
+            let events = std::mem::take(&mut self.mobs[index].outbox);
+            let _ = self.handle_mob_events(events);
+        }
+        self.settle_creaking_hurt(id);
+        hurt
     }
     /// What an arrow or a thrown trident hits an entity of type `victim`
     /// for (`AbstractArrow.onHitEntity`, `ThrownTrident.onHitEntity`): a
@@ -87,7 +125,7 @@ impl Game<'_> {
         victim: Option<&str>,
         who: Who,
     ) -> f32 {
-        let trident = matches!(shot.kind, ProjectileKind::Trident);
+        let trident = matches!(shot.kind, ProjectileKind::Trident { .. });
         let base = match shot.kind {
             ProjectileKind::Arrow { base_damage, .. } => base_damage as f32,
             _ => 8.0,
@@ -115,8 +153,21 @@ impl Game<'_> {
                 .map(|m| m.kind.id.clone()),
             None => None,
         };
+        // `Enchantment.damageContext`: ORIGIN is the victim's position.
+        let origin = match who {
+            Who::Player => self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            Who::Mob(id) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| [m.position.x, m.position.y, m.position.z]),
+        };
         let ctx = horizon_client::enchant::EffectContext {
             this: victim,
+            origin,
             attacker: attacker_kind.as_deref(),
             direct_attacker: Some(if trident {
                 "minecraft:trident"
@@ -145,16 +196,15 @@ impl Game<'_> {
             Who::Player => player,
             Who::Mob(id) => id,
         };
-        let victim =
-            if (crate::game::dragon::SPECIAL..crate::game::dragon::CRYSTAL_IDS).contains(&victim) {
-                self.dragon.as_ref().map_or(victim, |dragon| dragon.id)
-            } else if victim >= crate::game::dragon::CRYSTAL_IDS {
-                self.crystals
-                    .get((victim - crate::game::dragon::CRYSTAL_IDS) as usize)
-                    .map_or(victim, |crystal| crystal.id)
-            } else {
-                victim
-            };
+        let victim = if let Some(dragon) = self.dragon_part_owner_id(victim) {
+            dragon
+        } else if victim >= crate::game::dragon::CRYSTAL_IDS {
+            self.crystals
+                .get((victim - crate::game::dragon::CRYSTAL_IDS) as usize)
+                .map_or(victim, |crystal| crystal.id)
+        } else {
+            victim
+        };
         let enchanted =
             self.evaluate_weapon_damage(weapon, attacker.map(|id| (id, victim)), ctx, base);
         if trident {
@@ -208,35 +258,38 @@ impl Game<'_> {
                     }),
                 None => None,
             };
-            let direct = match &m.last_direct {
+            let (direct, is_direct) = match &m.last_direct {
                 // A command or mod's explicit direct entity, which the damage type cannot name.
                 Some(Some(kind)) if source.as_ref().is_some_and(|s| s.kind == *kind) => {
-                    source.clone()
+                    (source.clone(), None)
                 }
-                Some(Some(kind)) => Some(LootEntity {
-                    kind: kind.clone(),
-                    ..LootEntity::default()
-                }),
-                Some(None) => None,
-                None => match projectile_entity(d.kind) {
-                    Some(kind) => Some(LootEntity {
-                        kind: kind.into(),
+                Some(Some(kind)) => (
+                    Some(LootEntity {
+                        kind: kind.clone(),
                         ..LootEntity::default()
                     }),
-                    None => source.clone(),
+                    Some(false),
+                ),
+                Some(None) => (None, Some(source.is_none())),
+                None => match projectile_entity(d.kind) {
+                    Some(kind) => (
+                        Some(LootEntity {
+                            kind: kind.into(),
+                            ..LootEntity::default()
+                        }),
+                        Some(false),
+                    ),
+                    None => (source.clone(), Some(true)),
                 },
             };
             LootDamage {
                 kind: source_damage_type(d).into(),
                 source,
                 direct,
+                is_direct,
             }
         });
-        let vehicle = m
-            .extra
-            .mount
-            .and_then(|id| self.mobs.iter().find(|o| o.id == id))
-            .map(|o| LootEntity::new(&o.kind.id));
+        let vehicle = self.vehicle_loot_entity(m.extra.mount);
         let kind = crate::game::native_hooks::mob_kind(m);
         let death = drops::Death {
             loot: &loot,
@@ -251,6 +304,7 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
             world_seed: self.level.seed,
             raid_at: self.raid_at_mob(m),
+            custom_data: Some(self.mob_custom_data(m)),
         };
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {
@@ -329,6 +383,10 @@ impl Game<'_> {
         }
         // The item drops come before the carried block and the orbs, so the
         // mods get them all at once and they still spawn in that order.
+        let mut mint = self.provenance_on().then(|| super::MobMint {
+            actor: self.provenance_player_actor(player_uuid),
+            transfers: Default::default(),
+        });
         let mut stacks = Vec::new();
         let mut rest = Vec::new();
         for d in items {
@@ -337,6 +395,9 @@ impl Game<'_> {
                     stacks.push(to_stack(&stack));
                 }
                 drops::Drop::Stack(stack) => {
+                    if let Some(mint) = &mut mint {
+                        mint.transfers.get_mut().push(stack.clone());
+                    }
                     stacks.push(stack);
                 }
                 other => rest.push(other),
@@ -370,10 +431,16 @@ impl Game<'_> {
             match d {
                 drops::Drop::CarriedBlock(state) => {
                     // Enderman.dropCustomDeathLoot: spawnAtLocation for each
-                    // of the carried block's silk-touch drops.
+                    // of the carried block's drops.
                     use horizon_client::mobs::enderman;
-                    let tool = enderman::carried_block_tool();
                     let at = [m.position.x, m.position.y, m.position.z];
+                    let special = self.local_difficulty(at).special();
+                    let tool = enderman::carried_block_tool(
+                        &world_stations!(self).enchantments,
+                        world_items!(self),
+                        &mut m.random,
+                        special,
+                    );
                     let drops = self.roll_block_loot(
                         at.map(|c| c.floor() as i32),
                         state,
@@ -404,11 +471,11 @@ impl Game<'_> {
             // dropAllDeathLoot, so the mods hear it with the rest. It is
             // `spawnAtLocation` with no offset: at the golem's feet.
             let feet = [m.position.x, m.position.y, m.position.z];
-            stacks.extend(
-                Self::golem_preserved_equipment(m)
-                    .into_iter()
-                    .map(|stack| (stack, feet, 0)),
-            );
+            let equipment = Self::golem_preserved_equipment(m);
+            if let Some(mint) = &mut mint {
+                mint.transfers.get_mut().extend(equipment.iter().cloned());
+            }
+            stacks.extend(equipment.into_iter().map(|stack| (stack, feet, 0)));
         }
         // Every death drop is its own ItemEntity, and the drop entity's own
         // random (not the level's) gives it the constructor's horizontal push
@@ -421,10 +488,12 @@ impl Game<'_> {
             player: None,
             source: hurt,
             recently_hit: player_killed,
+            mint,
         };
+        let experience =
+            experience.map(|reward| self.living_experience_drop(m.id, &kind, player_uuid, reward));
         self.drop_death_items(&dying, stacks, 10, |_| None);
-        if let Some(reward) = experience {
-            let amount = self.living_experience_drop(m.id, &kind, player_uuid, reward);
+        if let Some(amount) = experience {
             self.spawn_orbs(pos, amount as u32);
         }
     }

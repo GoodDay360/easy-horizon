@@ -34,19 +34,21 @@ pub mod world {
     /// Structure placement on a mod's own terrain: register a provider whose
     /// terrain answers the biome and height questions structure starts ask.
     pub use horizon_world::worldgen::structure_terrain;
-    pub use horizon_world::{compression, region};
+    pub use horizon_world::{compression, region, session_lock, world_storage};
 }
 
 /// What a server list and a profile head need of the network protocol.
 #[cfg(feature = "protocol")]
 pub mod protocol {
     pub use horizon_protocol::crypto::offline_uuid;
-    pub use horizon_protocol::server_redirect;
     /// What a server that logs players in on behalf of another (`horizon-server`'s `[proxy]`) speaks: the
-    /// codecs, packets, ids, connection framing, encryption and the account-service hash.
+    /// codecs, packets, ids, connection framing, encryption and the account-service hash; and the
+    /// places a play packet names, for a mod's `connection::ClientboundRewriter`.
     pub use horizon_protocol::{
-        Error, PROTOCOL_VERSION, buf, connection, crypto, ids, packets, rsa,
+        Error, PROTOCOL_VERSION, adapter, buf, connection, crypto, ids, login_client, login_server,
+        packets, places, rsa,
     };
+    pub use horizon_protocol::{resolve_server_addresses, server_redirect, server_status};
 }
 
 /// The preparer: the game's files from the player's own Minecraft install.
@@ -85,6 +87,11 @@ pub mod settings {
     pub use horizon_hooks::settings::{Store, register};
 }
 
+/// Generic sound controls shared with the engine (`horizon_hooks::sound`).
+pub mod sound {
+    pub use horizon_hooks::sound::{mod_audio_gain, set_mod_audio_gain};
+}
+
 /// Settings pages a crate adds to the options screens (docs/layers.md, "Platform registries").
 pub mod pages {
     pub use horizon_hooks::pages::{Act, Label, Page, Place, Row, connect, register};
@@ -101,9 +108,26 @@ pub mod lang {
     pub use horizon_hooks::lang::{Files, register};
 }
 
+/// How the game draws a few things a crate may change, per player (`horizon_hooks::look`):
+/// vanilla's until set.
+pub mod look {
+    pub use horizon_hooks::look::{Chat, Frame, Look, update};
+}
+
 /// Drawing on the HUD (docs/layers.md, "Platform registries").
 pub mod hud {
     pub use horizon_hooks::hud::{Canvas, Corner, Layer, register};
+}
+
+/// Overlay screens a crate registers: opened from a key mapping, closed to play,
+/// drawn over the world (docs/layers.md, "Platform registries").
+pub mod screens {
+    pub use horizon_hooks::screens::{Canvas, Entry, Host, Key, OverlayScreen, register};
+}
+
+/// Buttons a crate adds to the title screen (docs/layers.md, "Platform registries").
+pub mod title {
+    pub use horizon_hooks::title::{Button, Opens, Title, register};
 }
 
 /// The multiplayer server list as vanilla stores it (`servers.dat`): read, write, add, remove,
@@ -111,7 +135,8 @@ pub mod hud {
 #[cfg(feature = "protocol")]
 pub mod servers {
     pub use horizon_protocol::servers::{
-        ServerEntry, load, lock, parse_address, prepend, remove_where, save,
+        ServerEntry, load, lock, parse_address, parse_address_with_query, prepend, remove_where,
+        save,
     };
 }
 
@@ -130,6 +155,11 @@ pub use horizon_mod_package as mod_package;
 /// Links supplied by installed products for their built-in mod entries.
 pub mod mod_links {
     pub use horizon_hooks::mod_links::{Links, register};
+}
+
+/// Source-agnostic in-game resource pack browser (`horizon_hooks::pack_browser`).
+pub mod pack_browser {
+    pub use horizon_hooks::pack_browser::{DownloadedPack, Filter, Hit, Provider, register};
 }
 
 /// Establish the executable stack policy before starting the game or supervisor.

@@ -3,8 +3,10 @@
 //! `native_mods::build`). The Mods page shows the answer beside its Build button.
 use crate::{backend, browser::java, native_mods};
 use std::fs;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A native mod: its id, its version and a digest of its files (None for a build from before
 /// `native-mods.json` kept them).
@@ -61,9 +63,26 @@ pub fn state(enabled: &[Mod], built: Option<&[Mod]>) -> State {
 /// A `.hmod`'s digest as a build records it: its files without the uses table, which the
 /// mod tool packs beside the source but the build's own digest of the copied source never holds
 /// (else every mod packed with a uses table read Needs rebuild after each build).
-fn archive_digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
+pub(crate) fn archive_digest<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
     use horizon_platform::mod_package::mod_surface::uses::USES_FILE;
     native_mods::digest(files.filter(|(name, _)| *name != USES_FILE))
+}
+
+/// The base version to play instead of the native build `resolved` (whose record gives
+/// `base`), for a caller that has checked no native mod is turned on any more: a mod deleted
+/// or turned off since the build is still compiled into that build, so playing it would run
+/// the mod and announce it to a server, which then refuses the join. The base stands only
+/// when it is installed; otherwise the resolved version stands, as it does for a version
+/// that is no native build.
+pub fn unmodded_base<'a>(
+    resolved: &'a str,
+    base: Option<&'a str>,
+    installed: &[String],
+) -> &'a str {
+    match base {
+        Some(base) if base != resolved && installed.iter().any(|tag| tag == base) => base,
+        _ => resolved,
+    }
 }
 
 /// The mods turned on that the played build doesn't have as they are now: each one's own "Needs
@@ -94,6 +113,8 @@ pub struct Build {
     pub pinned_unknown: bool,
     /// The mods turned on that it was built without, and why.
     pub left_out: Vec<native_mods::LeftOut>,
+    /// The mods in it made for an earlier Nightly and adjusted to this one (`About::renamed`).
+    pub renamed: Vec<String>,
 }
 
 impl Build {
@@ -112,6 +133,7 @@ impl Build {
             horizon: about.horizon,
             pinned_by: Vec::new(),
             left_out: about.left_out,
+            renamed: about.renamed,
         }
     }
 
@@ -138,35 +160,330 @@ pub fn horizon_label(version: &str) -> String {
     }
 }
 
+/// The digest a consent for the native mod in the `.hmod` at `path` binds to: the same digest
+/// [`enabled`] computes for it turned on, so one recorded at install time is the one a later
+/// build checks. `None` when the file can't be read as a native mod, which no consent can cover.
+pub fn digest_of_archive(path: &Path) -> Option<String> {
+    use horizon_platform::mod_package::manifest::Rules;
+    let bundle =
+        horizon_platform::mod_package::index::native::Bundle::read_with(path, Rules::Built).ok()?;
+    Some(archive_digest(
+        bundle.files.iter().map(|(n, d)| (n.as_str(), d.as_slice())),
+    ))
+}
+
+/// The digest a consent for native mod `id` in game folder `home` binds to, from its installed
+/// `.hmod` whether turned on or off. `None` when no readable native mod has that id there.
+pub fn digest_of_mod(home: &Path, id: &str) -> Option<String> {
+    use horizon_platform::mod_package::manifest::Rules;
+    hmods(home).into_iter().find_map(|path| {
+        let bundle =
+            horizon_platform::mod_package::index::native::Bundle::read_with(&path, Rules::Built)
+                .ok()?;
+        (bundle.manifest.id == id)
+            .then(|| archive_digest(bundle.files.iter().map(|(n, d)| (n.as_str(), d.as_slice()))))
+    })
+}
+
+/// The mods a consent check for game folder `home` decides on: each native mod turned on as
+/// (`id`, digest), where a mod that can't be read has no digest and so can never match a
+/// recorded consent.
+pub fn enabled_consents(home: &Path) -> Vec<(String, Option<String>)> {
+    enabled(home)
+        .into_iter()
+        .map(|(id, _, digest)| (id, digest))
+        .collect()
+}
+
+/// The one-time migration from the global native permission to per-mod consent: the native
+/// mods turned on in every instance and registry pack profile right now are grandfathered,
+/// recorded as consented as they stand, when that permission was already granted. Runs once
+/// (`native_consents_migrated`); true when `settings` changed and the caller should save.
+/// A mod turned on afterwards — a pack installing one, say — is not grandfathered, because
+/// the migration already ran before it arrived.
+pub fn migrate_native_consents(settings: &mut backend::Settings) -> bool {
+    if settings.native_consents_migrated {
+        return false;
+    }
+    let mut homes: Vec<PathBuf> = crate::instances::list_with_removed()
+        .into_iter()
+        .map(|instance| instance.home)
+        .collect();
+    homes.extend(
+        crate::browser::horizon::pack::list()
+            .into_iter()
+            .map(|installed| crate::browser::horizon::pack::home(&installed.work)),
+    );
+    let mods: Vec<(String, String)> = homes
+        .iter()
+        .flat_map(|home| enabled_consents(home))
+        .filter_map(|(id, digest)| digest.map(|digest| (id, digest)))
+        .collect();
+    settings.grandfather_native_mods(&mods);
+    true
+}
+
+/// [`migrate_native_consents`] on the saved settings, saving when it changed: for the paths
+/// that never hold a `Settings` in memory (a pack install, the command line). A failed save
+/// is reported, not swallowed: the disk would still say the migration never ran, so a later
+/// run would grandfather mods turned on since, which nobody consented to.
+pub fn migrate_native_consents_on_disk() -> Result<(), String> {
+    let mut settings = backend::Settings::load();
+    if migrate_native_consents(&mut settings) {
+        settings.save()?;
+    }
+    Ok(())
+}
+
+/// The native mods turned on in game folder `home` whose files cannot be read as a native
+/// mod, so no consent can be recorded for them: they are reported for repair or removal,
+/// never asked about.
+pub fn unreadable_enabled(home: &Path) -> Vec<String> {
+    enabled_consents(home)
+        .into_iter()
+        .filter(|(_, digest)| digest.is_none())
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The native mods turned on in game folder `home` that `settings` holds no consent for as
+/// they now stand (see [`enabled_consents`]).
+pub fn unconsented_enabled(settings: &backend::Settings, home: &Path) -> Vec<String> {
+    enabled_consents(home)
+        .into_iter()
+        .filter(|(id, digest)| {
+            digest
+                .as_deref()
+                .is_none_or(|digest| !settings.native_mod_consented(id, digest))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// The native mods turned on in game folder `home`, read from their `.hmod`s as a build that
 /// holds them reads them ([`Rules::Built`](horizon_platform::mod_package::manifest::Rules::Built)):
 /// a mod an older build compiled still matches that build; a new build checks it under every
-/// rule. One that can't be read always counts, with its file name and no version, so it needs a
-/// build (which says why): the on/off list is keyed by the manifest id, which an unreadable file can't give. One that
-/// declares the removed `[[inject]]` gives its id ([`retired_inject`]) and counts only when on. One
+/// rule. One that can't be read has no version and needs a
+/// build (which says why), unless it is switched off ([`broken_on`]). One
 /// in the format from before the SDK never counts: no build can take it
 /// (`native_mods::stage_installed`).
-pub fn enabled(home: &Path) -> Vec<Mod> {
+fn enabled_entries(home: &Path) -> Vec<(Mod, String)> {
+    // The home page asks on every frame (`developer_offline::selected` resolves the selected
+    // instance's version when developer-offline is opted in, which asks whether any native mod
+    // is on). Reading and hashing every bundle each time made the window slower with each native
+    // mod installed (8 fps with nine),
+    // so the answer is kept while what it was read from stays the same ([`fingerprint`]).
+    type Memo = Vec<(PathBuf, String, Vec<(Mod, String)>)>;
+    static MEMO: Mutex<Memo> = Mutex::new(Vec::new());
+    let memo = || MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+    // One read of the on/off list for both the key and the answer, so they describe one state.
+    // On the window's thread the key's files are the ones a worker last read
+    // ([`files_fingerprint`]), which may be from before the list changed: the list read here goes
+    // in the key too, so an answer is never kept under another list's key.
+    let list = java::mods_list(home);
+    let files = if draws() {
+        files_fingerprint(home)
+    } else {
+        files_fingerprint_with(home, &list)
+    };
+    let key = format!("{}\n{list}", fingerprint_of(home, None, &files));
+    if let Some((.., entries)) = memo().iter().find(|(h, k, _)| h == home && *k == key) {
+        return entries.clone();
+    }
+    let (entries, opened) = read_enabled(home, &list);
+    // A bundle that couldn't be opened may open later with the same size and time; one just
+    // written may be written again within its time's resolution. Either is read again next time.
+    if opened && settled(home) {
+        let mut memo = memo();
+        memo.retain(|(h, ..)| h != home);
+        memo.push((home.to_path_buf(), key, entries.clone()));
+    }
+    entries
+}
+
+/// Whether every bundle in `home` was last written long enough ago that a change to it shows
+/// in its time: one just written may be written again within the time's resolution, keeping its
+/// size and time, so [`enabled_entries`] reads it again instead of keeping what it read.
+fn settled(home: &Path) -> bool {
+    let Some(before) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(2))
+    else {
+        return false;
+    };
+    hmods(home).iter().all(|path| {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|time| time < before)
+    })
+}
+
+/// [`enabled_entries`] read from the bundles, with `list` as the on/off list; and whether every
+/// bundle could be opened. One that opens but can't be read says so by its contents, which
+/// change its size or time when they change; one that can't be opened may open next time.
+fn read_enabled(home: &Path, list: &str) -> (Vec<(Mod, String)>, bool) {
     let mut out = Vec::new();
+    let mut opened = true;
     for path in hmods(home) {
         use horizon_platform::mod_package::{index::native::Bundle, manifest::Rules};
         match Bundle::read_with(&path, Rules::Built) {
             Ok(b) => {
-                if java::is_enabled(home, &b.manifest.id) {
+                if java::is_enabled_in(list, &b.manifest.id) {
                     let digest =
                         archive_digest(b.files.iter().map(|(n, d)| (n.as_str(), d.as_slice())));
-                    out.push((b.manifest.id, b.manifest.version, Some(digest)));
+                    let name = if b.manifest.name.trim().is_empty() {
+                        b.manifest.id.clone()
+                    } else {
+                        b.manifest.name.trim().to_owned()
+                    };
+                    out.push(((b.manifest.id, b.manifest.version, Some(digest)), name));
                 }
             }
+            Err(_) if fs::File::open(&path).is_err() => {
+                opened = false;
+                let id = stem(&path);
+                out.push(((id.clone(), String::new(), None), id));
+            }
             Err(_) if legacy_format(&path) => {}
-            Err(_) => match retired_inject(&path) {
-                Some(id) if java::is_enabled(home, &id) => out.push((id, String::new(), None)),
-                Some(_) => {}
-                None => out.push((stem(&path), String::new(), None)),
-            },
+            Err(_) => {
+                if let Some(id) = broken_on(&path, list) {
+                    out.push(((id.clone(), String::new(), None), id));
+                }
+            }
         }
     }
-    out
+    (out, opened)
+}
+
+/// What an `.hmod` that can't be read counts as: its manifest's id while that is on, nothing while
+/// it is off (a mod switched off never holds up a build), and its file name when it gives no id.
+fn broken_on(path: &Path, list: &str) -> Option<String> {
+    match declared_id(path) {
+        Some(id) => java::is_enabled_in(list, &id).then_some(id),
+        None => Some(stem(path)),
+    }
+}
+
+/// The mod id an `.hmod`'s manifest declares, even when the file can't otherwise be read.
+pub(crate) fn declared_id(path: &Path) -> Option<String> {
+    horizon_platform::mod_package::index::native::declared_id(path)
+}
+
+/// The files behind [`unreadable_enabled`], each with the name it gives there. Reads every bundle.
+pub fn unreadable_files(home: &Path) -> Vec<(String, std::path::PathBuf)> {
+    use horizon_platform::mod_package::{index::native::Bundle, manifest::Rules};
+    let list = java::mods_list(home);
+    hmods(home)
+        .into_iter()
+        .filter(|path| Bundle::read_with(path, Rules::Built).is_err() && !legacy_format(path))
+        .filter_map(|path| Some((broken_on(&path, &list)?, path)))
+        .collect()
+}
+
+/// [`enabled`], read from the files again whatever is known of them.
+pub(crate) fn enabled_now(home: &Path) -> Vec<Mod> {
+    let (entries, _) = read_enabled(home, &java::mods_list(home));
+    entries.into_iter().map(|(entry, _)| entry).collect()
+}
+
+/// [`enabled`]'s mods without their names: see [`enabled_entries`].
+pub fn enabled(home: &Path) -> Vec<Mod> {
+    enabled_entries(home)
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect()
+}
+
+/// A build loads every compiled library. One remaining mod cannot authorize the others.
+pub(crate) fn build_still_enabled(home: &Path, version: &str) -> bool {
+    record(version).is_some_and(|build| all_compiled_mods_enabled(home, &build))
+}
+
+fn all_compiled_mods_enabled(home: &Path, build: &serde_json::Value) -> bool {
+    use horizon_platform::mod_package::manifest::{Manifest, Rules, MANIFEST};
+
+    let Some(mods) = build["mods"].as_array() else {
+        return false;
+    };
+    if mods.is_empty() {
+        return true;
+    }
+    if build["external_source"].as_bool() == Some(true) {
+        // An explicitly built folder is selected as a unit and has no instance mod toggles.
+        return native_mods::require_consent().is_ok()
+            && mods
+                .iter()
+                .all(|entry| entry["id"].as_str().is_some_and(|id| !id.is_empty()));
+    }
+    let list = java::mods_list(home);
+    let legacy = build.get("external_source").is_none();
+    let (bundles, _) = read_enabled(home, &list);
+    let installed_ids = std::cell::OnceCell::new();
+    let projects = std::cell::OnceCell::new();
+    mods.iter().all(|entry| {
+        let Some(id) = entry["id"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        let enabled = java::is_enabled_in(&list, id);
+        if !enabled && !legacy {
+            return false;
+        }
+        if bundles
+            .iter()
+            .any(|((name, _, digest), _)| name == id && digest.is_some())
+        {
+            return true;
+        }
+        let local = projects
+            .get_or_init(|| {
+                fs::read_dir(home.join(native_mods::INSTALLED))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if !path.join("Cargo.toml").is_file() {
+                            return None;
+                        }
+                        let manifest =
+                            Manifest::read_file_with(&path.join(MANIFEST), Rules::Built).ok()?;
+                        manifest.native.map(|_| manifest.id)
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+            })
+            .contains(id);
+        if local {
+            return enabled;
+        }
+        // Older records don't say whether the source was outside the instance.
+        // A switch or an installed bundle still identifies an instance project.
+        if !legacy || list.lines().filter_map(|line| line.split_once(':'))
+            .any(|(key, _)| key.trim().strip_prefix("mod.") == Some(id))
+        {
+            return false;
+        }
+        let installed = installed_ids.get_or_init(|| {
+            hmods(home)
+                .iter()
+                .filter_map(|path| declared_id(path))
+                .collect::<std::collections::HashSet<_>>()
+        });
+        if installed.contains(id) {
+            return false;
+        }
+        static NOTICE: std::sync::Once = std::sync::Once::new();
+        NOTICE.call_once(|| crate::launcher_log::info(
+            "Native build source unknown. Rebuild to let the launcher check which projects are enabled.",
+        ));
+        true
+    })
+}
+
+/// The native mods turned on in game folder `home` as `(id, display_name)` pairs.
+/// Uses each readable manifest's `name` when non-empty, falling back to its `id`.
+pub fn enabled_names(home: &Path) -> Vec<(String, String)> {
+    enabled_entries(home)
+        .into_iter()
+        .map(|((id, _, _), name)| (id, name))
+        .collect()
 }
 
 /// The native mods turned on in game folder `home` that pin Horizon commit `revision`.
@@ -201,6 +518,7 @@ pub fn declared_internals(manifest: &horizon_platform::mod_package::Manifest) ->
 pub struct Installed {
     pub file: String,
     pub id: String,
+    pub name: String,
     pub version: String,
     pub internals: Vec<String>,
     pub origin: Option<crate::github_mods::Origin>,
@@ -253,6 +571,15 @@ impl Installed {
             .strip_prefix(native_mods::INSTALLED)
             .is_some_and(|rest| rest.starts_with('/'))
     }
+
+    /// Display name from the package manifest, falling back to `id`.
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
 }
 
 /// Whether `files` hold a native mod the build card is for; a retired file is not one.
@@ -293,7 +620,13 @@ pub fn untracked(home: &Path) -> Vec<Installed> {
 
 /// Reports names as packages are read. Switches are settled after all ids are known.
 pub fn untracked_reporting(home: &Path, mut found: impl FnMut(&str)) -> Vec<Installed> {
-    let tracked = crate::browser::installed::Installed::load(home);
+    let tracked = match crate::browser::installed::Installed::load(home) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("{e}");
+            return Vec::new();
+        }
+    };
     let native = listed(home)
         .into_iter()
         .map(|path| (native_mods::INSTALLED, path));
@@ -322,12 +655,19 @@ pub fn untracked_reporting(home: &Path, mut found: impl FnMut(&str)) -> Vec<Inst
             // A package refused for the removed `[[inject]]` still names its id, so its row can
             // switch it off, as the build's refusal says to.
             let retired = package.is_err().then(|| retired_inject(&path)).flatten();
-            let (id, version) = package
+            let (id, name, version) = package
                 .as_ref()
-                .map(|p| (p.manifest.id.clone(), p.manifest.version.clone()))
+                .map(|p| {
+                    (
+                        p.manifest.id.clone(),
+                        p.manifest.name.clone(),
+                        p.manifest.version.clone(),
+                    )
+                })
                 .unwrap_or_else(|_| {
                     (
                         retired.clone().unwrap_or_else(|| stem(&path)),
+                        String::new(),
                         String::new(),
                     )
                 });
@@ -345,6 +685,7 @@ pub fn untracked_reporting(home: &Path, mut found: impl FnMut(&str)) -> Vec<Inst
             Some(Installed {
                 file,
                 id,
+                name,
                 version,
                 internals,
                 origin,
@@ -401,6 +742,26 @@ pub fn built_profile(version: &str) -> Option<native_mods::Profile> {
     serde_json::from_value(record(version)?.get("profile")?.clone()).ok()
 }
 
+/// Whether native build `version` was made by the rules this launcher builds by
+/// (`native-mods.json`'s `rules`).
+pub fn built_by_these_rules(version: &str) -> bool {
+    record(version).is_some_and(|record| by_these_rules(&record))
+}
+
+fn by_these_rules(record: &serde_json::Value) -> bool {
+    record["rules"].as_u64() == Some(native_mods::RULES.into())
+}
+
+/// `state`, once the rules count: a build that another launcher made by other rules is made again,
+/// so a mod that those left out comes back by itself.
+pub fn in_rules(state: State, same: bool) -> State {
+    if state == State::UpToDate && !same {
+        State::Outdated
+    } else {
+        state
+    }
+}
+
 /// `state`, once the mode counts: a build made in another mode than `chosen` is not this mode's
 /// build, so it needs its own.
 pub fn in_mode(
@@ -434,12 +795,123 @@ fn parse_built(about: &serde_json::Value) -> Vec<Mod> {
         .collect()
 }
 
-/// What [`state`] depends on, cheap to read on every frame: the folder, the version, the on/off
-/// list and each `.hmod`'s size and time. The Mods page reads the mods again when it changes.
+/// What [`state`] depends on: the folder, the version, the on/off list and each `.hmod`'s size
+/// and time ([`files_fingerprint`]). The Mods page reads the mods again when it changes.
 pub fn fingerprint(home: &Path, version: Option<&str>) -> String {
-    let mut out = format!("{}\n{version:?}\n", home.display());
+    fingerprint_of(home, version, &files_fingerprint(home))
+}
+
+/// [`fingerprint`] with `files` as its files' part.
+fn fingerprint_of(home: &Path, version: Option<&str>, files: &str) -> String {
+    format!("{}\n{version:?}\n{files}", home.display())
+}
+
+thread_local! {
+    /// Whether this thread draws the window ([`draws_here`]).
+    static DRAWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the one that draws the window: there [`files_fingerprint`] gives
+/// what a worker last read instead of reading the disk.
+pub fn draws_here() {
+    DRAWS.with(|draws| draws.set(true));
+}
+
+fn draws() -> bool {
+    DRAWS.with(std::cell::Cell::get)
+}
+
+/// How long the window takes a folder's files as read before a worker reads them again.
+const FRESH: Duration = Duration::from_millis(250);
+
+/// A folder's files' part as last read for the window's thread.
+struct FilesRead {
+    home: PathBuf,
+    files: String,
+    /// When the read that gave `files` began.
+    at: Instant,
+    /// Whether a worker reads the folder now.
+    reading: bool,
+    /// Whether the window asked since that read began: [`refresh`] reads the folder again.
+    asked: bool,
+}
+
+static FILES_READ: Mutex<Vec<FilesRead>> = Mutex::new(Vec::new());
+
+/// How many times a worker found a folder's files changed ([`answers`]).
+static ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the changes workers found in the files the window was given: when it changes, the
+/// window draws again with the new files.
+pub fn answers() -> u64 {
+    ANSWERS.load(Ordering::Acquire)
+}
+
+/// The part of [`fingerprint`] read from `home`'s files: the on/off list and each native mod's,
+/// its origin's and `mod-browser.json`'s size and time. That is a read per file, and the window
+/// asks several times a frame, so on its thread the answer is the one last read, read again by a
+/// worker once [`FRESH`] has passed ([`refresh`]); a change counts in [`answers`] (#25505). Only
+/// a folder's first ask reads on the window's thread.
+pub fn files_fingerprint(home: &Path) -> String {
+    if !draws() {
+        return files_fingerprint_with(home, &java::mods_list(home));
+    }
+    if let Some(read) = files_read().iter_mut().find(|read| read.home == home) {
+        read.asked = true;
+        read_again(read);
+        return read.files.clone();
+    }
+    let at = Instant::now();
+    let files = files_fingerprint_with(home, &java::mods_list(home));
+    let read = FilesRead {
+        home: home.to_path_buf(),
+        files: files.clone(),
+        at,
+        reading: false,
+        asked: false,
+    };
+    files_read().push(read);
+    files
+}
+
+fn files_read() -> std::sync::MutexGuard<'static, Vec<FilesRead>> {
+    FILES_READ.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads again, off the window's thread, the folders the window asked for since their last read
+/// began, once [`FRESH`] has passed: a change made just after a read shows even if nothing draws
+/// the window again meanwhile. The window calls it on its message timer.
+pub fn refresh() {
+    files_read().iter_mut().for_each(read_again);
+}
+
+/// Starts a worker reading `read`'s folder if the window asked for it, [`FRESH`] has passed and
+/// none reads it now; a change counts in [`answers`].
+fn read_again(read: &mut FilesRead) {
+    if !read.asked || read.reading || read.at.elapsed() < FRESH {
+        return;
+    }
+    (read.reading, read.asked) = (true, false);
+    let home = read.home.clone();
+    std::thread::spawn(move || {
+        let at = Instant::now();
+        let files = files_fingerprint_with(&home, &java::mods_list(&home));
+        let mut reads = files_read();
+        let Some(read) = reads.iter_mut().find(|read| read.home == home) else {
+            return;
+        };
+        if read.files != files {
+            read.files = files;
+            ANSWERS.fetch_add(1, Ordering::Release);
+        }
+        (read.at, read.reading) = (at, false);
+    });
+}
+
+/// [`files_fingerprint`] with `list` as the text of the on/off list.
+fn files_fingerprint_with(home: &Path, list: &str) -> String {
     // The on/off list (`browser::java::is_enabled`).
-    out += &fs::read_to_string(home.join("horizon-mods.txt")).unwrap_or_default();
+    let mut out = list.to_owned();
     for path in listed(home)
         .into_iter()
         .chain(wasm_hmods(home))
@@ -465,7 +937,7 @@ fn wasm_hmods(home: &Path) -> Vec<std::path::PathBuf> {
     paths
 }
 
-fn hmods(home: &Path) -> Vec<std::path::PathBuf> {
+pub(crate) fn hmods(home: &Path) -> Vec<std::path::PathBuf> {
     native_files(home, &["hmod"])
 }
 
@@ -624,6 +1096,89 @@ mod tests {
         assert!(enabled(home.path()).is_empty());
     }
 
+    /// Writes native mod `memo` at `version` to `path`, last written at `time`.
+    fn write_memo_bundle(path: &Path, version: &str, time: std::time::SystemTime) {
+        use std::io::Write;
+        let pin = "a".repeat(40);
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(&file);
+        let manifest = format!(
+            "id = 'memo'\nname = 'memo'\nversion = '{version}'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n"
+        );
+        for (name, bytes) in [
+            ("horizon-mod.toml", manifest.as_str()),
+            ("Cargo.toml", "[package]\nname = 'memo'\nversion = '1'\n"),
+            ("src/lib.rs", "pub fn hooks() {}\n"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// The window's thread keys the mods it turned on by its last read of the folder, which may
+    /// be from before the on/off list changed: the answer read for the new list is never given
+    /// for the old one, on any thread.
+    #[test]
+    fn a_mod_turned_on_and_off_again_is_off_on_every_thread() {
+        use std::time::{Duration, SystemTime};
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        fs::create_dir_all(home.join(native_mods::INSTALLED)).unwrap();
+        let path = home.join(native_mods::INSTALLED).join("memo.hmod");
+        write_memo_bundle(&path, "1.0", SystemTime::now() - Duration::from_secs(60));
+        let on = |home: &Path| enabled(home).len();
+        std::thread::spawn({
+            let home = home.clone();
+            move || {
+                draws_here();
+                files_fingerprint(&home);
+                java::set_enabled(&home, "memo", true).unwrap();
+                assert_eq!(on(&home), 1, "turned on");
+                java::set_enabled(&home, "memo", false).unwrap();
+                assert_eq!(on(&home), 0, "turned off again, on the window's thread");
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(on(&home), 0, "turned off again, on another thread");
+    }
+
+    #[test]
+    fn enabled_reads_again_whatever_changed_since() {
+        use std::time::{Duration, SystemTime};
+        let home = std::env::temp_dir().join(format!("native-memo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(native_mods::INSTALLED)).unwrap();
+        let path = home.join(native_mods::INSTALLED).join("memo.hmod");
+        // Every version has the same length, so only the file's time can tell them apart.
+        let write = |version: &str, time: SystemTime| write_memo_bundle(&path, version, time);
+        let versions = || -> Vec<String> { enabled(&home).into_iter().map(|m| m.1).collect() };
+        let old = SystemTime::now() - Duration::from_secs(60);
+        write("1.1", old);
+        java::set_enabled(&home, "memo", true).unwrap();
+        assert_eq!(versions(), ["1.1"]);
+        assert_eq!(versions(), ["1.1"], "asked again, the same answer");
+        java::set_enabled(&home, "memo", false).unwrap();
+        assert!(versions().is_empty(), "turned off");
+        java::set_enabled(&home, "memo", true).unwrap();
+        write("1.2", old - Duration::from_secs(60));
+        assert_eq!(
+            versions(),
+            ["1.2"],
+            "replaced with an older file of the same size"
+        );
+        // Written now, then again within the same time: read each time, never kept.
+        let now = SystemTime::now();
+        write("1.3", now);
+        assert_eq!(versions(), ["1.3"]);
+        write("1.4", now);
+        assert_eq!(versions(), ["1.4"], "a file just written is read again");
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn github_and_local_files_are_listed_once_and_drive_build_state() {
         use crate::browser::{installed, Kind, SourceId};
@@ -689,6 +1244,8 @@ mod tests {
                 verdict: None,
                 skipped: vec![],
                 namespaces: vec![],
+                required_deps: vec![],
+                pinned_deps: Default::default(),
             }],
         }
         .save(&home)
@@ -792,6 +1349,50 @@ capabilities = ['registries']
             expected.insert(0, ("horizon-mods/Gem.hmod", false));
         }
         assert_eq!(seen, expected);
+    }
+
+    /// The window's thread gets a folder's files as last read and never reads them again itself:
+    /// a change shows once a worker has read it, from the window's timer alone, and counts as an
+    /// answer (#25505).
+    #[test]
+    fn the_window_sees_a_changed_folder_after_a_worker_read_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        let folder = home.join(native_mods::INSTALLED);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("first.hmod"), b"one").unwrap();
+        std::thread::spawn(move || {
+            draws_here();
+            let before = files_fingerprint(&home);
+            let answers_before = answers();
+            fs::write(folder.join("second.hmod"), b"two").unwrap();
+            assert_eq!(
+                files_fingerprint(&home),
+                before,
+                "read again on the window's thread"
+            );
+            // Nothing asks again: the message timer alone reads the change.
+            let kept = || {
+                let reads = files_read();
+                let read = reads.iter().find(|read| read.home == home).unwrap();
+                read.files.clone()
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while kept() == before {
+                assert!(Instant::now() < deadline, "no worker read the change");
+                std::thread::sleep(Duration::from_millis(20));
+                refresh();
+            }
+            assert!(answers() > answers_before, "a change counts as an answer");
+            let after = files_fingerprint(&home);
+            assert_ne!(after, before);
+            assert_eq!(
+                after,
+                files_fingerprint_with(&home, &java::mods_list(&home))
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -963,6 +1564,32 @@ capabilities = ['registries']
         assert_eq!(files[0].note(), None);
     }
 
+    /// A mod that can't be read holds up a build only while it is on, when its manifest still
+    /// says which mod it is.
+    #[test]
+    fn a_switched_off_mod_that_cant_be_read_holds_up_no_build() {
+        let home = tempfile::tempdir().unwrap();
+        write_hmod(home.path(), "good", "'good'", false);
+        write_hmod_rows(
+            home.path(),
+            "stale-1.0",
+            "'stale'",
+            "[[native.mixin]]\nid = 'x'\n",
+        );
+        java::set_enabled(home.path(), "good", true).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let stage = || native_mods::stage_installed(home.path(), out.path().join("mods"));
+
+        assert!(unreadable_enabled(home.path()).is_empty());
+        assert!(unreadable_files(home.path()).is_empty());
+        stage().unwrap();
+
+        java::set_enabled(home.path(), "stale", true).unwrap();
+        assert_eq!(unreadable_enabled(home.path()), ["stale"]);
+        assert_eq!(unreadable_files(home.path()).len(), 1);
+        assert!(stage().unwrap_err().contains("stale-1.0.hmod"));
+    }
+
     #[test]
     fn a_retired_inject_file_beside_its_replacement_switches_only_the_replacement() {
         let home = tempfile::tempdir().unwrap();
@@ -1121,6 +1748,107 @@ capabilities = ['registries']
     }
 
     #[test]
+    fn a_native_build_with_no_mods_on_plays_its_base() {
+        let installed = ["v1".to_string(), "native-abc1234".to_string()];
+        // The mod deleted or turned off since the build: its base plays, so the deleted
+        // mod is not compiled into the game that starts.
+        assert_eq!(
+            unmodded_base("native-abc1234", Some("v1"), &installed),
+            "v1"
+        );
+        // The base is not installed: nothing better to play than the build itself.
+        assert_eq!(
+            unmodded_base("native-abc1234", Some("v1"), &installed[1..]),
+            "native-abc1234"
+        );
+        // No native build, or a record naming itself: the version stands.
+        assert_eq!(unmodded_base("v1", None, &installed), "v1");
+        assert_eq!(unmodded_base("v1", Some("v1"), &installed), "v1");
+    }
+
+    #[test]
+    fn a_built_native_source_project_counts_while_present_and_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home
+            .path()
+            .join(native_mods::INSTALLED)
+            .join("local-project");
+        fs::create_dir_all(&project).unwrap();
+        let pin = "a".repeat(40);
+        let manifest = project.join(horizon_platform::mod_package::manifest::MANIFEST);
+        fs::write(
+            &manifest,
+            format!(
+                "id = 'tick'\nname = 'Tick'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{pin}'\nmixins = '{pin}'\n\
+                [[native.mixin]]\nid='autosave'\ntarget='game::Game::next_autosave'\nkind='OVERWRITE'\nhelper='src/autosave.rs'\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = 'tick'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        let build = serde_json::json!({"mods": [{"id": "tick", "version": "1.0"}]});
+        let other_build = serde_json::json!({"external_source": false, "mods": [{"id": "other", "version": "1.0"}]});
+        let list = home.path().join("horizon-mods.txt");
+        fs::write(&list, "mod.tick:true\n").unwrap();
+        assert!(all_compiled_mods_enabled(home.path(), &build));
+        assert!(!all_compiled_mods_enabled(home.path(), &other_build));
+        fs::write(&list, "mod.tick:false\n").unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &build));
+        fs::write(&list, "mod.tick:true\n").unwrap();
+        let both = serde_json::json!({"mods": [{"id": "tick"}, {"id": "other"}]});
+        let other = project.with_file_name("second-project");
+        fs::create_dir(&other).unwrap();
+        fs::copy(project.join("Cargo.toml"), other.join("Cargo.toml")).unwrap();
+        fs::write(
+            other.join(horizon_platform::mod_package::manifest::MANIFEST),
+            fs::read_to_string(&manifest)
+                .unwrap()
+                .replace("tick", "other"),
+        )
+        .unwrap();
+        fs::write(&list, "mod.tick:true\nmod.other:true\n").unwrap();
+        assert!(all_compiled_mods_enabled(home.path(), &both));
+        fs::write(&list, "mod.tick:true\nmod.other:false\n").unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &both));
+        fs::write(&list, "mod.tick:true\nmod.other:true\n").unwrap();
+        fs::remove_dir_all(&other).unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &both));
+        fs::remove_file(manifest).unwrap();
+        assert!(!all_compiled_mods_enabled(home.path(), &build));
+    }
+
+    #[test]
+    fn a_build_that_left_out_every_mod_can_play() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(all_compiled_mods_enabled(
+            home.path(),
+            &serde_json::json!({"mods": []}),
+        ));
+        assert!(!all_compiled_mods_enabled(
+            home.path(),
+            &serde_json::json!({}),
+        ));
+    }
+
+    #[test]
+    fn a_build_made_by_other_rules_needs_a_build() {
+        // The records of the launchers before the rules counted say nothing of them.
+        for (record, same) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"rules": native_mods::RULES - 1}), false),
+            (serde_json::json!({"rules": native_mods::RULES}), true),
+        ] {
+            assert_eq!(by_these_rules(&record), same, "{record}");
+        }
+        assert_eq!(in_rules(State::UpToDate, false), State::Outdated);
+        assert_eq!(in_rules(State::UpToDate, true), State::UpToDate);
+        assert_eq!(in_rules(State::NoMods, false), State::NoMods);
+    }
+
+    #[test]
     fn a_build_made_in_another_mode_needs_a_build() {
         use native_mods::Profile::Optimized;
         assert_eq!(in_mode(State::UpToDate, None, Optimized), State::Outdated);
@@ -1239,5 +1967,32 @@ capabilities = ['registries']
         assert!(s.native_mods_allowed_at.is_none());
         let saved = serde_json::to_string(&s).unwrap();
         assert!(!saved.contains("native_mods"), "{saved}");
+    }
+
+    #[test]
+    fn enabled_names_matches_enabled_ids() {
+        let home = tempfile::tempdir().unwrap();
+        write_hmod(home.path(), "a_readable", "'tick_mod'", false);
+        write_hmod(home.path(), "b_retired", "'retired_mod'", true);
+        java::set_enabled(home.path(), "tick_mod", true).unwrap();
+        java::set_enabled(home.path(), "retired_mod", true).unwrap();
+        let folder = home.path().join(native_mods::INSTALLED);
+        fs::write(folder.join("c_garbage.hmod"), b"not a zip").unwrap();
+
+        let enabled_ids: Vec<String> = enabled(home.path())
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let names = enabled_names(home.path());
+        let name_ids: Vec<String> = names.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(name_ids, enabled_ids);
+        assert_eq!(
+            names,
+            vec![
+                ("tick_mod".into(), "Tick".into()),
+                ("retired_mod".into(), "retired_mod".into()),
+                ("c_garbage".into(), "c_garbage".into()),
+            ]
+        );
     }
 }

@@ -6,6 +6,7 @@
     python3 tools/pr_ready.py --host macmini        # builds and harnesses on a fleet machine (~/fleet/rbuild)
     python3 tools/pr_ready.py --harnesses           # also run the affected vanilla harnesses here
     python3 tools/pr_ready.py --quick               # never run the vanilla harnesses
+    python3 tools/pr_ready.py --timings             # also report each cargo step's slowest compile units
 
 From the files the branch changes since its merge base with --base (committed or not) it decides what to run:
 rustfmt, and clippy with warnings denied exactly as CI's verify job runs it (the whole workspace with the game's code
@@ -20,12 +21,18 @@ Harnesses run where the vanilla data is (a prepared .local/ here, or the Mac min
 Tests select library, binary and integration targets explicitly, followed by doc tests, so unrelated example
 executables are not built and linked again.
 
+--timings additionally runs each cargo step with `--timings`: each report is kept as
+`cargo-timing-<step>.html` under that step's own Cargo target directory (its cargo-timings folder, wherever
+CARGO_TARGET_DIR or cargo config puts the target directory), and the block gains the step's slowest units.
 It prints one Markdown block for the pull request's body (stdout) and exits non-zero when a check fails.
 Progress, and the end of a failed check's output, go to stderr (--verbose: all of it).
 """
 
 import argparse
+import concurrent.futures
+from contextlib import ExitStack, contextmanager
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -40,6 +47,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 if os.name == "nt":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -52,7 +60,7 @@ if "PARITY_SHARED" not in os.environ and not (ROOT / ".local" / "minecraft").exi
     # A fleet worktree without vanilla data still knows each harness's dependencies.
     os.environ["PARITY_SHARED"] = str(FLEET_SHARED)
 from tools import lab, parity, process_tree, release_train  # noqa: E402
-from tools.ci import rust_changes  # noqa: E402
+from tools.ci import cargo_timings, rust_changes  # noqa: E402
 
 RBUILD = Path.home() / "fleet" / "rbuild"
 LINE_LIMIT = 3000
@@ -167,12 +175,15 @@ def area(path):
 
 
 def reviewed(path):
-    """Whether a path's lines count towards a pull request's size: documentation and tests don't."""
-    return not is_doc(path) and not path.startswith("tests/") and not re.search(r"(^|/)tests?/|/test_\w+\.py$", path)
+    """Whether a path's lines count towards a pull request's size: documentation, tests and translations
+    don't."""
+    return not is_doc(path) and not path.startswith("tests/") and not re.search(
+        r"(^|/)tests?/|/test_\w+\.py$|(^|/)lang/[^/]+\.json$", path)
 
 
 def scope_warnings(paths, lines):
-    """lines: the changed lines of the reviewed paths (not documentation or tests, moved lines or inline tests)."""
+    """lines: the changed lines of the reviewed paths (not documentation, tests or translations, moved lines or
+    inline tests)."""
     warnings = []
     if lines > LINE_LIMIT:
         warnings.append(f"{lines} lines of code: over {LINE_LIMIT}, split it if it can ship in parts")
@@ -198,7 +209,7 @@ def suggested_label(paths, exporter_paths=frozenset()):
 # CI's parity-scope (.github/workflows/ci.yml): a pull request runs its harnesses itself only when it changes a
 # harness, an oracle, a probe or the runner. parity-main runs the others on main, a batch of merges at a time.
 PARITY_SCOPE = re.compile(
-    r"^(tools/test_[a-z0-9_]+_parity\.py|tools/(parity[a-z_]*|lab)\.py|tools/parity_hosts\.json|mods/horizon/src/test/"
+    r"^(tools/test_[a-z0-9_]+_parity\.py|tools/(parity[a-z_]*|lab)\.py|tools/parity_hosts\.json|tools/differences/|mods/horizon/src/test/"
     r"|crates/[^/]+/examples/|crates/horizon-client/src/game/[a-z_]*(fixture|harness)\.rs"
     r"|\.github/workflows/parity[a-z-]*\.yml)")
 
@@ -447,7 +458,7 @@ def packages():
     """Workspace directories, libraries and path dependencies, including optional/build/dev dependencies."""
     try:
         output = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT,
-                                capture_output=True, text=True, check=True).stdout
+                                capture_output=True, encoding="utf-8", check=True).stdout
     except (OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"pr_ready: cargo metadata failed: {getattr(error, 'stderr', error)}")
     metadata = json.loads(output)
@@ -480,7 +491,8 @@ def dependent_crates(crates, dependencies):
 def prepare_key():
     """tools/ci/vanilla-data.sh's preparation key, for a copy without Git history."""
     listing = git("ls-files", "-s", "crates/horizon-prepare", "mods/horizon/src/test/java", "research-lock.json",
-                  "tools/ci/vanilla-data.sh", "tools/ci/seed_prepared_extras.py", "tools/prepare_output.py")
+                  "tools/ci/vanilla-data.sh", "tools/ci/seed_prepared_extras.py", "tools/ci/prepare_vanilla_extras.py",
+                  "tools/ci/preparation_step.py", "tools/prepare_output.py")
     return hashlib.sha256(listing.encode()).hexdigest()[:16]
 
 
@@ -488,6 +500,8 @@ class Step:
     def __init__(self, name, command=None, where="host", skip=None, summary=None):
         self.name, self.command, self.where, self.skip, self.summary = name, command, where, skip, summary
         self.status, self.detail, self.seconds, self.output = ("skip", skip, None, "") if skip else (None, "", None, "")
+        # --timings (main): set by mark_timings on cargo steps; timings_lines is the summarised report.
+        self.timings, self.timings_slug, self.timings_dir, self.timings_lines = False, "", "target/cargo-timings", []
 
 
 def tests_passed(output):
@@ -496,10 +510,51 @@ def tests_passed(output):
     return f"{passed} passed" + (f", {failed} failed" if failed else "") if results else ""
 
 
+UNITTEST_DETAIL_ORDER = ("failures", "errors", "skipped", "expected failures", "unexpected successes")
+PYTHON_TEST_MAX_WORKERS = 8
+
+
+def _parse_unittest_counts(output):
+    ran_matches = re.findall(r"^Ran (\d+) tests?", output, re.M)
+    ran = sum(int(count) for count in ran_matches) if ran_matches else None
+    failed = False
+    counts = {}
+    for status, details in re.findall(r"^(OK|FAILED)(?: \((.*)\))?$", output, re.M):
+        if status == "FAILED":
+            failed = True
+        if details:
+            for item in details.split(","):
+                name, sep, value = item.strip().partition("=")
+                if sep and value.isdigit():
+                    counts[name] = counts.get(name, 0) + int(value)
+    return ran, failed, counts
+
+
+def _format_unittest_outcome(failed, counts):
+    ordered = [key for key in UNITTEST_DETAIL_ORDER if counts.get(key)]
+    ordered.extend(key for key in counts if key not in UNITTEST_DETAIL_ORDER and counts[key])
+    status = "FAILED" if failed else "OK"
+    if not ordered:
+        return status
+    return f"{status} ({', '.join(f'{key}={counts[key]}' for key in ordered)})"
+
+
 def unittest_passed(output):
-    outcome = re.search(r"^((?:OK|FAILED) \(.*\))$", output, re.M)
-    ran = re.search(r"^Ran (\d+) tests?", output, re.M)
-    return f"{ran.group(1) if ran else '?'} run, {outcome.group(1)}" if outcome else f"{ran.group(1)} passed" if ran else ""
+    combined = re.search(r"^Ran \d+ tests? across \d+ files?.*$", output, re.M)
+    target = output[combined.start():] if combined else output
+    ran, failed, counts = _parse_unittest_counts(target)
+    failed_files_match = re.search(r"^Failed files: (.+)$", target, re.M)
+    failed_files = failed_files_match.group(1).strip() if failed_files_match else ""
+    outcome = _format_unittest_outcome(failed, counts)
+    if failed or counts:
+        summary = f"{ran if ran is not None else '?'} run, {outcome}"
+    elif ran is not None:
+        summary = f"{ran} passed"
+    else:
+        summary = ""
+    if failed_files:
+        summary = f"{summary}; failed: {failed_files}" if summary else f"failed: {failed_files}"
+    return summary
 
 
 def parity_summary(output):
@@ -524,6 +579,87 @@ def parity_summary(output):
 # CI's lint (.github/workflows/ci.yml verify): collect warnings across the whole graph before rejecting them.
 CI_CLIPPY = "python3 tools/ci/check_warnings.py cargo clippy --keep-going --workspace --all-targets --locked"
 CI_CLIPPY_SERVER = "python3 tools/ci/check_warnings.py cargo clippy --keep-going -p horizon-client -p horizon-game -p horizon-mod-host --all-targets --locked --no-default-features"
+
+
+# --timings: each cargo step runs with --timings, its report is kept as cargo-timing-<slug>.html beside Cargo's
+# own cargo-timing.html, and the printed block gains the slowest units (tools/ci/cargo_timings.py). Opt-in, like
+# --datafix: always-on would write a report per cargo invocation into every run's block.
+TIMINGS_TOP = 10
+CARGO_TIMINGS_RE = re.compile(r"\b(cargo (?:test|build|clippy))\b")
+
+
+def timings_slug(name):
+    return re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower() or "step"
+
+
+def is_cargo_step(step):
+    """The steps that invoke cargo test/build/clippy (never cargo fmt, the Python steps or Parity)."""
+    name = step.name
+    return (name in ("holder actor", "tokens.css up to date", "doc tests", "content root tests", "launcher tests",
+                     "dispatch tests tests", "mod registry tests tests")
+            or name.startswith("tests:") or name.endswith("clippy"))
+
+
+def timings_report_dir(step):
+    """Where cargo writes this step's report, relative to the root (CARGO_TARGET_DIR still wins in the shell)."""
+    if step.name.startswith("launcher "):
+        return "launcher/target/cargo-timings"
+    if step.name.startswith("mod registry"):
+        return "crates/horizon-mod-registry/target/cargo-timings"  # its own workspace
+    return "target/cargo-timings"
+
+
+def mark_timings(steps):
+    """--timings on every cargo step's command, and the step marked to collect its report afterwards."""
+    for step in steps:
+        if step.command and is_cargo_step(step) and CARGO_TIMINGS_RE.search(step.command):
+            step.command = CARGO_TIMINGS_RE.sub(r"\1 --timings", step.command)
+            step.timings = True
+            step.timings_slug = timings_slug(step.name)
+            step.timings_dir = timings_report_dir(step)
+    return steps
+
+
+def timings_base(step):
+    """The target directory the shell fragment falls back to when cargo metadata cannot be asked."""
+    return step.timings_dir.removesuffix("/cargo-timings")
+
+
+def timings_workspace(step):
+    """The workspace directory whose cargo writes this step's report ("" for the root workspace)."""
+    base = timings_base(step)
+    return "" if base == "target" else base.removesuffix("/target")
+
+
+def timings_target_dir(step, environment=None):
+    """Where cargo writes this step's reports: its own target_directory (CARGO_TARGET_DIR and cargo config
+    honoured, as on a box whose config points elsewhere), else the conventional <workspace>/target."""
+    env = os.environ if environment is None else environment
+    workspace = ROOT / timings_workspace(step) if timings_workspace(step) else ROOT
+    try:
+        output = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=workspace,
+                                capture_output=True, encoding="utf-8", env=env, timeout=60).stdout
+        target = json.loads(output)["target_directory"]
+        if target:
+            return Path(target)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    target = Path(env.get("CARGO_TARGET_DIR") or timings_base(step))
+    return target if target.is_absolute() else ROOT / target
+
+
+def collect_timings(step, environment=None):
+    """Summarise a finished step's report for the block (the Windows runner, where no shell fragment ran):
+    copies cargo-timing.html to the step's preserved name and returns the summary lines, [] if there is none."""
+    directory = timings_target_dir(step, environment) / "cargo-timings"
+    report = directory / "cargo-timing.html"
+    try:
+        text = report.read_text(encoding="utf-8")
+        preserved = directory / f"cargo-timing-{step.timings_slug}.html"
+        shutil.copyfile(report, preserved)
+        return cargo_timings.summary(cargo_timings.units(text), TIMINGS_TOP)
+    except (OSError, ValueError):
+        return []
 
 
 # CI installs the current stable each run (rustup toolchain install stable), and Rust ships one every six weeks
@@ -585,7 +721,7 @@ CONTENT_ROOT_TESTS = "cargo test --locked -p horizon-client-lib --lib mod_conten
 HOLDER_ACTOR = "cargo build --locked -p horizon-mod-package --features runtime-process --example holder_actor"
 
 
-def plan(args, base, changed, crates_of, libraries, dependencies):
+def plan(args, base, changed, crates_of, libraries, dependencies, review_base=None):
     """The checks for these changed files, in the order they run."""
     rust = any(workspace_rust(path) for path in changed)
     launcher = any(launcher_rust(path) for path in changed)
@@ -606,20 +742,25 @@ def plan(args, base, changed, crates_of, libraries, dependencies):
     doc_crates = sorted(libraries if crates is None else libraries.intersection(crates))
     doc_selection = "--workspace" if crates is None else " ".join(f"-p {shlex.quote(c)}" for c in doc_crates)
     no_rust = "no Rust change"
+    python_tests = Step("Python tests", "python3 -m unittest discover -s tests", where="here", summary=unittest_passed)
+    python_tests.serial = getattr(args, "serial_python_tests", False)
     steps = [
         Step("Cargo.lock", where="git"),
         Step("Public tree", "python3 tools/check_public_tree.py", where="here"),
         Step("Repository hygiene", "python3 tools/ci/check_repository_hygiene.py", where="here"),
         # docs/layers.md: a crate depends only on its own layer or a lower one, and the exceptions only shrink.
         Step("Layers", f"python3 tools/check_layers.py --base {shlex.quote(base)}", where="here"),
+        Step("Health", f"python3 tools/check_health.py --base {shlex.quote(base)}", where="here"),
         Step("Addresses", f"python3 tools/check_addresses.py --base {shlex.quote(base)}", where="here"),
         # tools/hotspots/README.md: export brace lists stay at 12 names or under; longer ones only shrink.
         Step("Export lists", "python3 tools/hotspots/check_lists.py", where="here"),
         # tools/hotspots/check_stand_ins.py: test stand-ins keep up with the hooks and traits they mirror.
         Step("Test stand-ins", "python3 tools/hotspots/check_stand_ins.py", where="here"),
+        Step("Scoped review records", "python3 tools/check_security_review.py --base "
+             + shlex.quote(review_base or base) + " --against HEAD --worktree", where="here"),
         # Always, as in CI: some read the crates, the roadmap or the workflows.
-        Step("Python tests", "python3 -m unittest discover -s tests", where="here", summary=unittest_passed),
-        # CI's own scan (tools/ci/format_scan.py): cargo fmt, then the files no `mod` line reaches, by path.
+        python_tests,
+        # Cargo fmt, then the files no `mod` line reaches, checked by path.
         Step("rustfmt", "python3 tools/ci/format_scan.py", skip=None if rust else no_rust),
         Step("clippy", clippy, skip=None if rust else no_rust),
         Step("holder actor", HOLDER_ACTOR,
@@ -654,7 +795,7 @@ def plan(args, base, changed, crates_of, libraries, dependencies):
     launcher_skip = None if launcher else "launcher untouched"
     for name, command in [("launcher rustfmt", "cargo fmt --check"),
                           ("launcher clippy", "python3 ../tools/ci/check_warnings.py cargo clippy --keep-going --all-targets --locked $features"),
-                          ("launcher tests", "cargo test --locked --lib --bins $features")]:
+                          ("launcher tests", "cargo test --locked --lib --bins --tests $features")]:
         home = f"\n{LAUNCHER_TEST_SCRATCH}" if name == "launcher tests" else ""
         steps.append(Step(name, f"cd launcher && {LAUNCHER_FEATURES}{home}\nin_shell {shlex.quote(command)}",
                           skip=launcher_skip, summary=tests_passed if name == "launcher tests" else None))
@@ -700,6 +841,8 @@ PARITY_HOSTS= python3 tools/parity.py --changed-files "$RUNNER_TEMP/changed" --t
         if harness.command:
             harness.command += ' --exclude datafix'
     steps.append(harness)
+    if getattr(args, "timings", False):
+        mark_timings(steps)
     return steps
 
 
@@ -709,9 +852,220 @@ CLIPPY_CACHE_HINT = (
 )
 
 
-def run_script(steps, host, verbose):
+def discover_python_test_files(tests_dir=None):
+    """Enumerate the test files `unittest discover -s tests` would run, in sorted order."""
+    root = (ROOT / "tests") if tests_dir is None else Path(tests_dir)
+    if not root.is_dir():
+        return []
+    files = []
+
+    def walk(directory):
+        try:
+            entries = sorted(directory.iterdir(), key=lambda path: path.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_file() and fnmatch.fnmatch(entry.name, "test*.py"):
+                files.append(entry)
+            elif entry.is_dir() and entry.name != "__pycache__" and entry.name.isidentifier():
+                if (entry / "__init__.py").is_file():
+                    walk(entry)
+
+    walk(root)
+    return files
+
+
+def _is_parallel_python_tests(step):
+    return step.name == "Python tests" and not getattr(step, "serial", False)
+
+
+def _python_test_label(path, tests_root):
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        parent = tests_root.parent
+        return path.relative_to(parent).as_posix() if parent != tests_root else path.name
+
+
+class CheckProcesses:
+    """Cancel local check commands without signalling a process from its non-reaping thread."""
+
+    def __init__(self):
+        self.stopping = threading.Event()
+
+    def reap(self, process, interrupted):
+        while True:
+            stopping = self.stopping.is_set() or interrupted.is_set()
+            if stopping:
+                process_tree.kill(process)
+            try:
+                process_tree.wait(process, timeout=None if stopping else 0.1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        process_tree.ended(process)
+
+    @contextmanager
+    def output(self, command, cwd, env):
+        if self.stopping.is_set():
+            yield None
+            return
+
+        ready = threading.Event()
+        interrupted = threading.Event()
+        process = None
+
+        def reap_when_ready():
+            ready.wait()
+            if process is not None:
+                self.reap(process, interrupted)
+
+        # Start the reaper before the command so interrupted thread startup cannot leave a live process unowned.
+        reaper = threading.Thread(target=reap_when_ready, daemon=True)
+        with ExitStack() as cleanup:
+            try:
+                reaper.start()
+                if not self.stopping.is_set():
+                    process = cleanup.enter_context(process_tree.popen(
+                        command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors="replace",
+                    ))
+                    ready.set()
+                yield process
+            except BaseException:
+                interrupted.set()
+                raise
+            finally:
+                ready.set()
+                if process is not None:
+                    try:
+                        reaper.join()
+                    except BaseException:
+                        interrupted.set()
+                        reaper.join()
+                        raise
+
+
+def run_python_tests(step, verbose, environment=None, tests_dir=None, max_workers=None, processes=None):
+    """Run each discovered Python test file in its own subprocess across a bounded worker pool."""
+    processes = processes or CheckProcesses()
+    if processes.stopping.is_set():
+        return
+    env = (os.environ if environment is None else environment).copy()
+    if os.name == "nt":
+        env["PYTHONUTF8"] = "1"
+    tests_root = (ROOT / "tests") if tests_dir is None else Path(tests_dir)
+    files = discover_python_test_files(tests_root)
+    print(f"  {step.name}...", file=sys.stderr, flush=True)
+    started = time.monotonic()
+
+    if not files:
+        command = [sys.executable, "-m", "unittest", "discover", "-s", str(tests_root)]
+        try:
+            with processes.output(command, cwd=ROOT, env=env) as process:
+                if process is None:
+                    return
+                step.output = process.stdout.read()
+            if verbose and step.output:
+                for line in step.output.splitlines(keepends=True):
+                    print("    " + line, end="", file=sys.stderr)
+            step.status = "pass" if process.returncode == 0 else "fail"
+        except OSError as error:
+            step.status, step.detail = "fail", str(error)
+        step.seconds = int(time.monotonic() - started)
+        finish(step, verbose)
+        return
+
+    workers = max(1, min(len(files), max_workers or min(os.cpu_count() or 4, PYTHON_TEST_MAX_WORKERS)))
+    print_lock = threading.Lock()
+
+    def run_one(path):
+        label = _python_test_label(path, tests_root)
+        command = [sys.executable, "-m", "unittest", "discover", "-s", str(path.parent), "-t", str(tests_root),
+                   "-p", path.name]
+        try:
+            with processes.output(command, cwd=ROOT, env=env) as process:
+                if process is None:
+                    return
+                output = process.stdout.read()
+            returncode = process.returncode
+        except OSError as error:
+            returncode, output = 1, f"{error}\n"
+        if verbose:
+            with print_lock:
+                print(f"    === {label} ===", file=sys.stderr)
+                for line in output.splitlines(keepends=True):
+                    print("    " + line, end="", file=sys.stderr)
+                if output and not output.endswith("\n"):
+                    print(file=sys.stderr)
+                sys.stderr.flush()
+        return label, returncode, output
+
+    results = []
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(run_one, path) for path in files]
+        for future in concurrent.futures.as_completed(futures):
+            if processes.stopping.is_set():
+                return
+            results.append(future.result())
+    except BaseException:
+        processes.stopping.set()
+        raise
+    finally:
+        # Stop the active trees before waiting for any worker, and drop work still in the queue.
+        pool.shutdown(cancel_futures=True)
+
+    results.sort(key=lambda item: item[0])
+    total_ran = 0
+    total_counts = {}
+    any_failed = False
+    failed_files = []
+    sections = []
+
+    for label, returncode, output in results:
+        ran, failed, counts = _parse_unittest_counts(output)
+        # Python 3.12+ exits 5 ("NO TESTS RAN") when an individual file has 0 tests; only fail if the whole suite does.
+        empty_file = returncode == 5 and ran == 0 and not failed and "NO TESTS RAN" in output
+        worker_failed = failed or (returncode != 0 and not empty_file)
+        if ran is not None:
+            total_ran += ran
+        for key, value in counts.items():
+            total_counts[key] = total_counts.get(key, 0) + value
+        if worker_failed:
+            any_failed = True
+            failed_files.append(label)
+            if not counts.get("failures") and not counts.get("errors"):
+                total_counts["errors"] = total_counts.get("errors", 0) + 1
+            body = output if output.endswith("\n") else output + "\n"
+            sections.append(f"=== FAIL: {label} ===\n{body}")
+
+    if total_ran == 0 and not any_failed and not total_counts.get("skipped"):
+        any_failed = True
+
+    elapsed = time.monotonic() - started
+    noun = "test" if total_ran == 1 else "tests"
+    file_noun = "file" if len(files) == 1 else "files"
+    summary_lines = [f"Ran {total_ran} {noun} across {len(files)} {file_noun} in {elapsed:.1f}s\n",
+                     f"\n{_format_unittest_outcome(any_failed, total_counts)}\n"]
+    if failed_files:
+        summary_lines.append(f"Failed files: {', '.join(failed_files)}\n")
+    summary_text = "".join(summary_lines)
+    if verbose:
+        for line in summary_text.splitlines(keepends=True):
+            print("    " + line, end="", file=sys.stderr)
+        sys.stderr.flush()
+
+    step.output = "".join(sections) + ("\n" if sections else "") + summary_text
+    step.status = "fail" if any_failed else "pass"
+    step.seconds = int(elapsed)
+    finish(step, verbose)
+
+
+def run_script(steps, host, verbose, processes=None):
     """Runs the steps in one shell on host (here for "local"), each between markers, reading results as they come."""
-    if not steps:
+    processes = processes or CheckProcesses()
+    if not steps or processes.stopping.is_set():
         return
     # Explicit local opt-in can select datafix even with unknown dependencies.
     # Preserve the validated absolute path across the subprocess cwd change.
@@ -720,7 +1074,22 @@ def run_script(steps, host, verbose):
         from tools.datafix_paths import VARIABLE, writable_root
         environment[VARIABLE] = str(writable_root())
     if host == "local" and os.name == "nt":
-        run_windows(steps, verbose, environment)
+        run_windows(steps, verbose, environment, processes)
+        return
+    if host == "local" and any(_is_parallel_python_tests(step) for step in steps):
+        batch = []
+        for step in steps:
+            if _is_parallel_python_tests(step):
+                if batch:
+                    run_script(batch, host, verbose, processes)
+                    batch = []
+                run_python_tests(step, verbose, environment, processes=processes)
+                if processes.stopping.is_set():
+                    return
+            else:
+                batch.append(step)
+        if batch:
+            run_script(batch, host, verbose, processes)
         return
     parts = [HOST_SETUP.get(host, ""), "set +e"]
     first_clippy = True
@@ -729,56 +1098,99 @@ def run_script(steps, host, verbose):
             first_clippy = False
             parts.append('case "${RUSTC_WRAPPER:-}" in sccache|*/sccache|sccache.exe|*/sccache.exe) ;; '
                          f'*) printf \'%s\\n\' {shlex.quote("@@pr_ready:hint:" + CLIPPY_CACHE_HINT)} ;; esac')
-        parts.append(f"echo '@@pr_ready:begin:{index}'; started=$(date +%s)\n( {step.command}\n) 2>&1 < /dev/null\n"
-                     f"status=$?; echo; echo \"@@pr_ready:end:{index}:$status:$(( $(date +%s) - started ))\"")
+        clear = summary = ""
+        command = step.command
+        if getattr(step, "timings", False):
+            # Clear Cargo's report first so only this step's own report is summarised (tools/parity.py does the
+            # same), then keep a per-step copy and report its slowest units back between the step's markers.
+            # The target directory is cargo's own (cargo metadata), honouring CARGO_TARGET_DIR and config.
+            workspace = timings_workspace(step)
+            metadata = "cargo metadata --no-deps --format-version 1"
+            if workspace:
+                metadata = f"(cd {shlex.quote(workspace)} && {metadata})"
+            preserved = f"$timings_dir/cargo-timing-{step.timings_slug}.html"
+            # Slugs contain only single hyphens, so numbered reports have a distinct boundary.
+            numbered = f'"$timings_dir"/cargo-timing-{step.timings_slug}--*.html'
+            clear = (f"timings_target=$({metadata} 2>/dev/null | python3 -c \"import json,sys; "
+                     f"print(json.load(sys.stdin).get('target_directory', ''))\" 2>/dev/null); "
+                     f"timings_dir=\"${{timings_target:-${{CARGO_TARGET_DIR:-{timings_base(step)}}}}}/cargo-timings\"; "
+                     f'rm -f "$timings_dir/cargo-timing.html" "{preserved}" {numbered}\n')
+            # A step may invoke cargo more than once on separate lines (the client clippy step runs CI's two
+            # clippy commands in sequence): cargo replaces cargo-timing.html each time, so preserve each report
+            # but the last between invocations, and the summary below combines every preserved report's units.
+            if command:
+                lines = command.split("\n")
+                cargo_lines = [at for at, line in enumerate(lines)
+                               if "--timings" in line and CARGO_TIMINGS_RE.search(line)]
+                if len(cargo_lines) > 1:
+                    rebuilt, kept = [], 0
+                    for at, line in enumerate(lines):
+                        rebuilt.append(line)
+                        if at in cargo_lines[:-1]:
+                            kept += 1
+                            rebuilt.append(f'[ -f "$timings_dir/cargo-timing.html" ] && '
+                                           f'cp "$timings_dir/cargo-timing.html" '
+                                           f'"$timings_dir/cargo-timing-{step.timings_slug}--{kept}.html" '
+                                           f'2>/dev/null || true; rm -f "$timings_dir/cargo-timing.html"')
+                    command = "\n".join(rebuilt)
+            summary = (f'if [ -f "$timings_dir/cargo-timing.html" ]; then '
+                       f'cp "$timings_dir/cargo-timing.html" "{preserved}" 2>/dev/null || true; fi; '
+                       f'( shopt -s nullglob; reports=({numbered}); '
+                       f'[ ! -f "{preserved}" ] || reports+=("{preserved}"); '
+                       f'if ((${{#reports[@]}})); then '
+                       f'python3 tools/ci/cargo_timings.py "${{reports[@]}}" '
+                       f'--top {TIMINGS_TOP} | sed "s|^|@@pr_ready:timings:{index}:|" || true; fi )\n:\n')
+        parts.append(f"{clear}echo '@@pr_ready:begin:{index}'; started=$(date +%s)\n( {command}\n) 2>&1 < /dev/null\n"
+                     f"status=$?;\n{summary}echo; echo \"@@pr_ready:end:{index}:$status:$(( $(date +%s) - started ))\"")
     script = "\n".join(parts)
     if host == "local":
         command = ["bash", "-c", script]
     else:
         command = [str(RBUILD), host, "--", "bash", "-c", script]
     current = None
-    with process_tree.popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors="replace") as process:
-        # The shell's group ends when the shell does, before it is reaped: a check that left a child holding the
-        # shell's output would otherwise keep this reader waiting for its end (#17707, tools/process_tree.py).
-        reaper = threading.Thread(target=lambda: (process_tree.wait(process), process_tree.ended(process)),
-                                  daemon=True)
-        reaper.start()
-        try:
-            for line in process.stdout:
-                marker = re.match(r"@@pr_ready:(begin|end):(\d+)(?::(\d+):(\d+))?$", line.strip())
-                if marker and marker.group(1) == "begin":
-                    current = steps[int(marker.group(2))]
-                    print(f"  {current.name}...", file=sys.stderr, flush=True)
-                elif marker:
-                    step = steps[int(marker.group(2))]
-                    step.status = "pass" if marker.group(3) == "0" else "fail"
-                    step.seconds = int(marker.group(4))
-                    finish(step, verbose)
-                    current = None
-                elif line.startswith("@@pr_ready:hint:"):
-                    print(line.removeprefix("@@pr_ready:hint:"), end="", file=sys.stderr, flush=True)
-                elif current is not None:
-                    current.output += line
-                    if verbose:
-                        print("    " + line, end="", file=sys.stderr)
-                elif verbose or host != "local":
+    with processes.output(command, cwd=ROOT, env=environment) as process:
+        if process is None:
+            return
+        for line in process.stdout:
+            marker = re.match(r"@@pr_ready:(begin|end):(\d+)(?::(\d+):(\d+))?$", line.strip())
+            if marker and marker.group(1) == "begin":
+                current = steps[int(marker.group(2))]
+                print(f"  {current.name}...", file=sys.stderr, flush=True)
+            elif marker:
+                step = steps[int(marker.group(2))]
+                step.status = "pass" if marker.group(3) == "0" else "fail"
+                step.seconds = int(marker.group(4))
+                finish(step, verbose)
+                current = None
+            elif line.startswith("@@pr_ready:timings:"):
+                _, _, rest = line.partition("@@pr_ready:timings:")
+                number, _, text = rest.partition(":")
+                try:
+                    steps[int(number)].timings_lines.append(text.rstrip("\n"))
+                except (ValueError, IndexError):
+                    pass
+            elif line.startswith("@@pr_ready:hint:"):
+                print(line.removeprefix("@@pr_ready:hint:"), end="", file=sys.stderr, flush=True)
+            elif current is not None:
+                current.output += line
+                if verbose:
                     print("    " + line, end="", file=sys.stderr)
-        except BaseException:  # its own session: Ctrl-C reaches only this process, so end the checks here
-            process_tree.kill(process)
-            raise
-        reaper.join()
+            elif verbose or host != "local":
+                print("    " + line, end="", file=sys.stderr)
     for step in steps:
         if step.status is None:
             step.status, step.detail = "fail", ("did not finish" if step.output else f"not run: {host} unreachable?")
             finish(step, verbose)
 
 
-def run_windows(steps, verbose, environment=None):
+def run_windows(steps, verbose, environment=None, processes=None):
     """Run local checks directly on Windows without requiring a Unix shell. Each runs in its own job
     (tools/process_tree.py): what a check starts, a harness's game say, ends with it, or with this process."""
+    processes = processes or CheckProcesses()
     first_clippy = True
     for step in steps:
+        if processes.stopping.is_set():
+            return
         command = shlex.split(step.command)
         cwd = ROOT
         env = (os.environ if environment is None else environment).copy()
@@ -787,16 +1199,23 @@ def run_windows(steps, verbose, environment=None):
             command.pop(0)
             env.setdefault("CARGO_BUILD_JOBS", "4")
         scratch = None
+        if step.name == "Python tests" and _is_parallel_python_tests(step):
+            run_python_tests(step, verbose, env, processes=processes)
+            continue
         if step.name == "Public tree":
             command = [sys.executable, "tools/check_public_tree.py"]
         elif step.name == "Layers":
             command = [sys.executable, "tools/check_layers.py", *command[2:]]
+        elif step.name == "Health":
+            command = [sys.executable, "tools/check_health.py", *command[2:]]
         elif step.name == "Addresses":
             command = [sys.executable, "tools/check_addresses.py", *command[2:]]
         elif step.name == "Export lists":
             command = [sys.executable, "tools/hotspots/check_lists.py"]
         elif step.name == "Test stand-ins":
             command = [sys.executable, "tools/hotspots/check_stand_ins.py"]
+        elif step.name == "Scoped review records":
+            command = [sys.executable, *command[1:]]
         elif step.name == "Python tests":
             command = [sys.executable, "-m", "unittest", "discover", "-s", "tests"]
         elif step.name == "rustfmt":
@@ -805,6 +1224,8 @@ def run_windows(steps, verbose, environment=None):
             command = [sys.executable, *shlex.split(CI_CLIPPY)[1:]]  # server clippy runs in CI (Linux)
         elif step.name.startswith("tests"):
             command = shlex.split(step.command)
+            # Match lab.game_env for the large game fixtures on Rust test threads.
+            env.setdefault("RUST_MIN_STACK", "16777216")
         elif step.name == "tokens.css up to date":
             command = shlex.split(step.command)
         elif step.name == "launcher rustfmt":
@@ -815,7 +1236,7 @@ def run_windows(steps, verbose, environment=None):
                        "--all-targets", "--locked"]
             cwd = ROOT / "launcher"
         elif step.name == "launcher tests":
-            command = ["cargo", "test", "--locked", "--lib", "--bins"]
+            command = ["cargo", "test", "--locked", "--lib", "--bins", "--tests"]
             cwd = ROOT / "launcher"
             scratch = tempfile.mkdtemp(prefix="horizon-launcher-tests-", dir=launcher_test_base())
             env.update({name: os.path.join(scratch, path) for name, path in LAUNCHER_TEST_HOME})
@@ -829,6 +1250,17 @@ def run_windows(steps, verbose, environment=None):
         elif command and command[0] == "python3":
             command[0] = sys.executable
 
+        if getattr(step, "timings", False):
+            # The commands rebuilt above (clippy, the launcher's) never saw plan()'s --timings.
+            if "--timings" not in command:
+                for at in range(len(command) - 1):
+                    if command[at] == "cargo" and command[at + 1] in ("test", "build", "clippy"):
+                        command.insert(at + 2, "--timings")
+                        break
+            try:
+                (timings_target_dir(step, env) / "cargo-timings" / "cargo-timing.html").unlink(missing_ok=True)
+            except OSError:
+                pass
         if step.name.endswith("clippy") and first_clippy:
             first_clippy = False
             if Path(env.get("RUSTC_WRAPPER", "")).name not in ("sccache", "sccache.exe"):
@@ -836,23 +1268,17 @@ def run_windows(steps, verbose, environment=None):
         print(f"  {step.name}...", file=sys.stderr, flush=True)
         started = time.monotonic()
         try:
-            with process_tree.popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, errors="replace") as process:
-                def release(process):
-                    # Signal the check's whole group before reaping its leader, which would otherwise hold the
-                    # output open through a surviving child (tools/process_tree.py).
-                    process_tree.wait(process)
-                    process_tree.ended(process)
-                # A daemon: interrupted, this process exits at once, and its jobs end the checks with it.
-                reaper = threading.Thread(target=release, args=(process,), daemon=True)
-                reaper.start()
+            with processes.output(command, cwd=cwd, env=env) as process:
+                if process is None:
+                    return
                 for line in process.stdout:
                     step.output += line
                     if verbose:
                         print("    " + line, end="", file=sys.stderr)
-                reaper.join()
-                status = process.returncode
+            status = process.returncode
             step.status = "pass" if status == 0 else "fail"
+            if getattr(step, "timings", False):
+                step.timings_lines = collect_timings(step, env)
         except OSError as error:
             step.status, step.detail = "fail", str(error)
         finally:
@@ -878,12 +1304,26 @@ def run_checks(steps, host, verbose):
         run_script(beside + after, "local", verbose)
         run_script(on_host, host, verbose)
         return
-    python = threading.Thread(target=run_script, args=(beside, "local", verbose))
-    python.start()
+    processes = CheckProcesses()
+    startup_finished = threading.Event()
+
+    def run_local_checks():
+        startup_finished.wait()
+        run_script(beside, "local", verbose, processes)
+
+    local_checks = threading.Thread(target=run_local_checks)
     try:
+        local_checks.start()
+        startup_finished.set()
         run_script(on_host, host, verbose)
-    finally:
-        python.join()
+        local_checks.join()
+    except BaseException:
+        # An interrupt before start() returns releases the worker only after cancelling its checks.
+        processes.stopping.set()
+        startup_finished.set()
+        if local_checks.is_alive():
+            local_checks.join()
+        raise
     run_script(after, "local", verbose)
 
 
@@ -919,12 +1359,26 @@ def revision_state():
             git("diff", "HEAD", "--binary") + repr(metadata))
 
 
+def gpu_backend():
+    """WGPU_BACKEND as Cargo's test binaries see it: the environment's, else the Cargo home's `[env]`
+    (how testbox.yml sets it, out of this script's own environment)."""
+    if "WGPU_BACKEND" in os.environ:
+        return os.environ["WGPU_BACKEND"]
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    try:
+        value = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))["env"]["WGPU_BACKEND"]
+    except (OSError, KeyError, ValueError):
+        return None
+    return value.get("value") if isinstance(value, dict) else value
+
+
 def block(args, base, merge_base, changed, counts, steps, label, elapsed, revision, changed_during_run=False,
           skipped=(0, 0)):
     where = socket.gethostname().split(".")[0] if args.host == "local" else args.host
     head, status, _ = revision
     dirty = bool(status)
-    flags = "".join(f" --{flag}" for flag in ("quick", "harnesses") if getattr(args, flag)) + \
+    flags = "".join(f" --{flag}" for flag in ("quick", "harnesses", "timings") if getattr(args, flag, False)) + \
+        (" --serial-python-tests" if getattr(args, "serial_python_tests", False) else "") + \
         ("" if args.host == "local" else f" --host {args.host}") + ("" if base == "origin/main" else f" --base {base}")
     added, removed = (sum(count[i] for count in counts.values()) for i in (0, 1))
     moved, inline = skipped
@@ -943,6 +1397,10 @@ def block(args, base, merge_base, changed, counts, steps, label, elapsed, revisi
         took = f" ({duration(step.seconds)})" if step.seconds else ""
         detail = f" {step.detail}" if step.detail else ""
         lines.append(f"| {step.name} | {MARK[step.status]}{detail}{took} |")
+    # A GPU test without an adapter returns early, and Cargo counts it as passed.
+    if (args.host == "local" and sys.platform != "win32" and gpu_backend() == "dx12"
+            and any(step.name.startswith("tests") and step.status != "skip" for step in steps)):
+        lines.append("| GPU tests | skipped, though counted as passed above: WGPU_BACKEND=dx12 has no adapter here |")
     content = next((step for step in steps if step.name == "content root tests"), None)
     resource_override = os.environ.get("HORIZON_TEST_RESOURCES")
     resources = lab.RESOURCES.relative_to(lab.ROOT)
@@ -956,6 +1414,21 @@ def block(args, base, merge_base, changed, counts, steps, label, elapsed, revisi
         data_tests = "data-backed tests not run: content root untouched"
     lines.append(f"| Data-backed cargo tests | {data_tests} |")
     lines.append(f"| Label | {label} |")
+    if getattr(args, "timings", False):
+        # After the table, so the table's rows keep their exact shape with or without --timings.
+        lines.append("")
+        lines.append(f"Cargo timings (top {TIMINGS_TOP} slowest units per cargo step; HTML reports kept as "
+                     "`cargo-timing-<step>.html` under each step's Cargo target directory):")
+        for step in steps:
+            if not getattr(step, "timings", False):
+                continue
+            body = step.timings_lines or [f"not run ({step.skip})" if step.skip else "no timings report"]
+            lines.append(f"<details><summary>{step.name}</summary>")
+            lines.append("")
+            lines.append("```text")
+            lines.extend(body)
+            lines.append("```")
+            lines.append("</details>")
     return "\n".join(lines)
 
 
@@ -968,7 +1441,11 @@ def main():
     parser.add_argument("--harnesses", action="store_true",
                         help="run the affected harnesses even when the branch changes no harness, oracle, probe or runner")
     parser.add_argument("--verbose", action="store_true", help="show every check's output")
+    parser.add_argument("--serial-python-tests", action="store_true",
+                        help="run the Python tests in one unittest discover process instead of parallel workers")
     parser.add_argument('--datafix', action='store_true', help='opt in to datafix parity downloads in a private HORIZON_DATAFIX_ROOT')
+    parser.add_argument("--timings", action="store_true",
+                        help="run cargo steps with --timings and add each step's slowest units to the printed block")
     args = parser.parse_args()
     if args.host != "local" and not RBUILD.exists():
         parser.error(f"--host {args.host} needs {RBUILD}; without the fleet, run it here (no --host)")
@@ -981,7 +1458,7 @@ def main():
     counts = line_counts(merge_base, changed)
     skipped = skipped_in_branch(merge_base, changed)
     crates_of, libraries, dependencies = packages() if any(workspace_rust(p) for p in changed) else ({}, set(), {})
-    steps = plan(args, args.base, changed, crates_of, libraries, dependencies)
+    steps = plan(args, args.base, changed, crates_of, libraries, dependencies, review_base=merge_base)
     print(f"pr_ready: {len(changed)} files changed since {args.base}; checks on {args.host}", file=sys.stderr, flush=True)
 
     lock = steps[0]

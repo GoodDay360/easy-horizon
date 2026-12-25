@@ -1,15 +1,18 @@
 //! Probe for test_first_person_parity.py: drives horizon_client::first_person
 //! and attack_strength over the harness's scripted clicks, targets and use
 //! results, printing what VanillaFirstPersonOracle prints.
+use horizon_assets::item_model::ItemModels;
 use horizon_client::{
     Result,
-    attack_strength::{AttackStrength, HeldStack},
+    attack_strength::{AttackStrength, HeldStack, needed_charge, too_early},
     first_person::{
         Clicks, Hand, HandHeights, HandSway, HandWorld, Hit, SwingAnimation, SwingState, UseResult,
         swing_duration,
     },
+    items::ItemStack,
 };
-use serde_json::Value;
+use horizon_core::json_nbt::json_to_tag;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::File,
@@ -32,6 +35,13 @@ fn dl(v: &Value) -> f64 {
 struct Stack {
     item: String,
     count: i32,
+    /// The stack carries `minecraft:piercing_weapon`: scripted by the case's
+    /// optional third element ("piercing" on, "-piercing" off), else the
+    /// item default (a spear's).
+    piercing: bool,
+    /// The charge an attack with it needs: the components a third element
+    /// that is a map gives the stack go before its item's.
+    charge: f32,
 }
 impl Stack {
     fn empty(&self) -> bool {
@@ -74,8 +84,26 @@ impl Probe<'_> {
         if v.is_null() {
             return 0;
         }
+        let item = v[0].as_str().unwrap();
+        let mut own = ItemStack::new(item, 1);
+        for (id, value) in v.get(2).and_then(Value::as_object).into_iter().flatten() {
+            own.data_mut().set_other(id, json_to_tag(value).ok());
+        }
+        let mut models = ItemModels::default();
+        if let Some(charge) = self.table("minimum_attack_charge").get(item) {
+            std::sync::Arc::make_mut(&mut models.prototypes).insert(
+                item.into(),
+                json!({"minecraft:minimum_attack_charge": fl(charge)}),
+            );
+        }
         self.stacks.push(Stack {
-            item: v[0].as_str().unwrap().into(),
+            charge: needed_charge(&models, &own),
+            piercing: match v.get(2).and_then(Value::as_str) {
+                Some("piercing") => true,
+                Some("-piercing") => false,
+                _ => item.ends_with("_spear"),
+            },
+            item: item.into(),
             count: v[1].as_i64().unwrap() as i32,
         });
         self.stacks.len() - 1
@@ -153,16 +181,26 @@ impl HandWorld for Probe<'_> {
         false
     }
     fn piercing_weapon(&mut self) -> bool {
-        false
+        let stack = self.stack(Hand::Main);
+        stack.piercing && !stack.empty()
     }
     fn attack_animation(&mut self) -> SwingAnimation {
-        SwingAnimation::DEFAULT
+        let item = self.stack(Hand::Main).effective().0.to_string();
+        match self.table("attack_animation").get(item) {
+            Some(a) => SwingAnimation {
+                kind: a[0].as_u64().unwrap() as u8,
+                duration: a[1].as_i64().unwrap() as i32,
+            },
+            None => SwingAnimation::DEFAULT,
+        }
     }
     fn interact_animation(&mut self, _: Hand) -> SwingAnimation {
         SwingAnimation::DEFAULT
     }
-    fn piercing_attack(&mut self, _: SwingAnimation) {
-        unreachable!()
+    fn piercing_attack(&mut self, animation: SwingAnimation) {
+        // Reached only through ResetWorld, which adds the swing and the
+        // ticker reset piercingAttack's client effects have.
+        self.events.push(format!("piercing {}", animation.duration));
     }
     fn attack_entity(&mut self) -> bool {
         self.events.push("attack".into());
@@ -285,6 +323,8 @@ fn run(case: &Value, out: &mut impl Write) -> Result<()> {
         stacks: vec![Stack {
             item: "minecraft:air".into(),
             count: 0,
+            piercing: false,
+            charge: 0.0,
         }],
         hands: [0, 0],
         blocks: case["blocks"]
@@ -334,16 +374,23 @@ fn run(case: &Value, out: &mut impl Write) -> Result<()> {
         if let Some(r) = step["rot"].as_array() {
             rot = [fl(&r[0]), fl(&r[1])];
         }
-        sway.tick(rot[0], rot[1]);
+        // LocalPlayer.applyInput eases the sway only while the player
+        // controls the camera; a step may script a server-held camera.
+        if step["controlled"].as_bool().unwrap_or(true) {
+            sway.tick(rot[0], rot[1]);
+        }
         let main = probe.stack(Hand::Main).clone();
         strength.tick(held(&main));
         // FirstPersonHandsAndItems.tick: shouldInstantlyReplaceVisibleItem
-        // (ItemStack.matchesIgnoringComponents; every item plays the swap
-        // animation), then the heights.
+        // (ItemStack.matchesIgnoringComponents, or a held stack whose model
+        // plays no swap animation, which a step may script), then the heights.
+        let play_swap = step["swap"].as_bool().unwrap_or(true);
         let mut changed = [false; 2];
         for h in 0..2 {
             let (a, b) = (visible[h], probe.hands[h]);
-            let same = a == b || probe.stacks[a].effective() == probe.stacks[b].effective();
+            let same = a == b
+                || probe.stacks[a].effective() == probe.stacks[b].effective()
+                || (!play_swap && !probe.stacks[b].empty());
             if same {
                 visible[h] = b;
             }
@@ -415,11 +462,9 @@ impl HandWorld for ResetWorld<'_, '_> {
         item_enabled(hand: Hand) -> bool;
         held_empty(hand: Hand) -> bool;
         held_count(hand: Hand) -> i32;
-        cannot_attack() -> bool;
         piercing_weapon() -> bool;
         attack_animation() -> SwingAnimation;
         interact_animation(hand: Hand) -> SwingAnimation;
-        piercing_attack(a: SwingAnimation) -> ();
         attack_entity() -> bool;
         block_action_restricted(pos: [i32; 3]) -> bool;
         within_border(pos: [i32; 3]) -> bool;
@@ -457,6 +502,22 @@ impl HandWorld for ResetWorld<'_, '_> {
     }
     fn reset_attack_strength(&mut self) {
         self.strength.reset();
+    }
+    /// `Player.cannotAttackWithItem(main, 0)`.
+    fn cannot_attack(&mut self) -> bool {
+        let stack = self.probe.stack(Hand::Main);
+        let (ticks, speed) = (self.strength.ticker, self.probe.attack_speed());
+        !stack.empty() && too_early(stack.charge, ticks, speed)
+    }
+    /// `MultiPlayerGameMode.piercingAttack`'s client effects: the event, the
+    /// swing, and `onAttack`'s ticker reset (the packet, sound and lunge are
+    /// absorbed, as in the oracle).
+    fn piercing_attack(&mut self, animation: SwingAnimation) {
+        self.probe
+            .events
+            .push(format!("piercing {}", animation.duration));
+        self.probe.swing(Hand::Main, animation);
+        self.strength.reset_attack();
     }
 }
 

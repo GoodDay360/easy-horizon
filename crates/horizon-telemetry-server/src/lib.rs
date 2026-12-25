@@ -1,7 +1,9 @@
 //! The ingest server for opt-in data collection (docs/telemetry.md).
 //!
 //! - `POST /v1/batch`: a zstd batch from the launcher, checked by `horizon_telemetry::batch`.
-//! - `DELETE /v1/installs/<id>`: everything an install sent goes.
+//! - `DELETE /v1/installs/<id>`: everything an install sent goes, given its delete secret
+//!   (`Authorization: Bearer <secret>`; the server stores only the secret's SHA-256, carried
+//!   by its batches as `delete_hash`).
 //! - `GET /v1/aggregate?days=30`: the anonymous totals the website reads, cached.
 //! - `GET /v1/benchmarks/summary`: players' benchmark results grouped by GPU and CPU, groups of at
 //!   least 3 installs only (`summary`), cached; the website's Benchmarks page reads it.
@@ -238,6 +240,34 @@ impl Config {
     }
 }
 
+/// The address to listen on, from `HOST` and `PORT` as `get` gives them (`main.rs` gives the environment,
+/// the tests a table). Unset or empty, `HOST` is `0.0.0.0` and `PORT` is 8080; a value that does not parse
+/// is an error naming it, not the default kept without a word: `HOST=localhost` would listen on every
+/// interface, where a client that reaches the port directly writes the header that
+/// `HORIZON_TELEMETRY_TRUST_PROXY` counts.
+pub fn listen_address(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, String> {
+    fn var<T: std::str::FromStr>(
+        text: Option<String>,
+        name: &str,
+        expected: &str,
+    ) -> Result<Option<T>, String> {
+        let text = text.unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse()
+            .map(Some)
+            .map_err(|_| format!("{name} is {text:?}: use {expected}"))
+    }
+    let host = var(get("HOST"), "HOST", "an IP address, such as 127.0.0.1")?;
+    let port = var(get("PORT"), "PORT", "a port from 0 to 65535")?;
+    Ok(SocketAddr::new(
+        host.unwrap_or(IpAddr::from([0, 0, 0, 0])),
+        port.unwrap_or(8080),
+    ))
+}
+
 /// A header name as `HORIZON_TELEMETRY_CLIENT_IP_HEADER` gives it, lowercase; None when empty or not
 /// a header name.
 pub fn header_name(text: &str) -> Option<String> {
@@ -317,7 +347,7 @@ pub struct App {
     hub_buckets: Mutex<hub::HashedBuckets>,
     /// The hub's bug reports, per hashed address.
     hub_post_buckets: Mutex<hub::HashedBuckets>,
-    /// Reports queued today, per kind and hashed address: (day, count).
+    /// Reports queued today, per kind and hashed address (its own day, rolled).
     reports_sent: Mutex<intake::ReportsSent>,
     /// `GET /hub/votes`'s answer and when it was made.
     votes_cache: Mutex<Option<(Instant, String)>>,
@@ -693,14 +723,34 @@ async fn forget(State(app): State<Arc<App>>, Path(id): Path<String>, req: Reques
     let Some(install) = store::install_key(&id) else {
         return status(StatusCode::BAD_REQUEST, "not an install ID");
     };
-    let deleted = match blocking(&app, move |app| app.store().delete_install(&install)).await {
+    // Knowing the install ID is not enough: the install proves it is its own with the delete
+    // secret it kept locally (`Authorization: Bearer <secret>`), hashed here and compared
+    // against the hash its batches carried. A missing or wrong one deletes nothing, and a
+    // missing one is never read as the empty secret.
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|secret| !secret.is_empty());
+    let proof = presented.map(horizon_telemetry::consent::delete_digest);
+    let deleted = match blocking(&app, move |app| {
+        app.store()
+            .delete_install(&install, proof.as_ref().map(|p| &p[..]))
+    })
+    .await
+    {
         Ok(deleted) => deleted,
         Err(response) => return *response,
     };
     match deleted {
+        Ok(store::Deleted::Refused) => status(
+            StatusCode::FORBIDDEN,
+            "a valid delete secret (Authorization: Bearer ...) is required",
+        ),
         // Nothing of that install: the cached totals still hold, so a made-up ID costs no rebuild.
-        Ok(0) => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => {
+        Ok(store::Deleted::Gone(0)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(store::Deleted::Gone(_)) => {
             app.forget_cached();
             StatusCode::NO_CONTENT.into_response()
         }
@@ -985,6 +1035,55 @@ pub fn router(app: Arc<App>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    /// A `HOST` or `PORT` that is set and does not parse is an error naming it and the value, not the
+    /// default: `HOST=localhost` listened on every interface.
+    #[test]
+    fn a_listen_address_that_does_not_parse_is_refused() {
+        for (name, value) in [
+            ("HOST", "localhost"),
+            ("HOST", "127.0.0.1:8182"),
+            ("HOST", "127.0.0.l"),
+            ("PORT", "http"),
+            ("PORT", "65536"),
+            ("PORT", "-1"),
+        ] {
+            let error =
+                super::listen_address(|n| (n == name).then(|| value.to_string())).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{name} is ")) && error.contains(value),
+                "{error}"
+            );
+        }
+        // Values that parse apply, spaces around them are ignored, and an unset or empty one keeps
+        // its default.
+        let from = |vars: &'static [(&str, &str)]| {
+            super::listen_address(move |n| {
+                vars.iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.to_string())
+            })
+            .unwrap()
+        };
+        let address = |ip: [u8; 4], port| std::net::SocketAddr::from((ip, port));
+        assert_eq!(from(&[]), address([0, 0, 0, 0], 8080));
+        assert_eq!(
+            from(&[("HOST", "127.0.0.1"), ("PORT", "8182")]),
+            address([127, 0, 0, 1], 8182)
+        );
+        assert_eq!(
+            from(&[("HOST", " 10.0.0.7 "), ("PORT", "")]),
+            address([10, 0, 0, 7], 8080)
+        );
+        assert_eq!(
+            from(&[("HOST", "  "), ("PORT", " 9000 ")]),
+            address([0, 0, 0, 0], 9000)
+        );
+        assert_eq!(
+            from(&[("HOST", "::1")]),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8080))
+        );
+    }
+
     #[test]
     fn a_full_bucket_map_stops_growing() {
         let buckets = Mutex::new(Bucketed::default());

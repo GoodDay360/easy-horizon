@@ -12,6 +12,7 @@ use crate::{
     text::{Style, Text},
 };
 use horizon_core::color::hsv_to_argb;
+use mod_api::CameraOverlay;
 use std::{borrow::Cow, cmp::Ordering};
 
 /// `graphics.text`: dropped when fully transparent.
@@ -280,7 +281,15 @@ impl Titles {
     /// `setTitle`.
     pub fn set_title(&mut self, title: Text) {
         self.title = Some(title);
-        self.time = self.fade_in + self.stay + self.fade_out;
+        self.time = self.total_time();
+    }
+    /// The full title duration. Wrapping, as vanilla's Java `int` sum is: a
+    /// mod or server may set times near `i32::MAX`, and the sum must not
+    /// panic in checked builds.
+    fn total_time(&self) -> i32 {
+        self.fade_in
+            .wrapping_add(self.stay)
+            .wrapping_add(self.fade_out)
     }
     /// `setSubtitle`.
     pub fn set_subtitle(&mut self, subtitle: Text) {
@@ -298,7 +307,7 @@ impl Titles {
             self.fade_out = fade_out;
         }
         if self.time > 0 {
-            self.time = self.fade_in + self.stay + self.fade_out;
+            self.time = self.total_time();
         }
     }
     /// `clearTitles`.
@@ -386,8 +395,8 @@ impl Titles {
         }
         let t = self.time as f32 - partial;
         let mut alpha = 255;
-        if self.time > self.fade_out + self.stay {
-            let time = (self.fade_in + self.stay + self.fade_out) as f32 - t;
+        if self.time > self.fade_out.wrapping_add(self.stay) {
+            let time = self.total_time() as f32 - t;
             alpha = (time * 255.0 / self.fade_in as f32) as i32;
         }
         if self.time <= self.fade_out {
@@ -693,8 +702,16 @@ pub fn compare_ignore_case(a: &str, b: &str) -> Ordering {
         }
     }
     let unit = |u: u16| char::from_u32(u32::from(u));
-    let (x, y): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
-    for (&p, &q) in x.iter().zip(&y) {
+    // No UTF-16 buffers: the sidebar sorts while scanning large lobby boards,
+    // and one allocation per comparison dominated that scan (#27216).
+    let (mut x, mut y) = (a.encode_utf16(), b.encode_utf16());
+    loop {
+        let (p, q) = match (x.next(), y.next()) {
+            (Some(p), Some(q)) => (p, q),
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        };
         if p == q {
             continue;
         }
@@ -709,7 +726,84 @@ pub fn compare_ignore_case(a: &str, b: &str) -> Ordering {
             }
         }
     }
-    x.len().cmp(&y.len())
+}
+
+/// The sidebar's top 15 visible scores: `SCORE_DISPLAY_ORDER`, highest value
+/// first, then owners case-insensitively; equal owners keep holder order as
+/// vanilla's stable sort does. Scanning the borrowed scores keeps only 15
+/// entries instead of cloning and sorting a whole lobby board (#27216).
+fn sidebar_entries<'a>(
+    board: &'a crate::scoreboard::Scoreboard,
+    objective: &'a str,
+) -> Vec<(&'a str, &'a crate::scoreboard::Score)> {
+    let mut entries: Vec<(&'a str, &'a crate::scoreboard::Score)> = Vec::with_capacity(16);
+    for (owner, score) in board.scores_for(objective) {
+        if owner.starts_with('#') {
+            continue;
+        }
+        let at = entries.partition_point(|&(o, s)| {
+            s.value > score.value
+                || (s.value == score.value && compare_ignore_case(o, owner) != Ordering::Greater)
+        });
+        if at < 15 {
+            entries.insert(at, (owner, score));
+            if entries.len() > 15 {
+                entries.pop();
+            }
+        }
+    }
+    entries
+}
+
+/// One row of the scoreboard sidebar as `Hud.displayScoreboardSidebar` draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarLine {
+    /// The score's display name, else the holder's name, with its team's prefix, suffix and colour.
+    pub name: Text,
+    /// The value after the score's or the objective's number format; empty for a blank one.
+    pub score: Text,
+    /// The score's value.
+    pub value: i32,
+}
+
+/// What `Hud.displayScoreboardSidebar` draws for `objective`: its title and its rows top to
+/// bottom (hidden `#` holders left out, at most 15), with legacy `§` codes resolved as the font
+/// draws them.
+pub fn sidebar_contents(
+    board: &crate::scoreboard::Scoreboard,
+    objective: &crate::scoreboard::Objective,
+) -> (Text, Vec<SidebarLine>) {
+    use crate::scoreboard::NumberFormat;
+    let format = objective.format_or_default(NumberFormat::sidebar_default());
+    let entries = sidebar_entries(board, &objective.name);
+    // Font draws each literal through StringDecomposer.iterateFormatted:
+    // legacy `§` codes style what follows and are not drawn.
+    let lines = entries
+        .into_iter()
+        .map(|(owner, score)| {
+            let owner_name = match &score.display {
+                Some(display) => crate::scoreboard::comp_text(display),
+                None => Text::untrusted(owner.to_owned()),
+            };
+            let name = match board.players_team(owner) {
+                Some(team) => team.formatted_name(owner_name),
+                None => owner_name,
+            }
+            .resolve_legacy();
+            let value = score
+                .number_format
+                .as_ref()
+                .unwrap_or(&format)
+                .format(score.value)
+                .resolve_legacy();
+            SidebarLine {
+                name,
+                score: value,
+                value: score.value,
+            }
+        })
+        .collect();
+    (objective.display_text().resolve_legacy(), lines)
 }
 
 /// `Hud.displayScoreboardSidebar` for `objective`; `background` and
@@ -723,36 +817,26 @@ pub fn sidebar(
     background: u32,
     header: u32,
 ) -> Vec<GuiDraw> {
-    use crate::scoreboard::NumberFormat;
-    let format = objective.format_or_default(NumberFormat::sidebar_default());
-    let mut entries: Vec<_> = board
-        .list_scores(&objective.name)
+    let contents = sidebar_contents(board, objective);
+    sidebar_draws(w, h, contents, font, background, header)
+}
+
+/// [`sidebar`] with the title and lines already taken from [`sidebar_contents`].
+pub fn sidebar_draws(
+    w: i32,
+    h: i32,
+    (title, lines): (Text, Vec<SidebarLine>),
+    font: &Font,
+    background: u32,
+    header: u32,
+) -> Vec<GuiDraw> {
+    let rows: Vec<(Text, Text, i32)> = lines
         .into_iter()
-        .filter(|e| !e.is_hidden())
-        .collect();
-    // SCORE_DISPLAY_ORDER: highest value first, then owners case-insensitively.
-    java_sort(&mut entries, |a, b| {
-        b.value
-            .cmp(&a.value)
-            .then_with(|| compare_ignore_case(&a.owner, &b.owner))
-    });
-    entries.truncate(15);
-    // Font draws each literal through StringDecomposer.iterateFormatted:
-    // legacy `§` codes style what follows and are not drawn.
-    let rows: Vec<(Text, Text, i32)> = entries
-        .iter()
-        .map(|e| {
-            let name = match board.players_team(&e.owner) {
-                Some(team) => team.formatted_name(e.owner_name()),
-                None => e.owner_name(),
-            }
-            .resolve_legacy();
-            let score = e.format_value(&format).resolve_legacy();
-            let score_width = width(font, &score);
-            (name, score, score_width)
+        .map(|line| {
+            let score_width = width(font, &line.score);
+            (line.name, line.score, score_width)
         })
         .collect();
-    let title = objective.display_text().resolve_legacy();
     let title_width = width(font, &title);
     let spacer = font.width(": ") as i32;
     let mut biggest = title_width;
@@ -797,6 +881,11 @@ pub struct ItemDecorations {
     pub count: u32,
     /// The text shown instead of the count, if any.
     pub count_text: Option<String>,
+    /// The count's ARGB colour, if not vanilla's white.
+    pub count_color: Option<u32>,
+    /// Draw a count of three digits and more smaller, to fit the slot: for a Horizon server's menu icons
+    /// ([`item_decorations`]).
+    pub shrink_wide_count: bool,
     /// `isBarVisible`: `getBarWidth` and `getBarColor` (RGB).
     pub bar: Option<(i32, u32)>,
     /// `ItemCooldowns.getCooldownPercent` of the stack.
@@ -825,14 +914,23 @@ pub fn item_decorations(x: i32, y: i32, d: &ItemDecorations, font: &Font) -> Vec
     if d.count != 1 || d.count_text.is_some() {
         let amount = d.count_text.clone().unwrap_or_else(|| d.count.to_string());
         let w = font.width(&amount) as i32;
-        text(
-            &mut out,
-            Text::literal(amount),
-            x + 19 - 2 - w,
-            y + 6 + 3,
-            crate::hud_layout::WHITE,
-            true,
-        );
+        let color = d.count_color.unwrap_or(crate::hud_layout::WHITE);
+        // Three digits and more (a Horizon mod menu's shown count) shrink into the slot, towards its
+        // corner. Vanilla draws such a count full size, so other servers' counts stay that way.
+        let shrink = d.shrink_wide_count && d.count_text.is_none() && d.count >= 100 && w > 16;
+        let (mut left, mut top) = (x + 19 - 2 - w, y + 6 + 3);
+        if shrink {
+            let scale = 16.0 / w as f32;
+            out.push(GuiDraw::Push(vec![
+                PoseOp::Translate((x + 17) as f32, (y + 17) as f32),
+                PoseOp::Scale(scale, scale),
+            ]));
+            (left, top) = (-w, -8);
+        }
+        text(&mut out, Text::literal(amount), left, top, color, true);
+        if shrink {
+            out.push(GuiDraw::Pop);
+        }
     }
     out.push(GuiDraw::Pop);
     out
@@ -923,15 +1021,25 @@ pub fn spyglass(w: i32, h: i32, scale: f32) -> Vec<GuiDraw> {
     ]
 }
 
-/// `Hud.extractPortalOverlay`: the nether portal block sprite over the screen.
-pub fn portal_overlay(w: i32, h: i32, mut alpha: f32) -> GuiDraw {
+/// `Hud.extractPortalOverlay`: `sprite` (the nether portal's particle
+/// sprite) over the screen.
+pub fn portal_overlay(w: i32, h: i32, intensity: f32, sprite: &str) -> GuiDraw {
+    portal_blit(w, h, portal_alpha(intensity), sprite)
+}
+
+/// The opacity `extractPortalOverlay` gives a portal of this intensity.
+fn portal_alpha(mut alpha: f32) -> f32 {
     if alpha < 1.0 {
         alpha *= alpha;
         alpha *= alpha;
         alpha = alpha * 0.8 + 0.2;
     }
+    alpha
+}
+
+fn portal_blit(w: i32, h: i32, alpha: f32, sprite: &str) -> GuiDraw {
     GuiDraw::AtlasSprite {
-        sprite: Cow::Borrowed("block/nether_portal"),
+        sprite: Cow::Owned(sprite.to_owned()),
         x: 0,
         y: 0,
         w,
@@ -980,54 +1088,143 @@ pub struct CameraOverlays {
     /// The partial tick and `oPortalEffectIntensity` / `portalEffectIntensity`.
     pub partial: f32,
     pub portal: [f32; 2],
+    /// `BlockStateModelSet.getParticleMaterial(Blocks.NETHER_PORTAL
+    /// .defaultBlockState()).sprite()`.
+    pub portal_sprite: String,
     /// `getEffectBlendFactor(NAUSEA, partial)` and `Options.screenEffectScale`.
     pub nausea: f32,
     pub screen_effect_scale: f32,
 }
 
-/// `Hud.extractCameraOverlays`, easing `scope_scale` (`Hud.scopeScale`).
-pub fn camera_overlays(w: i32, h: i32, i: &CameraOverlays, scope_scale: &mut f32) -> Vec<GuiDraw> {
-    let mut out = Vec::new();
-    if let Some((brightness, warning)) = i.vignette {
-        out.push(vignette(w, h, brightness, warning));
+/// `Hud.update`: while scoping in first person, `scope_scale` (`Hud.scopeScale`)
+/// eases towards 1.125 by half the frame's game ticks; otherwise it is 0.5.
+pub fn update_scope_scale(
+    scope_scale: &mut f32,
+    first_person: bool,
+    scoping: bool,
+    game_time_delta: f32,
+) {
+    if first_person && scoping {
+        *scope_scale += 0.5 * game_time_delta * (1.125 - *scope_scale);
+    } else {
+        *scope_scale = 0.5;
     }
-    *scope_scale += 0.5 * i.game_time_delta * (1.125 - *scope_scale);
+}
+
+/// Whether an overlay is drawn, and how opaque: given the overlay, its texture and vanilla's
+/// opacity, `None` leaves it out.
+pub type AskCameraOverlay<'a> = dyn FnMut(CameraOverlay, &str, f32) -> Option<f32> + 'a;
+
+/// `ask`'s opacity for an overlay vanilla draws at `alpha`, kept in 0 to 1; vanilla's when the
+/// answer is not a number.
+pub fn camera_overlay_alpha(
+    ask: &mut AskCameraOverlay<'_>,
+    overlay: CameraOverlay,
+    texture: &str,
+    alpha: f32,
+) -> Option<f32> {
+    ask(overlay, texture, alpha).map(|a| if a.is_nan() { alpha } else { a.clamp(0.0, 1.0) })
+}
+
+/// [`spyglass`] at `alpha` times its opacity, the black around the scope included.
+pub fn faded_spyglass(w: i32, h: i32, scale: f32, alpha: f32) -> Vec<GuiDraw> {
+    let mut draws = spyglass(w, h, scale);
+    if alpha < 1.0 {
+        for draw in &mut draws {
+            if let GuiDraw::Blit { color, .. } | GuiDraw::Fill { color, .. } = draw {
+                *color = multiply(*color, white(alpha));
+            }
+        }
+    }
+    draws
+}
+
+/// `Hud.extractCameraOverlays`. The spyglass scope draws at `scope_scale` as
+/// [`update_scope_scale`] left it.
+pub fn camera_overlays(w: i32, h: i32, i: &CameraOverlays, scope_scale: &mut f32) -> Vec<GuiDraw> {
+    camera_overlays_asked(w, h, i, scope_scale, &mut |_, _, alpha| Some(alpha))
+}
+
+/// [`camera_overlays`], asking `ask` about each overlay. The spyglass is left to whoever draws
+/// it on the HUD, and the nausea swirl is not one `ask` hears of (`nausea_distortion_pre` is its).
+pub fn camera_overlays_asked(
+    w: i32,
+    h: i32,
+    i: &CameraOverlays,
+    scope_scale: &mut f32,
+    ask: &mut AskCameraOverlay<'_>,
+) -> Vec<GuiDraw> {
+    let mut out = Vec::new();
+    if let Some((brightness, warning)) = i.vignette
+        && let Some(alpha) =
+            camera_overlay_alpha(ask, CameraOverlay::Vignette, "misc/vignette", 1.0)
+    {
+        let mut draw = vignette(w, h, brightness, warning);
+        // The vignette darkens by texture × colour, so its colour fades it, not its alpha.
+        if alpha < 1.0
+            && let GuiDraw::Blit { color, .. } = &mut draw
+        {
+            *color = multiply(*color, color_from_float(1.0, alpha, alpha, alpha));
+        }
+        out.push(draw);
+    }
     if i.first_person {
         if i.scoping {
             out.extend(spyglass(w, h, *scope_scale));
         } else {
-            *scope_scale = 0.5;
             for texture in &i.equipment {
-                out.push(screen_blit(
-                    w,
-                    h,
-                    texture.clone(),
-                    Blend::Textured,
-                    crate::hud_layout::WHITE,
-                ));
+                if let Some(alpha) =
+                    camera_overlay_alpha(ask, CameraOverlay::Equipment, texture, 1.0)
+                {
+                    out.push(screen_blit(
+                        w,
+                        h,
+                        texture.clone(),
+                        Blend::Textured,
+                        white(alpha),
+                    ));
+                }
             }
         }
     }
-    if i.ticks_frozen > 0 {
+    if i.ticks_frozen > 0
+        && let Some(alpha) = camera_overlay_alpha(
+            ask,
+            CameraOverlay::PowderSnow,
+            "misc/powder_snow_outline",
+            i.percent_frozen,
+        )
+    {
         out.push(screen_blit(
             w,
             h,
             "misc/powder_snow_outline",
             Blend::Textured,
-            white(i.percent_frozen),
+            white(alpha),
         ));
     }
     let portal = i.portal[0] + i.partial * (i.portal[1] - i.portal[0]);
     if portal > 0.0 {
-        out.push(portal_overlay(w, h, portal));
-    } else if i.nausea > 0.0 && i.screen_effect_scale < 1.0 {
-        out.extend(confusion_overlay(
-            w,
-            h,
-            i.nausea * (1.0 - i.screen_effect_scale),
-        ));
+        if let Some(alpha) = camera_overlay_alpha(
+            ask,
+            CameraOverlay::Portal,
+            &i.portal_sprite,
+            portal_alpha(portal),
+        ) {
+            out.push(portal_blit(w, h, alpha, &i.portal_sprite));
+        }
+    } else if let Some(strength) = confusion_strength(i) {
+        out.extend(confusion_overlay(w, h, strength));
     }
     out
+}
+
+/// The strength of the Nausea swirl [`camera_overlays`] draws: `None` when it draws none, a
+/// portal's overlay showing or Distortion Effects at 100% included.
+pub fn confusion_strength(i: &CameraOverlays) -> Option<f32> {
+    let portal = i.portal[0] + i.partial * (i.portal[1] - i.portal[0]);
+    (portal <= 0.0 && i.nausea > 0.0 && i.screen_effect_scale < 1.0)
+        .then_some(i.nausea * (1.0 - i.screen_effect_scale))
 }
 
 /// `Hud.extractSleepOverlay`.
@@ -1328,136 +1525,10 @@ impl SubtitleOverlay {
 }
 
 #[cfg(test)]
-mod boss_overlay_tests {
-    use super::*;
-    use crate::hud::Rect;
-    use std::collections::HashMap;
-
-    fn font() -> Font {
-        // The missing-glyph metrics let these tests run without game assets.
-        Font::load(
-            &horizon_assets::resource_source::ResourceSource::default(),
-            &HashMap::new(),
-            &[],
-            (1, 1),
-            (0, 0),
-            Rect {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 1.0,
-                v1: 1.0,
-                w: 1,
-                h: 1,
-            },
-        )
-    }
-
-    fn bars(n: usize) -> Vec<BossBar> {
-        (0..n)
-            .map(|_| BossBar {
-                name: Text::literal("Boss"),
-                progress: 1.0,
-                color: 0,
-                overlay: 0,
-            })
-            .collect()
-    }
-
-    /// The top-left corner of each bar's background sprite, in draw order.
-    fn backgrounds(draws: &[GuiDraw]) -> Vec<(i32, i32)> {
-        draws
-            .iter()
-            .filter_map(|d| match d {
-                GuiDraw::Sprite { sprite, x, y, .. } if sprite.ends_with("_background") => {
-                    Some((*x, *y))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn bars_stack_19_apart_from_12_and_cancelled_bars_keep_their_spacing() {
-        let font = font();
-        let none = boss_overlay(400, 300, &bars(3), &font, |_, _| true);
-        assert_eq!(backgrounds(&none), [(109, 12), (109, 31), (109, 50)]);
-        // Moving one bar's y doesn't move the next; cancelling one keeps its spacing.
-        let moved = boss_overlay(400, 300, &bars(3), &font, |i, at| {
-            if i == 0 {
-                at.y = 100;
-            }
-            i != 1
-        });
-        assert_eq!(backgrounds(&moved), [(109, 100), (109, 50)]);
-    }
-
-    /// Values a mod may legally write at the extremes of `i32` lay out without overflow
-    /// (Developer builds check overflow and would panic).
-    #[test]
-    fn extreme_positions_and_spacing_saturate() {
-        let font = font();
-        let draws = boss_overlay(400, 300, &bars(2), &font, |i, at| {
-            if i == 0 {
-                at.x = i32::MAX;
-                at.y = i32::MIN;
-            }
-            true
-        });
-        assert_eq!(backgrounds(&draws), [(i32::MAX, i32::MIN), (109, 31)]);
-        let draws = boss_overlay(400, 300, &bars(2), &font, |_, at| {
-            at.increment = i32::MAX;
-            false
-        });
-        assert!(draws.is_empty());
-        let draws = boss_overlay(400, 300, &bars(3), &font, |i, at| {
-            at.increment = if i == 0 { i32::MIN } else { 19 };
-            true
-        });
-        assert_eq!(backgrounds(&draws).len(), 3);
-    }
-}
+mod boss_overlay_tests;
 
 #[cfg(test)]
-mod subtitle_tests {
-    use super::*;
-
-    #[test]
-    fn candidates_and_brightness() {
-        let mut s = Subtitle {
-            key: "a".into(),
-            range: 16.0,
-            played: vec![PlayedAt {
-                location: [0.0, 0.0, 3.0],
-                time: 1000,
-            }],
-            looping: false,
-        };
-        assert_eq!(s.brightness(s.played[0], 1.0, 1000), 255);
-        assert_eq!(s.brightness(s.played[0], 1.0, 2500), 165);
-        assert_eq!(s.brightness(s.played[0], 2.0, 2500), 210);
-        assert_eq!(s.brightness(s.played[0], 1.0, 9000), 75);
-        // Equally recent plays: the farthest in range wins.
-        s.refresh([0.0, 0.0, 5.0], 1000);
-        s.refresh([0.0, 0.0, 40.0], 1000);
-        let best = s.best_candidate([0.0; 3]).unwrap();
-        assert_eq!(best.location, [0.0, 0.0, 5.0]);
-        s.purge_old_instances(3000.0, 4001);
-        assert!(s.played.is_empty());
-        assert!(!s.audible_from([0.0; 3]));
-    }
-
-    #[test]
-    fn listening_follows_the_option() {
-        let mut o = SubtitleOverlay::default();
-        o.on_play(Some("a"), [0.0; 3], 16.0, false, 0);
-        assert_eq!(o.subtitles.len(), 1);
-        o.on_play(None, [0.0; 3], 16.0, false, 0);
-        o.on_play(Some("a"), [1.0; 3], 16.0, false, 5);
-        assert_eq!(o.subtitles.len(), 1);
-        assert_eq!(o.subtitles[0].played.len(), 2);
-        assert!(!o.listening());
-    }
-}
+mod subtitle_tests;
 
 #[cfg(test)]
 mod text_position_tests {
@@ -1579,150 +1650,80 @@ mod text_position_tests {
         });
         assert_eq!(relative, Some(-4));
     }
+
+    /// Vanilla's title times are Java `int`s, so a sum past `i32::MAX`
+    /// wraps instead of panicking: `i32::MAX + 1 + 0` is `i32::MIN`.
+    /// Negative parts still keep the current time.
+    #[test]
+    fn title_times_wrap_like_vanillas_ints() {
+        let mut titles = Titles::default();
+        titles.set_title(Text::literal("Title"));
+        assert_eq!(titles.time, 100);
+        titles.set_times(i32::MAX, 1, 0);
+        assert_eq!(
+            (titles.fade_in, titles.stay, titles.fade_out),
+            (i32::MAX, 1, 0)
+        );
+        assert_eq!(titles.time, i32::MIN);
+        titles.set_times(-1, -1, -1);
+        assert_eq!(
+            (titles.fade_in, titles.stay, titles.fade_out),
+            (i32::MAX, 1, 0)
+        );
+        // Setting the title again recomputes the same wrapped total.
+        titles.set_title(Text::literal("Again"));
+        assert_eq!(titles.time, i32::MIN);
+        // A total that wraps back to positive still draws without panicking:
+        // i32::MAX + i32::MAX + 3 wraps to 1.
+        titles.set_times(i32::MAX, i32::MAX, 3);
+        titles.set_title(Text::literal("Wrapped"));
+        assert_eq!(titles.time, 1);
+        let f = font();
+        let _ = titles.title(320, 240, 0.0, &f, 0);
+    }
 }
 
 #[cfg(test)]
-mod boss_bar_room_tests {
+mod backdrop_tests;
+#[cfg(test)]
+mod boss_bar_room_tests;
+
+#[cfg(test)]
+mod effect_order_tests;
+
+#[cfg(test)]
+mod sidebar_entry_tests {
     use super::*;
-
-    /// `BossHealthOverlay.extractRenderState` worked by hand: bars at y 12, 31, 50, 69, 88...,
-    /// each 5 tall, until the next top reaches `guiHeight() / 3`.
-    #[test]
-    fn boss_bars_end_where_vanillas_overlay_stops() {
-        assert_eq!(boss_bars_bottom(300, 0), 0);
-        assert_eq!(boss_bars_bottom(300, 1), 17);
-        assert_eq!(boss_bars_bottom(300, 2), 36);
-        assert_eq!(boss_bars_bottom(300, 3), 55);
-        // A third of 300 is 100: the fifth bar is the last (its next top would be 107).
-        assert_eq!(boss_bars_drawn(300, 9), 5);
-        assert_eq!(boss_bars_bottom(300, 9), 93);
-        // A short view still draws the first.
-        assert_eq!(boss_bars_bottom(60, 3), 17);
-        // `guiHeight() / 3` is integer division: 152 / 3 = 50 stops at two, 153 / 3 = 51 not.
-        assert_eq!(boss_bars_drawn(152, 3), 2);
-        assert_eq!(boss_bars_drawn(153, 3), 3);
-    }
+    use crate::scoreboard::{RenderType, Scoreboard};
 
     #[test]
-    fn boss_bars_bottom_is_below_every_drawn_bar() {
-        // The missing-glyph metrics: no game assets needed.
-        let font = Font::load(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                "/nonexistent-horizon-hud-test-resources".into(),
-            ),
-            &std::collections::HashMap::new(),
-            &[],
-            (1, 1),
-            (0, 0),
-            crate::hud::Rect {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 1.0,
-                v1: 1.0,
-                w: 1,
-                h: 1,
-            },
+    fn sidebar_keeps_only_the_top_fifteen_in_vanillas_order() {
+        let mut board = Scoreboard::default();
+        board.add_objective(
+            "obj",
+            "dummy",
+            serde_json::json!("Title"),
+            RenderType::Integer,
+            false,
+            None,
         );
-        let bars: Vec<BossBar> = (0..6)
-            .map(|_| BossBar {
-                name: Text::literal(""),
-                progress: 1.0,
-                color: 0,
-                overlay: 0,
-            })
-            .collect();
-        for h in [60, 120, 152, 153, 240, 300, 600] {
-            let bottom = boss_overlay(400, h, &bars, &font, |_, _| true)
-                .iter()
-                .filter_map(|d| match d {
-                    GuiDraw::Sprite { y, h, .. } => Some(y + h),
-                    _ => None,
-                })
-                .max();
-            assert_eq!(bottom, Some(boss_bars_bottom(h, bars.len())), "height {h}");
+        for i in 0..40 {
+            board.score_mut(&format!("p{i:02}"), "obj").value = i;
         }
-    }
-}
-#[cfg(test)]
-mod backdrop_tests {
-    use super::*;
-
-    /// `GuiGraphicsExtractor.textWithBackdrop`: two pixels around the advance
-    /// and the nine-pixel font line, independently of glyph-background drawing.
-    #[test]
-    fn the_backdrop_frames_the_text_by_two_pixels() {
-        let mut out = Vec::new();
-        text_with_backdrop(
-            &mut out,
-            Text::literal("X"),
-            10,
-            20,
-            6,
-            u32::MAX,
-            0xFF00_0000,
-        );
-        let Some(GuiDraw::Fill { x0, y0, x1, y1, .. }) = out.first() else {
-            panic!("a backdrop is a fill first");
-        };
-        assert_eq!((*x0, *y0, *x1, *y1), (8, 18, 18, 31));
-    }
-}
-
-#[cfg(test)]
-mod effect_order_tests {
-    use super::*;
-
-    fn icon(sort_order: i32, ambient: bool, duration: i32) -> EffectIcon {
-        EffectIcon {
-            id: "speed".to_owned(),
-            beneficial: true,
-            sort_order,
-            ambient,
-            duration,
-            show_icon: true,
-        }
-    }
-
-    /// Short effects order by their time left first and the sort order last; two long ones, or two
-    /// ambient ones, order by the sort order alone.
-    #[test]
-    fn both_comparator_branches_use_the_sort_order() {
-        assert_eq!(
-            compare_effects(&icon(9, false, 100), &icon(1, false, 200)),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_effects(&icon(9, false, 100), &icon(1, false, 100)),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_effects(&icon(9, false, 40_000), &icon(1, false, 50_000)),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_effects(&icon(9, true, 100), &icon(1, true, 200)),
-            Ordering::Greater
-        );
-    }
-
-    /// The HUD lists the highest sort order nearest the corner, and the extremes of `i32` compare
-    /// without wrapping.
-    #[test]
-    fn the_hud_lists_the_highest_sort_order_first() {
-        let icons = [
-            icon(i32::MIN, false, -1),
-            icon(i32::MAX, false, -1),
-            icon(0, false, -1),
-        ];
-        let corners: Vec<(i32, i32)> = effects(200, false, &icons)
-            .iter()
-            .filter_map(|d| match d {
-                GuiDraw::Sprite { sprite, x, y, .. } if sprite == "hud/effect_background" => {
-                    Some((*x, *y))
-                }
-                _ => None,
-            })
+        board.score_mut("#hidden", "obj").value = 1000;
+        // Equal values compare owners ignoring case; exact ties keep holder order.
+        board.score_mut("B", "obj").value = 39;
+        board.score_mut("b", "obj").value = 39;
+        let top: Vec<&str> = sidebar_entries(&board, "obj")
+            .into_iter()
+            .map(|(owner, _)| owner)
             .collect();
-        assert_eq!(corners, [(175, 1), (150, 1), (125, 1)]);
+        assert_eq!(
+            top,
+            [
+                "B", "b", "p39", "p38", "p37", "p36", "p35", "p34", "p33", "p32", "p31", "p30",
+                "p29", "p28", "p27"
+            ]
+        );
     }
 }

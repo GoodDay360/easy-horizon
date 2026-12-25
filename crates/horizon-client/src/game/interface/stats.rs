@@ -6,8 +6,11 @@ use super::native_hooks::PhantomSpawnResult;
 use super::{Dim, Game};
 use horizon_core::geometry::Vec3;
 use horizon_core::random::RandomSource;
+#[cfg(test)]
+pub(super) use horizon_gameplay::stats::read_advancements_json;
 pub(super) use horizon_gameplay::stats::{
-    Stats, locate_player_json, player_json, write_player_json,
+    Stats, load_advancements_json, locate_player_json, player_json, read_stats_json,
+    write_player_json, write_player_json_fenced,
 };
 use horizon_gameplay::stats::{namespaced, phantom_group_size};
 use std::path::PathBuf;
@@ -146,17 +149,32 @@ impl Game<'_> {
         } else {
             self.lan_acting_uuid.zip(self.lan_acting_name.clone())
         };
+        // The queued event only feeds the scoreboard's statistic criteria, which read nothing
+        // while the board has no objective: queue it only when the board has one (as
+        // `count_tick_stats`'s tick mask does), and the award's two strings are not allocated
+        // to be dropped at the turn's end. The board is read only after the listener (which
+        // may have created the first objective) and after its one-time load: an empty board
+        // before either could be an unloaded saved one (a frozen `HORIZON_STILL` start loads
+        // it on neither the guest nor the host award path), not a board without objectives.
         if let Some((player, name)) = acting {
             let award = namespaced(ty, |stat_type| {
                 self.edited_stat_award(player, &name, stat_type, key, n)
             });
             if let Some((ty, key, amount)) = award {
-                self.stats
-                    .add(ty.strip_prefix("minecraft:").unwrap_or(&ty), &key, amount);
+                self.load_scoreboard();
+                let record = !self.score.board.objectives.is_empty();
+                self.stats.add_recorded(
+                    ty.strip_prefix("minecraft:").unwrap_or(&ty),
+                    &key,
+                    amount,
+                    record,
+                );
             }
             return;
         }
-        self.stats.add(ty, key, n);
+        self.load_scoreboard();
+        let record = !self.score.board.objectives.is_empty();
+        self.stats.add_recorded(ty, key, n, record);
     }
     /// `Player.awardStat(Identifier)`: `n` more of the custom statistic `key`.
     pub(super) fn award_custom_stat(&mut self, key: &str, n: i32) {
@@ -212,6 +230,9 @@ impl Game<'_> {
             if !sleeping {
                 mask |= 1 << 4;
             }
+            // As in `award_stat`: load the board before reading it, or a saved
+            // objective is missed until the tick's later scoreboard pass.
+            self.load_scoreboard();
             let record_events = !self.score.board.objectives.is_empty();
             self.stats.add_tick_mask(mask, record_events);
             return;
@@ -351,12 +372,26 @@ impl Game<'_> {
         {
             return;
         }
+        // A region's game never counts the phantom spawner: its countdown is the level's, and the region is
+        // granted a pass over its players (game/runtime/global_tick.rs).
+        if self.region_id().is_some() {
+            return;
+        }
         if !self.stats.phantom_due() {
             return;
         }
         let r = &mut self.world.random;
         self.stats
             .phantom_delay((60 + r.next_int_bound(60).unwrap_or(0)) * 20);
+        if self.global_mode() {
+            self.grant_phantom_passes();
+        } else {
+            self.spawn_phantom_pass();
+        }
+    }
+    /// What `PhantomSpawner.tick` does once its countdown ran out: each player of this game who is tired under an
+    /// open night sky.
+    pub(super) fn spawn_phantom_pass(&mut self) {
         if self.sky_darken() < 5 {
             return;
         }
@@ -439,11 +474,19 @@ impl Game<'_> {
         let east = -10 + r.next_int_bound(21).unwrap_or(10);
         let south = -10 + r.next_int_bound(21).unwrap_or(10);
         let at = [pos[0] + east, pos[1] + up, pos[2] + south];
-        if !self
-            .res
-            .facts()
-            .is_air(self.world.block(at[0], at[1], at[2]))
-        {
+        // `NaturalSpawner.isValidEmptySpawnBlock(level, spawnPos, blockState,
+        // fluidState, EntityTypes.PHANTOM)`: only a full collision shape, a
+        // signal source, a non-empty fluid, `PREVENT_MOB_SPAWNING_INSIDE` or
+        // a block dangerous to a phantom refuses the cell; a torch, carpet
+        // or plant in it does not.
+        let level = self.mob_world_base(&[]);
+        if !horizon_client::mobs::spawn_rules::is_valid_empty_spawn(
+            horizon_client::mobs::Species::Phantom,
+            &level,
+            at[0],
+            at[1],
+            at[2],
+        ) {
             return;
         }
         let group =
@@ -683,6 +726,11 @@ mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
+            let body = horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::ZERO,
+            );
+            game.player = Some(body.unwrap());
             let scaffolding = game
                 .pack
                 .assets

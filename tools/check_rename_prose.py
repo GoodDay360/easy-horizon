@@ -8,12 +8,14 @@ from pathlib import Path
 # Capture the bare identifier: any backticks live outside the group so the
 # numeric backreference compares names, not their markdown decoration. The two
 # sides of a mapping need not agree on backticks ("`Foo` becomes Foo" is still
-# a self-mapping).
-NAME = r"`?\b([A-Za-z_]\w*(?:::\w+)*)\b`?"
-AGAIN = r"`?\b\1\b`?"  # the same name, independently backticked
+# a self-mapping). A source name cannot start after a namespace separator,
+# even if just its last segment is backticked.
+NAME_START = r"(?<!::)(?<!::`)"
+NAME = NAME_START + r"`?\b([A-Za-z_]\w*(?:::\w+)*)\b`?"
+AGAIN = r"`?\b\1\b`?(?!`?::)"  # the same whole name, independently backticked
 SELF = re.compile(NAME + r"\s*(?:→|->|\b(?i:becomes)\b)\s*" + AGAIN + r"(?![\w:])")
 RENAMED = re.compile(r"\b(?i:renamed)\s+" + NAME + r"\s+(?i:to)\s+" + AGAIN + r"(?![\w:])")
-PAIR = re.compile(r"`?\b([A-Za-z_]\w*)\b`?\s*(?:\||(?i:and))\s*`?\b\1\b`?")
+PAIR = re.compile(NAME + r"\s*(?:\||(?i:and))\s*" + AGAIN)
 
 
 def check(text):
@@ -23,10 +25,12 @@ def check(text):
 
 
 if __name__ == '__main__':
-    changed = subprocess.check_output(['git', 'diff', '--unified=0', 'origin/main'], text=True)
+    sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
+    changed = subprocess.check_output(['git', 'diff', '--unified=0', 'origin/main'],
+                                      encoding='utf-8', errors='replace')
     sources = [('diff', '\n'.join(line[1:] for line in changed.splitlines()
                                   if line.startswith('+') and not line.startswith('+++')))]
-    sources += [(name, Path(name).read_text()) for name in sys.argv[1:]]
+    sources += [(name, Path(name).read_text(encoding='utf-8')) for name in sys.argv[1:]]
     errors = [(name, line) for name, text in sources for line in check(text)]
     for name, line in errors:
         print(f'{name}: self-mapping in rename prose: {line}', file=sys.stderr)

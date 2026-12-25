@@ -97,6 +97,14 @@ const BUTTONS: [(Status, &str, u32); 3] = [
 ];
 
 impl Game<'_> {
+    /// `DebugScreenOverlay.showDebugScreen`: whether the debug overlay will draw this frame,
+    /// accounting for enabled debug entries (including always-on entries while F3 is off) and
+    /// HUD visibility (`hide_gui` hides it unless a screen or the title is open).
+    pub(in crate::game) fn debug_overlay_visible(&self) -> bool {
+        let screen_open = self.title.is_some() || self.screen != Screen::Playing;
+        let reduced = self.reduced_debug_info();
+        self.debug_entries.any_enabled(self.debug, reduced) && !(self.ui.hide_gui && !screen_open)
+    }
     /// `KeyboardHandler`'s F3+F6: closes the screen if it is open, else opens
     /// it over whatever screen yields (`canInterruptScreen`), closing that
     /// screen first.
@@ -126,20 +134,19 @@ impl Game<'_> {
     /// yields by being overwritten instead.
     fn close_screen_behind_debug_options(&mut self) {
         match self.screen {
-            Screen::Inventory => {
+            Screen::Inventory | Screen::Creative => {
                 self.close_container();
                 self.pause_focus = None;
                 self.set_screen(Screen::Playing);
                 self.pause_menu = true;
                 self.capture(true);
             }
-            Screen::Creative => {
-                self.pad_clear_focus();
-                self.carried = None;
-                self.set_screen(Screen::Playing);
-                self.capture(true);
+            Screen::Mod => {
+                if self.mod_screen_menu().is_some() {
+                    self.close_container();
+                }
+                self.close_mod_screen();
             }
-            Screen::Mod => self.close_mod_screen(),
             _ => {}
         }
     }
@@ -200,6 +207,7 @@ impl Game<'_> {
         self.settings.save(&Self::options_path());
     }
     pub(super) fn draw_debug_options(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         let Some(s) = self.debug_options.as_ref() else {
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
@@ -233,7 +241,7 @@ impl Game<'_> {
         let s = self.debug_options.as_mut().unwrap();
         let first = batch.vertices.len();
         let left = row_left(w);
-        let inside = self.cursor.1 >= top && self.cursor.1 < bottom;
+        let inside = cursor.1 >= top && cursor.1 < bottom;
         let mut tooltip = None;
         for (i, row) in rows.iter().enumerate() {
             let y = top + 2.0 - s.scroll.amount.trunc() + i as f32 * ITEM;
@@ -267,10 +275,10 @@ impl Game<'_> {
                         } else {
                             UNSELECTED
                         });
-                        let hover = inside && ui::hovered(self.cursor, x, cy, BUTTON, 16.0);
+                        let hover = inside && ui::hovered(cursor, x, cy, BUTTON, 16.0);
                         ui::button(batch, atlas, x, cy, BUTTON, 16.0, &label, !selected, hover);
                     }
-                    if !allowed && inside && ui::hovered(self.cursor, cx, y, xs[0] - cx, ITEM) {
+                    if !allowed && inside && ui::hovered(cursor, cx, y, xs[0] - cx, ITEM) {
                         tooltip = Some(Text::translate("debug.options.notAllowed.tooltip", &[]));
                     }
                 }
@@ -291,7 +299,8 @@ impl Game<'_> {
         batch.text_styled(atlas, &title, title_x, header_top + 5.0, u32::MAX, true);
         s.search.x = title_x + atlas.font.width_text(&title) + 8.0;
         s.search.y = header_top;
-        s.search.draw(batch, atlas, None);
+        let hovered = s.search.hovered_at(cursor);
+        s.search.draw_hovered(batch, atlas, None, hovered);
         if s.search.value.is_empty() {
             let hint = Text::translate("debug.options.search", &[])
                 .with_color(HINT)
@@ -324,7 +333,7 @@ impl Game<'_> {
             true,
         ];
         for (i, label) in labels.iter().enumerate() {
-            let hover = ui::hovered(self.cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0);
+            let hover = ui::hovered(cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0);
             if i == 3 {
                 horizon_client::widgets::declare_action(
                     horizon_client::widgets::Action::Done,
@@ -350,11 +359,12 @@ impl Game<'_> {
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         if let Some(tooltip) = tooltip {
             let lines = atlas.font.split(&tooltip, 200.0);
-            ui::tooltip(batch, atlas, &lines, self.cursor);
+            ui::tooltip(batch, atlas, &lines, cursor);
         }
     }
     /// A left click: a status button, the search box, a footer button.
     pub(super) fn debug_options_click(&mut self) {
+        let cursor = self.cursor.input();
         let Some(mut s) = self.debug_options.take() else {
             return;
         };
@@ -364,7 +374,7 @@ impl Game<'_> {
         let left = row_left(w);
         // A press on the scrollbar holds it and clicks nothing else.
         if s.scroll.press(
-            self.cursor,
+            cursor,
             left + ROW_WIDTH + 8.0,
             top,
             bottom,
@@ -375,16 +385,16 @@ impl Game<'_> {
         }
         let shift = self.has_shift_down();
         s.search.focused = ui::hovered(
-            self.cursor,
+            cursor,
             s.search.x,
             s.search.y,
             s.search.width,
             s.search.height,
         );
         if s.search.focused {
-            s.search.click(&self.gui.atlas, self.cursor.0, shift, false);
+            s.search.click(&self.gui.atlas, cursor.0, shift, false);
         }
-        let inside = self.cursor.1 >= top && self.cursor.1 < bottom;
+        let inside = cursor.1 >= top && cursor.1 < bottom;
         let mut clicked = None;
         if inside {
             for (i, row) in rows.iter().enumerate() {
@@ -392,7 +402,7 @@ impl Game<'_> {
                 let cy = top + 2.0 - s.scroll.amount.trunc() + i as f32 * ITEM + 2.0;
                 let status = self.debug_entries.status(entry.path);
                 for ((status_of, _, _), x) in BUTTONS.into_iter().zip(button_xs(left + 2.0)) {
-                    if status != status_of && ui::hovered(self.cursor, x, cy, BUTTON, 16.0) {
+                    if status != status_of && ui::hovered(cursor, x, cy, BUTTON, 16.0) {
                         clicked = Some((entry.path, status_of));
                     }
                 }
@@ -406,8 +416,7 @@ impl Game<'_> {
             return;
         }
         let (xs, fy) = footer(w, h);
-        let Some(i) =
-            (0..4).find(|&i| ui::hovered(self.cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0))
+        let Some(i) = (0..4).find(|&i| ui::hovered(cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0))
         else {
             return;
         };
@@ -446,7 +455,7 @@ impl Game<'_> {
     /// The pointer moved while the list's scrollbar is held.
     pub(super) fn debug_options_drag(&mut self) {
         let (_, h) = self.gui_size();
-        let y = self.cursor.1;
+        let y = self.cursor.input().1;
         if let Some(s) = &mut self.debug_options
             && s.scroll.held()
         {
@@ -547,8 +556,7 @@ fn debug_options_interrupts(screen: Screen, playing_overlay: bool) -> bool {
         | Screen::Win
         | Screen::DebugOptions
         | Screen::HudEditor
-        | Screen::Studio
-        | Screen::EmoteWheel => false,
+        | Screen::Overlay(_) => false,
     }
 }
 
@@ -561,7 +569,7 @@ mod tests {
         let all = rows("");
         // The renderers `debug_renderer_tests` registers stay for the whole test process.
         let native = |r: &&Row| matches!(r, Row::Option(e) if e.path.contains(':'));
-        assert_eq!(all.iter().filter(|r| !native(r)).count(), 48);
+        assert_eq!(all.iter().filter(|r| !native(r)).count(), 51);
         assert!(matches!(all[0], Row::Category(Category::Text)));
         let renderer = all
             .iter()
@@ -671,16 +679,20 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn title_debug_overlay_draws_without_a_level() {
+        use horizon_client::debug_entries::Status;
         use horizon_client::debug_keys::KeyAction;
+        use mod_api::prelude::ClientViewClientHost;
         let mut resources = None;
         let mut game = title_game(&mut resources);
         assert!(game.player.is_none() && game.renderer.is_none() && game.integrated.is_none());
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
         game.debug_key(KeyCode::F3, KeyAction::Press);
         game.debug_key(KeyCode::F3, KeyAction::Release);
         assert!(
             game.debug,
             "the ordinary F3 toggle already reaches the title"
         );
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
         let mut overlay = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
         game.draw_debug_overlay_under(&mut overlay, [1280, 720]);
         assert!(
@@ -690,12 +702,22 @@ mod tests {
         assert!(game.title.is_some());
         // Gui treats the title as an open screen even when F1 hides the HUD.
         game.ui.hide_gui = true;
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
         let mut hidden_hud = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
         game.draw_debug_overlay_under(&mut hidden_hud, [1280, 720]);
         assert!(!hidden_hud.vertices.is_empty());
+        // With F1 hiding the HUD and no screen open, the debug overlay does not draw.
+        let saved_title = game.title.take();
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
+        game.title = saved_title;
+        game.ui.hide_gui = false;
         game.debug_key(KeyCode::F3, KeyAction::Press);
         game.debug_key(KeyCode::F3, KeyAction::Release);
         assert!(!game.debug);
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
+        // An always-on debug entry keeps the overlay visible even with F3 off.
+        game.debug_entries.set_status("fps", Status::AlwaysOn);
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
     }
 
     #[test]
@@ -771,7 +793,7 @@ mod tests {
         game.debug_key(KeyCode::F6, KeyAction::Press);
         let (w, h) = game.gui_size();
         let (xs, y) = footer(w, h);
-        game.cursor = (xs[3] + 1.0, y + 1.0);
+        game.cursor = (xs[3] + 1.0, y + 1.0).into();
         game.debug_options_click();
         assert!(game.title.is_some() && game.debug_options.is_none());
         assert!(

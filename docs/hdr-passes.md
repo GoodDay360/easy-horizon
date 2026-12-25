@@ -4,7 +4,7 @@ Read this before adding or changing anything that reads, filters or redraws the 
 DLSS in a native mod), anti-aliasing and TAA, sharpening, frame generation, post effects and screen-space effects,
 and anything that captures the picture (screenshots, recordings, streams). With HDR the frame holds light above
 white, and a pass written for SDR alone breaks it, mostly without any test failing. HDR's work is tracked in
-[#12989](https://gitlab.com/horizon-rust/horizon/-/issues/12989); the design behind it is
+[#12989](https://github.com/horizon-rust/horizon/issues/12989); the design behind it is
 [design/hdr-linear-light.md](design/hdr-linear-light.md), and what players see is in [graphics.md](graphics.md).
 
 ## The frame
@@ -46,7 +46,9 @@ pack's `[tonemap]`, if it has one, never reads `previous` (`Capabilities::engine
 world's size, its upscaling and sharpening off. `world_post` resolves the world in the frame's encoding, FXAA onto a
 target of the world's size and TAA into its history, which it sharpens onto a target of the history's size where it
 upscales, and the pack's output decodes that in the world's place (`WorldOutput::resolved`), before the `[tonemap]`.
-Under any other pack TAA is off.
+A 0.2 pack with `[[post]]` and `[frame] antialiasing = "engine"` gets step 2 after its chain
+(`Capabilities::chain_resolve`): TAA, or a hooked upscaler, reads the last pass's linear picture in the world's place,
+and TAA weighs it by a tone curve for its blend. Under any other pack TAA is off.
 
 A pass on the world's light belongs in steps 2 and 3, before the tone curve, and never sees the HUD. After the tone
 curve the frame is what the display will show, so no pass there treats it as light. Frame generation interpolates
@@ -95,4 +97,4 @@ curve, the HUD's layer and the last pass as the real one does.
 - **The `-hdr.png` beside an HDR screenshot** (F2, or `horizon-ctl screenshot`) keeps the whole picture, and its
   `cLLI` chunk gives its brightest pixel in nits. With the sun in view offscreen it is near the peak, 1000 nits; a
   pass that clips brings it down to paper white, 203.
-- **Mention #12989 in the merge request**, so HDR's side gets reviewed.
+- **Mention #12989 in the pull request**, so HDR's side gets reviewed.

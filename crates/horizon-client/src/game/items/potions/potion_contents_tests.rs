@@ -8,12 +8,16 @@ use horizon_client::motion::PlayerMotion;
 /// A server's game with a player standing at the origin's block.
 fn player_game(resources: &mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'_> {
     let mut game = server_game(resources);
+    add_player(&mut game);
+    game
+}
+
+fn add_player(game: &mut Game<'_>) {
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     // A fixed name: no generated horizon-player.txt in the working directory.
     game.options.player_name = Some("PotionContents".into());
     game.build_registries();
     game.set_allow_commands(true);
-    game
 }
 
 /// A stack with `custom_effects` of `(effect, duration, amplifier)` on top of
@@ -308,6 +312,105 @@ fn a_lingering_cloud_skips_a_spectator() {
     );
 }
 
+/// `AreaEffectCloud.serverTick` takes a victim only when at least one of
+/// its effects `canBeAffected` it: a player none of the cloud's effects can
+/// affect (here a mod denies the cloud's effect for the player) standing in
+/// a lingering cloud takes no victim slot and costs no `radiusOnUse`, while
+/// an affectable mob in the same cloud is dosed and costs it.
+#[test]
+#[ignore = "daily"]
+fn a_lingering_cloud_skips_a_player_no_effect_can_affect() {
+    use mod_api::{EffectApplicable, Hooks, MobEffectApplicableEvent, ModEntry, ServerHost};
+
+    struct DenyPlayer(i32);
+    #[mod_api::__subscriptions]
+    impl Hooks for DenyPlayer {
+        fn mob_effect_applicable(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut MobEffectApplicableEvent,
+        ) -> Option<EffectApplicable> {
+            (event.entity.entity().id() == self.0 as u32).then_some(EffectApplicable::Deny)
+        }
+    }
+
+    // Mods are asked by effect key, which `server_game` does not resolve.
+    crate::game::native_entity_refs::tests::with_game(|game| {
+        add_player(game);
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.mode = horizon_client::command::args::GameMode::Survival;
+        let stack =
+            ItemStack::new("minecraft:lingering_potion", 1).with_potion("minecraft:night_vision");
+        game.splash(
+            &stack,
+            Vec3::new(0.5, 64.0, 0.5),
+            None,
+            None,
+            0,
+            &PotionOwner::default(),
+            true,
+            Vec3::ZERO,
+        );
+        assert_eq!(game.breath_clouds.len(), 1, "the lingering cloud");
+        let radius = |game: &Game<'_>| game.breath_clouds[0].radius;
+        let shrink = game.breath_clouds[0]
+            .potion
+            .as_ref()
+            .unwrap()
+            .radius_per_tick;
+        let start = radius(game);
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        game.mobs
+            .push(Mob::new(9001, kind, Vec3::new(1.5, 64.0, 0.5), 0.0));
+        let player_id = game.player.as_ref().unwrap().entity_id;
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "deny-cloud-player",
+            Box::new(DenyPlayer(player_id)),
+        )]
+        .into();
+        // The first dose falls at age 10, the end of the cloud's wait.
+        mod_platform::testing::with_mods(mods, || {
+            for _ in 0..LINGERING_WAIT {
+                game.tick_potion_clouds();
+            }
+        });
+        assert!(
+            game.potions.effects.get("night_vision").is_none(),
+            "the denied player gets no effect"
+        );
+        assert!(
+            game.mobs[0].has_effect(mob_effect_id("night_vision").unwrap()),
+            "the mob is dosed"
+        );
+        let victims = &game.breath_clouds[0].potion.as_ref().unwrap().victims;
+        assert_eq!(
+            victims.len(),
+            1,
+            "only one victim takes a reapplication slot"
+        );
+        assert!(
+            matches!(victims[0].0, Victim::Mob(9001)),
+            "the mob is the victim, not the denied player"
+        );
+        // Age 10 is the cloud's first tick of `radiusPerTick`, and the mob's
+        // dose costs `radiusOnUse`; the denied player costs nothing.
+        let ticked = start + shrink - 0.5;
+        assert!(
+            (radius(game) - ticked).abs() < 1.0e-4,
+            "only the mob's dose costs radiusOnUse: {} vs {ticked}",
+            radius(game)
+        );
+    });
+}
+
 /// A stack whose `custom_effects` carry `MobEffectInstance.Details`' flags:
 /// `(effect, duration, [(flag, value)])`, each flag a byte as `/give` writes it.
 fn with_flagged_effects(mut stack: ItemStack, effects: &[(&str, i32, &[(&str, i8)])]) -> ItemStack {
@@ -363,6 +466,31 @@ fn a_drunk_potion_keeps_its_custom_effects_flags() {
     assert_eq!(flags(&game, "jump_boost"), Some((false, true, true, 600)));
 }
 
+/// `Consumable.startConsuming`: a drink that takes no time is drunk by the click itself, with its
+/// own effects, and no use begins.
+#[test]
+#[ignore = "daily"]
+fn a_drink_that_takes_no_time_is_drunk_by_the_click() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    for (item, effect, left) in [
+        ("minecraft:potion", "speed", Some("minecraft:glass_bottle")),
+        ("minecraft:ominous_bottle", "bad_omen", None),
+    ] {
+        let mut stack = with_flagged_effects(ItemStack::new(item, 1), &[("speed", 600, &[])]);
+        let seconds = Tag::Float(0.0_f32.to_bits());
+        stack.data_mut().set_other(
+            "minecraft:consumable",
+            Some(Tag::compound([("consume_seconds", seconds)])),
+        );
+        *game.held_mut() = Some(stack.clone());
+        assert!(game.use_potion_item(&stack).unwrap(), "{item}");
+        assert_eq!(game.using, None, "{item}");
+        assert!(flags(&game, effect).is_some(), "{item}");
+        assert_eq!(game.held().map(|stack| &*stack.item), left, "{item}");
+    }
+}
+
 /// `Arrow.doPostHurtEffects` gives `PotionContents.forEachEffect`'s scaled copies: a tipped
 /// arrow's custom effect lasts an eighth and keeps its ambient, particle and icon flags.
 #[test]
@@ -414,4 +542,51 @@ fn a_splash_potion_keeps_ambient_and_particles_and_ties_the_icon_to_them() {
     );
     assert_eq!(flags(&game, "speed"), Some((false, false, false, 900)));
     assert_eq!(flags(&game, "haste"), Some((true, true, true, 900)));
+}
+
+/// A harming splash hurts its player, whose shoulder parrot comes off
+/// inside that hurt (`Player.hurtServer` offset 48). The splash gathered
+/// its mob targets before the player pass, as vanilla does, so the
+/// just-released parrot is not a target of the same splash.
+#[test]
+#[ignore = "daily"]
+fn a_harming_splash_spares_the_shoulder_parrot_it_just_released() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    game.set_game_mode(horizon_client::command::args::GameMode::Survival);
+    game.world.game_time = 100;
+    let parrot = Tag::compound([("id", Tag::String("minecraft:parrot".into()))]);
+    game.level.player_extra = Some(Tag::compound([("ShoulderEntityLeft", parrot)]));
+    let stack = ItemStack::new("minecraft:splash_potion", 1).with_potion("minecraft:harming");
+    game.splash(
+        &stack,
+        Vec3::new(0.5, 64.0, 0.5),
+        None,
+        None,
+        0,
+        &PotionOwner::default(),
+        true,
+        Vec3::ZERO,
+    );
+    assert!(
+        game.player.as_ref().unwrap().health.health() < 20.0,
+        "the splash hurt the player"
+    );
+    assert!(
+        game.level
+            .player_extra
+            .as_ref()
+            .and_then(|e| e.get("ShoulderEntityLeft"))
+            .is_none_or(|t| matches!(t, Tag::Compound(c) if c.is_empty())),
+        "the parrot came off inside the hurt"
+    );
+    let back = game
+        .mobs
+        .iter()
+        .find(|m| !m.removed && m.species() == horizon_client::mobs::Species::Parrot)
+        .expect("the parrot is back in the world");
+    assert_eq!(
+        back.health, back.attrs.max_health,
+        "the same splash did not also hit the parrot it released"
+    );
 }

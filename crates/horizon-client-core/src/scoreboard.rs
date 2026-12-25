@@ -9,7 +9,10 @@ use crate::{
 };
 use horizon_core::nbt::Tag;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+#[path = "scoreboard_sync.rs"]
+pub mod sync;
 
 /// A text component in its JSON form (what `ComponentSerialization` holds).
 pub type Comp = Value;
@@ -425,15 +428,22 @@ pub const SLOT_SIDEBAR: &str = "sidebar";
 pub const SLOT_BELOW_NAME: &str = "below_name";
 /// Every `DisplaySlot` name, in id order.
 pub fn display_slots() -> Vec<String> {
-    let mut v: Vec<String> = ["list", "sidebar", "below_name"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    v.extend(team_colors().map(|c| format!("sidebar.team.{c}")));
-    v
+    display_slot_names().to_vec()
+}
+/// [`display_slots`], built once: for what runs every tick.
+pub fn display_slot_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut v: Vec<String> = ["list", "sidebar", "below_name"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        v.extend(team_colors().map(|c| format!("sidebar.team.{c}")));
+        v
+    })
 }
 pub fn display_slot_valid(name: &str) -> bool {
-    display_slots().iter().any(|s| s == name)
+    display_slot_names().iter().any(|s| s == name)
 }
 
 // ---- teams ---------------------------------------------------------------
@@ -576,9 +586,18 @@ pub fn teams_allied(own: Option<&Team>, other: Option<&Team>) -> bool {
 /// `Entity.doTeamsAllowDamage`: an entity may hurt another unless they are
 /// allies on a team without friendly fire (also `Player.canHarmPlayer`).
 pub fn teams_allow_damage(own: Option<&Team>, other: Option<&Team>) -> bool {
+    team_names_allow_damage(
+        own.map(|t| (t.name.as_str(), t.allow_friendly_fire)),
+        other.map(|t| (t.name.as_str(), t.allow_friendly_fire)),
+    )
+}
+
+/// [`teams_allow_damage`] over (team name, `allowFriendlyFire`) pairs, for a
+/// caller that carries only those two facts about each side's team.
+pub fn team_names_allow_damage(own: Option<(&str, bool)>, other: Option<(&str, bool)>) -> bool {
     match own {
         None => true,
-        Some(t) => !teams_allied(own, other) || t.allow_friendly_fire,
+        Some((name, friendly)) => !matches!(other, Some((other, _)) if other == name) || friendly,
     }
 }
 /// `EntitySelector.pushableBy(entity).test(input)` on the server (or for the
@@ -752,6 +771,69 @@ impl ScoreEntry {
     }
 }
 
+/// The most objectives a peer builds through
+/// [`Scoreboard::try_add_objective`] (the peer-facing add; see its docs).
+/// Vanilla servers use a handful (a sidebar, a list, below-name slots);
+/// plugin-heavy servers stay in the low hundreds, so 1024 is generous. The
+/// cap also bounds the scan-and-sort each add performs.
+pub const MAX_OBJECTIVES: usize = 1024;
+/// The most charged bytes of objectives plus teams (names, criteria, display
+/// components and team members; see [`Scoreboard::state_bytes`]). Names alone
+/// may be 32767 bytes each on the wire, so a count cap by itself would still
+/// let a server retain tens of megabytes here. Charged bytes run well above
+/// what the server sent (each component node costs 16, every member also
+/// charges its bucket storage), and a large network's lobby (minemen.club,
+/// with hundreds of styled per-player teams and big member lists) went past
+/// 4 MiB seconds after joining. 64 MiB keeps the bound while leaving room
+/// for such boards.
+pub const MAX_SCOREBOARD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Charged size of a text component: string bytes plus a fixed overhead per
+/// node, so a deeply nested component cannot hide its size.
+fn comp_charge(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len().saturating_add(16),
+        Value::Array(items) => items
+            .iter()
+            .fold(16usize, |sum, i| sum.saturating_add(comp_charge(i))),
+        Value::Object(map) => map.iter().fold(16usize, |sum, (k, val)| {
+            sum.saturating_add(k.len().saturating_add(comp_charge(val)))
+        }),
+        _ => 16,
+    }
+}
+fn number_format_charge(format: &Option<NumberFormat>) -> usize {
+    match format {
+        Some(NumberFormat::Fixed(c) | NumberFormat::Styled(c)) => comp_charge(c),
+        _ => 0,
+    }
+}
+fn objective_charge(objective: &Objective) -> usize {
+    objective
+        .name
+        .len()
+        .saturating_add(objective.criteria.len())
+        .saturating_add(comp_charge(&objective.display_name))
+        .saturating_add(number_format_charge(&objective.number_format))
+        .saturating_add(64)
+}
+fn team_charge(team: &Team) -> usize {
+    team.name
+        .len()
+        .saturating_add(comp_charge(&team.display_name))
+        .saturating_add(comp_charge(&team.prefix))
+        .saturating_add(comp_charge(&team.suffix))
+        .saturating_add(team.color.as_ref().map_or(0, String::len))
+        .saturating_add(team.players.iter().fold(0usize, |sum, p| {
+            sum.saturating_add(p.len().saturating_add(16))
+        }))
+        // The bucket table a team grew keeps its storage after its players
+        // leave, so it stays charged: moving players between teams must not
+        // free the budget while the allocation remains.
+        .saturating_add(team.players.retained_bytes())
+        .saturating_add(64)
+}
+
 /// `Scoreboard`: objectives, scores, display slots and teams, kept in the
 /// iteration orders of vanilla's hash maps.
 #[derive(Clone, Debug, PartialEq)]
@@ -769,6 +851,8 @@ pub struct Scoreboard {
     /// `teamsByName` in its iterator order (`getPlayerTeams()`).
     pub teams: Vec<Team>,
     team_order: OpenOrder,
+    /// Team name to its index in `teams`; rebuilt whenever `teams` is reordered.
+    team_index: HashMap<String, usize>,
     team_of: BTreeMap<String, String>,
 }
 impl Default for Scoreboard {
@@ -782,18 +866,58 @@ impl Default for Scoreboard {
             display: BTreeMap::new(),
             teams: Vec::new(),
             team_order: OpenOrder::default(),
+            team_index: HashMap::new(),
             team_of: BTreeMap::new(),
         }
     }
 }
 fn ranked<T>(items: &mut [T], order: &OpenOrder, name: impl Fn(&T) -> &str) {
-    let rank: BTreeMap<&str, usize> = order.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    // A hash map, not a tree: this runs per peer add, and a board built from
+    // thousands of teams must not pay a log factor per entry per add.
+    let rank: std::collections::HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
     items.sort_by_key(|t| rank.get(name(t)).copied().unwrap_or(usize::MAX));
 }
 impl Scoreboard {
-    fn reorder(&mut self) {
+    fn reorder_objectives(&mut self) {
         ranked(&mut self.objectives, &self.objective_order, |o| &o.name);
+    }
+    fn reorder_teams(&mut self) {
         ranked(&mut self.teams, &self.team_order, |t| &t.name);
+        self.rebuild_team_index();
+    }
+    fn rebuild_team_index(&mut self) {
+        self.team_index.clear();
+        self.team_index.extend(
+            self.teams
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.name.clone(), i)),
+        );
+    }
+    /// Charged bytes of the objectives and teams kept ([`MAX_SCOREBOARD_BYTES`]).
+    /// Scores are not charged: they are bounded per objective by the board
+    /// the server can build here, and holder churn is the ingress budget's.
+    pub fn state_bytes(&self) -> usize {
+        self.objectives
+            .iter()
+            .fold(0usize, |sum, o| sum.saturating_add(objective_charge(o)))
+            .saturating_add(
+                self.teams
+                    .iter()
+                    .fold(0usize, |sum, t| sum.saturating_add(team_charge(t))),
+            )
+            // Every membership also retains its `team_of` entry (a second
+            // player copy and a team-name copy), charged whether or not the
+            // team is still kept; a missing team is how a local caller can
+            // leave one (`add_to_team` refuses), and it stays charged either
+            // way. No per-membership team search: the charge needs none.
+            .saturating_add(self.team_of.iter().fold(0usize, |sum, (player, team)| {
+                sum.saturating_add(player.len().saturating_add(team.len()).saturating_add(32))
+            }))
     }
     pub fn objective(&self, name: &str) -> Option<&Objective> {
         self.objectives.iter().find(|o| o.name == name)
@@ -808,6 +932,9 @@ impl Scoreboard {
             .filter_map(|n| self.objective(n))
             .collect()
     }
+    /// Uncapped for the local simulation and save loading (the operator's
+    /// own boards, which must round-trip as saved). False when the name is
+    /// already kept. Peers go through [`Self::try_add_objective`].
     pub fn add_objective(
         &mut self,
         name: &str,
@@ -817,23 +944,59 @@ impl Scoreboard {
         display_auto_update: bool,
         number_format: Option<NumberFormat>,
     ) -> bool {
-        if self.objective(name).is_some() {
-            return false;
-        }
-        self.objectives.push(Objective {
+        self.insert_objective(Objective {
             name: name.to_owned(),
             criteria: criteria.to_owned(),
             display_name,
             render_type,
             display_auto_update,
             number_format,
-        });
-        self.objective_order.insert(name);
+        })
+    }
+    /// [`Self::add_objective`] for state a peer builds: false past
+    /// [`MAX_OBJECTIVES`] objectives or [`MAX_SCOREBOARD_BYTES`] charged
+    /// bytes, so the caller can refuse the connection instead of growing
+    /// without bound.
+    pub fn try_add_objective(
+        &mut self,
+        name: &str,
+        criteria: &str,
+        display_name: Comp,
+        render_type: RenderType,
+        display_auto_update: bool,
+        number_format: Option<NumberFormat>,
+    ) -> bool {
+        if self.objective(name).is_some() || self.objectives.len() >= MAX_OBJECTIVES {
+            return false;
+        }
+        let objective = Objective {
+            name: name.to_owned(),
+            criteria: criteria.to_owned(),
+            display_name,
+            render_type,
+            display_auto_update,
+            number_format,
+        };
+        if self
+            .state_bytes()
+            .saturating_add(objective_charge(&objective))
+            > MAX_SCOREBOARD_BYTES
+        {
+            return false;
+        }
+        self.insert_objective(objective)
+    }
+    fn insert_objective(&mut self, objective: Objective) -> bool {
+        if self.objective(&objective.name).is_some() {
+            return false;
+        }
+        self.objective_order.insert(&objective.name);
         self.by_criteria
-            .entry(criteria.to_owned())
+            .entry(objective.criteria.clone())
             .or_default()
-            .push(name.to_owned());
-        self.reorder();
+            .push(objective.name.clone());
+        self.objectives.push(objective);
+        self.reorder_objectives();
         true
     }
     /// `removeObjective`: holders left without scores stay tracked.
@@ -844,7 +1007,7 @@ impl Scoreboard {
         self.objectives.retain(|o| o.name != name);
         self.objective_order.remove(name);
         // Removing shifts the keys after it back.
-        self.reorder();
+        self.reorder_objectives();
         self.display.retain(|_, o| o != name);
         if let Some(list) = self.by_criteria.get_mut(&criteria) {
             list.retain(|n| n != name);
@@ -958,6 +1121,17 @@ impl Scoreboard {
             })
             .collect()
     }
+    /// Borrowed [`Self::list_scores`]: the HUD sidebar filters and keeps a
+    /// handful of rows every frame, so it must not clone every holder's
+    /// display and number format on a board with thousands of entries.
+    pub fn scores_for<'a>(
+        &'a self,
+        objective: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a Score)> + 'a {
+        self.holder_order.iter().filter_map(move |owner| {
+            Some((owner.as_str(), self.scores.get(owner)?.get(objective)?))
+        })
+    }
     /// A holder's scores as (objective, value) in objective order.
     pub fn holder_scores(&self, holder: &str) -> Vec<(&Objective, i32)> {
         let Some(s) = self.scores.get(holder) else {
@@ -970,7 +1144,7 @@ impl Scoreboard {
     }
     /// `getTrackedPlayers` (`playerScores.keySet().stream()`).
     pub fn tracked(&self) -> Vec<String> {
-        self.holder_order.stream().map(str::to_owned).collect()
+        self.holder_order.stream().cloned().collect()
     }
     /// Every holder on a team (`teamsByPlayer.keySet()`).
     pub fn team_members(&self) -> impl Iterator<Item = &str> {
@@ -979,18 +1153,47 @@ impl Scoreboard {
 
     // teams
     pub fn team(&self, name: &str) -> Option<&Team> {
-        self.teams.iter().find(|t| t.name == name)
+        self.team_index.get(name).and_then(|&i| self.teams.get(i))
     }
     pub fn team_mut(&mut self, name: &str) -> Option<&mut Team> {
-        self.teams.iter_mut().find(|t| t.name == name)
+        let &i = self.team_index.get(name)?;
+        self.teams.get_mut(i)
     }
     pub fn add_team(&mut self, name: &str) -> &mut Team {
         if self.team(name).is_none() {
             self.teams.push(Team::new(name));
             self.team_order.insert(name);
-            self.reorder();
+            self.reorder_teams();
         }
         self.team_mut(name).expect("just added")
+    }
+    /// [`Self::add_team`] for state a peer builds: `None` past
+    /// [`MAX_SCOREBOARD_BYTES`] charged bytes, so the caller can refuse the
+    /// connection instead of growing without bound. There is no count cap:
+    /// vanilla's client adds every team a server sends, and plugin servers
+    /// commonly keep one team per player, NPC or hologram (rank prefixes,
+    /// name colours), which passes any count a handful-of-teams assumption
+    /// would pick; the byte cap is what bounds the memory instead.
+    /// `add_team` itself stays uncapped for the local simulation (commands,
+    /// mods), whose boards are the operator's own.
+    pub fn try_add_team(&mut self, name: &str) -> Option<&mut Team> {
+        if self.team(name).is_some() {
+            return self.team_mut(name);
+        }
+        if self
+            .state_bytes()
+            .saturating_add(team_charge(&Team::new(name)))
+            > MAX_SCOREBOARD_BYTES
+        {
+            return None;
+        }
+        // Appended in arrival order, no re-rank: re-sorting per peer add made
+        // building a many-team board quadratic. The streamed order (saving,
+        // spectator list) still comes from `team_order` (see `teams_streamed`).
+        self.team_index.insert(name.to_owned(), self.teams.len());
+        self.teams.push(Team::new(name));
+        self.team_order.insert(name);
+        self.team_mut(name)
     }
     /// `getPlayerTeams().stream()` (what saving uses).
     pub fn teams_streamed(&self) -> Vec<&Team> {
@@ -1001,7 +1204,7 @@ impl Scoreboard {
     }
     /// `removePlayerTeam`: its members no longer have a team.
     pub fn remove_team(&mut self, name: &str) {
-        let Some(at) = self.teams.iter().position(|t| t.name == name) else {
+        let Some(&at) = self.team_index.get(name) else {
             return;
         };
         let team = self.teams.remove(at);
@@ -1009,20 +1212,24 @@ impl Scoreboard {
             self.team_of.remove(p);
         }
         self.team_order.remove(name);
-        self.reorder();
+        self.reorder_teams();
     }
     pub fn players_team(&self, player: &str) -> Option<&Team> {
         self.team(self.team_of.get(player)?)
     }
     /// `addPlayerToTeam`: leaves the old team first (even when it is the
-    /// same one); false when the team already listed the player.
+    /// same one); false when the team already listed the player, or when
+    /// there is no such team (vanilla takes the team itself, so a missing
+    /// one cannot be joined; nothing is mutated then, and no uncharged
+    /// membership is retained).
     pub fn add_to_team(&mut self, player: &str, team: &str) -> bool {
+        if self.team(team).is_none() {
+            return false;
+        }
         self.remove_from_team(player);
         self.team_of.insert(player.to_owned(), team.to_owned());
-        match self.team_mut(team) {
-            Some(t) => t.players.insert(player),
-            None => false,
-        }
+        self.team_mut(team)
+            .is_some_and(|t| t.players.insert(player))
     }
     pub fn remove_from_team(&mut self, player: &str) -> bool {
         let Some(team) = self.team_of.remove(player) else {
@@ -1074,7 +1281,7 @@ impl Scoreboard {
             })
             .collect();
         let mut scores = Vec::new();
-        for owner in self.holder_order.stream() {
+        for owner in self.holder_order.stream().map(String::as_str) {
             let Some(per) = self.scores.get(owner) else {
                 continue;
             };
@@ -1309,6 +1516,20 @@ pub use horizon_assets::component_codec::{canonical_component, canonical_style};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_slot_names_are_vanillas_in_id_order() {
+        // DisplaySlot: list, sidebar, below_name, then sidebar.team.<color> in ChatFormatting order.
+        let slots = super::display_slots();
+        assert_eq!(slots.len(), 19);
+        assert_eq!(
+            &slots[..4],
+            ["list", "sidebar", "below_name", "sidebar.team.black"]
+        );
+        assert_eq!(slots[18], "sidebar.team.white");
+        assert_eq!(super::display_slot_names(), slots.as_slice());
+        assert!(super::display_slot_valid("sidebar.team.red"));
+        assert!(!super::display_slot_valid("sidebar.team.none"));
+    }
     use super::*;
     /// #14279: `PlayerTeam`'s `displayNameStyle` puts the team's name on hover
     /// and as insertion; `getFormattedDisplayName` brackets the name in it.
@@ -1324,6 +1545,101 @@ mod tests {
         // `{"text":"reds"}` or its short form `"reds"`: the same component.
         let value = &inner["hover_event"]["value"];
         assert!(value == "reds" || value["text"] == "reds", "{value}");
+    }
+
+    #[test]
+    fn objectives_are_capped_by_count_and_bytes_teams_by_bytes_only() {
+        let mut sb = Scoreboard::default();
+        for i in 0..MAX_OBJECTIVES {
+            assert!(sb.try_add_objective(
+                &format!("o{i}"),
+                "dummy",
+                literal("x"),
+                RenderType::Integer,
+                false,
+                None,
+            ));
+        }
+        assert!(!sb.try_add_objective(
+            "one-too-many",
+            "dummy",
+            literal("x"),
+            RenderType::Integer,
+            false,
+            None,
+        ));
+        assert_eq!(sb.objectives.len(), MAX_OBJECTIVES);
+        // The local add (save loading, commands) stays uncapped.
+        assert!(sb.add_objective(
+            "local-extra",
+            "dummy",
+            literal("x"),
+            RenderType::Integer,
+            false,
+            None,
+        ));
+
+        // Teams have no count cap (vanilla adds every team a server sends;
+        // plugin servers keep one per player/NPC): past the old 1024 cap they
+        // are still accepted, and only the byte cap below refuses one.
+        let mut sb = Scoreboard::default();
+        for i in 0..1500 {
+            assert!(sb.try_add_team(&format!("t{i}")).is_some(), "team t{i}");
+        }
+        assert_eq!(sb.teams.len(), 1500);
+        // A kept team still resolves.
+        assert!(sb.try_add_team("t0").is_some());
+
+        let mut sb = Scoreboard::default();
+        assert!(!sb.try_add_objective(
+            "big",
+            "dummy",
+            literal(&"x".repeat(MAX_SCOREBOARD_BYTES + 1)),
+            RenderType::Integer,
+            false,
+            None,
+        ));
+        assert!(sb.objectives.is_empty());
+        assert!(
+            sb.try_add_team(&"t".repeat(MAX_SCOREBOARD_BYTES + 1))
+                .is_none()
+        );
+        assert!(sb.teams.is_empty());
+    }
+
+    #[test]
+    fn memberships_for_missing_teams_and_emptied_teams_stay_bounded() {
+        let mut sb = Scoreboard::default();
+        // Joining a team that does not exist retains nothing.
+        assert!(!sb.add_to_team("Steve", "missing"));
+        assert!(sb.team_members().next().is_none());
+        assert!(sb.players_team("Steve").is_none());
+
+        // A team emptied after churn keeps its bucket storage charged, so
+        // moving the same players through successive teams cannot free the
+        // budget while the allocation remains.
+        sb.try_add_team("churn");
+        for i in 0..4000 {
+            assert!(sb.add_to_team(&format!("p{i}"), "churn"));
+        }
+        for i in 0..4000 {
+            assert!(sb.remove_from_team(&format!("p{i}")));
+        }
+        let team = sb.team("churn").unwrap();
+        assert!(team.players.is_empty());
+        assert!(team.players.retained_bytes() > 0);
+        assert!(sb.state_bytes() >= team.players.retained_bytes());
+    }
+
+    #[test]
+    fn team_of_copies_are_charged_for_every_membership() {
+        let mut sb = Scoreboard::default();
+        sb.add_team("a-very-long-team-name");
+        let before = sb.state_bytes();
+        assert!(sb.add_to_team("p", "a-very-long-team-name"));
+        // `team.players` charges the player copy (1 + 16); the `team_of`
+        // entry retains a second player copy and the team-name copy too.
+        assert!(sb.state_bytes() - before > 1 + 16 + "a-very-long-team-name".len());
     }
 
     fn board() -> Scoreboard {
@@ -1426,6 +1742,34 @@ mod tests {
         // removeObjective keeps the holder, now without scores.
         assert_eq!(sb.tracked(), vec!["Steve".to_owned()]);
         assert!(sb.holder_scores("Steve").is_empty());
+    }
+
+    #[test]
+    fn team_lookup_follows_add_remove_and_order() {
+        let mut sb = Scoreboard::default();
+        for i in 0..300 {
+            assert!(sb.try_add_team(&format!("team{i}")).is_some());
+        }
+        for i in 0..300 {
+            let name = format!("team{i}");
+            assert_eq!(sb.team(&name).map(|t| t.name.as_str()), Some(name.as_str()));
+        }
+        // Local `add_team` reorders the vec; lookups must still find each team.
+        for i in 300..330 {
+            sb.add_team(&format!("team{i}"));
+        }
+        for i in 0..330 {
+            let name = format!("team{i}");
+            assert_eq!(sb.team(&name).map(|t| t.name.as_str()), Some(name.as_str()));
+        }
+        assert!(sb.add_to_team("Steve", "team42"));
+        assert_eq!(sb.players_team("Steve").unwrap().name, "team42");
+        sb.remove_team("team42");
+        assert!(sb.team("team42").is_none());
+        assert!(sb.players_team("Steve").is_none());
+        assert_eq!(sb.team("team329").unwrap().name, "team329");
+        sb.team_mut("team329").unwrap().color = Some("red".into());
+        assert_eq!(sb.team("team329").unwrap().color.as_deref(), Some("red"));
     }
 
     #[test]

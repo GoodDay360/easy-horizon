@@ -129,6 +129,42 @@ class DumpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), "2b")
 
+    def test_typed_array_selections_preserve_the_element_type(self):
+        arrays = named_root([entry(10, "Data", compound([
+            entry(7, "Bytes", struct.pack(">i2b", 2, -3, 7)),
+            entry(11, "Ints", struct.pack(">i2i", 2, -3, 7)),
+            entry(12, "Longs", struct.pack(">i2q", 2, -3, 1234567890123)),
+            entry(1, "Byte", struct.pack(">b", -3)),
+            entry(4, "Long", struct.pack(">q", 1234567890123)),
+            entry(9, "ByteList", struct.pack(">bi2b", 1, 2, -3, 7)),
+            entry(9, "LongList", struct.pack(">bi2q", 4, 2, -3, 1234567890123)),
+        ]))])
+        (self.path / "arrays.dat").write_bytes(arrays)
+        cases = [
+            (("Bytes", "0", "--typed"), "-3b"),
+            (("Bytes", "-1", "--typed"), "7b"),
+            (("Longs", "1", "--typed"), "1234567890123l"),
+            (("Longs", "-1", "--full", "--typed"), "1234567890123l"),
+            (("Ints", "0", "--typed"), -3),
+            (("Byte", "--typed"), "-3b"),
+            (("Long", "--typed"), "1234567890123l"),
+            (("ByteList", "0", "--typed"), "-3b"),
+            (("LongList", "1", "--typed"), "1234567890123l"),
+            (("Bytes", "0"), -3),
+            (("Longs", "-1"), 1234567890123),
+            (("Bytes", "--typed"), [-3, 7]),
+            (("Longs", "--full", "--typed"), [-3, 1234567890123]),
+        ]
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                result = run(self.path, "arrays.dat", "Data", *arguments)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), expected)
+        # Whole-array summaries are unchanged under --typed.
+        result = run(self.path, "level.dat", "Bytes", "--typed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), "B[10: [0, 1, 2, 3]...]")
+
     def test_full_prints_long_arrays_whole(self):
         result = run(self.path, "level.dat", "Bytes", "--full")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -146,6 +182,16 @@ class DumpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [[0, 0]])
 
+    def test_a_region_lists_both_locations_without_the_external_sidecar(self):
+        data = bytearray(region({(0, 1): CHUNK, (1, 0): CHUNK}))
+        # Replace the second payload record with an external gzip stub and leave its sidecar absent.
+        data[3 * 4096:3 * 4096 + 5] = struct.pack(">iB", 1, 0x81)
+        (self.path / "r.-1.0.mca").write_bytes(data)
+
+        result = run(self.path, "r.-1.0.mca")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [[0, 1], [1, 0]])
+
     def test_a_region_file_dumps_a_chunk(self):
         (self.path / "r.0.0.mca").write_bytes(region({(0, 0): CHUNK}))
         result = run(self.path, "r.0.0.mca", "0", "0")
@@ -155,6 +201,16 @@ class DumpTests(unittest.TestCase):
             "zPos": 0,
             "Status": "minecraft:full",
         })
+
+    def test_a_chunk_dump_ignores_an_unrelated_missing_external_stream(self):
+        data = bytearray(region({(0, 0): CHUNK, (1, 0): CHUNK}))
+        # Turn the second chunk's record into an external gzip stub.
+        data[3 * 4096:3 * 4096 + 5] = struct.pack(">iB", 1, 0x81)
+        (self.path / "r.-1.0.mca").write_bytes(data)
+
+        result = run(self.path, "r.-1.0.mca", "-32", "0", "Status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), "minecraft:full")
 
 
 if __name__ == "__main__":

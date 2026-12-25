@@ -24,6 +24,8 @@ that commit's SDK.
    registry dependency. Each slice is checked against `sdk.json`, unpacked into its own folder and
    used again on later builds after a quick check of its file names and sizes. Install the
    launcher's pinned Rust toolchain and required linker tools if needed; the player's Rust is not used.
+   The toolchain archives come from the official Rust server, or from a mirror set in
+   `RUSTUP_DIST_SERVER`; each archive is still checked against its pinned SHA-256 and length.
 5. Compile the mods against the SDK's game libraries. Registry dependencies use the mod's supplied
    lockfile and the same immutable SDK. The launcher asks for permission before executing dependency
    build scripts or procedural macros. Cargo downloads those dependencies, and horizon-mixins when
@@ -50,7 +52,7 @@ and lets you cancel it.
 
 | Error | What to do |
 |---|---|
-| `E_NATIVE_BUILD_SCRIPT` | Remove the mod's build script and ship its generated Rust source. `build = false` disables an incidental `build.rs`. Registry dependency build scripts are handled by the separate dependency permission prompt. |
+| `E_NATIVE_BUILD_SCRIPT` | Remove the build script of the mod and of every local crate it depends on by path, and ship the generated Rust source. `build = false` disables an incidental `build.rs`. Registry dependency build scripts are handled by the separate dependency permission prompt. |
 | `E_NATIVE_FEATURES` | Use the pinned SDK's feature set; remove mod feature declarations and custom SDK feature requests. |
 | `E_NATIVE_HOST` | Build on a host supported by the prebuilt SDK. |
 | `E_MIXIN_STATE_LAYOUT` | Store per-object mod data in attachments instead of declaring `[[native.state]]`. |

@@ -43,8 +43,8 @@ fn custom_ingredient_tags_reach_hook_and_matching_record() {
             "list": [1, 128], "nested": {"enabled": true}});
             super::Ingredient::resolve(&mut source, &context);
             let parsed = super::Ingredient::parse(&source, &items).unwrap();
-            let (_, data) = parsed.custom.unwrap();
-            assert_custom_tags(&data);
+            let (_, data) = parsed.custom.as_ref().unwrap();
+            assert_custom_tags(data);
             assert!(!data.contains_key(&"horizon:resolved_items".into()));
 
             // Refusal leaves the kind unanswered just as an unknown kind does;
@@ -121,6 +121,7 @@ fn ingredient_depth_128_matches_clones_and_drops_on_two_mib_stack() {
                 ingredient = parent;
             }
             let stack = horizon_items::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "sample:item".into(),
                 count: 1,
                 damage: 0,
@@ -141,7 +142,7 @@ fn ingredient_depth_128_matches_clones_and_drops_on_two_mib_stack() {
 #[ignore = "daily"]
 fn vanilla_recipe_corpus_preserves_ingredient_membership_and_order() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/horizon-client/26.3/data/minecraft/recipe");
+        .join("../../.local/horizon-client/26.4.1/data/minecraft/recipe");
     let mut checked = 0;
     for entry in std::fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();

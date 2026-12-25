@@ -107,6 +107,10 @@ fn internal_slots_preserve_automation_limits_and_nested_transactions() {
             assert_eq!(aborted, Err(()));
             assert_eq!(get(game, 0), Ok(Some(dirt.clone())));
             assert_eq!(get(game, 1), Ok(None));
+            assert!(
+                game.world.modified.is_empty(),
+                "aborted nested mod slot writes restore the chunk mark"
+            );
             commit(game, |host, tx| {
                 assert_eq!(
                     set(
@@ -127,12 +131,13 @@ fn internal_slots_preserve_automation_limits_and_nested_transactions() {
             );
             assert_eq!(get(game, 1), Ok(Some(diamond.clone())));
             assert!(
-                game.world.modified.is_empty(),
-                "raw mod slot writes are silent"
+                game.world.modified.contains(&(0, 0)),
+                "committed mod slot writes mark the chunk"
             );
+            game.world.modified.clear();
             assert!(entity.set_changed(game).unwrap());
             assert!(
-                !game.world.modified.is_empty(),
+                game.world.modified.contains(&(0, 0)),
                 "explicit notification marks the chunk"
             );
             let BlockEntity::Mod(holder) = game.world.block_entities.get(&pos).unwrap() else {
@@ -809,9 +814,10 @@ fn storage_asks_a_game_container_by_kind_and_rolls_back_with_its_transaction() {
 /// abort must put back whatever kind of container it is.
 fn whole_state(game: &super::Game<'_>, pos: (i32, i32, i32)) -> String {
     format!(
-        "{:?} {:?}",
+        "{:?} {:?} {:?}",
         game.world.block_entities.get(&pos),
-        game.hoppers.get(&pos).map(|h| h.cooldown)
+        game.hoppers.get(&pos).map(|h| h.cooldown),
+        crate::game::spill::saved_entity(&game.world, [pos.0, pos.1, pos.2])
     )
 }
 
@@ -895,13 +901,10 @@ fn storage_writes_abort_to_the_exact_state_of_every_container_kind() {
                 "minecraft:furnace",
                 "minecraft:jukebox",
                 "minecraft:brewing_stand",
+                "minecraft:decorated_pot",
             ] {
                 assert!(answered.contains(&block), "{block} answers STORAGE");
             }
-            assert!(
-                !answered.contains(&"minecraft:decorated_pot"),
-                "a pot takes items from hoppers only, never through the capability"
-            );
             assert!(game.transactions.is_empty());
         });
     });

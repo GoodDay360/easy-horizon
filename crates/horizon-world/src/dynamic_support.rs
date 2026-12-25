@@ -1,12 +1,34 @@
 //! Uncached support-shape selection. Block entities are queried through snapshots;
 //! their lifecycle and active moving-piston collision generation are separate.
-use crate::{block_support::SupportType, chunk::BlockState, compression::invalid};
+use crate::{
+    block_support::SupportType,
+    chunk::BlockState,
+    compression::invalid,
+    registry::{BlockRegistry, BlockStateId},
+};
 use horizon_core::{
     geometry::{Aabb, Direction, ShapeError, ShapeOp, Vec3, VoxelShape},
     position::BlockPos,
     random::position_seed,
 };
 use std::{io, sync::OnceLock};
+
+thread_local! {
+    static ICICLE_AS_DRIPSTONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only for movement against a client's view of the level. Dripstone and icicles
+/// share the same six shapes, but only dripstone offsets them by column.
+pub fn with_icicle_as_dripstone<T>(shown: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ICICLE_AS_DRIPSTONE.set(self.0);
+        }
+    }
+    let _restore = Restore(ICICLE_AS_DRIPSTONE.replace(shown));
+    run()
+}
 
 pub trait DynamicSupportWorld {
     type Error;
@@ -40,7 +62,10 @@ pub struct DynamicSupport {
 #[derive(Clone, Debug)]
 enum Kind {
     Bamboo,
-    Speleothem(usize),
+    /// Shape index, plus whether the block registers an offset function.
+    /// Icicle (new in 26.4) does not, so its `BlockState.getOffset` is zero
+    /// and its shape is unmoved; pointed dripstone and sulfur spike do.
+    Speleothem(usize, bool),
     Scaffolding,
     PowderSnow,
     Shulker(Direction),
@@ -50,6 +75,17 @@ impl DynamicSupport {
     /// Select behavior from a validated registry descriptor. None requests a
     /// different implementation (usually the immutable cached-support branch).
     pub fn from_state(state: &BlockState) -> io::Result<Option<Self>> {
+        Self::select(&state.name, state)
+    }
+    /// [`Self::from_state`] of a registry's state. A mod block's shape changes as its
+    /// template's does.
+    pub fn of(registry: &BlockRegistry, id: BlockStateId) -> io::Result<Option<Self>> {
+        let state = registry
+            .state(id)
+            .ok_or_else(|| invalid("dynamic support state outside registry"))?;
+        Self::select(registry.template(&state.name), state)
+    }
+    fn select(block: &str, state: &BlockState) -> io::Result<Option<Self>> {
         let property = |name: &str| {
             state
                 .properties
@@ -57,9 +93,9 @@ impl DynamicSupport {
                 .map(String::as_str)
                 .ok_or_else(|| invalid("missing dynamic support property"))
         };
-        let kind = match state.name.as_str() {
+        let kind = match block {
             "minecraft:bamboo" => Kind::Bamboo,
-            "minecraft:pointed_dripstone" | "minecraft:sulfur_spike" => {
+            "minecraft:pointed_dripstone" | "minecraft:sulfur_spike" | "minecraft:icicle" => {
                 let down = match property("vertical_direction")? {
                     "down" => true,
                     "up" => false,
@@ -79,7 +115,7 @@ impl DynamicSupport {
                     "base" => 5,
                     _ => return Err(invalid("invalid speleothem thickness")),
                 };
-                Kind::Speleothem(shape)
+                Kind::Speleothem(shape, block != "minecraft:icicle")
             }
             "minecraft:scaffolding" => Kind::Scaffolding,
             "minecraft:powder_snow" => Kind::PowderSnow,
@@ -100,7 +136,7 @@ impl DynamicSupport {
     pub fn offset(&self, position: [i32; 3]) -> Vec3 {
         let maximum = match self.kind {
             Kind::Bamboo => 0.25f32,
-            Kind::Speleothem(_) => 0.125f32,
+            Kind::Speleothem(_, offset) if offset || ICICLE_AS_DRIPSTONE.get() => 0.125f32,
             _ => return Vec3::ZERO,
         };
         let seed = position_seed(BlockPos::new(position[0], 0, position[2]));
@@ -122,7 +158,7 @@ impl DynamicSupport {
                     .get_or_init(|| column(3.0, 0.0, 16.0))
                     .moved(self.offset(position))
             }
-            Kind::Speleothem(index) => {
+            Kind::Speleothem(index, _) => {
                 static SHAPES: OnceLock<[VoxelShape; 6]> = OnceLock::new();
                 SHAPES.get_or_init(|| {
                     [

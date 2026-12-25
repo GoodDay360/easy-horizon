@@ -9,6 +9,9 @@
 
 #[path = "pack_atlas/atlases.rs"]
 mod atlases;
+#[path = "pack_atlas/section.rs"]
+mod section;
+pub(super) use section::{Face, TerrainInput};
 #[path = "pack_atlas/stitch.rs"]
 mod stitch;
 
@@ -179,6 +182,7 @@ impl PackAtlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let atlas = Self {
@@ -197,7 +201,6 @@ impl PackAtlas {
     /// Every layer of `arrays` at its own size (`native`, its side before the arrays scaled it up
     /// to `sprite`), placed as vanilla's `Stitcher` places them with the padding of the Mipmap
     /// Levels option and the anisotropy bit; `None` when they don't fit the device.
-    #[allow(clippy::too_many_arguments)]
     pub fn stitched(
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -269,7 +272,6 @@ impl PackAtlas {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn with_rects(
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -298,6 +300,7 @@ impl PackAtlas {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -567,25 +570,40 @@ uint hz_corner_offset(uint hz_rel, uint hz_side, uint hz_du, uint hz_dw) {\n    
     return hz_rel == 0u ? hz_side : (hz_rel == 1u ? hz_du : hz_dw);\n\
 }\n\
 void hz_record_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint hz_uv) {\n    \
+    bool hz_rect = (hz_hi.z & 0x40000000u) != 0u;\n    \
     uint hz_o = (hz_hi.z >> 12u) & 0x3ffffu;\n    \
     uvec3 hz_block = uvec3(hz_o & 15u, (hz_o >> 4u) & 15u, (hz_o >> 8u) & 15u);\n    \
-    uint hz_axis = (hz_o >> 12u) & 3u;\n    \
+    uint hz_axis = (hz_rect ? hz_hi.z >> 20u : hz_o >> 12u) & 3u;\n    \
     uint hz_side = (hz_o >> 14u) & 1u;\n    \
-    uint hz_step = (((hz_o >> 15u) & 3u) + (((hz_o >> 17u) & 1u) == 1u ? 4u - hz_k : hz_k)) & 3u;\n    \
+    uint hz_start = (hz_rect ? hz_hi.z >> 22u : hz_o >> 15u) & 3u;\n    \
+    uint hz_dir = (hz_rect ? hz_hi.z >> 24u : hz_o >> 17u) & 1u;\n    \
+    uint hz_step = (hz_start + (hz_dir == 1u ? 4u - hz_k : hz_k)) & 3u;\n    \
     uint hz_du = (hz_step == 1u || hz_step == 2u) ? 1u : 0u;\n    \
     uint hz_dw = hz_step >= 2u ? 1u : 0u;\n    \
+    float hz_scale = 1.0;\n    \
+    if (hz_rect) {\n        \
+        hz_block = uvec3(0u);\n        \
+        hz_side = hz_lo.y & 511u;\n        \
+        hz_du = ((hz_lo.y >> 9u) & 511u) + hz_du * (((hz_lo.y >> 27u) & 15u) + 1u);\n        \
+        hz_dw = ((hz_lo.y >> 18u) & 511u) + hz_dw * (((hz_hi.z >> 16u) & 15u) + 1u);\n        \
+        hz_scale = 0.0625;\n    \
+    }\n    \
     uvec3 hz_pos = hz_block + uvec3(hz_corner_offset((3u - hz_axis) % 3u, hz_side, hz_du, hz_dw),\n        \
         hz_corner_offset((4u - hz_axis) % 3u, hz_side, hz_du, hz_dw),\n        \
         hz_corner_offset((5u - hz_axis) % 3u, hz_side, hz_du, hz_dw));\n    \
     uint hz_sel = hz_lo.z >> 24u;\n    \
     uint hz_u = (hz_lo.z >> (6u * ((hz_sel >> (2u * hz_k)) & 1u))) & 63u;\n    \
     uint hz_v = (hz_lo.z >> (12u + 6u * ((hz_sel >> (2u * hz_k + 1u)) & 1u))) & 63u;\n    \
-    hz_p = floatBitsToUint(vec3(hz_pos));\n    \
+    hz_p = floatBitsToUint(vec3(hz_pos) * hz_scale);\n    \
     hz_uv = (hz_u << 10u) | (hz_v << 26u);\n\
 }\n\
 uvec2 hz_record_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
-    uint hz_l = hz_k == 0u ? hz_hi.x >> 16u : (hz_k == 1u ? hz_hi.y : (hz_k == 2u ? hz_hi.y >> 12u : hz_hi.z));\n    \
-    hz_l &= 0xfffu;\n    \
+    bool hz_rect = (hz_hi.z & 0x40000000u) != 0u;\n    \
+    uint hz_l = hz_k == 0u ? hz_hi.x >> 16u : (hz_k == 1u ? hz_hi.y\n        \
+        : (hz_k == 2u ? hz_hi.y >> (hz_rect ? 16u : 12u) : hz_hi.z));\n    \
+    if (hz_rect) {\n        \
+        return uvec2((hz_hi.x & 0xffffu) | ((hz_l & 0xffffu) << 16u), hz_lo.x);\n    \
+    }\n    \
     uint hz_pl = ((hz_l & 63u) << 2u) | (((hz_l >> 6u) & 63u) << 10u);\n    \
     uint hz_g = (hz_lo.y >> (8u * hz_k)) & 255u;\n    \
     uint hz_t = hz_lo.x;\n    \
@@ -594,6 +612,30 @@ uvec2 hz_record_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
     uint hz_alpha = hz_code == 0u ? hz_t & 0xff000000u : (hz_code * 51u) << 24u;\n    \
     uint hz_c = (hz_g * ((hz_t >> 16u) & 255u) / 255u) | ((hz_g * ((hz_t >> 8u) & 255u) / 255u) << 8u)\n        \
         | ((hz_g * (hz_t & 255u) / 255u) << 16u) | hz_alpha;\n    \
+    return uvec2((hz_hi.x & 0xffffu) | (hz_pl << 16u), hz_c);\n\
+}\n\
+void hz_box_corner(uvec3 hz_lo, uvec3 hz_hi, uvec3 hz_lower, uvec3 hz_upper, uint hz_k,\n    \
+    out uvec3 hz_p, out uint hz_uv) {\n    \
+    uint hz_sides = hz_hi.z >> (16u + 3u * hz_k);\n    \
+    hz_p = uvec3((hz_sides & 1u) != 0u ? hz_upper.x : hz_lower.x,\n        \
+        (hz_sides & 2u) != 0u ? hz_upper.y : hz_lower.y,\n        \
+        (hz_sides & 4u) != 0u ? hz_upper.z : hz_lower.z);\n    \
+    uint hz_sel = hz_lo.z >> 24u;\n    \
+    uint hz_u = (hz_lo.z >> (6u * ((hz_sel >> (2u * hz_k)) & 1u))) & 63u;\n    \
+    uint hz_v = (hz_lo.z >> (12u + 6u * ((hz_sel >> (2u * hz_k + 1u)) & 1u))) & 63u;\n    \
+    hz_uv = (hz_u << 10u) | (hz_v << 26u);\n\
+}\n\
+uvec2 hz_box_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
+    uint hz_l = hz_k == 0u ? (hz_hi.x >> 16u) & 0xfffu : (hz_k == 1u ? hz_hi.y & 0xfffu\n        \
+        : (hz_k == 2u ? (hz_hi.y >> 12u) & 0xfffu : ((hz_hi.x >> 28u) << 8u) | (hz_hi.y >> 24u)));\n    \
+    uint hz_pl = ((hz_l & 63u) << 2u) | (((hz_l >> 6u) & 63u) << 10u);\n    \
+    uint hz_c = hz_lo.x;\n    \
+    if ((hz_hi.z & 0x20000000u) != 0u) {\n        \
+        uint hz_g = (hz_lo.y >> (8u * hz_k)) & 255u;\n        \
+        uint hz_t = hz_lo.x;\n        \
+        hz_c = (hz_g * ((hz_t >> 16u) & 255u) / 255u) | ((hz_g * ((hz_t >> 8u) & 255u) / 255u) << 8u)\n            \
+            | ((hz_g * (hz_t & 255u) / 255u) << 16u) | (hz_t & 0xff000000u);\n    \
+    }\n    \
     return uvec2((hz_hi.x & 0xffffu) | (hz_pl << 16u), hz_c);\n\
 }\n\
 void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint hz_uv) {\n    \
@@ -617,6 +659,30 @@ void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint
     uvec2 hz_fuv = uvec2(vec2(hz_fu - hz_u0, hz_v1 - hz_fv) * 32.0);\n    \
     hz_p = floatBitsToUint(hz_pos);\n    \
     hz_uv = hz_fuv.x | (hz_fuv.y << 16u);\n\
+}\n\
+void hz_far_narrow_expand(uvec3 hz_nw, out uvec3 hz_lo, out uvec3 hz_hi) {\n    \
+    uint hz_tag = hz_nw.y >> 29u;\n    \
+    uint hz_axis = hz_tag >> 1u;\n    \
+    uint hz_rev = hz_tag & 1u;\n    \
+    uint hz_shift = (hz_nw.y >> 24u) & 0x1fu;\n    \
+    uint hz_light = ((hz_nw.y >> 12u) & 0x00f0u) | ((hz_nw.y >> 8u) & 0xf000u);\n    \
+    uint hz_loy = (hz_nw.y & 0xffffu) | (hz_light << 16u);\n    \
+    uint hz_pl; uint hz_u0; uint hz_v0; uint hz_du; uint hz_dv;\n    \
+    if (hz_axis == 0u) {\n        \
+        hz_pl = uint(int(hz_nw.z >> 16u) - ((hz_nw.z & 0x80000000u) != 0u ? 65536 : 0));\n        \
+        hz_u0 = (hz_nw.z & 0xfu) << hz_shift;\n        \
+        hz_v0 = ((hz_nw.z >> 4u) & 0xfu) << hz_shift;\n        \
+        hz_du = (((hz_nw.z >> 8u) & 0xfu) + 1u) << hz_shift;\n        \
+        hz_dv = (((hz_nw.z >> 12u) & 0xfu) + 1u) << hz_shift;\n    \
+    } else {\n        \
+        hz_pl = (hz_nw.z & 0x1fu) << hz_shift;\n        \
+        hz_u0 = ((hz_nw.z >> 5u) & 0xfu) << hz_shift;\n        \
+        hz_v0 = uint(int((hz_nw.z >> 13u) & 0x3ffu) - 256);\n        \
+        hz_du = (((hz_nw.z >> 9u) & 0xfu) + 1u) << hz_shift;\n        \
+        hz_dv = ((hz_nw.z >> 23u) & 0x1ffu) + 1u;\n    \
+    }\n    \
+    hz_lo = uvec3(hz_nw.x, hz_loy, hz_pl);\n    \
+    hz_hi = uvec3(hz_u0, hz_v0, hz_axis | (hz_rev << 2u) | (hz_du << 3u) | (hz_dv << 14u));\n\
 }\n";
 
 /// GLSL: a flat-drawn vertex's inputs, and its quad's four corners' positions (`hz_cp0`..) and
@@ -630,9 +696,56 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
     uint hz_slot = hz_qv;\n    \
     bool hz_far = false;\n    \
     bool hz_rec = false;\n    \
+    bool hz_box = false;\n    \
     uvec3 hz_lo = uvec3(0u);\n    \
     uvec3 hz_hi = uvec3(0u);\n    \
-    if (hz_av >= 0x20000000u) {\n        \
+    bool hz_narrow = false;\n    \
+    uvec2 hz_inline = uvec2(0u);\n    \
+    if (hz_av >= 0x40000000u) {\n        \
+        hz_narrow = true;\n        \
+        uint hz_r = (hz_av - 0x40000000u) >> 2u;\n        \
+        uint hz_nw = hz_r * 3u;\n        \
+        uvec3 hz_n = uvec3(hz_vertices[hz_nw], hz_vertices[hz_nw + 1u], hz_vertices[hz_nw + 2u]);\n        \
+        hz_slot = hz_r >> 1u;\n        \
+        if ((hz_n.z & 0x80000000u) != 0u) {\n            \
+            hz_inline = uvec2(hz_n.y, hz_n.z & 0x3ffffu);\n            \
+            hz_slot += hz_n.x;\n            \
+            uint hz_rw = hz_slot * 6u;\n            \
+            hz_lo = uvec3(hz_vertices[hz_rw], hz_vertices[hz_rw + 1u], hz_vertices[hz_rw + 2u]);\n            \
+            hz_hi = uvec3(hz_vertices[hz_rw + 3u], hz_vertices[hz_rw + 4u], hz_vertices[hz_rw + 5u]);\n            \
+            hz_box = (hz_hi.z & 0xc0000000u) == 0xc0000000u;\n            \
+            hz_rec = (hz_hi.z & 0x80000000u) == 0u || hz_box;\n            \
+            hz_av = hz_slot + (hz_box ? hz_hi.z & 0xffffu : hz_lo.x);\n        \
+        } else {\n            \
+            uint hz_base = 6u * ((hz_slot & ~3u) + 4u * ((hz_n.z >> 21u) & 0x3ffu));\n            \
+            uint hz_m = hz_base - 3u * ((hz_n.x >> 24u) + 1u);\n            \
+            uint hz_g = hz_base + ((hz_n.y >> 24u) | (((hz_n.z >> 18u) & 7u) << 8u));\n            \
+            uint hz_alpha = hz_vertices[hz_g + 1u];\n            \
+            hz_lo = uvec3(hz_vertices[hz_m] | (hz_alpha << 24u), hz_vertices[hz_g], hz_vertices[hz_m + 1u]);\n            \
+            hz_hi = uvec3(hz_vertices[hz_m + 2u] | ((hz_n.x & 0xfffu) << 16u) | (hz_alpha & 0xf0000000u),\n                \
+                ((hz_n.x >> 12u) & 0xfffu) | ((hz_n.y & 0xfffu) << 12u) | ((hz_alpha & 0x0ff00000u) << 4u),\n                \
+                ((hz_n.y >> 12u) & 0xfffu) | ((hz_n.z & 0x3ffffu) << 12u));\n            \
+            hz_rec = true;\n            \
+            hz_inline = uvec2(hz_vertices[hz_m - 3u], (hz_n.z & 0xfffu) | (hz_vertices[hz_m - 2u] << 12u));\n        \
+        }\n    \
+    } else if (hz_av >= 0x30000000u) {\n        \
+        hz_far = true;\n        \
+        uint hz_r = (hz_av - 0x30000000u) >> 2u;\n        \
+        hz_slot = hz_r >> 1u;\n        \
+        uint hz_nrw = hz_r * 3u;\n        \
+        uvec3 hz_nw = uvec3(hz_vertices[hz_nrw], hz_vertices[hz_nrw + 1u], hz_vertices[hz_nrw + 2u]);\n        \
+        if ((hz_nw.y >> 29u) == 7u) {\n            \
+            hz_slot = hz_slot + hz_nw.x;\n            \
+            uint hz_rw = hz_slot * 6u;\n            \
+            hz_lo = uvec3(hz_vertices[hz_rw], hz_vertices[hz_rw + 1u], hz_vertices[hz_rw + 2u]);\n            \
+            hz_hi = uvec3(hz_vertices[hz_rw + 3u], hz_vertices[hz_rw + 4u], hz_vertices[hz_rw + 5u]);\n            \
+            hz_rec = (hz_hi.z & 0x80000000u) == 0u;\n            \
+            hz_av = hz_slot + hz_lo.x;\n        \
+        } else {\n            \
+            hz_far_narrow_expand(hz_nw, hz_lo, hz_hi);\n            \
+            hz_rec = true;\n            \
+            hz_av = hz_slot;\n        }\n    \
+    } else if (hz_av >= 0x20000000u && hz_av < 0x30000000u) {\n        \
         hz_far = true;\n        \
         hz_slot = (hz_av - 0x20000000u) >> 2u;\n        \
         uint hz_rw = hz_slot * 6u;\n        \
@@ -645,8 +758,9 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
         uint hz_rw = hz_slot * 6u;\n        \
         hz_lo = uvec3(hz_vertices[hz_rw], hz_vertices[hz_rw + 1u], hz_vertices[hz_rw + 2u]);\n        \
         hz_hi = uvec3(hz_vertices[hz_rw + 3u], hz_vertices[hz_rw + 4u], hz_vertices[hz_rw + 5u]);\n        \
-        hz_rec = (hz_hi.z & 0x80000000u) == 0u;\n        \
-        hz_av = hz_slot + hz_lo.x;\n    \
+        hz_box = (hz_hi.z & 0xc0000000u) == 0xc0000000u;\n        \
+        hz_rec = (hz_hi.z & 0x80000000u) == 0u || hz_box;\n        \
+        hz_av = hz_slot + (hz_box ? hz_hi.z & 0xffffu : hz_lo.x);\n    \
     }\n    \
     uvec3 hz_cp0; uvec3 hz_cp1; uvec3 hz_cp2; uvec3 hz_cp3;\n    \
     uint hz_uv0; uint hz_uv1; uint hz_uv2; uint hz_uv3;\n    \
@@ -657,6 +771,15 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
         hz_far_corner(hz_lo, hz_hi, 2u, hz_cp2, hz_uv2);\n        \
         hz_far_corner(hz_lo, hz_hi, 3u, hz_cp3, hz_uv3);\n        \
         hz_rest = uvec2(hz_lo.y, hz_lo.x);\n    \
+    } else if (hz_box) {\n        \
+        uint hz_ew = hz_av * 6u;\n        \
+        uvec3 hz_el = uvec3(hz_vertices[hz_ew], hz_vertices[hz_ew + 1u], hz_vertices[hz_ew + 2u]);\n        \
+        uvec3 hz_eh = uvec3(hz_vertices[hz_ew + 3u], hz_vertices[hz_ew + 4u], hz_vertices[hz_ew + 5u]);\n        \
+        hz_box_corner(hz_lo, hz_hi, hz_el, hz_eh, 0u, hz_cp0, hz_uv0);\n        \
+        hz_box_corner(hz_lo, hz_hi, hz_el, hz_eh, 1u, hz_cp1, hz_uv1);\n        \
+        hz_box_corner(hz_lo, hz_hi, hz_el, hz_eh, 2u, hz_cp2, hz_uv2);\n        \
+        hz_box_corner(hz_lo, hz_hi, hz_el, hz_eh, 3u, hz_cp3, hz_uv3);\n        \
+        hz_rest = hz_box_rest(hz_lo, hz_hi, hz_own);\n    \
     } else if (hz_rec) {\n        \
         hz_record_corner(hz_lo, hz_hi, 0u, hz_cp0, hz_uv0);\n        \
         hz_record_corner(hz_lo, hz_hi, 1u, hz_cp1, hz_uv1);\n        \
@@ -747,9 +870,7 @@ pub fn game_terrain(
     let solid = solid(lava, state_layers);
     let part = |terrain: &horizon_shaders::GbuffersInputs, part: bool| {
         let mut inputs = terrain.clone();
-        inputs.after.push_str(&format!(
-            "    if (({solid}) != {part}) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
-        ));
+        inputs.part_clip = Some((solid.clone(), part));
         inputs
     };
     horizon_shaders::GameInputs {
@@ -767,12 +888,12 @@ pub fn game_terrain(
 }
 
 impl PackAtlas {
-    /// The vertex inputs of a gbuffers program drawing terrain (`TerrainVertex`, terrain.wgsl's
-    /// `vs_terrain` or, for `flat` draws, `vs_terrain_flat`), in atlas coordinates.
-    pub fn terrain_inputs(&self, flat: bool) -> horizon_shaders::GbuffersInputs {
-        // Flat draws pull their vertices from the arena page (`PULL_FLAT`), which may hold
-        // solid quads in the compact layout; others read them as vertex attributes.
-        let mut declarations = if flat {
+    /// Indexed section draws already include the arena base (`SectionLists::draw_paged`'s
+    /// `base_vertex`) in `gl_VertexIndex`. Only the origin differs from flat draws.
+    pub fn terrain_inputs(&self, input: TerrainInput) -> horizon_shaders::GbuffersInputs {
+        let flat = input == TerrainInput::Flat;
+        let pull = input != TerrainInput::Attributes;
+        let mut declarations = if pull {
             String::from(
                 "vec3 hz_v_pos; uvec2 hz_v_uv; uint hz_v_layer; vec4 hz_v_color; uvec2 hz_v_light;\n",
             )
@@ -780,7 +901,11 @@ impl PackAtlas {
             String::from(
                 "layout(location = 0) in vec3 hz_v_pos;\nlayout(location = 1) in uvec2 hz_v_uv;\n\
                  layout(location = 2) in uint hz_v_layer;\nlayout(location = 3) in vec4 hz_v_color;\n\
-                 layout(location = 4) in uvec2 hz_v_light;\n",
+                 layout(location = 4) in uvec2 hz_v_light;\n\
+                 layout(location = 6) in vec4 hz_frame;\n\
+                 layout(location = 7) in vec2 hz_tangent_yz;\n\
+                 layout(location = 8) in uvec2 hz_uv_sum;\n\
+                 layout(location = 9) in uvec2 hz_owner;\n",
             )
         };
         let origin = if flat {
@@ -788,6 +913,12 @@ impl PackAtlas {
                 "layout(set = 1, binding = 0) readonly buffer HzBlockSlots { uint hz_block_slots[]; };\n\
                  layout(set = 1, binding = 1) readonly buffer HzSlotOrigins { vec4 hz_slot_origins[]; };\n",
             );
+            "hz_slot_origins[hz_block_slots[hz_slot >> 6u]]"
+        } else {
+            declarations.push_str("layout(location = 5) in vec4 hz_v_origin;\n");
+            "hz_v_origin"
+        };
+        if pull {
             // Source metadata follows each quad in its arena page. The immutable table
             // holds sprite rectangles and the current pack's ids of source states.
             declarations.push_str(
@@ -796,16 +927,12 @@ impl PackAtlas {
                  layout(set = 3, binding = 2) readonly buffer HzTerrainTables { int hz_tables[]; };\n",
             );
             declarations.push_str(CORNER_FN);
-            "hz_slot_origins[hz_block_slots[hz_slot >> 6u]]"
-        } else {
-            declarations.push_str("layout(location = 5) in vec4 hz_v_origin;\n");
-            "hz_v_origin"
-        };
+        }
         let [width, height] = self.size();
         // A sprite's cell in its own sides, and the share of the atlas a side is: from the table
-        // in flat draws (`rects_table`), from the grid in others.
+        // on both storage paths (`rects_table`), from the grid with vertex attributes.
         let columns = self.columns;
-        let (cell, side, scale) = if flat {
+        let (cell, side, scale) = if pull {
             (
                 "uvec2 hz_rect = uvec2(0u, 1u);\n    \
                  if (2u * hz_layer + 1u < uint(hz_tables[0])) hz_rect = uvec2(hz_tables[2u + 2u * hz_layer], hz_tables[3u + 2u * hz_layer]);\n    \
@@ -852,74 +979,74 @@ impl PackAtlas {
              hz_MultiTexCoord0 = vec4((hz_cell + clamp(vec2(hz_v_uv) * hz_uv_scale, 0.0, 1.0)) * hz_scale, 0.0, 1.0);\n    \
              hz_MultiTexCoord1 = vec4(float(hz_v_light.y), float(hz_v_light.x), 0.0, 1.0);\n    \
              hz_MultiTexCoord2 = hz_MultiTexCoord1;\n    \
-             hz_Color = vec4(hz_v_color.rgb, {color_a});\n    \
-             hz_Normal = vec3(0.0, 1.0, 0.0);\n    \
-             hz_tangent = vec4(1.0, 0.0, 0.0, 1.0);\n",
+             hz_Color = vec4(hz_v_color.rgb, {color_a});\n",
             scale[0], scale[1],
         );
         let mut body = body;
-        if flat {
+        if pull {
             body.insert_str(0, PULL_FLAT);
+            // Degenerate triangles or UVs have no frame.
+            body.push_str("    hz_Normal = vec3(0.0, 1.0, 0.0);\n    hz_tangent = vec4(1.0, 0.0, 0.0, 1.0);\n");
             body.push_str(FACE);
             body.push_str(
-                "    uint hz_quad = hz_rec ? hz_slot : hz_av;\n    \
-                 uvec2 hz_source = uvec2(0u);\n    \
-                 if (hz_quad < uint(hz_sources.length())) hz_source = hz_sources[hz_quad];\n    \
+                "    uvec2 hz_source = hz_inline;\n    \
+                 if (!hz_narrow && !hz_rec && (hz_av >> 2u) < uint(hz_sources.length())) hz_source = hz_sources[hz_av >> 2u];\n    \
                  bool hz_known_source = (hz_source.y & 8192u) != 0u;\n    \
                  int hz_material = -1;\n    \
                  if (hz_known_source && hz_source.x < uint(hz_tables[1])) hz_material = hz_tables[2u + uint(hz_tables[0]) + 2u * hz_source.x + ((hz_source.y >> 12u) & 1u)];\n",
+            );
+        } else {
+            body.push_str(
+                "    hz_Normal = normalize(hz_frame.xyz);\n    \
+                 hz_tangent = vec4(normalize(vec3(hz_frame.w, hz_tangent_yz)), (hz_owner.y & 4194304u) != 0u ? -1.0 : 1.0);\n    \
+                 hz_mid = vec2(hz_uv_sum | ((uvec2(hz_owner.y >> 18u, hz_owner.y >> 20u) & 3u) << 16u)) * (0.25 * hz_uv_scale);\n    \
+                 uvec2 hz_source = hz_owner;\n    \
+                 bool hz_known_source = (hz_source.y & 8192u) != 0u;\n    \
+                 int hz_material = int(hz_source.x);\n",
             );
         }
         declarations.push_str(
             "vec2 hz_cell; vec2 hz_scale; vec2 hz_mid; float hz_uv_scale; vec4 hz_tangent;\n",
         );
-        let entity = if flat {
-            "vec4(float(hz_material), hz_known_source ? float((hz_source.y >> 12u) & 1u) : 0.0, 0.0, 0.0)"
-        } else {
-            "vec4(-1.0, 0.0, 0.0, 0.0)"
-        };
+        let entity = "vec4(float(hz_material), hz_known_source ? float((hz_source.y >> 12u) & 1u) : 0.0, 0.0, 0.0)";
         // The mesher's owning cell, even for inset, offset, multipart or extended faces;
         // w is the source's emitted light, independent of sprite and smooth light.
-        let mid_block = if flat {
-            "(hz_known_source ? vec4((vec3(float(hz_source.y & 15u), float((hz_source.y >> 4u) & 15u), float((hz_source.y >> 8u) & 15u)) + 0.5 - hz_v_pos) * 64.0, float((hz_source.y >> 14u) & 15u)) : vec4(0.0))"
-        } else {
-            "vec4(0.0)"
-        };
-        let attributes = [
+        let mid_block = "(hz_known_source ? vec4((vec3(float(hz_source.y & 15u), float((hz_source.y >> 4u) & 15u), float((hz_source.y >> 8u) & 15u)) + 0.5 - hz_v_pos) * 64.0, float((hz_source.y >> 14u) & 15u)) : vec4(0.0))";
+        let attributes = vec![
             // section_instance stores 1 - visibility in a positive origin's mantissa.
             // Negative origins encode a distant-terrain handover, fully visible here
             // just as terrain.wgsl's instance_visibility treats them.
             (
                 "mc_chunkFade",
+                "float",
                 "(hz_origin.w > 0.0 ? 1.0 - float(floatBitsToUint(hz_origin.w) & 0x7fffffu) / 8388608.0 : 1.0)",
             ),
-            ("mc_Entity", entity),
-            ("at_midBlock", mid_block),
+            ("mc_Entity", "vec4", entity),
+            ("at_midBlock", "vec4", mid_block),
             // Horizon's own: the face's HDR tier (`mesher::emitting`'s code in the colour's low
             // alpha nibble): 0 for none, 1 to 4 for low to very bright, plus 4 when the whole
             // face shines (`mesher::WHOLE`).
             (
                 "horizonTier",
+                "float",
                 "float(15u - (uint(round(hz_v_color.a * 255.0)) & 15u))",
             ),
             (
                 "mc_midTexCoord",
+                "vec4",
                 "vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0)",
             ),
-            ("at_tangent", "hz_tangent"),
-            ("vaPosition", "hz_Vertex.xyz"),
-            ("vaUV0", "hz_MultiTexCoord0.xy"),
-            ("vaUV2", "hz_MultiTexCoord1.xy"),
-            ("vaColor", "hz_Color"),
-            ("vaNormal", "hz_Normal"),
+            ("at_tangent", "vec4", "hz_tangent"),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaUV0", "vec2", "hz_MultiTexCoord0.xy"),
+            ("vaUV2", "ivec2", "hz_MultiTexCoord1.xy"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ];
         horizon_shaders::GbuffersInputs {
             declarations,
             body,
-            attributes: attributes
-                .iter()
-                .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-                .collect(),
+            attributes,
             after: String::new(),
             alpha_test: None,
             parts: None,
@@ -928,6 +1055,8 @@ impl PackAtlas {
             paged_maps: false,
             water_mask: false,
             water_patches: false,
+            part_clip: None,
+            const_draw_stage: None,
         }
     }
 }
@@ -941,394 +1070,8 @@ mod fade_test;
 mod midpoint_test;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Two arrays of 2x2 sprites, one layer split; each layer a colour of its own.
-    #[test]
-    fn layers_land_in_their_cells() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let (split, layers, sprite) = (3u32, 5u32, 2u32);
-        let arrays: Vec<wgpu::Texture> = (0..2)
-            .map(|a| {
-                let count = (layers - a * split).min(split);
-                let pixels: Vec<u8> = (0..count)
-                    .flat_map(|l| [(a * split + l) as u8 * 40, 0, 0, 255].repeat(4))
-                    .collect();
-                wgpu::util::DeviceExt::create_texture_with_data(
-                    &device,
-                    &queue,
-                    &wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width: sprite,
-                            height: sprite,
-                            depth_or_array_layers: count,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    &pixels,
-                )
-            })
-            .collect();
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let atlas = PackAtlas::new(&device, &mut encoder, &arrays, split, layers, sprite).unwrap();
-        assert_eq!((atlas.columns, atlas.size()), (3, [6, 4]));
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 256 * 4,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            atlas.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &read,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::Extent3d {
-                width: 6,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = read.slice(..).get_mapped_range().unwrap();
-        let red = |x: usize, y: usize| data[y * 256 + x * 4];
-        // Layer 4 (second array, its second layer) is in row 1, column 1.
-        assert_eq!([red(0, 0), red(2, 0), red(4, 0)], [0, 40, 80]);
-        assert_eq!([red(1, 3), red(3, 2), red(5, 2)], [120, 160, 0]);
-    }
-
-    /// An array of `sprite`-pixel layers (`sprite` the largest of `native`), as the game builds
-    /// them: each layer scaled up by whole pixels at level 0, its own pixels from the level where
-    /// it has its own size. Every pixel of a layer's own image differs: (layer, x, y, 255).
-    pub(super) fn upscaled_array(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        native: &[u32],
-    ) -> wgpu::Texture {
-        let sprite = native.iter().copied().max().unwrap();
-        let levels = sprite.ilog2() + 1;
-        let mut data = Vec::new();
-        for (layer, &side) in native.iter().enumerate() {
-            for level in 0..levels {
-                let edge = sprite >> level;
-                // Above its own size a level repeats each pixel; below, it shrinks to the first.
-                let scale = (edge / side).max(1);
-                for y in 0..edge {
-                    for x in 0..edge {
-                        let (x, y) = if edge >= side {
-                            (x / scale, y / scale)
-                        } else {
-                            (0, 0)
-                        };
-                        data.extend([layer as u8 * 50, x as u8 * 16, y as u8 * 16, 255]);
-                    }
-                }
-            }
-        }
-        wgpu::util::DeviceExt::create_texture_with_data(
-            device,
-            queue,
-            &wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: sprite,
-                    height: sprite,
-                    depth_or_array_layers: native.len() as u32,
-                },
-                mip_level_count: levels,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &data,
-        )
-    }
-
-    /// Sprites of 2, 4 and 1 px in a 4 px array, no mipmaps (one pixel of padding). Worked through
-    /// vanilla's `Stitcher` by hand: holders of 6, 4 and 3 px at (0, 0), (8, 0) and (8, 4) in a 16
-    /// by 8 atlas. Each sprite has its own pixels, and its padding repeats its edge.
-    #[test]
-    fn stitched_sprites_keep_their_own_size_and_padding() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let array = upscaled_array(&device, &queue, &[2, 4, 1]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let atlas =
-            PackAtlas::stitched(&device, &mut encoder, &[array], 3, 4, &[2, 4, 1], 0, 0).unwrap();
-        assert_eq!(atlas.size(), [16, 8]);
-        assert_eq!(
-            atlas.rects_table(),
-            [9 | 1 << 16, 2, 1 | 1 << 16, 4, 9 | 5 << 16, 1]
-        );
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 256 * 8,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            atlas.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &read,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::Extent3d {
-                width: 16,
-                height: 8,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = read.slice(..).get_mapped_range().unwrap();
-        let at = |x: usize, y: usize| {
-            let i = y * 256 + x * 4;
-            [data[i], data[i + 1], data[i + 2], data[i + 3]]
-        };
-        // Layer 0's own 2 px: (layer 0, x, y); its padding repeats the nearest edge pixel.
-        assert_eq!(
-            [at(9, 1), at(10, 1), at(10, 2)],
-            [[0, 0, 0, 255], [0, 16, 0, 255], [0, 16, 16, 255]]
-        );
-        assert_eq!(
-            [at(8, 0), at(11, 3), at(11, 1)],
-            [[0, 0, 0, 255], [0, 16, 16, 255], [0, 16, 0, 255]]
-        );
-        // Layer 1 fills its 4 px, padded; layer 2 is one pixel in the middle of its padding.
-        assert_eq!(
-            [at(1, 1), at(4, 4), at(0, 5), at(5, 0)],
-            [
-                [50, 0, 0, 255],
-                [50, 48, 48, 255],
-                [50, 0, 48, 255],
-                [50, 48, 0, 255]
-            ]
-        );
-        assert_eq!([at(9, 5), at(8, 4), at(10, 6)], [[100, 0, 0, 255]; 3]);
-    }
-
-    fn material_fixture(animated: bool) {
-        let instance = crate::gfx::test_gpu::instance();
-        // No adapter (a CI runner without a GPU): skip, as the module's other readback tests do.
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let colour_array = upscaled_array(&device, &queue, &[2, 4, 1]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let colour = PackAtlas::stitched(
-            &device,
-            &mut encoder,
-            &[colour_array],
-            3,
-            4,
-            &[2, 4, 1],
-            0,
-            0,
-        )
-        .unwrap();
-        for kind in 0..2 {
-            // Different source resolution, with encoded channel boundaries and defaults.
-            let markers = if kind == 0 {
-                [
-                    [128, 126, 255, 19],
-                    crate::sprites::FLAT_NORMAL,
-                    [130, 125, 254, 21],
-                ]
-            } else {
-                [
-                    [17, 240, 65, 255],
-                    [18, 0, 66, 0],
-                    crate::sprites::NO_SPECULAR,
-                ]
-            };
-            let pixels: Vec<_> = markers.iter().flat_map(|m| m.repeat(4)).collect();
-            let array = wgpu::util::DeviceExt::create_texture_with_data(
-                &device,
-                &queue,
-                &wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: 2,
-                        height: 2,
-                        depth_or_array_layers: 3,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &pixels,
-            );
-            let arrays = [array];
-            let material = colour
-                .material_for(&device, &mut encoder, &arrays, 3)
-                .unwrap();
-            assert_eq!(material.size(), [16, 8]);
-            assert_eq!(material.rects_table(), colour.rects_table());
-            assert_eq!(material.texture.mip_level_count(), 1);
-            queue.submit([encoder.finish()]);
-            encoder = device.create_command_encoder(&Default::default());
-            let changed = [243, 1, 229, 0];
-            if animated {
-                // Alter every source layer, but copy only the animated layer.
-                queue.write_texture(
-                    arrays[0].as_image_copy(),
-                    &changed.repeat(12),
-                    wgpu::TexelCopyBufferLayout {
-                        bytes_per_row: Some(8),
-                        rows_per_image: Some(2),
-                        offset: 0,
-                    },
-                    arrays[0].size(),
-                );
-                material.copy(&device, &mut encoder, &arrays, [0]);
-            }
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: 256 * 8,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            encoder.copy_texture_to_buffer(
-                material.texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &read,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        bytes_per_row: Some(256),
-                        ..Default::default()
-                    },
-                },
-                material.texture.size(),
-            );
-            queue.submit([encoder.finish()]);
-            encoder = device.create_command_encoder(&Default::default());
-            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let data = read.slice(..).get_mapped_range().unwrap();
-            // Independent, hand-worked colour rectangles, including all padding pixels.
-            for (layer, [x, y, side]) in [[9usize, 1, 2], [1, 1, 4], [9, 5, 1]]
-                .into_iter()
-                .enumerate()
-            {
-                let expected = if animated && layer == 0 {
-                    changed
-                } else {
-                    markers[layer]
-                };
-                for py in y - 1..=y + side {
-                    for px in x - 1..=x + side {
-                        let at = py * 256 + px * 4;
-                        assert_eq!(
-                            &data[at..at + 4],
-                            &expected,
-                            "kind={kind}, layer={layer}, ({px},{py})"
-                        );
-                    }
-                }
-            }
-        }
-        queue.submit([encoder.finish()]);
-    }
-
-    #[test]
-    fn stitched_material_maps_share_colour_rectangles() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        material_fixture(false);
-    }
-
-    #[test]
-    fn animated_stitched_material_updates_only_its_rectangle() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        material_fixture(true);
-    }
-
-    #[test]
-    fn terrain_inputs_respects_separate_ao() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 16,
-                height: 16,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let mut atlas = PackAtlas {
-            texture,
-            view,
-            columns: 1,
-            sprite: 16,
-            split: 1,
-            separate_ao: false,
-            stitched: None,
-        };
-        let inputs_default = atlas.terrain_inputs(false);
-        assert!(
-            inputs_default
-                .body
-                .contains("hz_Color = vec4(hz_v_color.rgb, 1.0);")
-        );
-
-        atlas.separate_ao = true;
-        let inputs_separate = atlas.terrain_inputs(false);
-        assert!(
-            inputs_separate
-                .body
-                .contains("hz_Color = vec4(hz_v_color.rgb, hz_v_color.a);")
-        );
-    }
-}
+#[path = "pack_atlas/tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "pack_atlas/source_ownership_test.rs"]

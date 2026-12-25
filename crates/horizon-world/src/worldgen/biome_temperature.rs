@@ -100,7 +100,7 @@ impl BiomeTemperatureSettings {
 
     pub fn height_adjusted(self, position: BlockPos, sea_level: i32) -> f32 {
         let base = self.modifier.modify(position, self.base_temperature);
-        let start = sea_level.wrapping_add(17);
+        let start = super::snow_line::height_cooling_start(sea_level);
         if position.y > start {
             let variation = noises().height.get2(
                 f64::from(position.x as f32 / 8.0),
@@ -109,6 +109,19 @@ impl BiomeTemperatureSettings {
             base - ((variation + position.y as f32 - start as f32) * 0.05 / 40.0)
         } else {
             base
+        }
+    }
+
+    /// `Biome.getPrecipitationAt(pos, seaLevel)`: `None` when the biome has no
+    /// precipitation, `Rain` when its height-adjusted temperature is at least
+    /// `0.15`, else `Snow`.
+    pub fn precipitation_at(self, position: BlockPos, sea_level: i32) -> Precipitation {
+        if !self.has_precipitation {
+            Precipitation::None
+        } else if self.height_adjusted(position, sea_level) >= 0.15 {
+            Precipitation::Rain
+        } else {
+            Precipitation::Snow
         }
     }
 }
@@ -251,6 +264,39 @@ mod tests {
         assert_eq!(
             vanilla.cached_temperatures().len(),
             VANILLA_TEMPERATURE_CACHE
+        );
+    }
+
+    #[test]
+    fn precipitation_at_applies_altitude_and_sea_level() {
+        let dry = BiomeTemperatureSettings {
+            base_temperature: 0.0,
+            modifier: TemperatureModifier::None,
+            has_precipitation: false,
+            downfall: 0.0,
+        };
+        assert_eq!(
+            dry.precipitation_at(BlockPos::new(0, 64, 0), 63),
+            Precipitation::None
+        );
+
+        let cool = BiomeTemperatureSettings {
+            base_temperature: 0.2,
+            modifier: TemperatureModifier::None,
+            has_precipitation: true,
+            downfall: 0.5,
+        };
+        assert_eq!(
+            cool.precipitation_at(BlockPos::new(0, 64, 0), 63),
+            Precipitation::Rain
+        );
+        assert_eq!(
+            cool.precipitation_at(BlockPos::new(0, 200, 0), 63),
+            Precipitation::Snow
+        );
+        assert_eq!(
+            cool.precipitation_at(BlockPos::new(0, 200, 0), 200),
+            Precipitation::Rain
         );
     }
 }

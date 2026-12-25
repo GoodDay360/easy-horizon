@@ -447,6 +447,38 @@ mod tests {
     }
 
     #[test]
+    fn host_mods_reads_installed_packages_through_platform_backend() {
+        crate::__private::initialize().unwrap();
+        use crate::prelude::ConfigHost;
+        struct LocalHost;
+        impl Host for LocalHost {}
+        crate::impl_host_areas!(LocalHost);
+
+        let mut details = crate::PackageDetails::default();
+        details.name = "Machines".to_owned();
+        let packages = vec![
+            PackageInfo::new(
+                "machines".into(),
+                "2.1.0".into(),
+                PackageKind::Code,
+                crate::Side::Both,
+                vec!["machines".into()],
+                vec![],
+            )
+            .with_details(details),
+        ];
+        with_test_package_inventory(packages, || {
+            let host: &dyn Host = &LocalHost;
+            let mods = ConfigHost::mods(host);
+            let machines = mods.get("machines").expect("installed package");
+            assert_eq!(machines.name(), "Machines");
+            assert_eq!(machines.version(), "2.1.0");
+            assert_eq!(mods.display_name("machines"), "Machines");
+            assert_eq!(mods.display_name("minecraft"), "Minecraft");
+        });
+    }
+
+    #[test]
     fn a_loop_context_reads_its_side_registries_and_mods() {
         crate::__private::initialize().unwrap();
         let source = TestReader {
@@ -633,6 +665,7 @@ mod tests {
 
     #[test]
     fn contained_out_of_phase_call_returns_named_refusal_without_panicking() {
+        crate::__private::initialize().unwrap();
         use crate::prelude::EntitiesHost as _;
         struct LocalHost;
         impl Host for LocalHost {}
@@ -658,6 +691,7 @@ mod tests {
 
     #[test]
     fn contained_refusal_latches_first_violation_even_when_mod_catches_unwind() {
+        crate::__private::initialize().unwrap();
         let _phase = PhaseOwner::scope(ModPhase::Config);
         let _mod_guard = crate::content::crash::enter_native_mod(crate::content::crash::ModCall {
             id: "sneaky_mod",
@@ -677,6 +711,7 @@ mod tests {
 
     #[test]
     fn contained_scope_allows_valid_calls_and_propagates_non_phase_panics() {
+        crate::__private::initialize().unwrap();
         let _phase = PhaseOwner::scope(ModPhase::Setup);
         let ok = crate::__private::contain_phase_refusals(|| {
             check_access("setting", LoadAccess::WorldOnly);

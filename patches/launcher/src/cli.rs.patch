@@ -1,8 +1,8 @@
 diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
-index d51ac918c0..6c31173e53 100644
+index eb86e09097..0f732ab93e 100644
 --- a/launcher/src/cli.rs
 +++ b/launcher/src/cli.rs
-@@ -140,8 +140,13 @@ enum AccountCmd {
+@@ -141,8 +141,13 @@ enum AccountCmd {
          /// Its name or UUID
          who: String,
      },
@@ -17,7 +17,7 @@ index d51ac918c0..6c31173e53 100644
  }
  
  #[derive(Subcommand)]
-@@ -2012,17 +2017,28 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2217,17 +2222,28 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                          "selected": accounts.selected.as_ref() == Some(&a.uuid),
                          "authentication": account::session::status(account::store(), &a.uuid),
                      })).collect::<Vec<_>>(),
@@ -50,7 +50,7 @@ index d51ac918c0..6c31173e53 100644
                          "*"
                      } else {
                          " "
-@@ -2118,11 +2134,33 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2335,11 +2351,33 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
              println!("Signed out {}.", a.name);
          }
          AccountCmd::Select { who } => {

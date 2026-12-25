@@ -3,6 +3,65 @@
 //! `LoaderMsg`), the world's rest loader and a pending world entry, the ordinary launch
 //! (`run_loading`) and the smoke run's report (`write_report`).
 use super::*;
+use std::path::Path;
+
+/// Region games have no inventory screen. Keep the server catalog available to
+/// mod queries without parsing and retaining a copy in every idle region.
+pub(super) struct GameCreative(std::sync::LazyLock<Creative, Box<dyn FnOnce() -> Creative + Send>>);
+
+impl From<Creative> for GameCreative {
+    fn from(value: Creative) -> Self {
+        Self(std::sync::LazyLock::new(Box::new(move || value)))
+    }
+}
+
+impl std::ops::Deref for GameCreative {
+    type Target = Creative;
+
+    fn deref(&self) -> &Creative {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GameCreative {
+    fn deref_mut(&mut self) -> &mut Creative {
+        std::sync::LazyLock::force_mut(&mut self.0)
+    }
+}
+
+pub(super) enum CatalogLoad {
+    Client,
+    Server,
+    DeferredServer,
+}
+
+impl CatalogLoad {
+    fn load(self, root: &Path) -> std::result::Result<GameCreative, String> {
+        fn server(root: &Path) -> Creative {
+            Creative::load(root).unwrap_or_else(|error| {
+                log::warn!("Horizon: creative catalog unavailable: {error}");
+                Creative::unavailable()
+            })
+        }
+
+        match self {
+            Self::Client => {
+                let mut creative = Creative::load(root).map_err(|error| error.to_string())?;
+                creative.set_pack_modifiers(
+                    horizon_client::pack_hooks::formats().creative_tab_modifiers(root),
+                );
+                Ok(creative.into())
+            }
+            Self::Server => Ok(server(root).into()),
+            Self::DeferredServer => {
+                let root = root.to_owned();
+                Ok(GameCreative(std::sync::LazyLock::new(Box::new(
+                    move || server(&root),
+                ))))
+            }
+        }
+    }
+}
 
 /// CPU-only startup data, owned by one loader generation. No file reads or
 /// model baking are needed when the event loop installs this bundle.
@@ -23,7 +82,7 @@ pub(super) struct GameCpuResources {
     pub(super) bee_stinger_model: Option<horizon_client::mobs::Part>,
     pub(super) trident_model: Option<horizon_client::mobs::Part>,
     pub(super) entity_models: EntityModels,
-    pub(super) creative_screen: Creative,
+    pub(super) creative_screen: GameCreative,
 }
 
 /// Baked layers of entities that may first show up deep into a session. They come from the
@@ -65,6 +124,30 @@ impl GameCpuResources {
         resources: &horizon_assets::resource_source::ResourceRoot,
         document: Option<&horizon_client::mobs::EntityModelDocument>,
     ) -> Result<Self> {
+        Self::load_for_side(resources, document, false)
+    }
+
+    pub(super) fn load_for_side(
+        resources: &horizon_assets::resource_source::ResourceRoot,
+        document: Option<&horizon_client::mobs::EntityModelDocument>,
+        server: bool,
+    ) -> Result<Self> {
+        Self::load_for_game(
+            resources,
+            document,
+            if server {
+                CatalogLoad::Server
+            } else {
+                CatalogLoad::Client
+            },
+        )
+    }
+
+    pub(super) fn load_for_game(
+        resources: &horizon_assets::resource_source::ResourceRoot,
+        document: Option<&horizon_client::mobs::EntityModelDocument>,
+        catalog: CatalogLoad,
+    ) -> Result<Self> {
         let root = resources.prepared();
         let owned_document;
         let document = match document {
@@ -105,13 +188,8 @@ impl GameCpuResources {
             let cart_models = named_scope(scope, "game_cpu.carts", move || {
                 minecarts::CartModels::load(document)
             });
-            let creative_screen = named_scope(scope, "game_cpu.creative", move || {
-                let mut creative = Creative::load(root).map_err(|error| error.to_string())?;
-                let tab_modifiers =
-                    horizon_client::polytone_creative_tabs::TabModifier::read_all(root);
-                creative.set_pack_modifiers(tab_modifiers);
-                Ok::<_, String>(creative)
-            });
+            let creative_screen =
+                named_scope(scope, "game_cpu.creative", move || catalog.load(root));
             (
                 painting_variants
                     .join()
@@ -172,6 +250,10 @@ pub(super) struct Loaded {
     /// itself on the synchronous launch.
     pub(super) entity_models: Option<Arc<horizon_client::mobs::EntityModelDocument>>,
     pub(super) renderer_cpu: Option<horizon_client::gfx::PreparedTextures>,
+    /// `renderer_cpu` on its way to the menu's GPU ([`Self::upload_textures`]).
+    pub(super) renderer_upload: Option<TextureUpload>,
+    /// The sound events of the pack's root, for the game's `Audio`.
+    pub(super) sounds: Option<horizon_client::sound_events::SoundRegistry>,
     pub(super) root: PathBuf,
     pub(super) pack_error: Option<String>,
     pub(super) resources: Arc<Resources>,
@@ -185,10 +267,54 @@ pub(super) struct Loaded {
     pub(super) gui: Option<UiResources>,
 }
 
+impl Loaded {
+    /// Hand the world's textures to `renderer`'s GPU on a thread of their own while the menu
+    /// draws: the world renderer finds them there instead of the menu standing still (#27765).
+    pub(super) fn upload_textures(&mut self, renderer: &Renderer) {
+        let Some(textures) = self.renderer_cpu.take() else {
+            return;
+        };
+        let gpu = renderer.gpu();
+        let render = &self.pack.render;
+        let (size, layers) = (render.sprite_size, render.texture_layers);
+        let upload = std::thread::Builder::new()
+            .name("Texture upload".into())
+            .spawn(move || {
+                startup::time("handoff.texture_upload", || {
+                    textures.uploaded(&gpu, size, layers)
+                })
+            });
+        self.renderer_upload = upload.ok().map(|thread| TextureUpload(Some(thread)));
+    }
+}
+/// The thread of [`Loaded::upload_textures`].
+pub(super) struct TextureUpload(Option<JoinHandle<horizon_client::gfx::PreparedTextures>>);
+impl TextureUpload {
+    pub(super) fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+    /// The uploaded textures; none if the thread panicked.
+    pub(super) fn join(mut self) -> Option<horizon_client::gfx::PreparedTextures> {
+        self.0.take()?.join().ok()
+    }
+}
+impl Drop for TextureUpload {
+    /// Waits for the thread, so that it lets go of a lost device, and of the GPU before an exit.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// What the background loader publishes: the menu bundle as soon as it is
 /// ready, then the core bundle with a handle to the rest worker.
 pub(super) enum LoaderMsg {
-    Ui(UiResources, PathBuf),
+    Ui(
+        UiResources,
+        PathBuf,
+        horizon_assets::resource_source::ResourceSource,
+    ),
     Done(std::result::Result<Loaded, String>),
 }
 
@@ -205,6 +331,8 @@ pub(super) enum PendingWorldEntry {
     },
     Server {
         address: String,
+        /// The joined saved row's name, for the resource-pack answer's entry.
+        server_name: Option<String>,
         name: String,
         lan: bool,
         realm: bool,
@@ -268,6 +396,9 @@ pub(super) fn run_loading(
     started: Instant,
 ) -> Result<()> {
     let progress = Progress::new();
+    // The loading screen's renderer opens beside the loader: its block textures are planned
+    // for that GPU's sprite arrays.
+    horizon_client::gfx::expect_adapter();
     let (receiver, loader) = startup_menu::spawn_loader(
         &options,
         &settings,
@@ -299,8 +430,12 @@ pub(super) fn run_loading(
         ui_at: None,
         title_drawn: false,
         menu,
+        device_recoveries: 0,
         error: None,
     };
+    // As in `run_event_loop`, which only automated runs go through: before AppKit's loop runs.
+    #[cfg(target_os = "macos")]
+    app_nap::keep_away();
     let mut app = App::Loading(Box::new(loading));
     let result = EventLoop::new()?.run_app(&mut app);
     narrator::stop();
@@ -314,7 +449,7 @@ pub(super) fn run_loading(
         App::Ready(mut split) => {
             write_report(split.game())?;
             if let Some(e) = split.game().error.take() {
-                return Err(e);
+                return Err(e.boxed());
             }
         }
         App::Loading(loading) => {

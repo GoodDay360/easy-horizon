@@ -4,7 +4,7 @@
 //! - A `.mrpack` that needs no mod loader (only `minecraft` in its dependencies), such as
 //!   [`crate::export`] writes, or a `.zip` laid out as a game folder: a new instance. Its
 //!   `overrides/` (and `client-overrides/`) go into the instance's folder; each of its `files`
-//!   is downloaded from Modrinth and checked against its SHA-512 (`browser::download`).
+//!   is downloaded from a listed source and checked against its checksum (`browser::download`).
 //! - A `.mrpack` for a mod loader, or a CurseForge modpack zip (`manifest.json`): a Java
 //!   modpack, for the Modpacks import (`modpacks::import`).
 //! - A zip with `pack.mcmeta`: a data pack (`data/`) or a resource pack; with `shaders/`, or a
@@ -17,6 +17,7 @@ use crate::export::{FILES, FOLDERS};
 use crate::instances::{self, Instance};
 use crate::packs;
 use horizon_port_pack::zip_intake::{self, Archive};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,9 @@ use std::path::{Component, Path, PathBuf};
 const INDEX: &str = "modrinth.index.json";
 /// The `.mrpack` folders copied into the game folder; `server-overrides/` is a server's.
 const OVERRIDES: [&str; 2] = ["overrides/", "client-overrides/"];
+/// Bound repeated per-file work, including downloads rejected during verification.
+const MAX_DOWNLOAD_SOURCES: usize = 5;
+type Fetch = fn(&FileRef, &Path, &dyn Fn(f32)) -> Result<PathBuf, String>;
 
 /// What a dropped file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,7 +163,12 @@ fn target(home: &Path, relative: &str, java: bool) -> Option<PathBuf> {
     }
     // The browser's list of what it installed is the launcher's, never a pack's: it names the
     // files Update and Remove delete.
-    if relative.eq_ignore_ascii_case(installed::MANIFEST) {
+    if relative.eq_ignore_ascii_case(installed::MANIFEST)
+        || path
+            .iter()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mod-browser"))
+    {
         return None;
     }
     if java {
@@ -177,9 +186,12 @@ pub fn import_instance(file: &Path, progress: &dyn Fn(&str, f32)) -> Result<Inst
     import_into(file, progress, &|name| instances::create(name, None))
 }
 
-/// The most a shared instance or a `.mrpack` may unpack to, all files together. A zip's sizes are its
-/// own claim, so [`fill`] counts the bytes actually inflated: a few kilobytes of zip bomb can't fill the
-/// disk.
+/// The most a shared instance or a `.mrpack` may unpack to, all files together, overrides and
+/// listed downloads alike. A zip's sizes are its own claim, so [`fill`] counts the bytes actually
+/// inflated: a few kilobytes of zip bomb can't fill the disk. A `.mrpack`'s listed files count
+/// with the sizes their index declares, checked before any is fetched ([`listed_size`]); each
+/// download is refused unless it is exactly its declared size, so the declared sizes bound what
+/// is stored, and what landed is counted again as it arrives.
 pub const MAX_IMPORT: u64 = 8 << 30;
 
 /// [`import_instance`] with the instance made by `create`.
@@ -191,7 +203,7 @@ pub fn import_into(
     if what(file)? != Dropped::Instance {
         return Err(format!("{} is not a shared instance.", name_of(file)));
     }
-    import_any(file, progress, create, false, MAX_IMPORT)
+    import_any(file, progress, create, false, MAX_IMPORT, download::fetch)
 }
 
 /// A `.mrpack`'s index.
@@ -207,7 +219,7 @@ pub fn import_mrpack_into(
     create: &dyn Fn(&str) -> Result<Instance, String>,
 ) -> Result<Instance, String> {
     mrpack_index(file)?;
-    import_any(file, progress, create, true, MAX_IMPORT)
+    import_any(file, progress, create, true, MAX_IMPORT, download::fetch)
 }
 
 /// [`import_into`] without asking what the file is, into a Java instance when `java`, with at most
@@ -218,6 +230,7 @@ fn import_any(
     create: &dyn Fn(&str) -> Result<Instance, String>,
     java: bool,
     limit: u64,
+    fetch: Fetch,
 ) -> Result<Instance, String> {
     let mut zip = open(file)?;
     let mrpack = zip.index_for_name(INDEX).is_some();
@@ -225,6 +238,16 @@ fn import_any(
         true => Some(read_index(&mut zip)?),
         false => None,
     };
+    // What the pack lists must fit on its own before an instance is made or anything is
+    // downloaded; `fill` then holds overrides and downloads together to the same limit.
+    if let Some(index) = &index {
+        if listed_size(index).is_none_or(|size| size > limit) {
+            return Err(crate::i18n::trf(
+                "{file} unpacks to more than {limit}: it isn't imported.",
+                &[("file", &name_of(file)), ("limit", &size_text(limit))],
+            ));
+        }
+    }
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -244,12 +267,42 @@ fn import_any(
         .find_map(|name| create(&name).ok())
         .ok_or_else(|| format!("Could not make an instance called {base}."))?;
     let home = instance.home.clone();
-    let filled = fill(&mut zip, index.as_ref(), &home, java, progress, limit);
+    let filled = fill(
+        &mut zip,
+        index.as_ref(),
+        &home,
+        java,
+        progress,
+        limit,
+        fetch,
+    );
     if let Err(e) = filled {
         let _ = fs::remove_dir_all(&home);
         return Err(e);
     }
     Ok(instance)
+}
+
+/// What a pack's listed files add up to: the `fileSize`s its index gives, over the files the
+/// client takes (`fill` skips `env.client == "unsupported"`). A file with no size, or 0 (which
+/// the downloader reads as unknown), counts as the most one download may take
+/// ([`download::MAX`]). `None` when the sum overflows `u64` -- more than any limit.
+fn listed_size(index: &serde_json::Value) -> Option<u64> {
+    let Some(files) = index["files"].as_array() else {
+        return Some(0);
+    };
+    let mut sum = 0u64;
+    for f in files {
+        if f["env"]["client"] == "unsupported" {
+            continue;
+        }
+        let size = f["fileSize"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .unwrap_or(download::MAX);
+        sum = sum.checked_add(size)?;
+    }
+    Some(sum)
 }
 
 /// `limit` as people read it: GiB from 1 GiB up, else KiB.
@@ -261,6 +314,47 @@ fn size_text(limit: u64) -> String {
     }
 }
 
+/// Try the listed sources in order, using the same file requirements on every attempt.
+fn fetch_listed(
+    entry: &serde_json::Value,
+    to: &Path,
+    progress: &dyn Fn(&str, f32),
+    fetch: Fetch,
+) -> Result<PathBuf, String> {
+    let mut seen = HashSet::new();
+    let mut urls = entry["downloads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|url| !url.is_empty() && seen.insert(*url))
+        .take(MAX_DOWNLOAD_SOURCES);
+    let mut file = FileRef {
+        url: urls.next().unwrap_or_default().into(),
+        name: to.file_name().unwrap().to_string_lossy().into_owned(),
+        size: entry["fileSize"].as_u64().unwrap_or(0),
+        sha512: entry["hashes"]["sha512"]
+            .as_str()
+            .map(str::to_ascii_lowercase),
+        sha256: None,
+        sha1: entry["hashes"]["sha1"]
+            .as_str()
+            .map(str::to_ascii_lowercase),
+        primary: true,
+    };
+    let folder = to.parent().expect("inside home");
+    loop {
+        let result = fetch(&file, folder, &|p| progress(&file.name, p));
+        if result.is_ok() {
+            return result;
+        }
+        let Some(url) = urls.next() else {
+            return result;
+        };
+        file.url = url.into();
+    }
+}
+
 fn fill(
     zip: &mut Archive<fs::File>,
     index: Option<&serde_json::Value>,
@@ -268,6 +362,7 @@ fn fill(
     java: bool,
     progress: &dyn Fn(&str, f32),
     limit: u64,
+    fetch: Fetch,
 ) -> Result<(), String> {
     let count = zip.len();
     // Modrinth's layers: `client-overrides/` is copied over `overrides/`, whatever order the
@@ -280,7 +375,17 @@ fn fill(
                 .is_some_and(|name| name.starts_with(OVERRIDES[1]))
         });
     }
-    let mut total = 0u64;
+    // The listed downloads count against the same limit as the overrides, at the sizes their
+    // index declares: the running total starts at their sum, so what is copied now plus what
+    // will be downloaded stays within `limit` (and what actually lands is counted again below).
+    // `import_any` has already refused a sum over the limit; `u64::MAX` here only trips the
+    // checks below.
+    let listed = match index {
+        Some(index) => listed_size(index).unwrap_or(u64::MAX),
+        None => 0,
+    };
+    let mut total = listed;
+    let mut unpacked = 0u64;
     for (done, i) in order.into_iter().enumerate() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -301,6 +406,7 @@ fn fill(
         let written = std::io::copy(&mut (&mut entry).take(room.saturating_add(1)), &mut out)
             .map_err(|e| format!("{}: {e}", to.display()))?;
         total = total.saturating_add(written);
+        unpacked = unpacked.saturating_add(written);
         if written > room {
             return Err(crate::i18n::trf(
                 "{file} unpacks to more than {limit}: it isn't imported.",
@@ -316,6 +422,7 @@ fn fill(
         .and_then(|i| i["files"].as_array())
         .cloned()
         .unwrap_or_default();
+    let mut downloaded = 0u64;
     for f in files {
         if f["env"]["client"] == "unsupported" {
             continue;
@@ -323,18 +430,19 @@ fn fill(
         let relative = f["path"].as_str().unwrap_or_default();
         let to = target(home, relative, java)
             .ok_or_else(|| format!("{relative} isn't a place an instance keeps files."))?;
-        let file = FileRef {
-            url: f["downloads"][0].as_str().unwrap_or_default().to_string(),
-            name: to.file_name().unwrap().to_string_lossy().into_owned(),
-            size: f["fileSize"].as_u64().unwrap_or(0),
-            sha512: f["hashes"]["sha512"].as_str().map(str::to_ascii_lowercase),
-            sha256: None,
-            sha1: f["hashes"]["sha1"].as_str().map(str::to_ascii_lowercase),
-            primary: true,
-        };
-        let folder = to.parent().expect("inside home");
-        download::fetch(&file, folder, &|p| progress(&file.name, p))
-            .map_err(|e| format!("{relative}: {e}"))?;
+        let landed =
+            fetch_listed(&f, &to, progress, fetch).map_err(|e| format!("{relative}: {e}"))?;
+        // What actually landed counts against the same limit too, at the path the download
+        // returned (its file name is normalized on the way in, so it can differ from `to`).
+        // Each download is held to its declared size, so this stays within what `listed`
+        // reserved for it; counted again here in case that ever stops being true.
+        downloaded = downloaded.saturating_add(fs::metadata(&landed).map_or(0, |m| m.len()));
+        if unpacked.saturating_add(downloaded) > limit {
+            return Err(crate::i18n::trf(
+                "{file} unpacks to more than {limit}: it isn't imported.",
+                &[("file", &name_of(&to)), ("limit", &size_text(limit))],
+            ));
+        }
     }
     Ok(())
 }

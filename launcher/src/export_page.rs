@@ -123,7 +123,6 @@ impl Launcher {
                     if on { Kind::Secondary } else { Kind::Ghost },
                     &t,
                 )
-                .when(on, |b| b.border_color(t.accent))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(p) = &mut this.export {
                         p.format = format;
@@ -215,6 +214,9 @@ impl Launcher {
                 .child(text(theme::CAPTION).text_color(t.muted).child(tr(
                     "Settings, packs and Horizon mods go in; logs, screenshots, backups and \
                          your account never do. Worlds go without their per-player files.",
+                )))
+                .child(text(theme::CAPTION).text_color(t.muted).child(tr(
+                    "The export includes your saved Multiplayer server list and its addresses.",
                 )))
                 .child(
                     div()

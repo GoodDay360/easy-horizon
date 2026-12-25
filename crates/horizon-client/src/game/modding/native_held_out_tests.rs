@@ -92,6 +92,12 @@ fn statue_conversion_refuses_a_write_from_an_item_spawn_hook() {
             .clone();
         let mut golem = Mob::new(101, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
         transport_items::set_held(&mut golem, Some(ItemStack::new("minecraft:diamond", 1)));
+        // `setGuaranteedDrop`, as a golem's pickup: a statue drops only what is kept that way.
+        horizon_client::mobs::finalize::set_drop_chance(
+            &mut golem,
+            horizon_items::equipment::MAINHAND,
+            2.0,
+        );
         game.mobs.push(golem);
         let handle = game.entity(101).unwrap();
         state.lock().unwrap().handles.push(handle);

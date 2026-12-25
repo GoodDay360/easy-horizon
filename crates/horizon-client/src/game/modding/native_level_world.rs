@@ -8,10 +8,11 @@ use horizon_client::world::World;
 use horizon_client_core::gamerules::Value as GameRuleValue;
 use horizon_core::position::BlockPos;
 use horizon_core::random::LegacyRandom;
+use horizon_world::environment_attributes::Value as EnvironmentAttribute;
 use horizon_world::registry::BlockStateId;
 use mod_api::{
-    BoolGameRuleKey, FeatureFlags, LevelDimensionShape, LevelDimensionType, LevelReadError,
-    LevelRef,
+    BoolGameRuleKey, EnvironmentValue, FeatureFlags, LevelDimensionShape, LevelDimensionType,
+    LevelReadError, LevelRef, MoonPhase,
 };
 use std::sync::Arc;
 use {horizon_core::dimension::Dimension as LevelDimension, horizon_world::level::LevelAccess};
@@ -34,19 +35,47 @@ fn weather_for_world(world: &World, is_end: bool) -> (f32, f32) {
 
 /// `Level.isRaining` and `isThundering` from the rain and thunder levels.
 fn weather_flags((rain, thunder): (f32, f32)) -> (bool, bool) {
-    (rain > 0.2, thunder > 0.9)
+    // Vanilla widens the float levels to double before comparing, so a
+    // level of exactly 0.2f counts as raining there.
+    (f64::from(rain) > 0.2, f64::from(thunder) > 0.9)
+}
+
+/// `Level.isRainingAt(pos)` over a borrowed read-only world and its biomes/behaviours.
+/// Returns false when `pos` is not loaded or it is not raining; never loads a chunk.
+pub(super) fn is_raining_at_world(
+    world: &World,
+    facts: &horizon_client::blocks::BlockFacts,
+    biomes: &horizon_client::biome::Biomes,
+    behaviours: &horizon_world::level::Behaviours,
+    dimension: LevelDimension,
+    raining: bool,
+    pos: [i32; 3],
+) -> bool {
+    if !raining || !world.is_loaded_at(pos[0], pos[1], pos[2]) {
+        return false;
+    }
+    let view = RainView {
+        world,
+        facts,
+        biomes,
+        dimension,
+        raining,
+        random: LegacyRandom::new(0),
+    };
+    behaviours.is_raining_at(&view, BlockPos::new(pos[0], pos[1], pos[2]))
 }
 
 /// A read-only view of one level's column for `Level.isRainingAt`, so a level parked
-/// while the server ticks another answers like the one in place.
-struct RainView<'a> {
-    world: &'a World,
-    facts: &'a horizon_client::blocks::BlockFacts,
-    biomes: &'a horizon_client::biome::Biomes,
-    dimension: LevelDimension,
-    raining: bool,
+/// while the server ticks another answers like the one in place; also the
+/// mutation-free view a block-transform preview adjusts neighbour shapes through.
+pub(super) struct RainView<'a> {
+    pub(super) world: &'a World,
+    pub(super) facts: &'a horizon_client::blocks::BlockFacts,
+    pub(super) biomes: &'a horizon_client::biome::Biomes,
+    pub(super) dimension: LevelDimension,
+    pub(super) raining: bool,
     /// `LevelAccess::random` asks for a generator; the read draws none.
-    random: LegacyRandom,
+    pub(super) random: LegacyRandom,
 }
 
 impl horizon_world::level::BlockEntityNeighbors for RainView<'_> {}
@@ -54,6 +83,9 @@ impl horizon_world::level::BlockEntityNeighbors for RainView<'_> {}
 impl LevelAccess for RainView<'_> {
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
+    }
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        self.world.cardinal_blocks(pos.x, pos.y, pos.z)
     }
     fn set_raw(&mut self, _pos: BlockPos, _state: BlockStateId) -> Option<BlockStateId> {
         None
@@ -83,6 +115,17 @@ impl LevelAccess for RainView<'_> {
         let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
         Some(&self.biomes.get(chunk.biome(pos.x, pos.y, pos.z)).name)
     }
+    fn biome_temperature(
+        &self,
+        pos: BlockPos,
+    ) -> Option<horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
+        Some(
+            self.biomes
+                .get(chunk.biome(pos.x, pos.y, pos.z))
+                .temperature_settings(),
+        )
+    }
     fn is_raining(&self) -> bool {
         self.raining
     }
@@ -94,17 +137,12 @@ impl LevelAccess for RainView<'_> {
 impl Game<'_> {
     /// The attribute stack a level reads (`Level.environmentAttributes`): its environment, its
     /// rain and thunder levels and its day clock's time.
-    fn level_environment_in(
+    pub(in crate::game) fn level_environment_in(
         &self,
         world: &World,
         dimension: Dim,
     ) -> (&horizon_client::environment::Environment, (f32, f32), i64) {
-        // A client of a server has the environment its server's type made for a mod's level.
-        let environment = match self
-            .remote
-            .as_ref()
-            .and_then(|r| r.level_environment.as_ref())
-        {
+        let environment = match self.bound_environment(dimension) {
             Some(own) => own,
             None => match dimension {
                 Dim::Overworld => self.res.environment(),
@@ -127,39 +165,90 @@ impl Game<'_> {
 
     /// `Level.getSkyDarken`: the same dimension, time and weather calculation used by gameplay.
     pub(super) fn sky_darken_in(&self, world: &World, dimension: Dim) -> i32 {
-        let (environment, (rain, thunder), day_time) = self.level_environment_in(world, dimension);
-        horizon_client::environment::sky_darken(environment, day_time, rain, thunder)
+        let (environment, weather, _) = self.level_environment_in(world, dimension);
+        let clock = |name: &str| self.named_clock_time(name);
+        match environment.value_at("gameplay/sky_light_level", &clock, weather, None, None) {
+            Some(horizon_world::environment_attributes::Value::Float(level)) => {
+                (15.0 - level) as i32
+            }
+            _ => 15,
+        }
     }
 
     /// `level.environmentAttributes().getValue(attribute, pos)` of a server level, active or
-    /// parked, for a float attribute: the level's stack with the one biome at `pos` (no
-    /// interpolator). None on a client, for a stale level, an unknown id or another type.
+    /// parked, or of the client's current one: the level's stack with the one biome at `pos`
+    /// (no interpolator). None for a stale level, an unknown id and, on a client, an attribute
+    /// its server does not send.
+    fn level_environment_at(
+        &self,
+        level: LevelRef,
+        attribute: &str,
+        pos: [f64; 3],
+    ) -> Option<EnvironmentAttribute> {
+        let world = self.native_level_read_world(level)?;
+        let server = self.is_logical_server();
+        let attribute = horizon_world::environment_attributes::attribute(attribute)?;
+        if !server && !attribute.synced() {
+            return None;
+        }
+        let (gameplay, weather, _) =
+            self.level_environment_in(world, Dim::from_id(level.dimension_id()));
+        // The packs change what a client sees, never what a server plays by.
+        let environment = if server {
+            gameplay
+        } else {
+            self.view_environment()
+        };
+        // `Mth.floor` of each coordinate, as the biome layer reads the position.
+        let block = pos.map(|v| v.floor() as i32);
+        let biomes = world_biomes!(self);
+        let info = [false, true]
+            .map(|zoomed| Some(biomes.get(self.native_biome_index(level, block, zoomed)?)));
+        let maps = info
+            .map(|info| info.map(|info| environment.biome(&info.name).unwrap_or(&info.attributes)));
+        let post = info.map(|info| environment.biome_post(&info?.name).filter(|_| !server));
+        // Each timeline reads the clock it names, 0 for one the world has not met.
+        let clock = |name: &str| match server {
+            true => self.command_clock_time(name),
+            false => self.named_clock_time(name),
+        };
+        environment.value_at_post(attribute.id, &clock, weather, maps, post)
+    }
+
+    /// `level_environment_at` for a float attribute, None for another type.
     pub(super) fn level_environment_float(
         &self,
         level: LevelRef,
         attribute: &str,
         pos: [f64; 3],
     ) -> Option<f32> {
-        if !self.is_logical_server() {
-            return None;
-        }
-        let world = self.native_level_read_world(level)?;
-        let (environment, weather, _) =
-            self.level_environment_in(world, Dim::from_id(level.dimension_id()));
-        // `Mth.floor` of each coordinate, as the biome layer reads the position.
-        let block = pos.map(|v| v.floor() as i32);
-        let biomes = world_biomes!(self);
-        let map = |zoomed: bool| {
-            let info = biomes.get(self.native_biome_index(level, block, zoomed)?);
-            Some(environment.biome(&info.name).unwrap_or(&info.attributes))
-        };
-        let id = attribute.strip_prefix("minecraft:").unwrap_or(attribute);
-        // Each timeline reads the clock it names, 0 for one the world has not met.
-        let clock = |name: &str| self.command_clock_time(name);
-        match environment.value_at(id, &clock, weather, map(false), map(true))? {
-            horizon_world::environment_attributes::Value::Float(value) => Some(value),
+        match self.level_environment_at(level, attribute, pos)? {
+            EnvironmentAttribute::Float(value) => Some(value),
             _ => None,
         }
+    }
+
+    /// `level_environment_at` for the attributes a mod reads typed: of the engine's untyped ones
+    /// only the moon phase.
+    pub(super) fn level_environment_value(
+        &self,
+        level: LevelRef,
+        attribute: &str,
+        pos: [f64; 3],
+    ) -> Option<EnvironmentValue> {
+        Some(match self.level_environment_at(level, attribute, pos)? {
+            EnvironmentAttribute::Bool(value) => EnvironmentValue::Bool(value),
+            EnvironmentAttribute::TriState(value) => EnvironmentValue::TriState(value.as_bool()),
+            EnvironmentAttribute::Float(value) => EnvironmentValue::Float(value),
+            EnvironmentAttribute::Rgb(value) => EnvironmentValue::Rgb(value),
+            EnvironmentAttribute::Argb(value) => EnvironmentValue::Rgba(value),
+            EnvironmentAttribute::Other(value) => {
+                let name = value.as_str()?;
+                // The other text attributes (`gameplay/villager_activity`) name no phase.
+                let phase = MoonPhase::ALL.into_iter().find(|p| p.name() == name)?;
+                EnvironmentValue::MoonPhase(phase)
+            }
+        })
     }
 
     /// `Level.getSkyDarken` for an active or parked level, without switching dimensions.
@@ -188,6 +277,13 @@ impl Game<'_> {
             shape.sky_light,
             shape.has_ceiling,
         ))
+    }
+
+    /// The time the level's dimension type holds it at.
+    pub(super) fn level_fixed_time(&self, level: LevelRef) -> Option<i64> {
+        self.native_level_read_world(level)?;
+        let key = horizon_core::LevelKey::parse(level.dimension_id()).ok()?;
+        self.dimension_facts_for(key).fixed_time
     }
 
     /// The level's dimension type with its gameplay attributes, from the facts the game uses.
@@ -220,6 +316,9 @@ impl Game<'_> {
                 Skybox::Overworld => "overworld".to_owned(),
                 Skybox::End => "end".to_owned(),
             },
+            hide_sun: facts.hide_sun,
+            hide_moon: facts.hide_moon,
+            hide_sunrise: facts.hide_sunrise,
             cardinal_light: match facts.cardinal_light {
                 CardinalLight::Default => "default".to_owned(),
                 CardinalLight::Nether => "nether".to_owned(),
@@ -256,6 +355,10 @@ impl Game<'_> {
         self.native_level_world(level)?;
         Some(self.level.seed)
     }
+    /// The chunk generator that built this server level (`BuiltInRegistries.CHUNK_GENERATOR`).
+    pub(super) fn level_generator_type(&self, level: LevelRef) -> Option<mod_api::Identifier> {
+        self.native_level_world(level)?.generator_type.clone()
+    }
     /// The difficulty (`Level.getDifficulty`): `peaceful`, `easy`, `normal`
     /// or `hard`, as `/difficulty` names it.
     pub(super) fn level_difficulty(&self, level: LevelRef) -> Option<&'static str> {
@@ -271,7 +374,20 @@ impl Game<'_> {
     ) -> Option<mod_api::Difficulty> {
         let world = self.native_level_world(level)?;
         let at = pos.map(f64::from);
-        Some(super::creatures::local_difficulty_in(world, at).into())
+        let dimension = self.dimension_facts_for(
+            horizon_core::LevelKey::parse(level.dimension_id())
+                .unwrap_or(horizon_core::LevelKey::OVERWORLD),
+        );
+        Some(
+            super::creatures::local_difficulty_in(
+                world,
+                dimension,
+                at,
+                self.named_clock_time("minecraft:overworld"),
+                self.moon_brightness_at(world, Dim::from_id(level.dimension_id()), at),
+            )
+            .into(),
+        )
     }
     /// Read a registered boolean game rule.
     pub(super) fn level_game_rule_bool(
@@ -337,13 +453,18 @@ impl Game<'_> {
             return false;
         }
         let dim = Dim::from_id(level.dimension_id());
-        if self.dimension_type_of(dim).default_clock.is_none() {
+        let facts = self.dimension_type_of(dim);
+        if facts.default_clock.is_none() {
             return false;
         }
         let clock = self.level_clock_name(dim);
         let total = self.command_clock_time(&clock);
         if total == time {
             return true;
+        }
+        // A level whose type holds its time answers it: nothing can set another.
+        if facts.fixed_time.is_some() {
+            return false;
         }
         let mut cancel = false;
         self.native_time_skip(level.dimension_id(), total, time, "mod", &mut cancel);
@@ -352,6 +473,7 @@ impl Game<'_> {
         }
         self.set_command_clock_time(&clock, time);
         self.command_clock_state(&clock).partial = 0.0;
+        self.note_clock_mutation();
         true
     }
     /// Every game rule the world has (`GameRules`) with its current value, by `minecraft:` id
@@ -381,7 +503,7 @@ impl Game<'_> {
     }
     /// Whether it rains (`Level.isRaining`: a rain level above 0.2).
     pub(super) fn level_is_raining(&self, level: LevelRef) -> Option<bool> {
-        let world = self.native_level_world(level)?;
+        let world = self.native_level_read_world(level)?;
         Some(
             weather_flags(weather_for_world(
                 world,
@@ -421,7 +543,7 @@ impl Game<'_> {
     }
     /// Whether it thunders (`Level.isThundering`: a thunder level above 0.9).
     pub(super) fn level_is_thundering(&self, level: LevelRef) -> Option<bool> {
-        let world = self.native_level_world(level)?;
+        let world = self.native_level_read_world(level)?;
         Some(
             weather_flags(weather_for_world(
                 world,
@@ -473,6 +595,39 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn generator_type_reads_active_parked_and_stale_levels() {
+        use super::super::Dim;
+        use mod_api::{Authority, Host, Identifier};
+
+        with_game(|game| {
+            game.world.generator_type = None;
+            let overworld = game.level("minecraft:overworld").unwrap();
+            let host: &dyn Host = game;
+            assert_eq!(overworld.generator_type(host), None);
+
+            let noise = Identifier::parse("minecraft:noise").unwrap();
+            let custom = Identifier::parse("test:custom").unwrap();
+            game.world.generator_type = Some(noise.clone());
+            let host: &dyn Host = game;
+            assert_eq!(overworld.generator_type(host), Some(noise.clone()));
+
+            game.enter_level(Dim::Nether).unwrap();
+            game.world.generator_type = Some(custom.clone());
+            let nether = game.level("minecraft:the_nether").unwrap();
+            let host: &dyn Host = game;
+            assert_eq!(overworld.generator_type(host), Some(noise));
+            assert_eq!(nether.generator_type(host), Some(custom));
+
+            game.native_lifecycle
+                .begin_open(Authority::IntegratedServer);
+            let host: &dyn Host = game;
+            assert_eq!(overworld.generator_type(host), None);
+            assert_eq!(nether.generator_type(host), None);
+        });
+    }
+
     /// A chunk of air with `biome` in every cell: full sky light everywhere.
     fn chunk_in(game: &super::Game<'_>, x: i32, biome: &str) -> Arc<Chunk> {
         let id = game.res.biomes().id(biome);
@@ -488,8 +643,25 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn rain_at_a_position_checks_sky_roof_and_biome() {
+        rain_at_a_position(true);
+    }
+
+    /// A client on a server has no worldgen features: it answers from its own biomes.
+    #[test]
+    #[ignore = "daily"]
+    fn rain_at_a_position_needs_no_worldgen_features() {
+        rain_at_a_position(false);
+    }
+
+    fn rain_at_a_position(live_features: bool) {
         with_game(|game| {
-            game.install_live_features();
+            if live_features {
+                game.install_live_features();
+            }
+            assert_eq!(
+                game.res.behaviours().live_features().is_some(),
+                live_features
+            );
             for (x, biome) in [
                 (0, "minecraft:plains"),
                 (1, "minecraft:desert"),
@@ -922,6 +1094,8 @@ mod tests {
             game.world.weather.rain_level = (0.0, 0.5);
             game.world.weather.thunder_level = (0.0, 0.75);
             assert_eq!(level.weather(game), Some((0.5, 0.375)));
+            assert_eq!(game.level_is_raining(level), Some(true));
+            assert_eq!(game.level_is_thundering(level), Some(false));
             let stale = LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
             assert_eq!(stale.weather(game), None);
             let absent = LevelRef::new(
@@ -948,9 +1122,17 @@ mod tests {
                 "client shows only its current level"
             );
             assert_eq!(stale.weather(game), None);
-            // Only the weather pair is a both-side read; the server queries keep their guard.
-            assert_eq!(game.level_is_raining(level), None);
-            assert_eq!(game.level_is_thundering(level), None);
+            // The booleans read the synced level too, like the weather pair (#23773).
+            assert_eq!(game.level_is_raining(level), Some(true));
+            assert_eq!(game.level_is_thundering(level), Some(false));
+            assert_eq!(game.level_is_raining(stale), None);
+            // Exactly at the thresholds: the widened 0.2f is above 0.2, the
+            // widened 0.9f is not above 0.9.
+            game.world.weather.rain_level = (0.2, 0.2);
+            game.world.weather.thunder_level = (0.9, 0.9);
+            assert_eq!(game.level_is_raining(level), Some(true));
+            assert_eq!(game.level_is_thundering(level), Some(false));
+            assert_eq!(game.level_is_thundering(stale), None);
         });
     }
 
@@ -981,7 +1163,9 @@ mod tests {
 
     #[test]
     fn rain_and_thunder_start_above_vanillas_thresholds() {
-        assert_eq!(super::weather_flags((0.2, 0.0)), (false, false));
+        // Vanilla widens the float level to double before comparing, so
+        // exactly 0.2f already counts as raining there.
+        assert_eq!(super::weather_flags((0.2, 0.0)), (true, false));
         assert_eq!(super::weather_flags((0.21, 0.9)), (true, false));
         assert_eq!(super::weather_flags((1.0, 0.95)), (true, true));
     }

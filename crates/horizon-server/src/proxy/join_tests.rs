@@ -14,6 +14,7 @@ use std::{
 /// What the stand-in game saw.
 #[derive(Default)]
 pub struct Seen {
+    pub hosts: Vec<String>,
     /// (name, UUID, address) of every forwarded login, after its signature checked out.
     pub logins: Vec<(String, u128, String)>,
     /// The play packets it received, as (id, payload).
@@ -42,7 +43,7 @@ impl FakeGame {
 
     /// On `port` (0: any), as a game restarted where the last one was.
     pub fn start_on(port: u16, secret: &[u8]) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = bind_retrying(port);
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let streams: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
@@ -111,6 +112,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
     let mut c = Connection::from_stream(stream)?;
     let (id, payload) = c.recv()?;
     let hello = handshake::decode_intention(id, &payload, 32767)?;
+    seen.lock().unwrap().hosts.push(hello.host);
     if hello.intent == handshake::STATUS {
         c.recv()?;
         c.send(
@@ -162,6 +164,7 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
                 properties: vec![],
             },
             session: uuid,
+            options: 0,
         })
         .encode(),
     )?;
@@ -192,6 +195,34 @@ fn serve(stream: TcpStream, seen: &Mutex<Seen>, secret: &[u8]) -> Result<(), wir
     }
 }
 
+/// The player's end of login: LoginFinished names the connection options (26.4), which the
+/// client switches on around its LoginAcknowledged, as `login_client` does for a real client.
+fn finish_login(c: &mut Connection, name: Option<&str>) {
+    let mut threshold = None;
+    loop {
+        let (id, payload) = c.recv().unwrap();
+        match login::Clientbound::decode(id, &payload).unwrap() {
+            login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
+            login::Clientbound::LoginFinished(done) => {
+                if let Some(name) = name {
+                    assert_eq!(done.profile.name, name);
+                }
+                let ack = login::Serverbound::LoginAcknowledged(wire::Empty).encode();
+                wire::login_client::apply_connection_options(
+                    c,
+                    done.options,
+                    threshold,
+                    None,
+                    &ack,
+                )
+                .unwrap();
+                return;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// A client's whole join through the proxy at `port`, up to the game's Login packet; the connection is kept.
 pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
     let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
@@ -201,7 +232,7 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: wire::PROTOCOL_VERSION,
-            host: "localhost".into(),
+            host: "localhost?ignored=1&_id=panel%26west".into(),
             port,
             intent: handshake::LOGIN,
         })
@@ -216,19 +247,7 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
         .encode(),
     )
     .unwrap();
-    loop {
-        let (id, payload) = c.recv().unwrap();
-        match login::Clientbound::decode(id, &payload).unwrap() {
-            login::Clientbound::Compression(t) => c.set_compression(t.threshold),
-            login::Clientbound::LoginFinished(done) => {
-                assert_eq!(done.profile.name, name);
-                break;
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-    c.send(&login::Serverbound::LoginAcknowledged(wire::Empty).encode())
-        .unwrap();
+    finish_login(&mut c, Some(name));
     for (id, payload) in said {
         c.send(&body(*id, payload)).unwrap();
     }
@@ -250,6 +269,48 @@ pub fn join(port: u16, name: &str, said: &[(i32, Vec<u8>)]) -> Connection {
         (ids::play::clientbound::LOGIN, &b"login"[..])
     );
     c
+}
+
+/// A port below every system's ephemeral range: a restarting game frees its port for a moment, and
+/// a test binding port 0 meanwhile would keep one from that range for the rest of the run.
+fn bind_outside_ephemeral() -> TcpListener {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // Each process steps through a block of 100 ports of its own before entering the next one.
+    let block = std::process::id() % 100 * 100;
+    let mut last = None;
+    for _ in 0..10_000 {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (block.wrapping_add(next) % 10_000) as u16;
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return listener,
+            Err(error) => last = Some((port, error)),
+        }
+    }
+    panic!("no free port in 20000..30000 after 10000 tries, last: {last:?}")
+}
+
+/// Bind `port` (0: a fresh one), waiting out a restart's old sockets.
+///
+/// A restarted game rebinds the port its predecessor listened on: that game's
+/// connection threads can still hold sockets on it for a moment. That clears on its
+/// own, so retry rather than failing the run on the first `AddrInUse`.
+fn bind_retrying(port: u16) -> TcpListener {
+    if port == 0 {
+        return bind_outside_ephemeral();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return listener,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(error) => panic!("could not bind the game's port {port}: {error}"),
+        }
+    }
 }
 
 pub fn free_port() -> u16 {
@@ -304,6 +365,7 @@ fn a_player_joins_chats_and_the_game_sees_who_they_are() {
     assert_eq!((id, payload.as_slice()), (ECHOED, &b"hello"[..]));
 
     let seen = game.seen.lock().unwrap();
+    assert_eq!(seen.hosts, ["127.0.0.1?_id=panel%26west"]);
     let (name, uuid, address) = &seen.logins[0];
     assert_eq!(name, "Steve");
     // Offline mode: the UUID of the name, which is the real one for an offline server.
@@ -312,6 +374,15 @@ fn a_player_joins_chats_and_the_game_sees_who_they_are() {
     assert!(seen.config.iter().any(|(id, p)| *id
         == ids::configuration::serverbound::CLIENT_INFORMATION
         && p == &[1, 2, 3]));
+    // One acknowledgement only: a second LoginAcknowledged would reach the game as a
+    // FinishConfiguration before the client's information.
+    assert_eq!(
+        seen.config.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [
+            ids::configuration::serverbound::CLIENT_INFORMATION,
+            ids::configuration::serverbound::FINISH_CONFIGURATION
+        ]
+    );
     assert_eq!(seen.play.last().unwrap(), &(ECHO, b"hello".to_vec()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -327,7 +398,7 @@ fn the_server_list_is_the_games_and_says_restarting_while_it_is_down() {
         c.send(
             &handshake::Serverbound::Intention(handshake::Intention {
                 protocol: wire::PROTOCOL_VERSION,
-                host: "localhost".into(),
+                host: "localhost?_id=panel&other=1".into(),
                 port,
                 intent: handshake::STATUS,
             })
@@ -353,6 +424,7 @@ fn the_server_list_is_the_games_and_says_restarting_while_it_is_down() {
     assert!(ask().contains("restarting"), "down");
     proxy.game_up();
     assert!(ask().contains("fake game"));
+    assert_eq!(game.seen.lock().unwrap().hosts, ["127.0.0.1?_id=panel"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -501,16 +573,7 @@ impl Player {
             .encode(),
         )
         .unwrap();
-        loop {
-            let (id, payload) = c.recv().unwrap();
-            match login::Clientbound::decode(id, &payload).unwrap() {
-                login::Clientbound::Compression(t) => c.set_compression(t.threshold),
-                login::Clientbound::LoginFinished(_) => break,
-                other => panic!("{other:?}"),
-            }
-        }
-        c.send(&login::Serverbound::LoginAcknowledged(wire::Empty).encode())
-            .unwrap();
+        finish_login(&mut c, None);
         Self {
             c,
             state: Phase::Config,
@@ -671,6 +734,7 @@ fn restart_in_place(how: &str) {
     player.echo(b"after");
     let seen = again.seen.lock().unwrap();
     assert_eq!(seen.logins.len(), 1);
+    assert_eq!(seen.hosts, ["127.0.0.1?_id=panel%26west"]);
     assert_eq!(
         (seen.logins[0].0.as_str(), seen.logins[0].1),
         ("Steve", wire::offline_uuid("Steve"))
@@ -791,6 +855,55 @@ fn a_player_who_comes_while_the_game_is_down_is_held_until_it_is_up() {
 }
 
 #[test]
+fn only_so_many_newcomers_wait_for_a_game_that_is_down() {
+    let dir = temp_dir("waiting");
+    let game = FakeGame::start(&super::secret(&dir).unwrap());
+    // The proxy is never told that the game is up.
+    let (_proxy, port) = proxy_for(&game, &dir);
+    // The default `max_players` and the spare places; loopback has no share per address.
+    let most = Config::default().server.max_players as usize + 64;
+    let _held: Vec<_> = (0..most)
+        .map(|i| Player::login_only(port, &format!("Held{i}")))
+        .collect();
+    let mut late = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+    late.reader
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    late.send(
+        &handshake::Serverbound::Intention(handshake::Intention {
+            protocol: wire::PROTOCOL_VERSION,
+            host: "localhost".into(),
+            port,
+            intent: handshake::LOGIN,
+        })
+        .encode(),
+    )
+    .unwrap();
+    late.send(
+        &login::Serverbound::Hello(login::ServerHello {
+            name: "Late".into(),
+            uuid: 0,
+        })
+        .encode(),
+    )
+    .unwrap();
+    // Refused before the login finishes; compression may be set first.
+    let refusal = loop {
+        let (id, payload) = late.recv().unwrap();
+        match login::Clientbound::decode(id, &payload).unwrap() {
+            login::Clientbound::SetupCompression(_) => {}
+            login::Clientbound::Disconnect(refusal) => break refusal.reason_json,
+            _ => panic!("a newcomer past the limit was let in"),
+        }
+    };
+    assert!(
+        refusal.contains("multiplayer.disconnect.server_full"),
+        "{refusal}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_game_that_never_comes_back_ends_with_a_translated_disconnect() {
     let dir = temp_dir("timeout");
     let secret = super::secret(&dir).unwrap();
@@ -842,6 +955,7 @@ fn held_open(streams: &mut [TcpStream]) -> usize {
 }
 
 #[test]
+#[ignore = "daily"]
 fn silent_connections_are_closed_past_the_most_the_proxy_holds_before_login() {
     let dir = temp_dir("flood");
     let secret = super::secret(&dir).unwrap();
@@ -870,4 +984,56 @@ fn a_player_who_logged_in_no_longer_holds_a_place_before_login() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(open.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn older_login_through_proxy_uses_the_clients_compression_boundary_and_profile() {
+    let dir = temp_dir("older-login");
+    let game = FakeGame::start(&super::secret(&dir).unwrap());
+    for enabled in [false, true] {
+        let mut config = Config::default();
+        config.server.online_mode = false;
+        config.server.accept_older_clients = enabled;
+        config.server.bind = "127.0.0.1".into();
+        config.server.port = free_port();
+        config.proxy.game_port = game.port;
+        let proxy = start(&dir, &config, |_, _| {}).unwrap();
+        proxy.game_up();
+        let port = config.server.port;
+        let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        c.send(
+            &handshake::Serverbound::Intention(handshake::Intention {
+                protocol: 777, // 26.3
+                host: "localhost".into(),
+                port,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+        )
+        .unwrap();
+        if !enabled {
+            assert_eq!(c.recv().unwrap().0, 0, "login disconnect");
+            continue;
+        }
+        let mut hello = wire::Writer::new();
+        hello.varint(0);
+        hello.string("Older");
+        hello.uuid(wire::offline_uuid("Older"));
+        c.send(&hello.data).unwrap();
+        let (id, payload) = c.recv().unwrap();
+        assert_eq!(id, 3);
+        let threshold = Reader::new(&payload).varint().unwrap();
+        c.set_compression(threshold);
+        let (id, profile) = c.recv().unwrap();
+        assert_eq!(id, 2);
+        let mut expected = wire::Writer::new();
+        expected.uuid(wire::offline_uuid("Older"));
+        expected.string("Older");
+        expected.varint(0);
+        expected.uuid(wire::offline_uuid("Older"));
+        assert_eq!(profile, expected.data);
+    }
 }

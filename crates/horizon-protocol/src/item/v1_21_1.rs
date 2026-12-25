@@ -2,10 +2,12 @@
 use super::*;
 use crate::Error;
 
-const FOOD: i32 = 23;
-const CONSUMABLE: i32 = 24;
-const FIRE_RESISTANT: i32 = 27;
+const FOOD: i32 = component::FOOD;
+const CONSUMABLE: i32 = component::CONSUMABLE;
+// The pinned name of the pre-1.21.2 fire_resistant component.
+const FIRE_RESISTANT: i32 = component::DAMAGE_RESISTANT;
 const OLD_FOOD: i32 = 20;
+const EAT_SOUND_HOLDER: i32 = 501; // Pinned entity.generic.eat (500) plus one.
 const OLD_FIRE_RESISTANT: i32 = 21;
 
 pub(super) fn reading() -> bool {
@@ -50,7 +52,9 @@ pub(super) fn read_stack(r: &mut Reader) -> Result<Option<Stack>> {
         }
         let kind = ids::component(old);
         let value = match kind {
-            16 if v1_20_5::active() => Component::Raw(v1_20_5::read_attributes(r)?),
+            component::ATTRIBUTE_MODIFIERS if v1_20_5::active() => {
+                Component::Raw(v1_20_5::read_attributes(r)?)
+            }
             component::POTION_CONTENTS => read_potion(r)?,
             component::INSTRUMENT => read_instrument(r)?,
             _ => match v1_21_4::read_added_legacy(old, r)? {
@@ -77,7 +81,11 @@ pub(super) fn read_stack(r: &mut Reader) -> Result<Option<Stack>> {
         hidden.dedup();
         stack.added.push((
             component::TOOLTIP_DISPLAY,
-            Component::TooltipDisplay { hide, hidden },
+            Component::TooltipDisplay {
+                split: true,
+                hide,
+                hidden,
+            },
         ));
     }
     for _ in 0..negative {
@@ -96,6 +104,9 @@ pub(super) fn read_stack(r: &mut Reader) -> Result<Option<Stack>> {
             };
             remove(&mut stack, kind);
         }
+    }
+    if stand_in::Restoring::active() {
+        restore_consumable(&mut stack);
     }
     Ok(Some(stack))
 }
@@ -128,7 +139,7 @@ fn read_potion(r: &mut Reader) -> Result<Component> {
         rest: if n == 0 { Vec::new() } else { tail.data },
     })
 }
-fn write_potion(value: &Component, w: &mut Writer) -> Result<()> {
+pub(super) fn write_potion(value: &Component, w: &mut Writer) -> Result<()> {
     let Component::Potion {
         potion,
         color,
@@ -137,9 +148,10 @@ fn write_potion(value: &Component, w: &mut Writer) -> Result<()> {
     else {
         return Err(Error::new("potion has no decoded value"));
     };
+    let potion = potion.and_then(ids::potion_down);
     w.bool(potion.is_some());
     if let Some(id) = potion {
-        w.varint(*id);
+        w.varint(id);
     }
     w.bool(color.is_some());
     if let Some(color) = color {
@@ -163,7 +175,10 @@ fn write_potion(value: &Component, w: &mut Writer) -> Result<()> {
 fn read_instrument(r: &mut Reader) -> Result<Component> {
     let holder = r.varint()?;
     if holder != 0 {
-        return Ok(Component::Instrument(holder.wrapping_sub(1)));
+        return Ok(Component::Instrument(ids::synced_up(
+            "minecraft:instrument",
+            holder.wrapping_sub(1),
+        )));
     }
     let mut w = Writer::new();
     w.varint(0);
@@ -226,7 +241,8 @@ fn read_food(r: &mut Reader, stack: &mut Stack) -> Result<()> {
     let mut consumable = Writer::new();
     consumable.f32(seconds);
     consumable.varint(1); // ItemUseAnimation.EAT
-    consumable.varint(703); // Pinned entity.generic.eat (702), as a sound holder.
+    consumable.bool(true); // 26.4's optional sound is present.
+    consumable.varint(EAT_SOUND_HOLDER);
     consumable.bool(true);
     consumable.varint(n as i32);
     for _ in 0..n {
@@ -287,11 +303,12 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
         return;
     }
     let (hide, hidden) = match stack.component(component::TOOLTIP_DISPLAY) {
-        Some(Component::TooltipDisplay { hide, hidden }) => (*hide, hidden.as_slice()),
+        Some(Component::TooltipDisplay { hide, hidden, .. }) => (*hide, hidden.as_slice()),
         _ => (false, &[][..]),
     };
     let (additional_id, hide_id) = v1_21_4::tooltip_ids();
     let mut added = Vec::new();
+    let mut mark_food = false;
     for (kind, value) in &stack.added {
         let old = ids::component(*kind);
         if old < 0 {
@@ -302,9 +319,17 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
             if stack.removed.contains(&CONSUMABLE) || stack.removed.contains(&FOOD) {
                 continue;
             }
-            let Ok(bytes) = write_food(stack, value) else {
+            // An unmapped effect can't be sent in old FoodProperties. Keep
+            // the food and remainder on the wire and carry the original action.
+            let consumable = stack.component(CONSUMABLE);
+            let Ok((bytes, lossy)) = write_food(stack, value, consumable)
+                .or_else(|_| write_food(stack, value, None).map(|(bytes, _)| (bytes, true)))
+            else {
                 continue;
             };
+            let collision = matches!(stack.component(component::CUSTOM_DATA),
+                Some(Component::Nbt(data)) if data.get(CONSUMABLE_MARK).is_some());
+            mark_food = !stand_in::Exact::active() && (lossy || collision);
             body.bytes(&bytes);
         } else if *kind == FIRE_RESISTANT {
             if !matches!(value,Component::Raw(bytes) if *bytes==fire_types()) {
@@ -320,7 +345,7 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
                 continue;
             };
             body.bytes(&bytes);
-        } else if *kind == 16 && v1_20_5::active() {
+        } else if *kind == component::ATTRIBUTE_MODIFIERS && v1_20_5::active() {
             let Ok(bytes) = raw(value).and_then(v1_20_5::write_attributes) else {
                 continue;
             };
@@ -332,6 +357,9 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
             body.bool(!hidden.contains(kind));
         }
         added.push((old, body.data));
+    }
+    if mark_food {
+        preserve_consumable(stack, &mut added);
     }
     if hide {
         added.push((hide_id, Vec::new()));
@@ -346,7 +374,7 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
         } else {
             ids::component(*kind)
         };
-        if old >= 0 && !removed.contains(&old) {
+        if old >= 0 && !removed.contains(&old) && !(*kind == component::CUSTOM_DATA && mark_food) {
             removed.push(old);
         }
     }
@@ -375,27 +403,119 @@ fn raw(value: &Component) -> Result<&[u8]> {
         Err(Error::new("food component is not encoded"))
     }
 }
-fn write_food(stack: &Stack, value: &Component) -> Result<Vec<u8>> {
+// Like the item stand-in, keep the part of a modern patch an older
+// creative client cannot carry in its FoodProperties. Only the server
+// writes the marker, and only the creative return path consumes it.
+const CONSUMABLE_MARK: &str = "horizon:legacy_consumable";
+
+fn preserve_consumable(stack: &Stack, added: &mut Vec<(i32, Vec<u8>)>) {
+    let mut data = match stack.component(component::CUSTOM_DATA) {
+        Some(Component::Nbt(Tag::Compound(data))) => data.clone(),
+        _ => Default::default(),
+    };
+    let mut marker = Vec::new();
+    if let Some(Component::Raw(bytes)) = stack.component(CONSUMABLE) {
+        marker.push(("value", Tag::ByteArray(bytes.clone())));
+    }
+    if let Some(previous) = data.remove(&CONSUMABLE_MARK.into()) {
+        marker.push(("previous", previous));
+    }
+    if stack.removed.contains(&component::CUSTOM_DATA) {
+        marker.push(("removed", Tag::Byte(1)));
+    } else if stack.component(component::CUSTOM_DATA).is_some() {
+        marker.push(("present", Tag::Byte(1)));
+    }
+    data.insert(CONSUMABLE_MARK.into(), Tag::compound(marker));
+    let mut w = Writer::new();
+    w.nbt(&Tag::Compound(data));
+    let kind = ids::component(component::CUSTOM_DATA);
+    added.retain(|(id, _)| *id != kind);
+    added.push((kind, w.data));
+}
+
+fn restore_consumable(stack: &mut Stack) {
+    if stack.component(FOOD).is_none() {
+        return;
+    }
+    let Some(Component::Nbt(Tag::Compound(data))) = stack.component(component::CUSTOM_DATA) else {
+        return;
+    };
+    let Some(marker) = data.get(&CONSUMABLE_MARK.into()) else {
+        return;
+    };
+    let value = if let Some(Tag::ByteArray(bytes)) = marker.get("value") {
+        // Custom data is client-controlled. Parse exactly one pinned component.
+        let _pinned = ids::pinned();
+        let mut r = Reader::new(bytes);
+        let Ok(value) = Component::read(CONSUMABLE, &mut r) else {
+            return;
+        };
+        if r.remaining() != 0 {
+            return;
+        }
+        Some(value)
+    } else if marker.get("previous").is_some() {
+        // A food-only patch needed to escape an existing key.
+        None
+    } else {
+        return;
+    };
+    let mut data = data.clone();
+    data.remove(&CONSUMABLE_MARK.into());
+    if let Some(previous) = marker.get("previous") {
+        data.insert(CONSUMABLE_MARK.into(), previous.clone());
+    }
+    let present = marker.get("present").is_some();
+    let removed = marker.get("removed").is_some();
+    stack
+        .added
+        .retain(|(kind, _)| !matches!(*kind, CONSUMABLE | component::CUSTOM_DATA));
+    if let Some(value) = value {
+        stack.added.push((CONSUMABLE, value));
+    }
+    if present || !data.is_empty() {
+        stack
+            .added
+            .push((component::CUSTOM_DATA, Component::Nbt(Tag::Compound(data))));
+    } else if removed {
+        remove(stack, component::CUSTOM_DATA);
+    }
+}
+
+fn write_food(
+    stack: &Stack,
+    value: &Component,
+    consumable: Option<&Component>,
+) -> Result<(Vec<u8>, bool)> {
+    let mut lossy = false;
     let mut food = Reader::new(raw(value)?);
     let mut w = Writer::new();
     w.varint(food.varint()?);
     w.f32(food.f32()?);
     w.bool(food.bool()?);
     let mut effects = Vec::new();
-    let seconds = if let Some(value) = stack.component(CONSUMABLE) {
+    let seconds = if let Some(value) = consumable {
         let mut r = Reader::new(raw(value)?);
         let seconds = r.f32()?;
-        r.varint()?; // animation has no field in old FoodProperties
-        skip_sound(&mut r)?;
-        r.bool()?;
+        lossy |= r.varint()? != 1; // read_food supplies EAT
+        if r.bool()? {
+            lossy |= skip_sound(&mut r)? != EAT_SOUND_HOLDER;
+        } else {
+            lossy = true;
+        }
+        lossy |= !r.bool()?;
         for _ in 0..r.count(65536)? {
-            match r.varint()? {
+            let action = r.varint()?;
+            lossy |= action != 0;
+            match action {
                 0 => {
                     let n = r.count(65536)?;
-                    let mut group = Vec::with_capacity(n);
+                    lossy |= n != 1;
+                    let mut group = r.vec_for(n)?;
                     for _ in 0..n {
                         let mut value = Writer::new();
                         effect(&mut r, &mut value, false)?;
+                        Reader::grow_charged(&mut group, n);
                         group.push(value.data);
                     }
                     let probability = r.f32()?;
@@ -407,7 +527,9 @@ fn write_food(stack: &Stack, value: &Component) -> Result<Vec<u8>> {
                     r.f32()?;
                     r.bool()?;
                 }
-                4 => skip_sound(&mut r)?,
+                4 => {
+                    skip_sound(&mut r)?;
+                }
                 _ => return Err(Error::new("unknown consume effect")),
             }
         }
@@ -433,16 +555,17 @@ fn write_food(stack: &Stack, value: &Component) -> Result<Vec<u8>> {
         w.bytes(&effect);
         w.f32(probability);
     }
-    Ok(w.data)
+    Ok((w.data, lossy))
 }
-fn skip_sound(r: &mut Reader) -> Result<()> {
-    if r.varint()? == 0 {
+fn skip_sound(r: &mut Reader) -> Result<i32> {
+    let holder = r.varint()?;
+    if holder == 0 {
         r.string(32767)?;
         if r.bool()? {
             r.f32()?;
         }
     }
-    Ok(())
+    Ok(holder)
 }
 fn skip_holder_set(r: &mut Reader) -> Result<()> {
     let count = r.varint()?;
@@ -478,6 +601,78 @@ mod tests {
         stack
     }
     #[test]
+    fn creative_return_preserves_consumption_actions_missing_from_legacy_food() {
+        let food = Component::Raw(bytes("033fa0000000"));
+        // 1.6 seconds, eat, generic eat sound, particles, teleport 16 blocks.
+        let consumable = Component::Raw(bytes("3fcccccd0101f5030101034180000001"));
+        let custom = Component::Nbt(Tag::compound([
+            ("a", Tag::Int(7)),
+            (CONSUMABLE_MARK, Tag::Int(3)),
+        ]));
+        assert_food_return(food, Some(consumable), Some(custom));
+    }
+
+    #[test]
+    fn ordinary_food_escapes_foreign_consumable_marker() {
+        let custom = Component::Nbt(Tag::compound([(
+            CONSUMABLE_MARK,
+            Tag::compound([(
+                "value",
+                Tag::ByteArray(bytes("3fcccccd0101f5030101034180000001")),
+            )]),
+        )]));
+        for consumable in [None, Some(Component::Raw(bytes("3fcccccd0101f5030100")))] {
+            assert_food_return(
+                Component::Raw(bytes("033fa0000000")),
+                consumable,
+                Some(custom.clone()),
+            );
+        }
+    }
+
+    #[test]
+    fn food_with_an_unknown_legacy_effect_survives_creative_return() {
+        // Apply breath_of_the_nautilus (39) for 20 ticks with probability 1.
+        let consumable = Component::Raw(bytes("3fcccccd0101f50301010001270014000101003f800000"));
+        assert_food_return(
+            Component::Raw(bytes("033fa0000000")),
+            Some(consumable),
+            None,
+        );
+    }
+
+    fn assert_food_return(
+        food: Component,
+        consumable: Option<Component>,
+        custom: Option<Component>,
+    ) {
+        for version in [ServerVersion::V1_20_6, ServerVersion::V1_21_1] {
+            let ids = version.ids().unwrap();
+            let mut original = Stack::new(1060, 1);
+            original.added.push((FOOD, food.clone()));
+            if let Some(value) = &consumable {
+                original.added.push((CONSUMABLE, value.clone()));
+            }
+            if let Some(value) = &custom {
+                original.added.push((component::CUSTOM_DATA, value.clone()));
+            }
+            let mut w = Writer::new();
+            {
+                let _down = ids::renumbering(ids, Way::Down);
+                Slot::write(&Some(original), &mut w);
+            }
+            let _up = ids::renumbering(ids, Way::Up);
+            let _creative = stand_in::Restoring::start();
+            let returned = DelimitedSlot::read(&mut Reader::new(&w.data))
+                .unwrap()
+                .unwrap();
+            assert_eq!(returned.component(FOOD), Some(&food));
+            assert_eq!(returned.component(CONSUMABLE), consumable.as_ref());
+            assert_eq!(returned.component(component::CUSTOM_DATA), custom.as_ref());
+        }
+    }
+
+    #[test]
     fn only_the_fire_tag_downgrades_to_fire_resistance() {
         for (label, pinned, old) in [
             (
@@ -500,7 +695,10 @@ mod tests {
         ] {
             let pinned = bytes(pinned);
             let mut r = Reader::new(&pinned);
-            let stack = Slot::read(&mut r).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let stack = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut r).unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
             assert_eq!(r.remaining(), 0, "{label}");
             let mut w = Writer::new();
             {
@@ -604,8 +802,11 @@ mod tests {
                 Slot::read(&mut r).unwrap_or_else(|e| panic!("{label}: {e}"))
             };
             assert_eq!(r.remaining(), 0, "{label}");
-            let expected = Slot::read(&mut Reader::new(&pinned))
-                .unwrap_or_else(|e| panic!("{label} pinned: {e}"));
+            let expected = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut Reader::new(&pinned))
+                    .unwrap_or_else(|e| panic!("{label} pinned: {e}"))
+            };
             assert_eq!(canonical(stack.clone()), canonical(expected), "{label}");
             let mut w = Writer::new();
             {

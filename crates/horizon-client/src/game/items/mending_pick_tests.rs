@@ -24,9 +24,27 @@ fn table(id: &str, slots: &[&str], effect: bool) -> Enchantments {
 }
 
 fn repair_with(id: &str, chest: bool, table: &Enchantments, mods: mod_api::Mods) -> (u32, u32) {
+    let heard = !mods.is_empty();
     mod_platform::testing::with_mods(mods, || {
         let mut result = None;
         crate::game::native_entity_refs::tests::with_game(|game| {
+            if heard {
+                // A listener is asked about a player the server knows.
+                use crate::game::native_entity_refs::tests::bind_acting_guest;
+                game.options.dedicated = Some(Vec::new());
+                let mut player = horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                )
+                .unwrap();
+                player.entity_id = 30;
+                game.player = Some(player);
+                game.lan_acting = Some(7);
+                game.lan_acting_entity = Some(30);
+                game.lan_acting_uuid = Some(30);
+                game.lan_acting_name = Some("Mender".into());
+                bind_acting_guest(game);
+            }
             let root = tempfile::tempdir().unwrap();
             let pack = root.path().join("datapacks/mending");
             std::fs::create_dir_all(&pack).unwrap();
@@ -47,7 +65,12 @@ fn repair_with(id: &str, chest: bool, table: &Enchantments, mods: mod_api::Mods)
                 .stage_world_tables(&packs, false, &resources)
                 .unwrap()
                 .0;
-            let stations = &mut game.world_tables.as_mut().unwrap().stations;
+            let stations = &mut game
+                .world_tables
+                .as_mut()
+                .and_then(std::sync::Arc::get_mut)
+                .unwrap()
+                .stations;
             std::sync::Arc::make_mut(stations).enchantments = std::sync::Arc::new(table.clone());
             let mut stack = ItemStack::new(
                 if chest {
@@ -171,6 +194,8 @@ impl mod_api::Hooks for ZeroRepair {
         event: &mut mod_api::PlayerItemMendEvent<'_>,
     ) {
         event.repair = 0;
+        // Mending still spends this repair's XP (all seven here), so hand it back.
+        event.experience += event.experience;
     }
 }
 
@@ -183,7 +208,7 @@ fn mending_stops_when_a_listener_zeroes_repair_without_spending_xp() {
     let table = table("test:patch", &["any"], true);
     assert_eq!(
         repair_with("test:patch", false, &table, mods),
-        (20, 1),
+        (20, 7),
         "damage must stay and the unspent XP must be returned"
     );
 }

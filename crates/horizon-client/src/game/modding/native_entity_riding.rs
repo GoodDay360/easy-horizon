@@ -1,8 +1,9 @@
-//! Vehicles and passengers for native server mods, through an `EntityRef`
+//! Vehicles and passengers for native mods, through an `EntityRef`
 //! (docs/modding/src/how-to/native-mods.md, "Entity and level handles", #7387): what an entity
 //! rides, who rides it, getting off, and who holds its lead. Players ride
-//! boats, minecarts and mounts; mobs ride mobs, boats and minecarts. Reads
-//! return `None` for a stale handle or on a client.
+//! boats, minecarts and mounts; mobs ride mobs, boats and minecarts. Vehicle,
+//! passenger and root queries answer on both sides; other reads return `None`
+//! for a stale handle or on a client.
 use super::{Game, commands::Target, mounts::steering_item};
 use horizon_client::{
     lan::playerdata::ints_uuid,
@@ -23,10 +24,7 @@ impl Game<'_> {
             if let Some(boat) = self.boats.iter().find(|boat| boat.id == vehicle_id) {
                 Some(self.boat_mob_dismount(boat, rider))
             } else if let Some(mount) = vehicle {
-                Some(
-                    self.horse_dismount_mobs(mount, rider)
-                        .unwrap_or_else(|| super::mounts::on_top(mount)),
-                )
+                Some(self.mount_mob_dismount(mount, rider).0)
             } else {
                 self.cart_dismount_mob(vehicle_id, rider)
             }
@@ -59,19 +57,14 @@ impl Game<'_> {
     }
 
     /// The id of the entity `t` rides, if it rides one.
-    fn native_vehicle_id(&self, t: Target) -> Option<u32> {
+    pub(super) fn native_vehicle_id(&self, t: Target) -> Option<u32> {
         match t {
             Target::Player => self.riding,
             Target::Guest(conn) => self.command_guest(conn)?.vehicle,
             Target::Mob(id) => self.mob_object(id).filter(|m| !m.removed)?.extra.mount,
-            // A general row rides the row its tree loaded with; a row queued
-            // for removal rides nothing, as a removed mob does not.
             Target::General(id) => self
-                .resident_entities
-                .general
-                .rows
-                .iter()
-                .find(|row| row.id == id && !self.persist.removals.contains(&Target::General(id)))
+                .general_row(id)
+                .filter(|_| !self.persist.removals.contains(&t))
                 .and_then(|row| row.mount),
             _ => None,
         }
@@ -81,55 +74,117 @@ impl Game<'_> {
         let t = self.native_entity_target(entity)?;
         Some(self.native_vehicle_id(t).and_then(|v| self.entity(v)))
     }
+    /// Whether `entity` resolves to a live entity in the current client level,
+    /// matching `Game::entity` (local player, dragon parts, tracked entities).
+    fn client_entity_exists(&self, entity: EntityRef) -> bool {
+        self.native_client_entity_target(entity).is_some()
+            || self.native_client_tracked(entity).is_some()
+    }
+
+    /// Direct vehicle id of a live client entity, ignoring stale, dragon-part,
+    /// and self-referential links.
+    fn client_direct_vehicle_id(&self, entity_id: u32) -> Option<u32> {
+        let remote = self.remote.as_ref().filter(|remote| remote.logged_in)?;
+        let id = i32::try_from(entity_id).ok()?;
+        if self.level_dragon_part(entity_id).is_some() {
+            return None;
+        }
+        let vehicle_id = if id == remote.entity_id {
+            self.riding
+        } else {
+            remote
+                .passenger_vehicles
+                .get(&entity_id)
+                .map(|seat| seat.vehicle)
+        }?;
+        if vehicle_id == entity_id || self.level_dragon_part(vehicle_id).is_some() {
+            return None;
+        }
+        self.entity(vehicle_id).map(EntityRef::id)
+    }
+
+    /// Walk applied client parent links to the root vehicle, returning `None` on a cycle.
+    fn client_root_vehicle_id(&self, entity_id: u32) -> Option<u32> {
+        let mut slow = entity_id;
+        let mut fast = entity_id;
+        loop {
+            let Some(next) = self.client_direct_vehicle_id(fast) else {
+                return Some(fast);
+            };
+            if let Some(next2) = self.client_direct_vehicle_id(next) {
+                fast = next2;
+                slow = self.client_direct_vehicle_id(slow)?;
+                if slow == fast {
+                    return None;
+                }
+            } else {
+                return Some(next);
+            }
+        }
+    }
+
     /// What the entity rides (`Entity.getVehicle`): `None` when it rides
     /// nothing, its actual vehicle is off-level, or the input handle is stale.
-    /// Client-side reads use passenger packets and the local player's predicted ride.
+    /// Client-side reads use applied passenger packets and the local player's ride.
     pub(super) fn entity_vehicle(&self, entity: EntityRef) -> Option<EntityRef> {
         if !self.is_logical_server() {
-            // A remembered passenger relationship must not resurrect an entity
-            // that left this client level, or an old level's entity handle.
-            if self.native_client_entity_target(entity).is_none()
-                && self.native_client_tracked(entity).is_none()
-            {
+            if !self.client_entity_exists(entity) {
                 return None;
             }
-            let remote = self.remote.as_ref().filter(|remote| remote.logged_in)?;
-            let vehicle_id = if i32::try_from(entity.id()).ok()? == remote.entity_id {
-                self.riding
-            } else {
-                remote.passenger_vehicles.get(&entity.id()).copied()
-            }?;
-            return self.entity(vehicle_id);
+            return self
+                .client_direct_vehicle_id(entity.id())
+                .and_then(|vehicle_id| self.entity(vehicle_id));
         }
         self.native_vehicle(entity).flatten()
     }
-    /// Whether the entity rides another object, including a retained off-level vehicle.
+    /// Whether the entity rides another object, including a retained off-level vehicle
+    /// on the server. On a client, reads applied `SetPassengers` relationships.
     pub(super) fn entity_is_passenger(&self, entity: EntityRef) -> Option<bool> {
+        if !self.is_logical_server() {
+            if !self.client_entity_exists(entity) {
+                return None;
+            }
+            return Some(self.client_direct_vehicle_id(entity.id()).is_some());
+        }
         Some(
             self.native_vehicle_id(self.native_entity_target(entity)?)
                 .is_some(),
         )
     }
     /// The lowest vehicle under the entity (`Entity.getRootVehicle`): the
-    /// entity itself when it rides nothing. Off-level intermediaries are traversed;
-    /// an off-level root or a cycle returns no handle, never a descendant substitute.
+    /// entity itself when it rides nothing. Off-level intermediaries are traversed on
+    /// the server; an off-level root or a cycle returns no handle, never a descendant substitute.
     pub(super) fn entity_root_vehicle(&self, entity: EntityRef) -> Option<EntityRef> {
+        if !self.is_logical_server() {
+            if !self.client_entity_exists(entity) {
+                return None;
+            }
+            let root = self.client_root_vehicle_id(entity.id())?;
+            return self.entity(root);
+        }
         let target = self.native_entity_target(entity)?;
         self.entity(self.native_root_vehicle_id(entity.id(), target)?)
     }
 
-    /// Follow full object links, returning no root for a cycle. Only mobs can
-    /// be intermediate vehicles. Their object count plus the non-Mob endpoints
-    /// bounds the walk without truncating valid trees or allocating a visited set.
+    /// Follow full object links, returning no root for a cycle. Only mobs and
+    /// general rows can be intermediate vehicles. Their counts plus the
+    /// non-Mob endpoints bounds the walk without truncating valid trees or
+    /// allocating a visited set.
     pub(super) fn native_root_vehicle_id(&self, id: u32, target: Target) -> Option<u32> {
         let mut root = id;
         let mut next = self.native_vehicle_id(target);
-        for _ in 0..=self.mobs.len() + self.persist.off_level.len() + 1 {
+        for _ in 0..=self.mobs.len()
+            + self.resident_entities.general.rows.len()
+            + self.persist.off_level.len()
+            + 1
+        {
             let Some(vehicle) = next else {
                 return Some(root);
             };
             root = vehicle;
-            next = self.native_vehicle_id(Target::Mob(vehicle));
+            next = self
+                .native_vehicle_id(Target::Mob(vehicle))
+                .or_else(|| self.native_vehicle_id(Target::General(vehicle)));
         }
         None
     }
@@ -141,16 +196,70 @@ impl Game<'_> {
             && self.native_root_vehicle_id(mount, Target::Mob(mount)) == Some(root)
     }
 
-    /// The entities riding this one (`Entity.getPassengers`), in `addPassenger`'s order.
+    /// The entities riding this one (`Entity.getPassengers`), in `addPassenger`'s order
+    /// on the server or packet order on a client.
     pub(super) fn entity_passengers(&self, entity: EntityRef) -> Option<Vec<EntityRef>> {
+        if !self.is_logical_server() {
+            if !self.client_entity_exists(entity) {
+                return None;
+            }
+            if self.level_dragon_part(entity.id()).is_some() {
+                return Some(Vec::new());
+            }
+            let remote = self.remote.as_ref().filter(|remote| remote.logged_in)?;
+            let vehicle_id = entity.id();
+            let me = u32::try_from(remote.entity_id).ok();
+            let mut seated: Vec<(usize, u32, EntityRef)> = remote
+                .passenger_vehicles
+                .iter()
+                .filter_map(|(&passenger_id, &seat)| {
+                    if seat.vehicle != vehicle_id
+                        || passenger_id == vehicle_id
+                        || self.level_dragon_part(passenger_id).is_some()
+                    {
+                        return None;
+                    }
+                    if me == Some(passenger_id) && self.riding != Some(vehicle_id) {
+                        return None;
+                    }
+                    let handle = self.entity(passenger_id)?;
+                    Some((seat.index, passenger_id, handle))
+                })
+                .collect();
+            seated.sort_unstable_by_key(|&(index, id, _)| (index, id));
+            return Some(seated.into_iter().map(|(_, _, handle)| handle).collect());
+        }
         self.native_entity_target(entity)?;
         let seats = self.seated_passengers(entity.id()).into_iter();
         Some(seats.filter_map(|(_, id, _)| self.entity(id)).collect())
     }
-    /// Whether any object rides the entity, including retained off-level passengers.
+    /// Whether any object rides the entity, including retained off-level passengers
+    /// on the server. On a client, reads applied `SetPassengers` relationships.
     pub(super) fn entity_is_vehicle(&self, entity: EntityRef) -> Option<bool> {
+        if !self.is_logical_server() {
+            if !self.client_entity_exists(entity) {
+                return None;
+            }
+            if self.level_dragon_part(entity.id()).is_some() {
+                return Some(false);
+            }
+            let remote = self.remote.as_ref().filter(|remote| remote.logged_in)?;
+            let vehicle_id = entity.id();
+            let me = u32::try_from(remote.entity_id).ok();
+            let has_passenger = remote
+                .passenger_vehicles
+                .iter()
+                .any(|(&passenger_id, &seat)| {
+                    seat.vehicle == vehicle_id
+                        && passenger_id != vehicle_id
+                        && self.level_dragon_part(passenger_id).is_none()
+                        && (me != Some(passenger_id) || self.riding == Some(vehicle_id))
+                        && self.entity(passenger_id).is_some()
+                });
+            return Some(has_passenger);
+        }
         self.native_entity_target(entity)?;
-        Some(!self.seated_passengers(entity.id()).is_empty())
+        Some(self.seat_counts(entity.id()).0 != 0)
     }
     /// Every entity riding this one, at any depth (`Entity.getIndirectPassengers`): each
     /// passenger in boarding order, followed by those riding it. Traverse off-level
@@ -244,10 +353,7 @@ impl Game<'_> {
                         .then(|| LivingRef::new(first));
                 }
                 let rider = self.mobs.iter().find(|m| m.id == first.id())?;
-                let tagged = self
-                    .res
-                    .mob_data()
-                    .entity_has("minecraft:non_controlling_rider", &rider.kind.id);
+                let tagged = self.entity_type_is("minecraft:non_controlling_rider", &rider.kind.id);
                 (!mob.no_ai && !tagged).then(|| LivingRef::new(first))
             }
             _ => None,
@@ -272,10 +378,9 @@ impl Game<'_> {
     /// `Entity.getDismountLocationForPassenger`. A player leaves a boat ahead of them or on top
     /// of it, a cart beside or on top of it, a strider by vanilla's search, a happy ghast on
     /// top, and any other mob beside or on top of it. A mob leaves a boat as a player does, a
-    /// cart by vanilla's search, a horse, camel or llama at its side or feet, and any other mob
-    /// on top: vanilla's searches for `Animal` and the strider don't reach mobs yet, and those
-    /// for horses and `Animal` don't reach players. Nothing rides anything else, so
-    /// there it is the top of the box. Reads only: no `mob_ride` or dismount veto is asked and
+    /// cart by vanilla's search, a horse, camel, llama or strider by the vehicle's own
+    /// search, any other animal beside it, and any other mob on top. Nothing rides anything
+    /// else, so there it is the top of the box. Reads only: no `mob_ride` or dismount veto is asked and
     /// the passenger's pose stays. `None` for a stale handle, a passenger other than a player
     /// or a mob, a player with no motion state, or a vehicle whose box Horizon does not keep.
     pub(super) fn entity_dismount_location(
@@ -392,6 +497,9 @@ impl Game<'_> {
         self.native_set_leash(entity, target, Holder::Knot(pos), None)
     }
     /// `Leashable.setLeashedTo` from a handle: the lead first, then off the vehicle.
+    /// `set_leash` already asks once for a mob (its `stopRiding`): a listener
+    /// that cancels that one attempt must not be asked again here, so the
+    /// extra attempt survives only for a boat, whose path makes none.
     fn native_set_leash(
         &mut self,
         entity: EntityRef,
@@ -400,7 +508,7 @@ impl Game<'_> {
         player: Option<[i32; 4]>,
     ) -> bool {
         let leashed = self.set_leash(target, holder, player);
-        if leashed {
+        if leashed && matches!(target, Target::Boat(_)) {
             self.entity_stop_riding(entity);
         }
         leashed
@@ -439,7 +547,7 @@ impl Game<'_> {
         let previous_vehicle = self.native_vehicle_id(rider);
         let allowed = match rider {
             Target::Player => self.native_may_board(vehicle_id),
-            Target::Mob(id) => self.native_mob_may_ride(id, vehicle_id, true),
+            Target::Mob(id) | Target::General(id) => self.native_mob_may_ride(id, vehicle_id, true),
             _ => false,
         };
         if !allowed
@@ -450,16 +558,35 @@ impl Game<'_> {
         {
             return false;
         }
-        if previous_vehicle.is_some() {
+        if let Some(previous) = previous_vehicle {
             match rider {
                 Target::Player => self.stop_riding(),
+                Target::General(id) => {
+                    // Only an explicit callback reparent may complete an
+                    // in-flight leave; a nested discard must await its veto.
+                    if self
+                        .persist
+                        .mount_notifications
+                        .contains(&(id, previous, false))
+                        && (self
+                            .persist
+                            .removals
+                            .iter()
+                            .chain(&self.persist.destroying_vehicles)
+                            .any(|&t| super::native_entities::target_id(t) == Some(previous))
+                            || self.mob_object(previous).is_some_and(|m| m.removed))
+                    {
+                        self.unlink_general_rider(id, previous);
+                    } else {
+                        self.stop_general_riding(id, previous);
+                    }
+                }
                 Target::Mob(id) => {
-                    if previous_vehicle.is_some_and(|v| {
-                        self.persist.mount_notifications.contains(&(id, v, false))
-                            && self.persist.removals.iter().any(|target| {
-                                matches!(*target, Target::Boat(n) | Target::Cart(n) if n == v)
-                            })
-                    }) {
+                    if self.persist.mount_notifications.contains(&(id, previous, false))
+                        && self.persist.removals.iter().any(|target| {
+                            matches!(*target, Target::Boat(n) | Target::Cart(n) if n == previous)
+                        })
+                    {
                         // This explicit callback mutation completes the in-flight edge,
                         // rather than recursively notifying it a second time.
                         self.dismount_mob_reentrant(id);
@@ -480,6 +607,9 @@ impl Game<'_> {
         {
             return false;
         }
+        // `HappyGhast.addPassenger`: the goggles go down for the first rider
+        // aboard, before the rider joins (any rider kind, player or mob).
+        self.happy_ghast_goggles_down(vehicle_id);
         match rider {
             Target::Player => {
                 match vehicle {
@@ -494,7 +624,7 @@ impl Game<'_> {
                         self.mount.jump_ticks = 0;
                         self.mount.jump_scale = 0.0;
                     }
-                    Target::Stand(id) | Target::Other(id) => {
+                    Target::Stand(id) | Target::Other(id) | Target::General(id) => {
                         let Some(seat) = self.seat(id) else {
                             return false;
                         };
@@ -513,6 +643,11 @@ impl Game<'_> {
                 // `Mob.startRiding`: `dropLeash()`, before the rider is seated.
                 self.break_leash(id, true, false);
             }
+            Target::General(id) => {
+                let order = self.boarding_order(vehicle_id, id, false);
+                self.set_general_mount(id, vehicle_id, order);
+                self.note_started_riding(vehicle_id);
+            }
             _ => return false,
         }
         self.native_vehicle_id(rider) == Some(vehicle_id)
@@ -530,12 +665,20 @@ impl Game<'_> {
             | Target::Boat(id)
             | Target::Cart(id)
             | Target::Stand(id)
-            | Target::Other(id) => id,
+            | Target::Other(id)
+            | Target::General(id) => id,
             _ => return None,
         };
         if self.entity(vehicle_id).is_none()
             || matches!(rider, Target::Mob(id) if self.mobs.iter().all(|m| m.id != id || m.removed))
-            || !matches!(rider, Target::Player | Target::Mob(_))
+            || matches!(rider, Target::General(id)
+                if self.level_entity(id as i32) != Some(rider)
+                    || !matches!(
+                        vehicle,
+                        Target::Boat(_) | Target::Cart(_) | Target::Mob(_) | Target::General(_)
+                    )
+                    || (!force && self.general_row(id)?.boarding_cooldown > 0))
+            || !matches!(rider, Target::Player | Target::Mob(_) | Target::General(_))
             || rider == vehicle
             || self.native_vehicle_id(rider) == Some(vehicle_id)
         {
@@ -543,14 +686,20 @@ impl Game<'_> {
         }
         // Intermediate vehicles can be retained objects, not ordinary handles.
         let mut current = Some(vehicle_id);
-        for _ in 0..=self.mobs.len() + self.persist.off_level.len() + 1 {
+        for _ in 0..=self.mobs.len()
+            + self.resident_entities.general.rows.len()
+            + self.persist.off_level.len()
+            + 1
+        {
             let Some(id) = current else { break };
-            if rider == Target::Mob(id) {
+            if rider == Target::Mob(id) || rider == Target::General(id) {
                 return None;
             }
-            current = self.native_vehicle_id(Target::Mob(id));
+            current = self
+                .native_vehicle_id(Target::Mob(id))
+                .or_else(|| self.native_vehicle_id(Target::General(id)));
         }
-        if current.is_some() {
+        if current.is_some() || self.general_stack_too_deep(rider, vehicle) {
             return None;
         }
         if !force {
@@ -577,35 +726,26 @@ impl Game<'_> {
             Target::Boat(id) => {
                 let index = self.boats.iter().position(|b| b.id == id)?;
                 if self.boat_passengers(id) >= self.boats[index].max_passengers()
-                    || (!force && !self.boat_has_room(index))
+                    || (!force && self.boats[index].under_water())
                 {
                     return None;
                 }
             }
             Target::Cart(id) => {
-                if !self.carts.iter().any(|cart| cart.id == id)
-                    || self.riding == Some(id)
-                    || self.ridden_by_guest(id)
-                    || !self.seated_passengers(id).is_empty()
-                {
+                if !self.carts.iter().any(|cart| cart.id == id) || self.seat_counts(id).0 != 0 {
                     return None;
                 }
             }
             Target::Mob(id) => {
                 let mob = self.mobs.iter().find(|m| m.id == id && m.alive())?;
-                let seats = self.seated_passengers(id);
-                let players = seats
-                    .iter()
-                    .filter(|(_, _, player)| *player)
-                    .count()
-                    .max(usize::from(mob.rider.is_some()));
-                let passengers = players + seats.iter().filter(|(_, _, player)| !*player).count();
+                let (total, players) = self.seat_counts(id);
+                let passengers = total + usize::from(players == 0 && mob.rider.is_some());
                 if !force && !horizon_client::mobs::riders::can_add_passenger(mob, passengers) {
                     return None;
                 }
             }
-            Target::Stand(id) | Target::Other(id) => {
-                if self.seat(id).is_none() || (!force && !self.seated_passengers(id).is_empty()) {
+            Target::Stand(id) | Target::Other(id) | Target::General(id) => {
+                if self.seat(id).is_none() || (!force && self.seat_counts(id).0 != 0) {
                     return None;
                 }
             }
@@ -614,9 +754,70 @@ impl Game<'_> {
         Some(vehicle_id)
     }
 
+    /// General entities riding each other save as one nested record, which
+    /// loads at most `MAX_PASSENGER_DEPTH` riders deep. A deeper stack would
+    /// be lost on reload, so no mount may build one.
+    fn general_stack_too_deep(&self, rider: Target, vehicle: Target) -> bool {
+        fn height(game: &Game<'_>, id: u32, left: usize) -> usize {
+            if left == 0 {
+                return 0;
+            }
+            let above = game.general_riders(id);
+            1 + above
+                .map(|row| height(game, row.id, left - 1))
+                .max()
+                .unwrap_or(0)
+        }
+        let (Target::General(rider), Target::General(vehicle)) = (rider, vehicle) else {
+            return false;
+        };
+        // One vehicle at the bottom plus the riders above it.
+        let most = mod_api::general_entity_limits::MAX_PASSENGER_DEPTH as usize + 1;
+        let below = std::iter::successors(self.general_row(vehicle), |row| {
+            self.general_row(row.mount?)
+        })
+        .take(most)
+        .count();
+        below + height(self, rider, most) > most
+    }
+
+    pub(in crate::game) fn set_general_mount(&mut self, id: u32, vehicle: u32, order: i64) {
+        let store = &mut self.resident_entities.general;
+        let row = store.rows.iter_mut().find(|row| row.id == id).unwrap();
+        row.mount = Some(vehicle);
+        row.vehicle_order = order;
+        store.mount_writes += 1;
+    }
+
+    /// `Entity.stopRiding`: the hook can discard the rider or move it off
+    /// this edge. Never apply the old decision to its new vehicle.
+    pub(in crate::game) fn stop_general_riding(&mut self, id: u32, vehicle: u32) -> bool {
+        let target = Target::General(id);
+        if self.native_vehicle_id(target) != Some(vehicle)
+            || !self.native_mob_may_ride(id, vehicle, false)
+            || self.native_vehicle_id(target) != Some(vehicle)
+        {
+            return false;
+        }
+        self.unlink_general_rider(id, vehicle);
+        true
+    }
+
+    fn unlink_general_rider(&mut self, id: u32, vehicle: u32) {
+        self.unlink_passenger(id);
+        let store = &mut self.resident_entities.general;
+        let row = store.rows.iter_mut().find(|row| row.id == id).unwrap();
+        row.mount = None;
+        row.boarding_cooldown = super::boat_passengers::BOARDING_COOLDOWN;
+        store.mount_writes += 1;
+        self.happy_ghast_passenger_left(vehicle);
+        self.release_removed_vehicle(vehicle);
+    }
+
     /// Attempts to board a vehicle through the shared server mount path.
     ///
-    /// Players and mobs can ride a mob, boat, minecart or generic seat entity. Returns false for
+    /// Players and mobs can ride a mob, boat, minecart or generic seat entity.
+    /// General entities can board a mob, boat, minecart or general entity. Returns false for
     /// unsupported entity pairs, stale or held-out handles, a full stored
     /// vehicle, a cycle, or a canceled mount or dismount. Normal mob capacity
     /// follows its species and is bypassed by force; minecarts store one passenger and boats store one
@@ -654,24 +855,7 @@ impl Game<'_> {
             Target::Player | Target::Guest(_) => {
                 self.for_player(t, |g| g.stop_riding());
             }
-            // A general row gets off by its mount link: the row keeps its
-            // identity and place, and the level's next walk sees it as a
-            // root (`Entity.stopRiding` clears the mount and nothing else).
-            // The mount rewrite also retires the rows' rider index, which
-            // the list's own write stamp does not see.
-            Target::General(id) => {
-                let Some(row) = self
-                    .resident_entities
-                    .general
-                    .rows
-                    .iter_mut()
-                    .find(|row| row.id == id)
-                else {
-                    return false;
-                };
-                row.mount = None;
-                self.resident_entities.general.mount_writes += 1;
-            }
+            Target::General(id) => return self.stop_general_riding(id, vehicle),
             _ => return false,
         }
         let stopped = self.native_vehicle_id(t).is_none();
@@ -680,6 +864,20 @@ impl Game<'_> {
         }
         stopped
     }
+    /// `Entity.setRemoved` walks a snapshot in forward passenger order (not
+    /// ejectPassengers' reverse order). A callback can change later edges.
+    pub(in crate::game) fn dismount_removed_passengers(&mut self, vehicle: u32, y: Option<f64>) {
+        for (_, rider, player) in self.seated_passengers(vehicle) {
+            if player {
+                self.dismount_destroyed_vehicle_players(vehicle, rider);
+            } else if self.general_row(rider).is_some() {
+                self.stop_general_riding(rider, vehicle);
+            } else {
+                self.dismount_destroyed_vehicle_mobs(vehicle, rider, y);
+            }
+        }
+    }
+
     /// Gets every passenger off the entity (`Entity.ejectPassengers`), last
     /// first as vanilla walks the list, so `mob_ride` hears them in its
     /// order. False when nothing rode it, or for a stale handle.
@@ -697,7 +895,10 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Game, commands::Target};
+    use super::super::{
+        Game, commands::Target, native_entity_refs::tests::with_game,
+        native_player_death::tests::add_guest,
+    };
     use horizon_client::chunk::Chunk;
     use horizon_client::mobs::Mob;
     use horizon_core::geometry::Vec3;
@@ -767,7 +968,7 @@ mod tests {
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
+            with_game(|game| {
                 game.options.dedicated = Some(Vec::new());
                 for (index, vehicle_kind) in [
                     "minecraft:armor_stand",
@@ -887,7 +1088,7 @@ mod tests {
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
+            with_game(|game| {
                 game.options.dedicated = Some(Vec::new());
                 for id in [40, 41, 42] {
                     let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -912,7 +1113,7 @@ mod tests {
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
+            with_game(|game| {
                 game.options.dedicated = Some(Vec::new());
                 game.ui.registries.permission = 4;
                 for (id, name) in [
@@ -961,7 +1162,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn camel_admits_multiple_mob_passengers_but_not_a_fourth() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             for (id, name) in [
                 (70, "minecraft:camel"),
                 (71, "minecraft:camel_husk"),
@@ -975,7 +1176,7 @@ mod tests {
                 game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
             }
             // Capacity counts real player bodies, not an unbound `riding` pointer.
-            let player = super::super::native_player_death::tests::add_guest(game);
+            let player = add_guest(game);
             let player_id = player.entity().id() as i32;
             game.lan
                 .as_mut()
@@ -1041,7 +1242,7 @@ mod tests {
             minecarts::{CartKind, Minecart},
         };
         use horizon_client::motion::PlayerMotion;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.yaw = 10.0;
             game.boats
@@ -1072,7 +1273,7 @@ mod tests {
             minecarts::{CartKind, Minecart},
         };
         use horizon_client::motion::PlayerMotion;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.carts
                 .push(Minecart::new(61, CartKind::Rideable, Vec3::ZERO));
@@ -1106,7 +1307,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn handles_reject_held_out_and_stale_entities() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             for id in [50, 51] {
                 let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
                 game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
@@ -1123,6 +1324,64 @@ mod tests {
             game.held_out.pop();
             assert!(game.entity_start_riding(rider, vehicle, true));
             assert_eq!(game.mobs[0].extra.mount, Some(51));
+        });
+    }
+
+    /// `HappyGhast.addPassenger` / `removePassenger` by a mod's `startRiding`
+    /// and `stopRiding`: the first mob passenger aboard puts the goggles
+    /// down, a second aboard plays nothing, the first of two getting off
+    /// plays nothing, and the last one off puts them up.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_start_riding_goggles_only_for_the_first_on_and_last_off() {
+        with_game(|game| {
+            let ghast = add_mob(game, 61, "minecraft:happy_ghast", Vec3::new(0.5, 64.0, 0.5));
+            let pig = add_mob(game, 62, "minecraft:pig", Vec3::new(1.5, 64.0, 0.5));
+            let cow = add_mob(game, 63, "minecraft:cow", Vec3::new(2.5, 64.0, 0.5));
+            let heard = |game: &Game, what: &str| {
+                game.audio.capture.as_ref().map_or(0, |sounds| {
+                    sounds.iter().filter(|s| s.event.ends_with(what)).count()
+                })
+            };
+            let clear = |game: &mut Game| {
+                if let Some(c) = game.audio.capture.as_mut() {
+                    c.clear();
+                }
+            };
+            game.audio.capture = Some(Vec::new());
+            assert!(
+                game.entity_start_riding(pig, ghast, true),
+                "the first mob boards"
+            );
+            assert_eq!(
+                heard(game, "harness_goggles_down"),
+                1,
+                "goggles down for the first rider"
+            );
+            clear(game);
+            assert!(
+                game.entity_start_riding(cow, ghast, true),
+                "the second mob boards"
+            );
+            assert_eq!(
+                heard(game, "harness_goggles_down"),
+                0,
+                "no goggles down for a later rider"
+            );
+            clear(game);
+            assert!(game.entity_stop_riding(pig), "the first rider gets off");
+            assert_eq!(
+                heard(game, "harness_goggles_up"),
+                0,
+                "no goggles up while a rider stays"
+            );
+            clear(game);
+            assert!(game.entity_stop_riding(cow), "the last rider gets off");
+            assert_eq!(
+                heard(game, "harness_goggles_up"),
+                1,
+                "goggles up when the last rider leaves"
+            );
         });
     }
 
@@ -1160,7 +1419,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_nested_tree_lists_passengers_depth_first_and_shares_its_root() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let camel = add_mob(game, 80, "minecraft:camel", Vec3::ZERO);
             let first = add_mob(game, 81, "minecraft:pig", Vec3::ZERO);
             let second = add_mob(game, 82, "minecraft:pig", Vec3::ZERO);
@@ -1283,7 +1542,7 @@ mod tests {
     #[ignore = "daily"]
     fn passengers_keep_the_order_they_boarded_in_not_the_mob_list() {
         use horizon_core::nbt::Tag;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let camel = add_mob(game, 80, "minecraft:camel", Vec3::ZERO);
             let first = add_mob(game, 81, "minecraft:pig", Vec3::ZERO);
             let second = add_mob(game, 82, "minecraft:pig", Vec3::ZERO);
@@ -1339,10 +1598,10 @@ mod tests {
     #[ignore = "daily"]
     fn a_player_boards_ahead_of_a_mob_and_behind_a_player_as_add_passenger_says() {
         use horizon_client::motion::PlayerMotion;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             lay_floor(game);
             let at = Vec3::new(0.5, 64.0, 0.5);
-            let one = super::super::native_player_death::tests::add_guest(game).entity();
+            let one = add_guest(game).entity();
             let mut guest = super::super::native_player_death::tests::new_guest(2, 456);
             guest.entity_id = 21;
             let hub = &mut game.lan.as_mut().unwrap().hub;
@@ -1385,7 +1644,7 @@ mod tests {
     fn the_first_passenger_controls_only_what_it_can_steer() {
         use super::super::boats::Boat;
         use horizon_client::items::ItemStack;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let ravager = add_mob(game, 90, "minecraft:ravager", Vec3::ZERO);
             let zombie = add_mob(game, 91, "minecraft:zombie", Vec3::ZERO);
             assert_eq!(ravager.controlling_passenger(game), None);
@@ -1406,7 +1665,7 @@ mod tests {
             assert_eq!(cow.controlling_passenger(game), None);
 
             // A player steers a boat at once, a pig only saddled and with the stick in hand.
-            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let player = add_guest(game).entity();
             let conn = 1;
             game.boats
                 .push(Boat::new(95, "oak".into(), Vec3::ZERO, 0.0));
@@ -1495,7 +1754,7 @@ mod tests {
             mobs::{MobEvent, leash::Holder},
             motion::PlayerMotion,
         };
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let at = Vec3::new(0.5, 64.0, 0.5);
             let cow = add_mob(game, 160, "minecraft:cow", at);
             let holder = add_mob(game, 161, "minecraft:sheep", at);
@@ -1528,7 +1787,7 @@ mod tests {
             take_one_lead(game, at);
 
             // Neither does `Entity.dropAllLeashConnections`, which calls it for a player's mobs.
-            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let player = add_guest(game).entity();
             let motion = PlayerMotion::new(game.motion, at).unwrap();
             let hub = &mut game.lan.as_mut().unwrap().hub;
             hub.update_guest(1, |g| {
@@ -1576,20 +1835,21 @@ mod tests {
             boats::Boat,
             minecarts::{CartKind, Minecart},
         };
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             lay_floor(game);
             let at = Vec3::new(0.5, 64.0, 0.5);
             let rider = add_mob(game, 100, "minecraft:zombie", at);
-            // On top of every mob with no rule of its own, the floor beside it free or not: an
-            // `Animal` and a strider included, whose vanilla searches mobs don't use yet.
-            for (id, name, height) in [
-                (101, "minecraft:cow", 1.4),
-                (102, "minecraft:strider", 1.7),
-                (103, "minecraft:spider", 0.9),
-                (104, "minecraft:happy_ghast", 4.0),
+            // Beside an animal and ahead of a strider, by their own searches
+            // along the mob rider's facing; on top of a mob with no rule of
+            // its own, and of a happy ghast.
+            for (id, name, expected) in [
+                (101, "minecraft:cow", [-0.5, 64.0, 0.5]),
+                (102, "minecraft:strider", [0.5, 64.0, 1.5]),
+                (103, "minecraft:spider", [0.5, 64.0 + 0.9, 0.5]),
+                (104, "minecraft:happy_ghast", [0.5, 64.0 + 4.0, 0.5]),
             ] {
                 let vehicle = add_mob(game, id, name, at);
-                assert_near(get_off(game, rider, vehicle), [0.5, 64.0 + height, 0.5]);
+                assert_near(get_off(game, rider, vehicle), expected);
             }
             // At a right-handed rider's right, `(1.3964844 + 0.6 + 1e-5) / 2` from a horse's centre.
             let index = game.mobs.iter().position(|m| m.id == 100).unwrap();
@@ -1615,10 +1875,10 @@ mod tests {
             minecarts::{CartKind, Minecart},
         };
         use horizon_client::motion::PlayerMotion;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             lay_floor(game);
             let at = Vec3::new(0.5, 64.0, 0.5);
-            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let player = add_guest(game).entity();
             let motion = PlayerMotion::new(game.motion, at).unwrap();
             let hub = &mut game.lan.as_mut().unwrap().hub;
             hub.update_guest(1, |g| g.motion = Some(Box::new(motion)))
@@ -1658,10 +1918,10 @@ mod tests {
     fn a_player_gets_off_along_their_own_yaw_on_their_turn_or_not() {
         use super::super::boats::Boat;
         use horizon_client::motion::PlayerMotion;
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             lay_floor(game);
             let at = Vec3::new(0.5, 64.0, 0.5);
-            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let player = add_guest(game).entity();
             let motion = PlayerMotion::new(game.motion, at).unwrap();
             let hub = &mut game.lan.as_mut().unwrap().hub;
             hub.update_guest(1, |g| {
@@ -1696,13 +1956,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn dismount_location_answers_without_a_ride_or_a_live_handle() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             let at = Vec3::new(0.5, 64.0, 0.5);
             let cow = add_mob(game, 130, "minecraft:cow", at);
             let rider = add_mob(game, 131, "minecraft:zombie", at);
             let living = LivingRef::new(rider);
             // Nothing rides a player: the top of its box.
-            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let player = add_guest(game).entity();
             let [_, [_, top, _]] = game.entity_bounding_box(player).unwrap();
             let [x, _, z] = game.entity_position(player).unwrap();
             assert_eq!(player.dismount_location(game, living), Some([x, top, z]));
@@ -1746,7 +2006,7 @@ mod tests {
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
+            with_game(|game| {
                 game.options.dedicated = Some(Vec::new());
                 lay_floor(game);
                 let registry = game.pack.assets.registry;
@@ -1790,8 +2050,9 @@ mod tests {
                 assert!(!cow.detach_leash(game, false));
                 assert!(cow.leash_to(game, holder));
                 assert!(cow.detach_leash(game, true));
-                // At the cow's feet, on top of the pig it was taken off.
-                take_one_lead(game, Vec3::new(0.5, 64.0 + f64::from(0.9_f32), 0.5));
+                // At the cow's feet, beside the pig it was taken off: the
+                // dismount setdown `stopRiding` leaves it at.
+                take_one_lead(game, Vec3::new(-0.5, 64.0, 0.5));
                 assert_eq!(*unleashed.lock().unwrap(), 2);
 
                 // A boat is leashable too, and a player is not.
@@ -1807,7 +2068,7 @@ mod tests {
                 take_one_lead(game, at);
 
                 // A player holds it by UUID, whether in the hub's record or on their own turn.
-                let player = super::super::native_player_death::tests::add_guest(game).entity();
+                let player = add_guest(game).entity();
                 assert!(cow.leash_to(game, player));
                 assert_eq!(cow.leash_holder(game), Some(LeashHolder::Entity(player)));
                 assert!(!player.leash_to(game, cow));
@@ -1850,7 +2111,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn mount_rejects_cycles_and_respects_cooldown_unless_forced() {
-        super::super::native_entity_refs::tests::with_game(|game| {
+        with_game(|game| {
             for id in [30, 31, 32] {
                 let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
                 game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
@@ -1871,6 +2132,164 @@ mod tests {
             assert!(!game.start_riding_target(Target::Mob(30), Target::Mob(32), false));
             assert!(game.start_riding_target(Target::Mob(30), Target::Mob(32), true));
             assert_eq!(game.mobs[0].extra.mount, Some(32));
+        });
+    }
+
+    struct DeclareVehicle(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[mod_api::__subscriptions]
+    impl Hooks for DeclareVehicle {
+        fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+            r.declare_general_entity(
+                "vehicle",
+                mod_api::GeneralEntityCategory::Misc,
+                0.8,
+                1.9,
+                mod_api::GeneralSavePolicy::Save,
+                true,
+                8,
+                3,
+                1,
+                &[],
+            )
+            .unwrap();
+        }
+
+        fn entity_mount(&self, _: &mut dyn ServerHost, event: &mut EntityMountEvent<'_>) -> Flow {
+            self.0.lock().unwrap().push(event.vehicle_kind.to_owned());
+            Flow::Continue
+        }
+    }
+
+    fn general_row(id: u32, slot: usize) -> crate::game::general::GeneralRow {
+        crate::game::general::GeneralRow {
+            id,
+            uuid: [9, 9, 9, 9],
+            join: horizon_client::join_seq::JoinSeq::UNJOINED,
+            type_slot: slot,
+            position: Vec3::new(0.5, 64.0, 0.5),
+            previous: Vec3::new(0.5, 64.0, 0.5),
+            velocity: Vec3::ZERO,
+            rotation: [0.0, 0.0],
+            previous_rotation: [0.0, 0.0],
+            age: 0,
+            dimensions_override: None,
+            render_bounds_override: None,
+            pickable_override: None,
+            fall_distance: 0.0,
+            payload_version: 1,
+            payload_bytes: Vec::new(),
+            custom_name: None,
+            custom_name_visible: false,
+            mount: None,
+            vehicle_order: 0,
+            boarding_cooldown: 0,
+            attachment_lifetime: Default::default(),
+            base: Default::default(),
+        }
+    }
+
+    /// A declared general entity is a seat vehicle: its declared dimensions
+    /// seat the player, a mob mounts it, the root walk follows through it to
+    /// the mob under it, and the dimension/render-bounds setters refuse bad
+    /// values without writing.
+    #[test]
+    #[ignore = "daily"]
+    fn general_vehicle_seat_boarding_root_and_setters() {
+        mod_platform::__private::initialize()
+            .expect("test registration requires the mod API runtime");
+        let _phase =
+            mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Registration);
+        let kinds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "testvehicle",
+            Box::new(DeclareVehicle(kinds.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                let slot = crate::game::general::general_type_catalog()
+                    .slot("testvehicle:vehicle")
+                    .expect("the fixture declared the vehicle type");
+                game.resident_entities
+                    .general
+                    .rows
+                    .push(general_row(9001, slot));
+                // Declared dimensions seat a rider.
+                let seat = game.seat(9001).expect("a general row is a seat vehicle");
+                assert_eq!((seat.width, seat.height), (0.8, 1.9));
+                // The player boards; a mob under the row makes it an intermediate.
+                assert!(game.start_riding_target(Target::Player, Target::General(9001), true));
+                assert_eq!(game.riding, Some(9001));
+                let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                for id in [9002, 9003] {
+                    game.mobs.push(Mob::new(id, pig.clone(), Vec3::ZERO, 0.0));
+                }
+                game.resident_entities.general.rows[0].mount = Some(9002);
+                game.resident_entities.general.mount_writes += 1;
+                // A mob mounts the general vehicle, and the root walk follows
+                // mob -> general -> mob instead of stopping at the general row.
+                assert!(game.start_riding_target(Target::Mob(9003), Target::General(9001), true));
+                assert_eq!(
+                    game.mobs.iter().find(|m| m.id == 9003).unwrap().extra.mount,
+                    Some(9001)
+                );
+                assert_eq!(
+                    game.native_root_vehicle_id(9003, Target::Mob(9003)),
+                    Some(9002),
+                    "the root walk stops at the general intermediate"
+                );
+                // The row's passenger counts for admission: a second rider is
+                // refused without force, and the mount hook named the
+                // registered type.
+                assert!(
+                    game.seated_passengers(9001)
+                        .iter()
+                        .any(|&(_, id, _)| id == 9003),
+                    "the general row counts its passenger"
+                );
+                assert_eq!(
+                    game.native_vehicle_kind(9001),
+                    "testvehicle:vehicle",
+                    "mount events carry the registered type"
+                );
+                game.mobs.push(Mob::new(9004, pig.clone(), Vec3::ZERO, 0.0));
+                assert!(
+                    !game.start_riding_target(Target::Mob(9004), Target::General(9001), false),
+                    "the seat already holds a passenger"
+                );
+                assert!(game.start_riding_target(Target::Mob(9004), Target::General(9001), true));
+                assert!(
+                    kinds
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|kind| kind == "testvehicle:vehicle"),
+                    "entity_mount heard the registered type: {:?}",
+                    kinds.lock().unwrap()
+                );
+                // Setters write valid values and refuse invalid ones whole.
+                let vehicle = game.entity(9001).expect("the row resolves");
+                assert!(game.entity_set_dimensions(vehicle, 2.0, 3.0));
+                assert_eq!(game.seat(9001).unwrap().height, 3.0);
+                assert!(!game.entity_set_dimensions(vehicle, -1.0, 3.0));
+                assert!(!game.entity_set_dimensions(vehicle, f64::NAN, 3.0));
+                assert_eq!(game.seat(9001).unwrap().height, 3.0, "a refusal wrote");
+                assert!(game.entity_set_render_bounding_box(
+                    vehicle,
+                    Some([[-1.0, 0.0, -1.0], [1.0, 2.0, 1.0]])
+                ));
+                assert!(!game.entity_set_render_bounding_box(
+                    vehicle,
+                    Some([[1.0, 0.0, 0.0], [-1.0, 2.0, 1.0]])
+                ));
+                assert!(!game.entity_set_dimensions(
+                    EntityRef::new(vehicle.epoch(), 9999),
+                    1.0,
+                    1.0
+                ));
+            });
         });
     }
 }

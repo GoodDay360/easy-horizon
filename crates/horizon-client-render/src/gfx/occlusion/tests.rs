@@ -177,6 +177,36 @@ fn frames_never_wait_and_partial_updates_open_at_once() {
     assert!(!o.contains((2, 1, 0)));
 }
 
+/// Sections that only closed leave a search due for later; anything that
+/// opened, or a step to another section, starts one at once.
+#[test]
+fn only_closed_sections_leave_the_next_search_for_later() {
+    let mut o = Occlusion::new(0, 4);
+    let camera = at((0, 1, 0));
+    o.set((2, 1, 0), 0);
+    o.settle(camera, 3);
+    o.set((1, 1, 0), 0);
+    let due = o.search_with_edits();
+    o.rested = Instant::now() + Duration::from_secs(3600);
+    o.update(camera, 3);
+    assert_eq!(o.started + 1, due, "a closed section waits");
+    o.rested = Instant::now();
+    o.update(camera, 3);
+    assert_eq!(o.started, due, "until the wait is over");
+    o.settle(camera, 3);
+    o.set((1, 0, 0), 0);
+    let due = o.search_with_edits();
+    o.rested = Instant::now() + Duration::from_secs(3600);
+    o.set((2, 1, 0), ALL_VISIBLE);
+    o.update(camera, 3);
+    assert_eq!(o.started, due, "an opened one does not");
+    o.settle(camera, 3);
+    o.set((1, 1, 1), 0);
+    o.update(at((1, 1, 0)), 3);
+    assert!(o.is_current() || o.running.is_some());
+    assert!(!o.dirty, "another section does not either");
+}
+
 #[test]
 fn a_graph_that_lost_the_camera_culls_nothing() {
     let mut o = Occlusion::new(0, 4);
@@ -733,6 +763,33 @@ fn vertical_clamping_bounds_height_and_reaches_open_sky() {
         !cave.contains((0, 10, 0)),
         "enclosed cave does not see the sky"
     );
+}
+
+/// #21432: a search whose snapshot predates the tall columns streaming in
+/// clamps its box below them; when such a column lands above the clamped
+/// top, the partial update cannot seed it, so the graph is dropped (every
+/// section visible) until a fresh search lands, instead of hiding the
+/// geometry behind the sky flag.
+#[test]
+fn a_section_arriving_above_the_clamped_top_drops_the_stale_graph() {
+    let mut o = Occlusion::new(0, 24);
+    for (dx, dy, dz) in STEPS {
+        o.set((dx, 1 + dy, dz), 0);
+    }
+    o.settle(at((0, 1, 0)), 4);
+    assert!(
+        !o.contains((1, 10, 0)),
+        "nothing above the enclosed cave shows yet"
+    );
+    let generation = o.generation();
+    // A tall amplified peak meshes in above the clamped top.
+    o.set((1, 10, 0), 0);
+    o.update(at((0, 1, 0)), 4);
+    assert!(
+        o.contains((1, 10, 0)),
+        "the late peak is kept until a fresh search judges it"
+    );
+    assert_ne!(o.generation(), generation, "the answer changed");
 }
 
 /// `contains` over the columns `radius` + 3 around `from`, from two

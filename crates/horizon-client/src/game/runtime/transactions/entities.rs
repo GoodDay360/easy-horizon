@@ -51,11 +51,11 @@ pub(super) struct EntityJournal {
 /// A removal waiting for the root commit.
 enum Removal {
     /// The mob is marked already; a killed one's effects that act on removal wait.
-    Mob {
-        id: u32,
-        killed: bool,
+    Mob { id: u32, killed: bool },
+    Other {
+        entity: EntityRef,
+        reason: mod_api::LeaveReason,
     },
-    Other(EntityRef),
 }
 
 /// What mods are told of entities joining and leaving, held while a transaction is open.
@@ -250,6 +250,11 @@ impl Game<'_> {
     pub(in crate::game) fn removal_pending(&self, target: &Target) -> bool {
         self.removal_pending_in(self.dim, target)
     }
+    /// Whether no transaction is open and no root commit is being told, so
+    /// [`Self::removal_pending_in`] answers false for every target.
+    pub(in crate::game) fn no_removal_pending(&self) -> bool {
+        self.transactions.is_empty() && self.transactions.committing.is_empty()
+    }
     /// [`Self::removal_pending`] of the entity in `dimension`, parked or not: the transactions
     /// stay with the game when a level is swapped out.
     pub(in crate::game) fn removal_pending_in(&self, dimension: Dim, target: &Target) -> bool {
@@ -257,7 +262,7 @@ impl Game<'_> {
         let open = self.transactions.iter().any(|level| {
             level.dimension == Some(dimension)
                 && (level.lifetimes.removals.iter())
-                    .any(|removal| matches!(removal, Removal::Other(e) if Some(e.id()) == id))
+                    .any(|removal| matches!(removal, Removal::Other { entity, .. } if Some(entity.id()) == id))
         });
         // A commit's removals wait for its joins to be told: its entities read as gone until then.
         open || (self.transactions.committing.iter()).any(|commit| {
@@ -285,7 +290,14 @@ impl Game<'_> {
                 }
                 level.lifetimes.removals.push(Removal::Mob { id, killed });
             }
-            _ => level.lifetimes.removals.push(Removal::Other(entity)),
+            _ => level.lifetimes.removals.push(Removal::Other {
+                entity,
+                reason: if killed {
+                    mod_api::LeaveReason::Killed
+                } else {
+                    mod_api::LeaveReason::Discarded
+                },
+            }),
         }
         true
     }
@@ -304,7 +316,7 @@ impl Game<'_> {
         let removed: Vec<u32> = (journal.removals.iter())
             .map(|removal| match removal {
                 Removal::Mob { id, .. } => *id,
-                Removal::Other(entity) => entity.id(),
+                Removal::Other { entity, .. } => entity.id(),
             })
             .collect();
         let dimension = self.dim;
@@ -390,9 +402,14 @@ impl Game<'_> {
                     }
                     // As `remove_mob_now` does outside a transaction: the leave is told at
                     // the removal, here the root commit's.
-                    self.native_entity_left(id);
+                    let reason = if killed {
+                        mod_api::LeaveReason::Killed
+                    } else {
+                        mod_api::LeaveReason::Discarded
+                    };
+                    self.native_entity_left(id, reason);
                 }
-                Removal::Other(entity) => {
+                Removal::Other { entity, reason } => {
                     // The commit lists the entity as removed until now, so the handle resolves
                     // only while it is marked as being removed. `remove_target_now` records the
                     // removal (`persist.removals`) before any callback runs: what a callback
@@ -401,7 +418,7 @@ impl Game<'_> {
                     // this one set is put back as it was.
                     let outer = self.set_removing(Some(entity.id()));
                     if let Some(target) = self.native_entity_target(entity) {
-                        self.remove_target_now(entity, target);
+                        self.remove_target_now(entity, target, reason);
                     }
                     self.set_removing(outer);
                 }
@@ -463,11 +480,14 @@ impl Game<'_> {
             self.ominous_spawners,
             self.resident_entities.knots,
         );
-        if let Some(id) = (self.dragon.as_ref())
+        let dragon_ids: Vec<_> = self
+            .dragon
+            .iter()
             .filter(|dragon| added(dragon.id, dragon.join_seq()))
             .map(|dragon| dragon.id)
-        {
-            self.discard_resident_dragon();
+            .collect();
+        for id in dragon_ids {
+            self.remove_resident_dragon(id);
             gone.push(id);
         }
         if let Some(id) = (self.hook.as_ref())

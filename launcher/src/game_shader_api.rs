@@ -3,10 +3,12 @@
 //! installed are separate builds, and instances can play different games, so a registry shader
 //! pack is offered, checked and marked by the lines of the game it is for, never by the line
 //! this launcher was built with (#17527).
+use crate::browser::horizon::wasm::Target;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,10 +30,23 @@ const RETRY: Duration = Duration::from_secs(60);
 /// The most a game's answer may hold; the Nightly's is under 100 bytes. Past it, no answer.
 const MAX_REPLY: usize = 64 * 1024;
 
-/// The game folder an operation is on and the lines of that folder's game. No folder: every
+/// The folder, its shader lines and its lazy Wasm compatibility snapshot. No folder: every
 /// folder's operations go by these lines (a test's game). The last one is an installed game that
-/// didn't say its lines, the launcher's own line standing in ([`said`]).
-type Current = (Option<PathBuf>, Vec<String>, Option<Game>);
+/// could not be played or did not say its lines, the launcher's own line standing in ([`said`]).
+type Current = (Option<PathBuf>, Vec<String>, Rc<Target>, Option<Game>);
+
+/// Only workers may open SDK records or read cached calls.
+pub(crate) fn wasm_target() -> Option<Rc<Target>> {
+    if DRAWS.with(std::cell::Cell::get) {
+        return None;
+    }
+    OPERATION.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map(|(_, _, target, _)| target.clone())
+    })
+}
 
 thread_local! {
     /// What the operation running on this thread is for ([`for_home`]).
@@ -60,6 +75,7 @@ impl Drop for Operation {
 /// modpack into its own profile) it goes by its own folder's game until it ends, and the outer
 /// one's game comes back. A game that gave no answer before is asked again first (off the
 /// window's thread), so what the operation picks goes by its answer once it gives one.
+/// A folder without an instance uses the launcher's default game.
 pub fn for_home(home: &Path) -> Operation {
     let same = OPERATION.with(|current| {
         let current = current.borrow();
@@ -70,8 +86,32 @@ pub fn for_home(home: &Path) -> Operation {
     if same {
         return Operation { outer: None };
     }
-    let (lines, unsaid) = of_game(version_of(home), true);
-    begin((Some(home.to_owned()), lines, unsaid))
+    let (version, blocked) = crate::instances::list()
+        .into_iter()
+        .find(|instance| instance.home == home)
+        .map_or_else(
+            || (crate::backend::resolve_version(None).ok(), None),
+            |instance| version_of(&instance),
+        );
+    let (lines, unsaid) = of_game(version.clone(), true);
+    begin((
+        Some(home.to_owned()),
+        lines,
+        Rc::new(Target::new(version)),
+        blocked.or(unsaid),
+    ))
+}
+
+/// [`for_home`], going by installed build `tag` instead of the one the folder's instance plays:
+/// what its mods will meet once it moves there.
+pub(crate) fn for_build(home: &Path, tag: &str) -> Operation {
+    let (lines, unsaid) = of_game(Some(tag.to_owned()), true);
+    begin((
+        Some(home.to_owned()),
+        lines,
+        Rc::new(Target::new(Some(tag.to_owned()))),
+        unsaid,
+    ))
 }
 
 fn begin(operation: Current) -> Operation {
@@ -80,11 +120,10 @@ fn begin(operation: Current) -> Operation {
 }
 
 /// The shader API lines served by the game the running operation is for ([`for_home`]); outside
-/// one, by the game the selected instance plays. With no game installed yet, or one that
-/// doesn't say, the line this launcher's own build serves; a shader pack is not installed by
-/// that line for a game that is installed ([`said`]).
+/// one, by the game the selected instance plays. When no playable game answers, previews use
+/// the line this launcher's own build serves. Installs check the answer separately ([`said`]).
 pub fn served() -> Vec<String> {
-    if let Some((_, lines, _)) = OPERATION.with(|current| current.borrow().clone()) {
+    if let Some((_, lines, ..)) = OPERATION.with(|current| current.borrow().clone()) {
         return lines;
     }
     of_game(
@@ -95,9 +134,9 @@ pub fn served() -> Vec<String> {
 }
 
 /// Whether the installed game the running operation is for (outside one, the selected
-/// instance's) said its lines itself. One that didn't (it was slow, failed, or is too old to
-/// say) is not taken to serve the launcher's own line: a shader pack picked by that line could
-/// replace one the game runs with one it refuses. The next operation asks that game again.
+/// instance's) said its lines itself. Install requires an answer when an installed game is
+/// configured, even if it cannot currently be played: a shader pack picked by the launcher's
+/// own line could replace one the game runs with one it refuses.
 pub fn said() -> Result<(), String> {
     let unsaid = OPERATION
         .with(|current| {
@@ -107,12 +146,8 @@ pub fn said() -> Result<(), String> {
                 .map(|(.., unsaid)| unsaid.is_some())
         })
         .unwrap_or_else(|| {
-            of_game(
-                crate::instances::selected().resolve_version(None).ok(),
-                false,
-            )
-            .1
-            .is_some()
+            let (version, blocked) = version_of(&crate::instances::selected());
+            blocked.is_some() || of_game(version, false).1.is_some()
         });
     match unsaid {
         true => Err("the installed game didn't say which shader API it serves. Try again".into()),
@@ -120,16 +155,18 @@ pub fn said() -> Result<(), String> {
     }
 }
 
-/// The installed version the instance playing in `home` plays. A folder no instance plays in
-/// yet (a modpack's profile being installed) gets the launcher's version, as a new instance
-/// does.
-fn version_of(home: &Path) -> Option<String> {
-    match crate::instances::list()
-        .into_iter()
-        .find(|i| i.home == home)
-    {
-        Some(instance) => instance.resolve_version(None).ok(),
-        None => crate::backend::resolve_version(None).ok(),
+/// The version the instance can play, or its configured installed game if Play is blocked.
+fn version_of(instance: &crate::instances::Instance) -> (Option<String>, Option<Game>) {
+    match instance.resolve_version(None) {
+        Ok(tag) => (Some(tag), None),
+        Err(_) => {
+            let installed = crate::backend::installed();
+            let settings = crate::backend::Settings::load();
+            let blocked = instance
+                .installed_version(&installed, settings.selected.as_deref())
+                .map(|tag| game_of(&tag));
+            (None, blocked)
+        }
     }
 }
 
@@ -443,8 +480,13 @@ pub mod tests {
 
     /// Runs `run` as an operation on a game that serves the shader API lines `lines`.
     pub fn with_game<T>(lines: &[&str], run: impl FnOnce() -> T) -> T {
+        with_target(lines, Rc::default(), run)
+    }
+
+    /// [`with_game`] for the installed version `target`.
+    pub(crate) fn with_target<T>(lines: &[&str], target: Rc<Target>, run: impl FnOnce() -> T) -> T {
         let lines = lines.iter().map(|line| (*line).to_owned()).collect();
-        let _game = begin((None, lines, None));
+        let _game = begin((None, lines, target, None));
         run()
     }
 
@@ -475,6 +517,7 @@ pub mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn reads_the_lines_a_game_says_it_serves() {
         // The Nightly of 2026-11-13 (9f42064c11) and a game from main after #15886.
         let nightly =
@@ -540,6 +583,7 @@ pub mod tests {
     /// an operation off the window's thread, and anywhere once [`RETRY`] has passed; its later
     /// answer is kept and the window told. Meanwhile an operation on it installs no shader pack.
     #[test]
+    #[ignore = "daily"]
     fn a_game_that_gave_no_answer_is_asked_again() {
         // Not installed here: no other test asks this version.
         let tag = "nightly-2026-11-18-quiet";
@@ -567,7 +611,7 @@ pub mod tests {
 
         {
             let lines = vec![horizon_shader_api::API.to_owned()];
-            let _quiet = begin((Some("folder".into()), lines, Some(key)));
+            let _quiet = begin((Some("folder".into()), lines, Rc::default(), Some(key)));
             assert!(said().is_err());
         }
         assert!(with_game(&["0.1"], said).is_ok());

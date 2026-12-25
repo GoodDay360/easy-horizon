@@ -15,6 +15,7 @@ use super::external::{DisplacementPrepare, Near, TerrainLayers};
 use super::native_post::kept::StageReads;
 use super::native_post::trace::{TerrainTrace, TraceShape, Traced};
 use super::native_post::{NativeFrame, NativePost, present_constants};
+use super::surface_setup::mesh_shader;
 use super::wgsl_prefix::{TERRAIN, prefixed, section};
 
 const PREFIX: &str = "horizon_terrain_";
@@ -36,6 +37,7 @@ fn horizon_material_fogged(color: vec4<f32>, spherical: f32, cylindrical: f32) -
 // alpha cuts the holes; else the texture's own alpha does, as on Horizon's terrain, and the
 // returned alpha is only translucent terrain's opacity.
 override horizon_material_coverage_pack: bool = false;
+override horizon_material_translucent_coverage_pack: bool = false;
 fn horizon_material_covers(in: HorizonMaterialOut, color: vec4<f32>, cutoff: f32) -> bool {
     if horizon_material_coverage_pack {
         return color.a >= cutoff;
@@ -195,7 +197,7 @@ fn horizon_material_color(in: HorizonMaterialOut, translucent: bool) -> vec4<f32
     let normal = select(horizon_material_normal(in.position), in.normal,
         dot(in.normal, in.normal) > 0.5);
     horizon_material_face_normal = normal;
-    horizon_surface = vec4<f32>(0.0);
+@surface_reset@
     let tangent = horizon_material_tangent(in.base, in.uv, normal);
     let out = material(MaterialInput(vec4(horizon_line_in(albedo.rgb), albedo.a),
         vec4(horizon_line_in(tint), 1.0), horizon_line_in(vec3(horizon_look_shade(code))).x,
@@ -229,17 +231,17 @@ struct HorizonMaterialSolid {
     // The surface target's data: `set_surface`'s, then the fragment's depth, which the post
     // stage's `surface_at` compares with the final depth.
     // Its four floats' bits (`SURFACE_FORMAT` is an integer format).
-    @location(1) surface: vec4<u32>,
+    @location(1) surface: vec4<u32>,@albedo_out@
 }
 struct HorizonMaterialMsaa {
     @location(0) color: vec4<f32>,
     @location(1) surface: vec4<u32>,
-    @builtin(sample_mask) coverage: u32,
+    @builtin(sample_mask) coverage: u32,@albedo_out@
 }
 var<private> horizon_material_coverage: u32;
 @fragment fn horizon_material_fs_msaa(in: HorizonMaterialOut) -> HorizonMaterialMsaa {
     let solid = horizon_material_solid_sampled(in, true);
-    return HorizonMaterialMsaa(solid.color, solid.surface, horizon_material_coverage);
+    return HorizonMaterialMsaa(solid.color, solid.surface, horizon_material_coverage@msaa_return@);
 }
 @fragment fn horizon_material_fs_solid(in: HorizonMaterialOut) -> HorizonMaterialSolid {
     // `[displacement]`'s grid draws these pixels.
@@ -262,12 +264,10 @@ fn horizon_material_solid_sampled(in: HorizonMaterialOut, multisampled: bool) ->
             horizon_material_coverage_pack);
         horizon_material_coverage = horizon_terrain_cutout_coverage(alpha, (in.layer & 0x8000u) != 0u);
     } else if !horizon_material_covers(in, color, 0.5) && (in.layer & 0x8000u) == 0u { discard; }
-    if horizon_surface.w == 0.0 {
-        set_surface(horizon_material_face_normal, 0.0, 0.0);
-    }
+@surface_unset@
     var out: HorizonMaterialSolid;
     out.color = horizon_material_fogged(vec4(color.rgb, 1.0), in.spherical, in.cylindrical);
-    out.surface = bitcast<vec4<u32>>(vec4(horizon_surface.xyz, in.clip.z));
+@surface_write@
     return out;
 }
 // The solid terrain's depth pre-pass (`DepthPipelines`): the solid entries' own cuts without
@@ -280,17 +280,22 @@ fn horizon_material_solid_sampled(in: HorizonMaterialOut, multisampled: bool) ->
     if horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a < 0.5 && (in.layer & 0x8000u) == 0u {
         discard;
     }
-    return HorizonMaterialSolid(vec4(0.0), vec4(0u));
+    return HorizonMaterialSolid(vec4(0.0), vec4(0u)@depth_solid@);
 }
 @fragment fn horizon_material_fs_depth_msaa(in: HorizonMaterialOut) -> HorizonMaterialMsaa {
     let alpha = horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a;
     let coverage = horizon_terrain_cutout_coverage(alpha, (in.layer & 0x8000u) != 0u);
-    return HorizonMaterialMsaa(vec4(0.0), vec4(0u), coverage);
+    return HorizonMaterialMsaa(vec4(0.0), vec4(0u), coverage@depth_msaa@);
 }
-@fragment fn horizon_material_fs_translucent(in: HorizonMaterialOut) -> @location(0) vec4<f32> {
+@translucent_struct@@fragment fn horizon_material_fs_translucent(in: HorizonMaterialOut) -> @translucent_out@ {
+    // Under `translucent_coverage = engine` (or `coverage = engine` when unset) the texture's
+    // alpha cuts: before the material, which would shade the texel for nothing.
+    if !horizon_material_translucent_coverage_pack && horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a < 0.01 {
+        discard;
+    }
     let color = horizon_material_faded(in, horizon_material_color(in, true));
-    if !horizon_material_covers(in, color, 0.01) { discard; }
-    return horizon_material_fogged(color, in.spherical, in.cylindrical);
+    if horizon_material_translucent_coverage_pack && color.a < 0.01 { discard; }
+@translucent_return@
 }
 ";
 
@@ -345,6 +350,100 @@ const DISPLACED_ENTRIES: &str = "
 }
 ";
 
+/// Conservative per-vertex output-memory footprint of `HorizonMaterialOut` (15 varyings + clip
+/// position at 16-byte slot alignment = 256 bytes/vertex). Used with
+/// `MeshShaderConfig::fits_output` so 8- and 16-quad slices fit the 32 KiB `EXT_mesh_shader`
+/// guaranteed minimum while 32-quad slices cleanly skip building pack mesh pipelines.
+pub const HORIZON_MATERIAL_WIRE_BYTES: u32 = 256;
+
+/// Renderer-owned direct `@mesh` entry point appended ONLY to the separate mesh-variant shader
+/// module of a v0.2 `[material]` stage (leaving the legacy vertex/fragment module byte-identical).
+///
+/// Uses 1 lane per vertex (`@workgroup_size($MESH_WG_SIZE)` where `$MESH_WG_SIZE = slice_quads * 4`)
+/// and calls the exact same `horizon_terrain_section_corner` -> `horizon_material_corner` path as
+/// `horizon_material_vs_section_flat` for bit-exact parity across packed, wide, and spill quads.
+const MESH_ENTRIES: &str = "
+@group(2) @binding(0) var<storage, read> horizon_mesh_active_slices: array<vec4<u32>>;
+@group(2) @binding(1) var<uniform> horizon_mesh_draw: vec4<u32>;
+@group(2) @binding(2) var<storage, read> horizon_mesh_draw_meta: array<u32>;
+
+struct horizon_MaterialMeshPrimitive {
+    @builtin(triangle_indices) indices: vec3<u32>,
+}
+
+struct horizon_MaterialMeshOutput {
+    @builtin(vertex_count) vertex_count: u32,
+    @builtin(primitive_count) primitive_count: u32,
+    @builtin(vertices) vertices: array<HorizonMaterialOut, $MAX_VERTICES>,
+    @builtin(primitives) primitives: array<horizon_MaterialMeshPrimitive, $MAX_PRIMITIVES>,
+}
+var<workgroup> horizon_mesh_out: horizon_MaterialMeshOutput;
+
+fn horizon_mesh_slice_meta(wg: vec3<u32>) -> vec3<u32> {
+    let is_cutout = horizon_mesh_draw.x == 2u;
+    let total_slices = select(horizon_mesh_draw_meta[3], horizon_mesh_draw_meta[7], is_cutout);
+    let wg_stride = select(horizon_mesh_draw_meta[8], horizon_mesh_draw_meta[9], is_cutout);
+    let slice_base = select(0u, horizon_mesh_draw_meta[10], is_cutout);
+    let local_slice = wg.y * wg_stride + wg.x;
+    return vec3<u32>(local_slice, total_slices, slice_base);
+}
+
+@mesh(horizon_mesh_out) @workgroup_size($MESH_WG_SIZE)
+fn horizon_material_ms(
+    @builtin(local_invocation_index) lane: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let sm = horizon_mesh_slice_meta(wg);
+    if sm.x >= sm.y {
+        if lane == 0u {
+            horizon_mesh_out.vertex_count = 0u;
+            horizon_mesh_out.primitive_count = 0u;
+        }
+        return;
+    }
+
+    let slice = horizon_mesh_active_slices[sm.z + sm.x];
+    let base_vertex = slice.x;
+    let quad_count = slice.y;
+    let vertex_count = quad_count * 4u;
+    if lane == 0u {
+        horizon_mesh_out.vertex_count = vertex_count;
+        horizon_mesh_out.primitive_count = quad_count * 2u;
+    }
+
+    if lane < vertex_count {
+        let v = base_vertex + lane;
+        let s = horizon_terrain_section_corner(v);
+        horizon_mesh_out.vertices[lane] = horizon_material_corner(s, v, horizon_corner_origin(s));
+    }
+
+    if lane < quad_count {
+        let v_out = lane * 4u;
+        let p_out = lane * 2u;
+        horizon_mesh_out.primitives[p_out].indices = vec3<u32>(v_out, v_out + 1u, v_out + 2u);
+        horizon_mesh_out.primitives[p_out + 1u].indices = vec3<u32>(v_out, v_out + 2u, v_out + 3u);
+    }
+}
+";
+
+fn mesh_entries(config: mesh_shader::MeshShaderConfig) -> String {
+    let max_vertices = config.max_vertices();
+    let max_primitives = config.max_primitives();
+    MESH_ENTRIES
+        .replace("$MAX_VERTICES", &max_vertices.to_string())
+        .replace("$MAX_PRIMITIVES", &max_primitives.to_string())
+        .replace("$MESH_WG_SIZE", &max_vertices.to_string())
+}
+
+/// What a material stage's direct mesh-shader pipelines are built against: the store's slice
+/// geometry, hardware output-memory budget, and per-page group 2 bind group layout.
+#[derive(Clone)]
+pub struct MeshShape {
+    pub config: mesh_shader::MeshShaderConfig,
+    pub max_mesh_output_memory_size: u32,
+    pub page_bind_group_layout: wgpu::BindGroupLayout,
+}
+
 /// What the material's displaced pipeline is built against: `[displacement]`'s values and
 /// its group 1.
 pub struct DisplacedShape<'a> {
@@ -368,6 +467,9 @@ pub struct TerrainShape<'a> {
     /// The world target's colour format, and whether it holds linear light (`linear_blend`).
     pub format: wgpu::TextureFormat,
     pub linear: bool,
+    /// What the hand draws on over the finished frame (`OutputFrame::overlay_format`): an entity
+    /// stage's hand pipeline is built in it.
+    pub overlay: wgpu::TextureFormat,
     /// The renderer was made with 4x MSAA on (`msaa::Msaa::built`): the pack's solid terrain
     /// gets four-sample pipelines too.
     pub msaa: bool,
@@ -377,6 +479,9 @@ pub struct TerrainShape<'a> {
     /// The pack's material id of each sprite layer with one, as `(layer, id)`
     /// (`Manifest::sprite_materials`).
     pub sprite_materials: &'a [(u32, u32)],
+    /// The block sprite layer of each name of each `[[textures]] sprites` entry, `None` for a
+    /// name no sprite has (`Manifest::sprite_textures`).
+    pub sprite_textures: &'a [Vec<Option<u32>>],
     /// The entities' group 0 (their atlas), for the shadow pass's entity draw and the entity
     /// stage, and the retained block entities' group 1 (their place), for that stage.
     pub entities: &'a wgpu::BindGroupLayout,
@@ -386,8 +491,26 @@ pub struct TerrainShape<'a> {
     pub weather_groups: [&'a wgpu::BindGroupLayout; 2],
     /// The resource packs' LabPBR maps (normals, specular), when they ship any.
     pub pbr: Option<&'a [wgpu::Texture; 2]>,
+    /// The shared atlas's LabPBR paged maps (normals, specular; `paged_maps.rs`), which a pack
+    /// that sets `[entity] entity_maps` reads through `entity_normal_map` and
+    /// `entity_specular_map`; none without the key.
+    pub entity_maps: [Option<&'a wgpu::Texture>; 2],
     /// The arenas' quad looks' group (`looks`), while sections carry them (`looks::wanted`).
     pub looks: Option<&'a wgpu::BindGroupLayout>,
+    /// The direct mesh-shader store's shape, when the renderer has a `MeshTerrain`.
+    pub mesh: Option<&'a MeshShape>,
+    /// The GPU takes draws whose counts it wrote itself (`INDIRECT_EXECUTION`), which
+    /// `[displacement]`'s grid is drawn with. Intel Macs with an older Intel GPU have none.
+    pub indirect: bool,
+}
+
+/// The pack's direct mesh-shader solid terrain pipelines (`MaterialPipelines::mesh`).
+pub struct MaterialMeshPipelines {
+    pub solid: wgpu::RenderPipeline,
+    pub depth: Option<wgpu::RenderPipeline>,
+    pub uses_prepass: bool,
+    /// `solid` without the pre-pass, writing depth itself, where there is one.
+    pub plain: Option<wgpu::RenderPipeline>,
 }
 
 /// The pack's terrain pipelines: solid (with the cutout test) and translucent, for the
@@ -405,6 +528,23 @@ pub struct MaterialPipelines {
     /// and `msaa`'s then test depth equal to what it wrote and don't write it themselves, so
     /// the material shades each pixel once, not once a layer of terrain behind it.
     pub depth: Option<DepthPipelines>,
+    /// There where `depth` is.
+    pub plain: Option<PlainPipelines>,
+    /// Direct mesh-shader solid terrain pipelines, built when `TerrainShape::mesh` is `Some`,
+    /// the pack has no `[vertex]` stage, no `looks`, no `[displacement]`, and fits the mesh
+    /// output budget.
+    pub mesh: Option<MaterialMeshPipelines>,
+}
+
+/// The solid pipelines of a material with a depth pre-pass as they draw without it, testing
+/// and writing depth themselves: the same picture, drawn whichever way is faster
+/// (`prepass_tune`).
+pub struct PlainPipelines {
+    pub solid: wgpu::RenderPipeline,
+    /// The flat draws' solid and translucent, as `MaterialPipelines::flat`.
+    pub flat: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// As `MaterialPipelines::msaa`, there where those are.
+    pub msaa: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
 }
 
 /// The depth pre-pass of a material's solid terrain (`MaterialPipelines::depth`): the solid
@@ -433,8 +573,14 @@ pub struct NativeMaterial {
     /// Built with a `trace` that misses: every device, every frame without the scene.
     pub pipelines: MaterialPipelines,
     pub(super) scene: Option<TerrainTrace>,
-    /// The stage calls `set_surface`: its solid pipelines also write the surface target.
+    /// The stage calls `set_surface` (or a `[material]` surface key is on): its solid pipelines
+    /// also write the surface target.
     pub writes_surface: bool,
+    /// `[material] surface_albedo`: its solid pipelines also write the albedo target.
+    pub writes_albedo: bool,
+    /// `[material] translucent_surface`: its translucent pipelines also write the translucent
+    /// surface target.
+    pub writes_translucent_surface: bool,
     /// `[material] reads`: none without.
     pub(super) kept: Option<StageReads>,
 }
@@ -476,13 +622,13 @@ pub(super) fn terrain_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 /// terrain.wgsl's terrain section (its globals, bindings, sampling, lighting and fog), with
-/// every name it declares prefixed.
+/// every name it declares prefixed, and the world warp's functions it calls.
 fn vanilla_terrain() -> String {
-    prefixed(
+    super::world_warp::with_warp(&prefixed(
         &(super::wgsl_prefix::HDR_LIGHT.to_owned()
             + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")),
         PREFIX,
-    )
+    ))
 }
 
 /// The function `name(layer)`, the value of each sprite layer in `table` and 0 for the rest:
@@ -538,6 +684,98 @@ fn horizon_material_displace(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: v
 /// where OpenGL (GLES 3 semantics) refuses RGBA32F as a render attachment, and integers keep
 /// the packed normal's bits exact.
 pub const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
+
+/// The albedo target (the post stage's `scene_albedo`), `[material] surface_albedo`'s: 64 bits,
+/// x the albedo's rgb and vanilla's ambient occlusion, y block and sky light, 0 and 255 (present).
+/// Unsigned integers for the same reason as `SURFACE_FORMAT`, and 4x MSAA on `Rg32Uint` isn't
+/// guaranteed across devices, so the terrain draws single-sampled under the key.
+pub const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurfaceTargets {
+    pub material: bool,
+    pub albedo: bool,
+    /// `[material] translucent_surface`: the translucent pipelines write a second surface target
+    /// too, of the same layout as the solid one.
+    pub translucent: bool,
+}
+
+pub fn writes_surface(source: &str, targets: SurfaceTargets) -> bool {
+    horizon_shader_api::stages::calls_set_surface(source) || targets.material || targets.albedo
+}
+
+pub(super) fn surface_marks(text: &str, targets: SurfaceTargets) -> String {
+    let packed = targets.material;
+    let albedo = targets.albedo;
+    let field = if albedo {
+        "\n    @location(2) albedo: vec2<u32>,"
+    } else {
+        ""
+    };
+    let reset = format!(
+        "    horizon_surface = {};{}",
+        if packed {
+            "vec4<u32>(0u)"
+        } else {
+            "vec4<f32>(0.0)"
+        },
+        if albedo {
+            "\n    horizon_albedo = vec2<u32>(\n        pack4x8unorm(vec4<f32>(\n            horizon_line_in(albedo.rgb) * horizon_line_in(tint.rgb),\n            horizon_line_in(vec3<f32>(in.tint.a)).x\n        )),\n        pack4x8unorm(vec4<f32>(in.light, 0.0, 1.0)));"
+        } else {
+            ""
+        }
+    );
+    let unset = if packed {
+        "    if horizon_surface.w == 0u {\n        set_surface(horizon_material_face_normal, 0.0, 0.0);\n    }"
+    } else {
+        "    if horizon_surface.w == 0.0 {\n        set_surface(horizon_material_face_normal, 0.0, 0.0);\n    }"
+    };
+    let surface = format!(
+        "    out.surface = {};",
+        if packed {
+            "vec4<u32>(horizon_surface.xyz, bitcast<u32>(in.clip.z))"
+        } else {
+            "bitcast<vec4<u32>>(vec4(horizon_surface.xyz, in.clip.z))"
+        }
+    );
+    let write = format!(
+        "{surface}{}",
+        if albedo {
+            "\n    out.albedo = horizon_albedo;"
+        } else {
+            ""
+        }
+    );
+    // The translucent entry: the colour alone, or with the surface target (never the albedo).
+    let (translucent_struct, translucent_out, translucent_return) = if targets.translucent {
+        (
+            "struct HorizonMaterialTranslucent {\n    @location(0) color: vec4<f32>,\n    \
+             // The solid entries' surface target layout.\n    @location(1) surface: vec4<u32>,\n}\n",
+            "HorizonMaterialTranslucent",
+            format!(
+                "{unset}\n    var out: HorizonMaterialTranslucent;\n    out.color = horizon_material_fogged(color, in.spherical, in.cylindrical);\n{surface}\n    return out;"
+            ),
+        )
+    } else {
+        (
+            "",
+            "@location(0) vec4<f32>",
+            "    return horizon_material_fogged(color, in.spherical, in.cylindrical);".to_owned(),
+        )
+    };
+    let depth = if albedo { ", vec2<u32>(0u)" } else { "" };
+    let msaa = if albedo { ", solid.albedo" } else { "" };
+    text.replace("@translucent_struct@", translucent_struct)
+        .replace("@translucent_out@", translucent_out)
+        .replace("@translucent_return@", &translucent_return)
+        .replace("@albedo_out@", field)
+        .replace("@surface_reset@", &reset)
+        .replace("@surface_unset@", unset)
+        .replace("@surface_write@", &write)
+        .replace("@depth_solid@", depth)
+        .replace("@depth_msaa@", depth)
+        .replace("@msaa_return@", msaa)
+}
 
 /// What a pack whose files name `lit_tint` (`CheckedStage::lit_tint`) has at each mark of the
 /// terrain's shader (`ENTRIES`, `DISPLACED_ENTRIES`, `displace::GRID`), and one that doesn't
@@ -626,12 +864,33 @@ const LIGHT_SOURCE: &str = ", horizon_material_light_tier(in.look), \
 /// `shaded` (`CheckedStage::shaded_tint`), their light-source fields where `light`
 /// (`CheckedStage::light_source`) and `lit_tint` with its varying where `lit`
 /// (`CheckedStage::lit_tint`).
+#[cfg(test)]
 fn shader_source(
     source: &str,
     tags: &[(u32, u32)],
     materials: &[(u32, u32)],
     (vertex, displaced, shaded, light, lit): Inputs,
     linear: bool,
+) -> String {
+    shader_source_with(
+        source,
+        tags,
+        materials,
+        (vertex, displaced, shaded, light, lit),
+        linear,
+        SurfaceTargets::default(),
+    )
+}
+
+/// `shader_source` with the surface target's layout `targets` (`[material] surface_material`
+/// and `surface_albedo`).
+fn shader_source_with(
+    source: &str,
+    tags: &[(u32, u32)],
+    materials: &[(u32, u32)],
+    (vertex, displaced, shaded, light, lit): Inputs,
+    linear: bool,
+    targets: SurfaceTargets,
 ) -> String {
     let shaded = |text: &str| {
         let text = horizon_shader_api::stages::shaded_entries(text, shaded);
@@ -655,7 +914,7 @@ fn shader_source(
         layer_table("horizon_sprite_tags", tags),
         layer_table("horizon_sprite_material", materials),
         section_corner(),
-        shaded(ENTRIES),
+        surface_marks(&shaded(ENTRIES), targets),
         super::displace::RELIEF,
         if displaced {
             lit_marks(&(super::displace::GRID.to_owned() + DISPLACED_ENTRIES), lit)
@@ -670,8 +929,56 @@ fn shader_source(
 /// `lit_tint`.
 type Inputs = (bool, bool, bool, bool, bool);
 
+/// The separate direct mesh-shader variant of a material stage's WGSL source: prefixes
+/// `enable wgpu_mesh_shader;` and appends `MESH_ENTRIES` while leaving `shader_source`
+/// byte-identical for the legacy vertex/fragment module.
+#[cfg(test)]
+fn mesh_shader_source(
+    source: &str,
+    tags: &[(u32, u32)],
+    materials: &[(u32, u32)],
+    inputs: Inputs,
+    linear: bool,
+    config: mesh_shader::MeshShaderConfig,
+    invariant: bool,
+) -> String {
+    mesh_shader_source_with(
+        source,
+        tags,
+        materials,
+        inputs,
+        linear,
+        config,
+        invariant,
+        SurfaceTargets::default(),
+    )
+}
+
+/// The mesh shader source with the material's surface target layout.
+fn mesh_shader_source_with(
+    source: &str,
+    tags: &[(u32, u32)],
+    materials: &[(u32, u32)],
+    inputs: Inputs,
+    linear: bool,
+    config: mesh_shader::MeshShaderConfig,
+    invariant: bool,
+    targets: SurfaceTargets,
+) -> String {
+    let mut base = shader_source_with(source, tags, materials, inputs, linear, targets);
+    if !invariant {
+        base = base.replacen(
+            "@builtin(position) @invariant clip: vec4<f32>,",
+            "@builtin(position) clip: vec4<f32>,",
+            1,
+        );
+    }
+    format!("enable wgpu_mesh_shader;\n{base}{}", mesh_entries(config))
+}
+
 /// The material's naga module from the stage's `source` (`CheckedStage::source` or
 /// `scene_source`), its errors in the stage's `file`.
+#[cfg(test)]
 fn module(
     (source, file): (&str, &str),
     tags: &[(u32, u32)],
@@ -679,7 +986,26 @@ fn module(
     inputs: Inputs,
     linear: bool,
 ) -> Result<naga::Module, String> {
-    let text = shader_source(source, tags, materials, inputs, linear);
+    module_with(
+        (source, file),
+        tags,
+        materials,
+        inputs,
+        linear,
+        SurfaceTargets::default(),
+    )
+}
+
+/// The material's naga module with the surface target layout `targets`.
+fn module_with(
+    (source, file): (&str, &str),
+    tags: &[(u32, u32)],
+    materials: &[(u32, u32)],
+    inputs: Inputs,
+    linear: bool,
+    targets: SurfaceTargets,
+) -> Result<naga::Module, String> {
+    let text = shader_source_with(source, tags, materials, inputs, linear, targets);
     naga::front::wgsl::parse_str(&text).map_err(|e| format!("{file}: {}", e.emit_to_string(&text)))
 }
 
@@ -693,14 +1019,24 @@ impl NativeMaterial {
         constants: &[(String, f64)],
         fog: bool,
         coverage: horizon_shader_api::Coverage,
+        translucent_coverage: horizon_shader_api::Coverage,
         vertex: bool,
         displaced: Option<&DisplacedShape<'_>>,
         kept: Option<StageReads>,
+        targets: SurfaceTargets,
     ) -> Result<Self, String> {
-        let writes_surface = horizon_shader_api::stages::calls_set_surface(&stage.source);
+        let writes_surface = writes_surface(&stage.source, targets);
+        let writes_albedo = targets.albedo;
         let linear = frame.linear;
         let build = |source: &str, group: &wgpu::BindGroupLayout| {
-            let flags = (fog, vertex, writes_surface, coverage);
+            let flags = (
+                fog,
+                vertex,
+                writes_surface,
+                coverage,
+                translucent_coverage,
+                targets,
+            );
             let terrain = (shape, displaced, constants);
             Self::pipelines(device, terrain, (stage, source), group, flags, linear)
         };
@@ -731,6 +1067,8 @@ impl NativeMaterial {
             pipelines,
             scene,
             writes_surface,
+            writes_albedo,
+            writes_translucent_surface: targets.translucent,
             kept,
         })
     }
@@ -758,6 +1096,16 @@ impl NativeMaterial {
         self.scene.as_ref()?.trace(queue, scene)
     }
 
+    /// Whether this material stage built valid direct mesh-shader pipelines (including against
+    /// the ray-traced scene when it has one).
+    pub(super) fn has_mesh(&self) -> bool {
+        self.pipelines.mesh.is_some()
+            && self
+                .scene
+                .as_ref()
+                .is_none_or(|t| t.pipelines().mesh.is_some())
+    }
+
     /// The pipelines and group 3 the terrain draws with this frame: against the scene where
     /// it traces, else the ones whose `trace` misses with the frame's own `group`, or with the
     /// kept resources it reads, this frame's version `parity`.
@@ -774,7 +1122,8 @@ impl NativeMaterial {
     }
 
     /// One set of a material stage's terrain pipelines, from its `source`, with `frame_group` as
-    /// their group 3; `(fog, vertex, writes_surface, coverage)` as `NativeMaterial::new` has them.
+    /// their group 3; `(fog, vertex, writes_surface, coverage, targets)` as
+    /// `NativeMaterial::new` has them.
     fn pipelines(
         device: &wgpu::Device,
         (shape, displaced, constants): (
@@ -784,22 +1133,32 @@ impl NativeMaterial {
         ),
         (stage, source): (&CheckedStage, &str),
         frame_group: &wgpu::BindGroupLayout,
-        (fog, vertex, writes_surface, coverage): (bool, bool, bool, horizon_shader_api::Coverage),
+        (fog, vertex, writes_surface, coverage, translucent_coverage, targets): (
+            bool,
+            bool,
+            bool,
+            horizon_shader_api::Coverage,
+            horizon_shader_api::Coverage,
+            SurfaceTargets,
+        ),
         linear: bool,
     ) -> Result<MaterialPipelines, String> {
         let source = &(source.to_owned() + super::looks::wgsl(shape.looks.is_some()));
-        let module = module(
+        let inputs = (
+            vertex,
+            displaced.is_some(),
+            stage.shaded_tint(),
+            stage.light_source(),
+            stage.lit_tint(),
+        );
+        let linear_frame = linear;
+        let module = module_with(
             (source, &stage.file),
             shape.sprite_tags,
             shape.sprite_materials,
-            (
-                vertex,
-                displaced.is_some(),
-                stage.shaded_tint(),
-                stage.light_source(),
-                stage.lit_tint(),
-            ),
-            linear,
+            inputs,
+            linear_frame,
+            targets,
         )?;
         let mut constants = present_constants(&module, constants);
         let sprite_names = [
@@ -809,7 +1168,12 @@ impl NativeMaterial {
         constants.extend(sprite_names.into_iter().zip(shape.sprites));
         constants.push(("horizon_material_fog", f64::from(u8::from(fog))));
         let pack = coverage == horizon_shader_api::Coverage::Pack;
+        let translucent_pack = translucent_coverage == horizon_shader_api::Coverage::Pack;
         constants.push(("horizon_material_coverage_pack", f64::from(u8::from(pack))));
+        constants.push((
+            "horizon_material_translucent_coverage_pack",
+            f64::from(u8::from(translucent_pack)),
+        ));
         let [(_, write_light), (_, linear)] =
             super::linear_blend::frame_constants(shape.format, linear);
         constants.push(("horizon_terrain_HDR_WRITE_LIGHT", write_light));
@@ -822,224 +1186,276 @@ impl NativeMaterial {
             constants.push(("horizon_displace_cells", f64::from(d.cells)));
             constants.push(("horizon_displace_steps", f64::from(u8::from(d.steps))));
         }
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&super::dx12_compiler::module_label(&stage.label)),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-        });
-        let layout = |flat: Option<&wgpu::BindGroupLayout>| {
-            let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] =
-                Default::default();
-            groups[0] = Some(shape.globals);
-            groups[1] = flat;
-            groups[super::looks::GROUP as usize] = shape.looks;
-            groups[GROUP as usize] = Some(frame_group);
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Native shader pack terrain"),
-                bind_group_layouts: &groups,
-                ..Default::default()
-            })
-        };
-        let instance_attributes = wgpu::vertex_attr_array![5=>Float32x4];
-        let vertices = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<super::TerrainVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &super::TERRAIN_ATTRIBUTES,
-        };
-        let instances = wgpu::VertexBufferLayout {
-            array_stride: 16,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &instance_attributes,
-        };
-        // As the renderer's terrain pipelines (gfx.rs): back faces culled, reversed depth.
-        let staged = vertex;
-        let pipeline = |layout: &wgpu::PipelineLayout,
-                        vertex: &str,
-                        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
-                        fragment: &str,
-                        blend: Option<wgpu::BlendState>,
-                        samples: u32,
-                        depth: Depth| {
-            let mut constants = constants.clone();
-            if staged {
-                let translucent = fragment == "horizon_material_fs_translucent";
-                constants.push((
-                    "horizon_material_translucent",
-                    f64::from(u8::from(translucent)),
-                ));
-            }
-            let options = wgpu::PipelineCompilationOptions {
-                constants: &constants,
-                ..Default::default()
-            };
-            // The pre-pass draws into the same targets, writing none of them.
-            let writes = if fragment.starts_with("horizon_material_fs_depth") {
-                wgpu::ColorWrites::empty()
-            } else {
-                wgpu::ColorWrites::ALL
-            };
-            let solid_targets = [
-                Some(wgpu::ColorTargetState {
-                    format: shape.format,
-                    blend,
-                    write_mask: writes,
-                }),
-                Some(wgpu::ColorTargetState {
-                    format: SURFACE_FORMAT,
-                    blend: None,
-                    write_mask: writes,
-                }),
-            ];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&stage.label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vertex),
-                    compilation_options: options.clone(),
-                    buffers,
-                },
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(depth == Depth::Write),
-                    depth_compare: Some(match depth {
-                        Depth::Write => wgpu::CompareFunction::GreaterEqual,
-                        Depth::Equal => wgpu::CompareFunction::Equal,
-                    }),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: super::msaa::state(samples),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fragment),
-                    compilation_options: options,
-                    targets: if fragment != "horizon_material_fs_translucent" && writes_surface {
-                        &solid_targets
+        let (solid, translucent, flat, msaa, displaced, depth, plain) =
+            super::native_pack::checked(device, || {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&super::dx12_compiler::module_label(&stage.label)),
+                    source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+                });
+                let layout = |flat: Option<&wgpu::BindGroupLayout>| {
+                    let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] =
+                        Default::default();
+                    groups[0] = Some(shape.globals);
+                    groups[1] = flat;
+                    groups[super::looks::GROUP as usize] = shape.looks;
+                    groups[GROUP as usize] = Some(frame_group);
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("Native shader pack terrain"),
+                        bind_group_layouts: &groups,
+                        ..Default::default()
+                    })
+                };
+                let instance_attributes = wgpu::vertex_attr_array![5=>Float32x4];
+                let vertices = wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<super::TerrainVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &super::TERRAIN_ATTRIBUTES,
+                };
+                let instances = wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &instance_attributes,
+                };
+                // As the renderer's terrain pipelines (gfx.rs): back faces culled, reversed depth.
+                let staged = vertex;
+                let pipeline = |layout: &wgpu::PipelineLayout,
+                                vertex: &str,
+                                buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+                                fragment: &str,
+                                blend: Option<wgpu::BlendState>,
+                                samples: u32,
+                                depth: Depth| {
+                    let mut constants = constants.clone();
+                    if staged {
+                        let translucent = fragment == "horizon_material_fs_translucent";
+                        constants.push((
+                            "horizon_material_translucent",
+                            f64::from(u8::from(translucent)),
+                        ));
+                    }
+                    let options = wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    };
+                    // The pre-pass draws into the same targets, writing none of them.
+                    let writes = if fragment.starts_with("horizon_material_fs_depth") {
+                        wgpu::ColorWrites::empty()
                     } else {
-                        &solid_targets[..1]
-                    },
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let instanced = layout(None);
-        let buffers = [Some(vertices.clone()), Some(instances.clone())];
-        // With flat draws' page groups the solid draws read the page themselves
-        // (`SECTION_CORNER`), in either layout of the solid quads, as the renderer's do.
-        let paged = shape.flat.map(|group| layout(Some(group)));
-        let origins = [None, Some(instances)];
-        // The solid draws' pipeline, single-sampled or 4x MSAA's (`horizon_material_fs_msaa`).
-        // Under `coverage = engine`, the solid draws go through a depth pre-pass
-        // (`DepthPipelines`) and test equal to it after.
-        let prepass = !pack;
-        let shaded = if prepass { Depth::Equal } else { Depth::Write };
-        let solid_with = |fragment: &str, samples: u32, depth: Depth| match &paged {
-            Some(paged) => pipeline(
-                paged,
-                "horizon_material_vs_section",
-                &origins,
-                fragment,
-                None,
-                samples,
-                depth,
-            ),
-            None => pipeline(
-                &instanced,
-                "horizon_material_vs",
-                &buffers,
-                fragment,
-                None,
-                samples,
-                depth,
-            ),
-        };
-        let flat_with =
-            |layout: &wgpu::PipelineLayout, fragment: &str, samples: u32, depth: Depth| {
-                pipeline(
-                    layout,
-                    "horizon_material_vs_section_flat",
-                    &[],
-                    fragment,
-                    None,
-                    samples,
-                    depth,
-                )
-            };
-        let solid = solid_with("horizon_material_fs_solid", 1, shaded);
-        let translucent = pipeline(
-            &instanced,
-            "horizon_material_vs",
-            &buffers,
-            "horizon_material_fs_translucent",
-            blend,
-            1,
-            Depth::Write,
-        );
-        let flat = paged.as_ref().map(|layout| {
-            let buffers = [Some(vertices.clone())];
-            (
-                flat_with(layout, "horizon_material_fs_solid", 1, shaded),
-                pipeline(
-                    layout,
-                    "horizon_material_vs_flat",
+                        wgpu::ColorWrites::ALL
+                    };
+                    let mut solid_targets = vec![
+                        Some(wgpu::ColorTargetState {
+                            format: shape.format,
+                            blend,
+                            write_mask: writes,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: SURFACE_FORMAT,
+                            blend: None,
+                            write_mask: writes,
+                        }),
+                    ];
+                    if targets.albedo {
+                        solid_targets.push(Some(wgpu::ColorTargetState {
+                            format: ALBEDO_FORMAT,
+                            blend: None,
+                            write_mask: writes,
+                        }));
+                    }
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(&stage.label),
+                        layout: Some(layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some(vertex),
+                            compilation_options: options.clone(),
+                            buffers,
+                        },
+                        primitive: wgpu::PrimitiveState {
+                            cull_mode: Some(wgpu::Face::Back),
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: Some(depth == Depth::Write),
+                            depth_compare: Some(match depth {
+                                Depth::Write => wgpu::CompareFunction::GreaterEqual,
+                                Depth::Equal => wgpu::CompareFunction::Equal,
+                            }),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: super::msaa::state(samples),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some(fragment),
+                            compilation_options: options,
+                            // The translucent draws write the surface target only under
+                            // `translucent_surface`, and never the albedo.
+                            targets: if fragment != "horizon_material_fs_translucent" {
+                                if writes_surface {
+                                    &solid_targets
+                                } else {
+                                    &solid_targets[..1]
+                                }
+                            } else if targets.translucent {
+                                &solid_targets[..2]
+                            } else {
+                                &solid_targets[..1]
+                            },
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+                };
+                let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+                let instanced = layout(None);
+                let buffers = [Some(vertices.clone()), Some(instances.clone())];
+                // With flat draws' page groups the solid draws read the page themselves
+                // (`SECTION_CORNER`), in either layout of the solid quads, as the renderer's do.
+                let paged = shape.flat.map(|group| layout(Some(group)));
+                let origins = [None, Some(instances)];
+                // The solid draws' pipeline, single-sampled or 4x MSAA's (`horizon_material_fs_msaa`).
+                // Under `coverage = engine`, the solid draws go through a depth pre-pass
+                // (`DepthPipelines`) and test equal to it after.
+                let prepass = !pack;
+                let shaded = if prepass { Depth::Equal } else { Depth::Write };
+                let solid_with = |fragment: &str, samples: u32, depth: Depth| match &paged {
+                    Some(paged) => pipeline(
+                        paged,
+                        "horizon_material_vs_section",
+                        &origins,
+                        fragment,
+                        None,
+                        samples,
+                        depth,
+                    ),
+                    None => pipeline(
+                        &instanced,
+                        "horizon_material_vs",
+                        &buffers,
+                        fragment,
+                        None,
+                        samples,
+                        depth,
+                    ),
+                };
+                let flat_with =
+                    |layout: &wgpu::PipelineLayout, fragment: &str, samples: u32, depth: Depth| {
+                        pipeline(
+                            layout,
+                            "horizon_material_vs_section_flat",
+                            &[],
+                            fragment,
+                            None,
+                            samples,
+                            depth,
+                        )
+                    };
+                let solid = solid_with("horizon_material_fs_solid", 1, shaded);
+                let translucent = pipeline(
+                    &instanced,
+                    "horizon_material_vs",
                     &buffers,
                     "horizon_material_fs_translucent",
                     blend,
                     1,
                     Depth::Write,
-                ),
-            )
-        });
-        // A driver that refuses them costs the pack 4x MSAA, not its load.
-        let msaa_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let msaa_internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let samples = super::msaa::SAMPLES;
-        let msaa_with = |fragment: &str, depth: Depth| {
-            let solid = solid_with(fragment, samples, depth);
-            let flat = (paged.as_ref()).map(|layout| flat_with(layout, fragment, samples, depth));
-            (solid, flat)
-        };
-        let msaa = (shape.msaa && displaced.is_none()).then(|| {
-            let colour = msaa_with("horizon_material_fs_msaa", shaded);
-            let depth = prepass.then(|| msaa_with("horizon_material_fs_depth_msaa", Depth::Write));
-            (colour, depth)
-        });
-        let msaa_internal = pollster::block_on(msaa_internal.pop());
-        let msaa = match msaa_internal.or(pollster::block_on(msaa_scope.pop())) {
-            Some(e) => {
-                log::warn!(
-                    "{}: no 4x MSAA pipelines, it draws single-sampled ({e})",
-                    stage.file
                 );
-                None
-            }
-            None => msaa,
-        };
-        let (msaa, msaa_depth) = msaa.map_or((None, None), |(shaded, depth)| (Some(shaded), depth));
-        // The grid's corners come from its group 1, not from vertex buffers.
-        let displaced = displaced.map(|d| {
-            pipeline(
-                &layout(Some(d.layout)),
-                "horizon_material_vs_displaced",
-                &[],
-                "horizon_material_fs_displaced",
-                None,
-                1,
-                Depth::Write,
-            )
-        });
-        let depth = prepass.then(|| DepthPipelines {
-            solid: solid_with("horizon_material_fs_depth", 1, Depth::Write),
-            flat: (paged.as_ref())
-                .map(|layout| flat_with(layout, "horizon_material_fs_depth", 1, Depth::Write)),
-            msaa: msaa_depth,
-        });
+                let flat = paged.as_ref().map(|layout| {
+                    let buffers = [Some(vertices.clone())];
+                    (
+                        flat_with(layout, "horizon_material_fs_solid", 1, shaded),
+                        pipeline(
+                            layout,
+                            "horizon_material_vs_flat",
+                            &buffers,
+                            "horizon_material_fs_translucent",
+                            blend,
+                            1,
+                            Depth::Write,
+                        ),
+                    )
+                });
+                // A driver that refuses them costs the pack 4x MSAA, not its load.
+                let msaa_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let msaa_internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                let samples = super::msaa::SAMPLES;
+                let msaa_with = |fragment: &str, depth: Depth| {
+                    let solid = solid_with(fragment, samples, depth);
+                    let flat =
+                        (paged.as_ref()).map(|layout| flat_with(layout, fragment, samples, depth));
+                    (solid, flat)
+                };
+                // 4x MSAA on `Rg32Uint` isn't guaranteed across devices: under
+                // `surface_albedo` the terrain draws single-sampled, as under displacement.
+                let msaa = (shape.msaa && displaced.is_none() && !targets.albedo).then(|| {
+                    let colour = msaa_with("horizon_material_fs_msaa", shaded);
+                    let depth =
+                        prepass.then(|| msaa_with("horizon_material_fs_depth_msaa", Depth::Write));
+                    let plain =
+                        prepass.then(|| msaa_with("horizon_material_fs_msaa", Depth::Write));
+                    (colour, depth, plain)
+                });
+                let msaa_internal = pollster::block_on(msaa_internal.pop());
+                let msaa = match msaa_internal.or(pollster::block_on(msaa_scope.pop())) {
+                    Some(e) => {
+                        log::warn!(
+                            "{}: no 4x MSAA pipelines, it draws single-sampled ({e})",
+                            stage.file
+                        );
+                        None
+                    }
+                    None => msaa,
+                };
+                let (msaa, msaa_depth, msaa_plain) = msaa
+                    .map_or((None, None, None), |(shaded, depth, plain)| {
+                        (Some(shaded), depth, plain)
+                    });
+                // The grid's corners come from its group 1, not from vertex buffers.
+                let displaced = displaced.map(|d| {
+                    pipeline(
+                        &layout(Some(d.layout)),
+                        "horizon_material_vs_displaced",
+                        &[],
+                        "horizon_material_fs_displaced",
+                        None,
+                        1,
+                        Depth::Write,
+                    )
+                });
+                let depth = prepass.then(|| DepthPipelines {
+                    solid: solid_with("horizon_material_fs_depth", 1, Depth::Write),
+                    flat: (paged.as_ref()).map(|layout| {
+                        flat_with(layout, "horizon_material_fs_depth", 1, Depth::Write)
+                    }),
+                    msaa: msaa_depth,
+                });
+                let plain = prepass.then(|| PlainPipelines {
+                    solid: solid_with("horizon_material_fs_solid", 1, Depth::Write),
+                    flat: paged.as_ref().zip(flat.as_ref()).map(|(layout, flat)| {
+                        let solid = flat_with(layout, "horizon_material_fs_solid", 1, Depth::Write);
+                        (solid, flat.1.clone())
+                    }),
+                    msaa: msaa_plain,
+                });
+                (solid, translucent, flat, msaa, displaced, depth, plain)
+            })
+            .map_err(|e| format!("{}: {e}", stage.file))?;
+        let mesh = Self::mesh_pipelines(
+            device,
+            shape,
+            frame_group,
+            (stage, source, inputs, linear_frame),
+            &constants,
+            (
+                vertex,
+                displaced.is_some(),
+                writes_surface,
+                depth.is_some(),
+                targets,
+            ),
+        );
         Ok(MaterialPipelines {
             solid,
             translucent,
@@ -1047,7 +1463,190 @@ impl NativeMaterial {
             msaa,
             displaced,
             depth,
+            plain,
+            mesh,
         })
+    }
+
+    /// Builds the optional direct mesh-shader pipelines for a v0.2 `[material]` stage (without
+    /// `[vertex]`, `looks`, or `[displacement]`). Wrapped in `wgpu::ErrorScope` so any Naga or
+    /// driver rejection leaves `mesh: None` without ever failing pack load.
+    fn mesh_pipelines(
+        device: &wgpu::Device,
+        shape: &TerrainShape<'_>,
+        frame_group: &wgpu::BindGroupLayout,
+        (stage, source, inputs, linear): (&CheckedStage, &str, Inputs, bool),
+        constants: &[(&str, f64)],
+        (vertex, has_displaced, writes_surface, prepass, targets): (
+            bool,
+            bool,
+            bool,
+            bool,
+            SurfaceTargets,
+        ),
+    ) -> Option<MaterialMeshPipelines> {
+        let mesh_shape = shape.mesh?;
+        let flat_layout = shape.flat?;
+        if vertex || has_displaced || shape.looks.is_some() {
+            return None;
+        }
+        let limits = device.limits();
+        let wg_size = mesh_shape.config.max_vertices();
+        let fits_limits = wg_size <= limits.max_mesh_invocations_per_workgroup
+            && (limits.max_mesh_invocations_per_dimension == 0
+                || wg_size <= limits.max_mesh_invocations_per_dimension)
+            && mesh_shape.config.max_vertices() <= limits.max_mesh_output_vertices
+            && mesh_shape.config.max_primitives() <= limits.max_mesh_output_primitives
+            && mesh_shape.config.fits_output(
+                HORIZON_MATERIAL_WIRE_BYTES,
+                mesh_shape.max_mesh_output_memory_size,
+            );
+        if !fits_limits {
+            return None;
+        }
+
+        let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] = Default::default();
+        groups[0] = Some(shape.globals);
+        groups[1] = Some(flat_layout);
+        groups[2] = Some(&mesh_shape.page_bind_group_layout);
+        groups[GROUP as usize] = Some(frame_group);
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Native shader pack terrain mesh"),
+            bind_group_layouts: &groups,
+            ..Default::default()
+        });
+
+        let try_build = |with_prepass: bool,
+                         invariant: bool|
+         -> Result<MaterialMeshPipelines, String> {
+            let text = mesh_shader_source_with(
+                source,
+                shape.sprite_tags,
+                shape.sprite_materials,
+                inputs,
+                linear,
+                mesh_shape.config,
+                invariant,
+                targets,
+            );
+            let parsed = naga::front::wgsl::parse_str(&text)
+                .map_err(|e| format!("WGSL parse failed: {}", e.emit_to_string(&text)))?;
+            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&super::dx12_compiler::module_label(&format!(
+                    "{} (mesh)",
+                    stage.label
+                ))),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(parsed)),
+            });
+            let make = |fragment: &str, depth_compare: wgpu::CompareFunction, depth_write: bool| {
+                let writes = if fragment == "horizon_material_fs_depth" {
+                    wgpu::ColorWrites::empty()
+                } else {
+                    wgpu::ColorWrites::ALL
+                };
+                let mut mesh_targets = vec![
+                    Some(wgpu::ColorTargetState {
+                        format: shape.format,
+                        blend: None,
+                        write_mask: writes,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: SURFACE_FORMAT,
+                        blend: None,
+                        write_mask: writes,
+                    }),
+                ];
+                if targets.albedo {
+                    mesh_targets.push(Some(wgpu::ColorTargetState {
+                        format: ALBEDO_FORMAT,
+                        blend: None,
+                        write_mask: writes,
+                    }));
+                }
+                mesh_shader::create_mesh_terrain_pipeline_with(
+                    device,
+                    Some(&stage.label),
+                    Some(&mesh_layout),
+                    &module,
+                    "horizon_material_ms",
+                    fragment,
+                    if writes_surface {
+                        &mesh_targets
+                    } else {
+                        &mesh_targets[..1]
+                    },
+                    Some(wgpu::TextureFormat::Depth32Float),
+                    depth_compare,
+                    depth_write,
+                    Default::default(),
+                    constants,
+                    None,
+                )
+            };
+            let built = if with_prepass {
+                let depth = make(
+                    "horizon_material_fs_depth",
+                    wgpu::CompareFunction::GreaterEqual,
+                    true,
+                );
+                let solid = make(
+                    "horizon_material_fs_solid",
+                    wgpu::CompareFunction::Equal,
+                    false,
+                );
+                MaterialMeshPipelines {
+                    solid,
+                    depth: Some(depth),
+                    uses_prepass: true,
+                    plain: Some(make(
+                        "horizon_material_fs_solid",
+                        wgpu::CompareFunction::GreaterEqual,
+                        true,
+                    )),
+                }
+            } else {
+                let solid = make(
+                    "horizon_material_fs_solid",
+                    wgpu::CompareFunction::GreaterEqual,
+                    true,
+                );
+                MaterialMeshPipelines {
+                    solid,
+                    depth: None,
+                    uses_prepass: false,
+                    plain: None,
+                }
+            };
+            let internal_err = pollster::block_on(internal.pop());
+            if let Some(e) = internal_err.or(pollster::block_on(validation.pop())) {
+                return Err(e.to_string());
+            }
+            Ok(built)
+        };
+
+        if prepass {
+            match try_build(true, true) {
+                Ok(built) => return Some(built),
+                Err(e) => {
+                    log::warn!(
+                        "{}: mesh pre-pass with @invariant refused, falling back to single-pass mesh ({e})",
+                        stage.file
+                    );
+                }
+            }
+        }
+        match try_build(false, false) {
+            Ok(built) => Some(built),
+            Err(e) => {
+                log::warn!(
+                    "{}: direct mesh terrain pipelines refused, falling back to flat ({e})",
+                    stage.file
+                );
+                None
+            }
+        }
     }
 }
 
@@ -1104,21 +1703,33 @@ impl super::native_pack::NativePack {
         let m = self.material.as_ref()?;
         // Against the ray scene where the material traces, else the frame's own group 3.
         let (pipelines, frame) = self.terrain()?;
+        let plain = pipelines.plain.as_ref().filter(|_| !self.prepass.on());
         Some(TerrainLayers {
-            solid: &pipelines.solid,
+            solid: plain.map_or(&pipelines.solid, |p| &p.solid),
             translucent: &pipelines.translucent,
-            flat: pipelines.flat.as_ref(),
+            flat: plain.map_or(pipelines.flat.as_ref(), |p| p.flat.as_ref()),
+            mesh: pipelines.mesh.as_ref().map(|mesh| {
+                let plain = mesh.plain.as_ref().filter(|_| !self.prepass.on());
+                super::external::MeshLayers {
+                    solid: plain.unwrap_or(&mesh.solid),
+                    depth: mesh.depth.as_ref().filter(|_| plain.is_none()),
+                    uses_prepass: mesh.uses_prepass && plain.is_none(),
+                }
+            }),
             displaced: (pipelines.displaced.as_ref()).filter(|_| self.displacement.is_some()),
-            msaa: pipelines.msaa.as_ref(),
-            depth: pipelines
-                .depth
-                .as_ref()
-                .map(|d| super::external::SolidDepth {
+            msaa: plain.map_or(pipelines.msaa.as_ref(), |p| p.msaa.as_ref()),
+            depth: (pipelines.depth.as_ref().filter(|_| plain.is_none())).map(|d| {
+                super::external::SolidDepth {
                     solid: &d.solid,
                     flat: d.flat.as_ref(),
                     msaa: d.msaa.as_ref(),
-                }),
+                }
+            }),
             surface: m.writes_surface.then_some(&self.frame.surface_view),
+            albedo: m.writes_albedo.then_some(&self.frame.albedo_view),
+            translucent_surface: m
+                .writes_translucent_surface
+                .then_some(&self.frame.translucent_surface_view),
             reads_opaque: self.frame.reads_opaque,
             frame,
         })
@@ -1595,12 +2206,7 @@ mod tests {
     #[test]
     fn an_identity_material_is_vanilla_s_within_an_8_bit_step() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         // The entries' call of `material`, with a 16×16 grid of colours.
@@ -1671,6 +2277,7 @@ mod tests {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -1773,13 +2380,15 @@ mod tests {
                 eprintln!("{device_name}: no vertex storage writes");
                 continue;
             }
-            let (device, queue) =
+            let Ok((device, queue)) =
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     required_features: features,
                     required_limits: adapter.limits(),
                     ..Default::default()
                 }))
-                .unwrap();
+            else {
+                continue;
+            };
             let (globals, empty) = super::super::native_pack::tests::terrain_layouts(&device);
             let outs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: None,
@@ -1843,6 +2452,7 @@ mod tests {
                     format,
                     usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
@@ -1937,6 +2547,10 @@ mod tests {
             }
             tested.push(device_name);
         }
+        crate::gfx::test_gpu::require_any_tested(
+            !tested.is_empty(),
+            "no device with VERTEX_WRITABLE_STORAGE",
+        );
         eprintln!("read back on {tested:?}");
     }
 
@@ -1951,17 +2565,17 @@ mod tests {
     fn a_pack_reads_the_light_sources_the_engine_s_look_reads() {
         use crate::mesher::{WHOLE, as_fluid, emitting, giving_off, hdr_tier};
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         // The terrain's fragments sample more textures than the default limit allows.
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
-            }))
-        else {
+            },
+        ) else {
             return;
         };
         // (block, its light level, a fluid's surface, its sprite's layer): 4 layers an array
@@ -2070,7 +2684,8 @@ struct TestOut {{
             Default::default(),
             None,
             true,
-        );
+        )
+        .unwrap();
         frame.full_lightmap = super::super::native_post::full_lightmap(&lightmap);
         let hud = crate::hud::HudBatch::scratch([4, 4]);
         let renderer = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
@@ -2090,6 +2705,7 @@ struct TestOut {{
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: usage | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
@@ -2202,6 +2818,7 @@ struct TestOut {{
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         let views = targets
@@ -2349,9 +2966,11 @@ struct TestOut {{
 "
             )
         };
-        let engine = super::super::wgsl_prefix::HDR_LIGHT.to_owned()
-            + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")
-            + &entries("");
+        let engine = super::super::world_warp::with_warp(
+            &(super::super::wgsl_prefix::HDR_LIGHT.to_owned()
+                + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")
+                + &entries("")),
+        );
         let stage = stage(
             "override gain: f32 = 1.0;\n\
              fn material(input: MaterialInput) -> Surface { return Surface(input.albedo * gain); }\n",
@@ -2374,12 +2993,14 @@ struct TestOut {{
                 eprintln!("{device_name}: no vertex storage writes");
                 continue;
             }
-            let (device, queue) =
+            let Ok((device, queue)) =
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     required_features: features,
                     ..Default::default()
                 }))
-                .unwrap();
+            else {
+                continue;
+            };
             let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::VERTEX,
@@ -2487,6 +3108,7 @@ struct TestOut {{
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = target.create_view(&Default::default());
             let empty_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2520,9 +3142,9 @@ struct TestOut {{
                 read.slice(..)
                     .map_async(wgpu::MapMode::Read, |r| r.unwrap());
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-                let words: Vec<[u32; 12]> =
-                    bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range().unwrap());
-                words
+                bytemuck::pod_collect_to_vec::<_, [u32; 12]>(
+                    &read.slice(..).get_mapped_range().unwrap(),
+                )
             };
             let fields = [
                 "position.x",
@@ -2564,6 +3186,365 @@ struct TestOut {{
             }
             tested.push(device_name);
         }
+        crate::gfx::test_gpu::require_any_tested(
+            !tested.is_empty(),
+            "no device with VERTEX_WRITABLE_STORAGE",
+        );
         eprintln!("compared on {tested:?}");
+    }
+
+    /// The block LabPBR reader over maps stacked past the device's layers per array (gfx.rs
+    /// `native_pbr_maps`): two arrays of two layers stand one under the other, and layer `l`
+    /// reads array `l / 2`'s row, layer `l % 2`. Before, layers 2 and 3 read the defaults.
+    #[test]
+    fn the_block_pbr_reader_finds_layers_past_the_first_array() {
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_adapter, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let value = |global: u8, map: u8| (global + 1) * 50 + map * 10;
+        // Layer-major: each layer is 2 wide and 4 tall, array 0's sprite in rows 0-1, array 1's
+        // in rows 2-3.
+        let maps = [0u8, 1].map(|map| {
+            let data: Vec<u8> = (0..2u8)
+                .flat_map(|layer| {
+                    (0..4u8).flat_map(move |row| {
+                        let global = (row / 2) * 2 + layer;
+                        [value(global, map), 0, 0, 255].repeat(2)
+                    })
+                })
+                .collect();
+            let texture = device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 2,
+                        height: 4,
+                        depth_or_array_layers: 2,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+                Default::default(),
+                &data,
+            );
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        });
+        let sprites = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+        let source = format!(
+            "@group(0) @binding(0) var horizon_terrain_sprite_sampler: sampler;
+@group(0) @binding(1) var horizon_terrain_sprites: texture_2d_array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32, 10>;
+{}
+@compute @workgroup_size(1) fn main() {{
+    for (var l = 0u; l < 5u; l++) {{
+        out[l] = horizon_block_pbr(vec2<f32>(0.5), l, 0.0, 0u).r;
+        out[5u + l] = horizon_block_pbr(vec2<f32>(0.5), l, 0.0, 1u).r;
+    }}
+}}
+",
+            horizon_shader_api::stages::PBR_MAPS_TERRAIN.replace("@group(3)", "@group(0)")
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 40,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sprites),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&maps[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&maps[1]),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &out.slice(..), move |result| {
+            tx.send(result.unwrap().to_vec()).unwrap()
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let read: Vec<f32> = bytemuck::cast_slice(&rx.recv().unwrap()).to_vec();
+        let byte = |v: f32| (v * 255.0).round() as u8;
+        for l in 0..4u8 {
+            assert_eq!(byte(read[l as usize]), value(l, 0), "normal of layer {l}");
+            assert_eq!(
+                byte(read[5 + l as usize]),
+                value(l, 1),
+                "specular of layer {l}"
+            );
+        }
+        // Past the stacked arrays: the defaults, a flat normal and no specular.
+        assert_eq!((byte(read[4]), byte(read[9])), (128, 0));
+    }
+
+    #[test]
+    fn mesh_output_budget_fits_8_and_16_quads_and_skips_32_quads() {
+        const BUDGET_32K: u32 = 32 * 1024;
+        assert!(
+            mesh_shader::MeshShaderConfig::new(8)
+                .fits_output(HORIZON_MATERIAL_WIRE_BYTES, BUDGET_32K)
+        );
+        assert!(
+            mesh_shader::MeshShaderConfig::new(16)
+                .fits_output(HORIZON_MATERIAL_WIRE_BYTES, BUDGET_32K)
+        );
+        assert!(
+            !mesh_shader::MeshShaderConfig::new(32)
+                .fits_output(HORIZON_MATERIAL_WIRE_BYTES, BUDGET_32K)
+        );
+    }
+
+    #[test]
+    fn mesh_variant_validates_for_example_packs_and_minimal_fixture() {
+        use horizon_shader_api::{Pack, StageKind, check};
+        use std::collections::BTreeMap;
+
+        let validate = |label: &str, wgsl: &str| {
+            let parsed = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|e| {
+                panic!("{label} WGSL parse failed:\n{}", e.emit_to_string(wgsl))
+            });
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&parsed)
+            .unwrap_or_else(|e| panic!("{label} naga validation failed: {e}"));
+            assert!(
+                parsed
+                    .entry_points
+                    .iter()
+                    .any(|ep| ep.stage == naga::ShaderStage::Mesh
+                        && ep.name == "horizon_material_ms"),
+                "{label}: missing horizon_material_ms mesh entry point"
+            );
+            assert!(
+                parsed
+                    .entry_points
+                    .iter()
+                    .any(|ep| ep.stage == naga::ShaderStage::Fragment
+                        && ep.name == "horizon_material_fs_solid"),
+                "{label}: missing horizon_material_fs_solid fragment entry point"
+            );
+        };
+
+        // 1. Minimal [material] fixture (no [vertex], no looks).
+        let mut files = BTreeMap::new();
+        files.insert(
+            horizon_shader_api::MANIFEST.to_owned(),
+            b"schema = 1\nid = \"minimal_mesh\"\nname = \"Minimal Mesh\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[material]\nfile = \"mat.wgsl\"\n".to_vec(),
+        );
+        files.insert(
+            "mat.wgsl".to_owned(),
+            b"fn material(input: MaterialInput) -> Surface {\n    set_surface(input.normal, 0.25, 0.5);\n    return Surface(vec4(input.albedo.rgb * input.tint.rgb, input.albedo.a));\n}\n"
+                .to_vec(),
+        );
+        let minimal_report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let minimal_stage = minimal_report
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::Material)
+            .unwrap();
+        let minimal_source = minimal_stage.source.clone() + crate::gfx::looks::NO_LOOK_WGSL;
+        let minimal_inputs = (
+            false,
+            false,
+            minimal_stage.shaded_tint(),
+            minimal_stage.light_source(),
+            minimal_stage.lit_tint(),
+        );
+        // Legacy shader_source must remain untouched (no wgpu_mesh_shader enable or mesh entry).
+        let legacy = shader_source(&minimal_source, &[], &[], minimal_inputs, false);
+        assert!(!legacy.contains("enable wgpu_mesh_shader"));
+        assert!(!legacy.contains("horizon_material_ms"));
+
+        for slice_quads in [8u32, 16u32] {
+            let cfg = mesh_shader::MeshShaderConfig::new(slice_quads);
+            let wgsl =
+                mesh_shader_source(&minimal_source, &[], &[], minimal_inputs, false, cfg, false);
+            validate(&format!("minimal_fixture_{slice_quads}q"), &wgsl);
+        }
+
+        // 2. Every example pack in crates/horizon-shader-api/packs/* that has [material].
+        let packs_dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../horizon-shader-api/packs"
+        ));
+        let mut validated_packs = Vec::new();
+        for entry in std::fs::read_dir(packs_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_dir() {
+                continue;
+            }
+            let pack_name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let pack = Pack::read(&path)
+                .unwrap_or_else(|e| panic!("failed to read example pack {pack_name}: {e}"));
+            let report = check(&pack)
+                .unwrap_or_else(|e| panic!("failed to check example pack {pack_name}: {e:?}"));
+            let Some(stage) = report.stages.iter().find(|s| s.kind == StageKind::Material) else {
+                continue;
+            };
+            let has_vertex = report.manifest.vertex.is_some();
+            if has_vertex {
+                continue;
+            }
+            let inputs = (
+                false,
+                false,
+                stage.shaded_tint(),
+                stage.light_source(),
+                stage.lit_tint(),
+            );
+            let cfg = mesh_shader::MeshShaderConfig::new(16);
+            let base_src = stage.source.clone() + crate::gfx::looks::NO_LOOK_WGSL;
+            let wgsl = mesh_shader_source(&base_src, &[], &[], inputs, false, cfg, false);
+            validate(&format!("{pack_name}_material_mesh"), &wgsl);
+            if let Some(scene_src) = &stage.scene_source {
+                let scene_full = scene_src.clone() + crate::gfx::looks::NO_LOOK_WGSL;
+                let scene_wgsl =
+                    mesh_shader_source(&scene_full, &[], &[], inputs, false, cfg, false);
+                validate(&format!("{pack_name}_material_scene_mesh"), &scene_wgsl);
+            }
+            validated_packs.push(pack_name);
+        }
+        assert!(
+            validated_packs.iter().any(|p| p == "horizon_hdr"),
+            "expected horizon_hdr example pack to be validated, got {validated_packs:?}"
+        );
+        eprintln!("validated mesh variant for example packs: {validated_packs:?}");
+    }
+
+    #[test]
+    fn mesh_variant_invariant_support_probe() {
+        use horizon_shader_api::{Pack, StageKind, check};
+        use std::collections::BTreeMap;
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            horizon_shader_api::MANIFEST.to_owned(),
+            b"schema = 1\nid = \"invariant_probe\"\nname = \"Invariant Probe\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[material]\nfile = \"mat.wgsl\"\n".to_vec(),
+        );
+        files.insert(
+            "mat.wgsl".to_owned(),
+            b"fn material(input: MaterialInput) -> Surface {\n    return Surface(input.albedo);\n}\n"
+                .to_vec(),
+        );
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let stage = report
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::Material)
+            .unwrap();
+        let src = stage.source.clone() + crate::gfx::looks::NO_LOOK_WGSL;
+        let cfg = mesh_shader::MeshShaderConfig::new(16);
+        let wgsl_inv = mesh_shader_source(
+            &src,
+            &[],
+            &[],
+            (false, false, false, false, false),
+            false,
+            cfg,
+            true,
+        );
+        let parsed_inv = naga::front::wgsl::parse_str(&wgsl_inv).unwrap();
+        let naga_inv = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&parsed_inv);
+        eprintln!(
+            "Naga validation with @invariant on mesh output: {:?}",
+            naga_inv.is_ok()
+        );
+        if let Err(ref e) = naga_inv {
+            eprintln!("Naga @invariant error: {e}");
+        }
+
+        // Also validate without @invariant (must always succeed).
+        let wgsl_no_inv = mesh_shader_source(
+            &src,
+            &[],
+            &[],
+            (false, false, false, false, false),
+            false,
+            cfg,
+            false,
+        );
+        let parsed_no_inv = naga::front::wgsl::parse_str(&wgsl_no_inv).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&parsed_no_inv)
+        .expect("mesh variant without @invariant must validate in Naga");
     }
 }

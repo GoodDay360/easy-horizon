@@ -843,12 +843,9 @@ fn refused_client_context_keeps_pack_and_listeners() {
 #[ignore = "daily"]
 fn client_completion_reads_published_resources_without_world_access() {
     use crate::game::native_entity_refs::tests::with_client_game;
-    use mod_api::__private::{ModPhase, PhaseOwner};
+    use mod_api::__private::{ModPhase, PhaseOwner, contain_phase_refusals};
     use mod_api::{ClientHost, ClientResourcesReloadedEvent, Hooks, ModEntry};
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        sync::Mutex,
-    };
+    use std::sync::Mutex;
 
     struct Probe(Arc<Mutex<Vec<u64>>>);
     #[mod_api::__subscriptions]
@@ -863,14 +860,8 @@ fn client_completion_reads_published_resources_without_world_access() {
             );
             assert!(host.texture_sprites(&["minecraft:block/stone"])[0].is_some());
             let version = host.block_sprites_version();
-            let refused =
-                catch_unwind(AssertUnwindSafe(|| host.level("minecraft:overworld"))).unwrap_err();
-            let text = refused
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| refused.downcast_ref::<&str>().copied())
-                .unwrap();
-            assert!(text.contains("Reloading"), "{text}");
+            let refused = contain_phase_refusals(|| host.level("minecraft:overworld")).unwrap_err();
+            assert_eq!(refused.phase, ModPhase::Reloading);
             self.0.lock().unwrap().push(version);
         }
     }
@@ -1137,13 +1128,13 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
         m.extra.using_item = 12;
         m.extra.using_off_hand = true;
         let baseline: Vec<_> = game.mobs.iter().map(arms).collect();
-        game.tick_remote_arm_poses();
+        game.extract_remote_arm_poses();
         assert_eq!(game.mobs.iter().map(arms).collect::<Vec<_>>(), baseline);
         let calls = Arc::new(AtomicUsize::new(0));
         with_mods(
             vec![ModEntry::new("mob-pose", Box::new(MobPose(calls.clone())))].into(),
             || {
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(
                     game.mobs[0].extra.held_arm_pose,
                     [Some(horizon_core::arm_pose::ArmPose::ThrowTrident), None]
@@ -1158,6 +1149,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
                 assert_eq!(game.held_arm_poses(60, &empty), [None; 2]);
                 // The local player's extraction also exposes its actual off-hand stack.
                 game.tick_player_model();
+                game.extract_player_arm_poses();
                 let own = game.player_model.as_ref().unwrap();
                 assert_eq!(
                     anim::humanoid_arm_poses(own, own.extra.held_arm_pose, 0.0),
@@ -1166,7 +1158,7 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
             },
         );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-        game.tick_remote_arm_poses();
+        game.extract_remote_arm_poses();
         assert_eq!(game.mobs.iter().map(arms).collect::<Vec<_>>(), baseline);
     });
 }

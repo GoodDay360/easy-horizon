@@ -33,14 +33,6 @@ horizon-client-lib item_render::tests::archive_item_models_use_real_prepared_tab
 horizon-client-lib item_tooltip::tests::equipment_attributes_with_prepared_items_and_language lib daily resources
 horizon-client-lib lan::data::tests::datapack_damage_registry_reload_keeps_wire_ids_and_reloads_tags_before_future_join lib daily resources
 horizon-client-lib landing::tests::datapack_damage_landing_uses_world_armor_tags_and_exhaustion lib daily resources
-horizon-client-lib menu::place::custom::tests::a_persistent_six_cell_grid_preserves_cooked_output_and_fuel lib daily resources
-horizon-client-lib menu::place::custom::tests::an_interrupted_context_refuses_without_applying_even_a_missing_ingredient_clear lib daily resources
-horizon-client-lib menu::place::custom::tests::component_distinct_stacks_never_pool_into_one_destination lib daily resources
-horizon-client-lib menu::place::custom::tests::existing_damaged_input_is_usable_but_inventory_damaged_tools_are_not_autofilled lib daily resources
-horizon-client-lib menu::place::custom::tests::full_inventory_refuses_unchanged_in_survival_and_defers_creative_drops lib daily resources
-horizon-client-lib menu::place::custom::tests::ingredient_shortage_returns_old_inputs_but_never_fills_fuel_or_output lib daily resources
-horizon-client-lib menu::place::custom::tests::noncontiguous_roles_place_one_increment_and_max_without_granting_a_result lib daily resources
-horizon-client-lib menu::place::custom::tests::per_slot_caps_limit_max_and_policy_refusal_is_not_a_missing_ingredient_ghost lib daily resources
 horizon-client-lib menu::tests::dfa::dfa_baseline_recipe_placement lib daily resources
 horizon-client-lib menu::tests::dfa::dfa_baseline_recipe_take_consumes_one_per_cell lib daily resources
 horizon-client-lib menu::tests::staged_slot_refusal_restores_contents_and_on_take_side_effects lib daily resources
@@ -151,7 +143,7 @@ horizon-client-lib mod_content::tests::content_root_registers_a_mod_mob_effect l
 horizon-client-lib mod_content::tests::content_root_with_only_an_item_checks_its_identity lib daily resources
 horizon-client-lib mod_content::tests::shapes_tests::content_shapes_drive_outline_and_collision lib daily resources
 horizon-client-lib mod_content::tests::creative_tabs_come_on_their_own_page lib daily resources
-horizon-client-lib mod_content::tests::exploration_maps_tests::debug_density_line_lists_the_noise_settings_functions lib daily resources
+horizon-client-lib mod_content::tests::exploration_maps_tests::debug_density_facts_list_the_noise_settings_functions lib daily resources
 horizon-client-lib mod_content::tests::tuple_shapes_tests::declared_shapes_reach_render_and_worldgen_occlusion lib daily resources
 horizon-client-lib mod_content::tests::tuple_shapes_tests::declared_waterlogged_vegetation_uses_resolved_fluid_for_skylight lib daily resources
 horizon-client-lib mod_content::tests::exploration_maps_tests::exploration_maps_skip_the_starts_a_chunk_saved_as_referenced lib daily resources

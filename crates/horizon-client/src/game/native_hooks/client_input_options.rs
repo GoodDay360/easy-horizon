@@ -92,15 +92,31 @@ impl Game<'_> {
 
     fn pad_input_glyph(&self, glyph: Glyph) -> InputGlyph {
         let (family, button) = glyph.art_input();
+        // The published SDK only knows the shared buttons. Use its text
+        // prompt for extra buttons rather than reporting a different input.
+        let Some(controller) = api_button(button) else {
+            let label = glyph.label();
+            let width = pad_glyph::key_label_width(&self.gui.atlas, label);
+            return mod_api::__private::game::input_glyph(
+                label.into(),
+                [width, pad_glyph::HEIGHT],
+                None,
+            );
+        };
+        // The mod API has no Steam family: a mod's prompt is an Xbox one, label and picture alike.
+        let glyph = match family {
+            GlyphStyle::Steam => Glyph::physical(button, GlyphStyle::Xbox),
+            _ => glyph,
+        };
         let family = match family {
-            GlyphStyle::Auto | GlyphStyle::Xbox => ControllerGlyphFamily::Xbox,
+            GlyphStyle::Auto | GlyphStyle::Xbox | GlyphStyle::Steam => ControllerGlyphFamily::Xbox,
             GlyphStyle::PlayStation => ControllerGlyphFamily::PlayStation,
             GlyphStyle::Nintendo => ControllerGlyphFamily::Nintendo,
         };
         mod_api::__private::game::input_glyph(
             glyph.label().into(),
             [pad_glyph::width(&self.gui.atlas, glyph), pad_glyph::HEIGHT],
-            Some((family, api_button(button))),
+            Some((family, controller)),
         )
     }
 
@@ -144,9 +160,11 @@ impl Game<'_> {
 // are not engine button numbers.
 macro_rules! controller_buttons {
     ($($button:ident),+ $(,)?) => {
-        fn api_button(button: Button) -> ControllerButton {
+        fn api_button(button: Button) -> Option<ControllerButton> {
             match button {
-                $(Button::$button => ControllerButton::$button,)+
+                $(Button::$button => Some(ControllerButton::$button),)+
+                Button::L4 | Button::L5 | Button::R4 | Button::R5
+                | Button::C | Button::GL | Button::GR => None,
             }
         }
 

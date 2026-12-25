@@ -4,11 +4,11 @@ use std::collections::HashSet;
 
 type Chunks = HashSet<(i32, i32)>;
 
-/// What queued jobs were ranked from (`Streaming::requeue`): the centre, the
-/// band, the extra areas, and the forced chunks.
+/// What queued jobs were ranked from (`Streaming::requeue`): the centre and
+/// radius, the band, the extra areas, and the forced chunks.
 #[derive(Default)]
 pub(super) struct Basis {
-    player: ((i32, i32), Option<Band>),
+    player: ((i32, i32), i32, Option<Band>),
     extra: Vec<((i32, i32), i32)>,
     forced: Chunks,
 }
@@ -16,9 +16,10 @@ pub(super) struct Basis {
 /// Whether the queued jobs' ranking is out of date; it is brought up to date.
 pub(super) fn basis_changed(s: &mut Streaming) -> bool {
     let b = &mut s.queue_basis;
-    let same = b.player == (s.center, s.band) && b.extra == s.extra && b.forced == s.forced;
+    let player = (s.center, s.radius, s.band);
+    let same = b.player == player && b.extra == s.extra && b.forced == s.forced;
     if !same {
-        b.player = (s.center, s.band);
+        b.player = player;
         b.extra.clone_from(&s.extra);
         b.forced.clone_from(&s.forced);
     }
@@ -29,7 +30,10 @@ impl Ranges<'_> {
     /// `player_distance`, or the nearer one to a forced chunk whose ring reaches
     /// (x, z): see `forced_distance`.
     pub(super) fn distance(&self, x: i32, z: i32) -> i64 {
-        self.player_distance(x, z).min(self.forced_distance(x, z))
+        self.images(x, z)
+            .map(|(x, z)| self.player_distance(x, z).min(self.forced_distance(x, z)))
+            .min()
+            .unwrap_or(i64::MAX)
     }
 
     /// Distance (squared) to the nearest forced chunk whose ring reaches
@@ -90,6 +94,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            alias: &crate::streaming::NO_ALIAS,
         };
         let forced: HashSet<(i32, i32)> = [(256, 256)].into();
         let r = ranges(&forced);
@@ -110,15 +115,19 @@ mod tests {
         // The generation plan fetches the 3x3 the chunk ticks with first.
         let world = World::new(horizon_world::registry::BlockStateId(0), 0);
         let (generating, finishing) = (FxHashSet::default(), FxHashSet::default());
+        let failed = FxHashSet::default();
         let protos = FxHashMap::default();
         let input = GenerationInputs {
             ranges: ranges(&forced),
             world: &world,
             generating: &generating,
+            failed: &failed,
             protos: &protos,
             finishing: &finishing,
             decorates: true,
             remote: false,
+            lent: None,
+            foreign: None,
         };
         let candidates = GenerationScan::default()
             .candidates(input, usize::MAX)
@@ -157,7 +166,7 @@ mod tests {
             at: Some((x, z)),
             bias: 0,
             order,
-            job: Job::Generate(x, z),
+            job: Job::Generate(x, z, None),
         };
         let first_after = |forced: &HashSet<(i32, i32)>| {
             let ranges = Ranges {
@@ -168,6 +177,7 @@ mod tests {
                 cover: None,
                 forced_cover: None,
                 band: None,
+                alias: &crate::streaming::NO_ALIAS,
             };
             // (255, 254) lies nearer the origin than (258, 256), the
             // forced chunk's neighbour two chunks east.

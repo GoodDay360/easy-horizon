@@ -8,56 +8,36 @@ use horizon_assets::model::Direction as D;
 use horizon_core::geometry::Direction;
 use horizon_world::{fluid::FluidState, registry::BlockRegistry};
 use mod_api::{
-    BiomeColorResolver, BiomeColors, BlockAndTintGetter, BlockTintSource, ColorResolver,
-    LightLayer, ResolverBiome, TintLayer, VanillaTint,
+    __private::render_registrations as render, BiomeColorResolver, BiomeColors, BlockAndTintGetter,
+    BlockTintSource, ColorResolver, LightLayer, ResolverBiome, TintLayer, VanillaTint,
 };
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc, sync::OnceLock};
-
-/// The registrations, by block id: set once at start, read by every table build.
-static REGISTERED: OnceLock<BTreeMap<String, Arc<[TintLayer]>>> = OnceLock::new();
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 /// Sets the native mods' block tint sources, once, before the resources first load; each later
 /// [`MeshTables::new`] applies them. False when already set.
 pub fn register_block_tint_sources(layers: BTreeMap<String, Arc<[TintLayer]>>) -> bool {
-    REGISTERED.set(layers).is_ok()
+    render::register_block_tint_sources(layers)
 }
-
-/// The mods' colour resolvers, by registration index: set once at start, read by every mesh.
-struct RegisteredResolver {
-    callback: Arc<dyn BiomeColorResolver>,
-    warned: std::sync::atomic::AtomicBool,
-}
-static RESOLVERS: OnceLock<Box<[RegisteredResolver]>> = OnceLock::new();
 
 /// Sets the native mods' colour resolvers (`register_color_resolvers`), once, before the block
 /// tint sources that read them. False when already set.
 pub fn register_color_resolvers(resolvers: Arc<[Arc<dyn BiomeColorResolver>]>) -> bool {
-    RESOLVERS
-        .set(
-            resolvers
-                .iter()
-                .map(|callback| RegisteredResolver {
-                    callback: callback.clone(),
-                    warned: std::sync::atomic::AtomicBool::new(false),
-                })
-                .collect(),
-        )
-        .is_ok()
+    render::register_color_resolvers(resolvers)
 }
 
 pub(super) fn resolver_exists(index: u32) -> bool {
-    RESOLVERS.get().is_some_and(|r| (index as usize) < r.len())
+    render::color_resolvers().is_some_and(|r| (index as usize) < r.len())
 }
 
 /// Mod resolver `index`'s colour of `biome` at block column `(x, z)`, 0xRRGGBB: vanilla's
 /// `ColorResolver.getColor`. White for an index no resolver has.
 pub(super) fn resolve(index: u32, biome: &BiomeInfo, x: f64, z: f64) -> u32 {
-    let Some(resolver) = RESOLVERS.get().and_then(|r| r.get(index as usize)) else {
+    let Some(resolver) = render::color_resolvers().and_then(|r| r.get(index as usize)) else {
         return 0xFF_FFFF;
     };
     // A failed resolver stays disabled, avoiding repeated panic-hook output as
     // subsequent columns and sections are meshed.
-    if resolver.warned.load(std::sync::atomic::Ordering::Relaxed) {
+    if resolver.warned() {
         return 0xFF_FFFF;
     }
     let info = ResolverBiome {
@@ -71,14 +51,11 @@ pub(super) fn resolve(index: u32, biome: &BiomeInfo, x: f64, z: f64) -> u32 {
         },
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        resolver.callback.color(&biome.name, &info, x, z)
+        resolver.callback().color(&biome.name, &info, x, z)
     })) {
         Ok(color) => color & 0xFF_FFFF,
         Err(_) => {
-            if !resolver
-                .warned
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
+            if resolver.mark_warned() {
                 log::warn!("Horizon: colour resolver {index} panicked; using white");
             }
             0xFF_FFFF
@@ -88,12 +65,12 @@ pub(super) fn resolve(index: u32, biome: &BiomeInfo, x: f64, z: f64) -> u32 {
 
 /// What [`register_block_tint_sources`] set; none before.
 pub(super) fn registered() -> Option<&'static BTreeMap<String, Arc<[TintLayer]>>> {
-    REGISTERED.get()
+    render::block_tint_sources()
 }
 
 /// Whether game-prepared values are needed for a mod's own tint callback.
 pub fn has_custom_block_tint_sources() -> bool {
-    REGISTERED.get().is_some_and(has_custom_sources)
+    render::block_tint_sources().is_some_and(has_custom_sources)
 }
 
 fn has_custom_sources(blocks: &BTreeMap<String, Arc<[TintLayer]>>) -> bool {
@@ -181,9 +158,10 @@ impl MeshTables {
         let sources = has_custom_sources(by_block);
         // Section geometry reads the same values through its `level`.
         let values =
-            if sources || !self.section_geometry.is_empty() {
+            if sources || !self.section_geometry.is_empty() || !self.face_pickers.is_empty() {
                 Some(values.ok_or(
-                    "a block tint source or section geometry needs game-prepared metadata",
+                    "a block tint source, section geometry or a face sprite picker needs \
+                     game-prepared metadata",
                 )?)
             } else {
                 None
@@ -193,13 +171,13 @@ impl MeshTables {
             ..Default::default()
         };
         let mut found = std::collections::BTreeSet::new();
-        for (id, info) in self.info.iter_mut().enumerate() {
+        self.rewrite_info(|id, info| {
             let Some(state) = registry.state(horizon_world::registry::BlockStateId(id as u32))
             else {
-                continue;
+                return;
             };
             let Some(layers) = by_block.get(&state.name) else {
-                continue;
+                return;
             };
             found.insert(state.name.as_str());
             let value = |name: &str| state.properties.get(name).map(String::as_str);
@@ -209,7 +187,7 @@ impl MeshTables {
                 .push(layers.iter().map(|l| ModLayer::of(l, value)).collect());
             info.tints = [Tint::Mod(slot); 2];
             info.tint_count = layers.len().min(usize::from(u8::MAX)) as u8;
-        }
+        });
         for block in by_block.keys().filter(|b| !found.contains(b.as_str())) {
             log::warn!("Horizon: a block tint source names {block}, which no block is");
         }
@@ -381,6 +359,7 @@ impl BlockAndTintGetter for Region<'_, '_, '_> {
             tints.zoom,
             tints.radius,
             [section[0], section[2], y & !15],
+            tints.model_data,
         )
         .get(resolver, x & 15, y & 15, z & 15);
         0xFF00_0000 | rgb
@@ -390,5 +369,12 @@ impl BlockAndTintGetter for Region<'_, '_, '_> {
     }
     fn height(&self) -> i32 {
         self.tints.borrow().region[1][1].map_or(0, |c| c.layout().height())
+    }
+    fn model_data(&self, pos: [i32; 3]) -> Option<&mod_api::Compound> {
+        let model_data = self.tints.borrow().model_data;
+        model_data
+            .iter()
+            .find(|(at, _)| *at == pos)
+            .map(|(_, data)| &**data)
     }
 }

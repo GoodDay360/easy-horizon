@@ -5,7 +5,7 @@
 # OpenSSL 3; without it nothing is installed. On Linux that is the server build (horizon-server-linux-x86_64.tar.gz),
 # which needs neither ALSA nor udev.
 #
-#   curl -fsSL https://gitlab.com/horizon-rust/horizon/-/raw/main/packaging/server/install.sh | sh
+#   curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --version nightly-2026-12-06-11cd443 --dir /opt/horizon --bin /usr/local/bin
 #   sh install.sh --archive horizon-server-linux-x86_64.tar.gz --version mybuild   (an archive you have, unchecked)
 #
@@ -88,7 +88,7 @@ else
       if openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$TMP/key.der" -in "$TMP/message" -sigfile "$TMP/signature" >/dev/null 2>&1; then SIGNED=yes; fi
     done
   done
-  [ -n "$SIGNED" ] || die "Horizon's releases list isn't signed by a Horizon release key: not installed. The download may have been tampered with; please report it on Discord or GitLab."
+  [ -n "$SIGNED" ] || die "Horizon's releases list isn't signed by a Horizon release key: not installed. The download may have been tampered with; please report it on Discord or GitHub."
   grep -Eq '^  "format": 2,?$' "$TMP/payload" && grep -Eq '^  "role": "releases",?$' "$TMP/payload" \
     || die "Horizon's releases list isn't a format 2 releases list: not installed"
 
@@ -97,17 +97,17 @@ else
   awk 'function val(l) { sub(/^[^:]*: "/, "", l); sub(/".*/, "", l); return l }
     /^  "/ { top = $0; sub(/^  "/, "", top); sub(/".*/, "", top) }
     top != "tags" { next }
-    /^    {/ { tag = ""; n = 0; files = 0 }
+    /^    [{]/ { tag = ""; n = 0; files = 0 }
     /^      "tag": "/ { tag = val($0) }
     /^      "files": \[$/ { files = 1 }
     /^      \]/ { files = 0 }
-    /^    }/ { for (i = 1; i <= n; i++) print tag, f[i] }
+    /^    [}]/ { for (i = 1; i <= n; i++) print tag, f[i] }
     !files { next }
-    /^        {/ { name = ""; sha = ""; size = "" }
+    /^        [{]/ { name = ""; sha = ""; size = "" }
     /^          "name": "/ { name = val($0) }
     /^          "sha256": "/ { sha = val($0) }
     /^          "size": / { size = $2; sub(/,$/, "", size) }
-    /^        }/ { f[++n] = name " " sha " " size }' "$TMP/payload" > "$TMP/files"
+    /^        [}]/ { f[++n] = name " " sha " " size }' "$TMP/payload" > "$TMP/files"
   BASES=$(sed -n '/^  "bases": \[/,/^  \]/s/^    "\(https:[^"]*\)",*$/\1/p' "$TMP/payload")
   # The newest Nightly with an archive for this computer (of one day's, the later listed); the moving `nightly`
   # tag is never listed.
@@ -186,7 +186,7 @@ case ":$PATH:" in
   *) echo "Add $BIN to your PATH, for example: echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.profile" ;;
 esac
 if [ -z "$(ls -A "$DIR/game-files/horizon-client" 2>/dev/null)" ]; then
-  echo "Next, prepare the game files from your own Minecraft 26.3 (it needs Java 25 and the game installed once"
+  echo "Next, prepare the game files from your own Minecraft (it needs Java 25 and the game installed once"
   echo "by the official launcher; see docs/server.md):"
   echo "  horizon-prepare --prepare --server-jar /path/to/server.jar"
 fi

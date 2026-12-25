@@ -1,5 +1,5 @@
 diff --git a/launcher/src/titlebar.rs b/launcher/src/titlebar.rs
-index ddfd5f65c5..bf13cf6657 100644
+index 8ae9fca0c1..f485a9954a 100644
 --- a/launcher/src/titlebar.rs
 +++ b/launcher/src/titlebar.rs
 @@ -23,7 +23,7 @@ pub fn draws_brand(window: &Window) -> bool {

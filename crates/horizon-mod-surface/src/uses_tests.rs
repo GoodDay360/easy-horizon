@@ -891,6 +891,74 @@ fn a_same_named_method_of_an_unrelated_trait_is_not_pulled_in() {
     assert!(ids(&uses).contains(&"type:Text"));
 }
 
+/// The base surface with a hook and a method of `ItemStack` that share a name.
+fn with_a_hook_named_as_a_method() -> Pieces {
+    let mut pieces = base();
+    pieces
+        .hooks
+        .push(hook("use_animation", "ItemStack", &["type:Unrelated"]));
+    pieces.handles.push(handle(
+        "handle:ItemStack::use_animation",
+        "fn use_animation(&self) -> u8",
+        &["type:ItemStack"],
+    ));
+    pieces
+}
+
+#[test]
+fn a_method_called_by_a_hooks_name_is_not_the_hook() {
+    for call in [
+        "stack.use_animation()",
+        "stack\n        .use_animation()",
+        "stack /* its own */ . use_animation()",
+    ] {
+        let source = format!("fn f(stack: &ItemStack) -> u8 {{ {call} }}");
+        let uses = scan_on(with_a_hook_named_as_a_method(), &source);
+        assert!(
+            ids(&uses).contains(&"handle:ItemStack::use_animation"),
+            "{call}"
+        );
+        // Nor what only the hook's signature references.
+        for id in ["hook:use_animation", "type:Unrelated"] {
+            assert!(!ids(&uses).contains(&id), "{call}: {id}");
+        }
+        // So a build that changes the hook alone does not refuse the mod.
+        let mut target = with_a_hook_named_as_a_method();
+        target.hooks.pop();
+        assert_eq!(fits(uses.entries(), &target.build()), Fit::Fits, "{call}");
+    }
+}
+
+#[test]
+fn a_hooks_name_counts_wherever_it_may_be_the_hook() {
+    for source in [
+        // Implemented, also in a file that calls the method.
+        "impl Hooks for M { fn use_animation(&self) {} }",
+        "impl Hooks for M { fn use_animation(&self) { self.stack.use_animation(); } }",
+        // The end of a range, not a member.
+        "fn f() { for _ in 0..use_animation {} }",
+        // A macro may write anything with the tokens it gets.
+        "fn f(stack: &ItemStack) { println!(\"{}\", stack.use_animation()); }",
+        "macro_rules! m { ($s:ident) => { $s.use_animation() }; }",
+        // So may an attribute from outside the mod and the API.
+        "#[other::rewrite] fn f(stack: &ItemStack) { stack.use_animation(); }",
+    ] {
+        let uses = scan_on(with_a_hook_named_as_a_method(), source);
+        assert!(ids(&uses).contains(&"hook:use_animation"), "{source}");
+    }
+    // Named by the manifest, whatever the source calls.
+    let uses = uses(
+        [(
+            "src/lib.rs",
+            "fn f(stack: &ItemStack) { stack.use_animation(); }",
+        )],
+        &manifest(&["use_animation"]),
+        &with_a_hook_named_as_a_method().build(),
+    )
+    .unwrap();
+    assert!(ids(&uses).contains(&"hook:use_animation"));
+}
+
 #[test]
 fn a_member_counts_when_its_owner_is_reached_and_not_otherwise() {
     // `inventory` is a method of `PlayerRef`, which the source never names: it is reached
@@ -2459,4 +2527,46 @@ fn self_after_a_nested_impl_is_the_outer_impls() {
     let source = "struct Settings { mine: u8 }\nimpl Settings { fn f(_: Pos) -> Self { impl Clone for Q { fn clone(&self) -> Q { Q } } Self { mine: 1 } } }";
     let uses = scan_on(wider(), source);
     assert_eq!(entry(&uses, "type:Pos").built, Some(Built::None));
+}
+
+/// Only a call whose owner may be the used item's counts: another type's method of the same name
+/// is another call. The ids are ones packages in the registry carry.
+#[test]
+fn a_used_call_is_told_by_its_owner_too() {
+    let entries: Vec<String> = [
+        "handle:SettingSpec::store",
+        "hook:blocks",
+        "hook:entity_tick_pre.kind",
+        "method:prelude::ItemsClientHost::enchantments",
+        "handle:EntityRef::discard",
+        "type:DrawContext",
+    ]
+    .iter()
+    .map(|id| format!(r#"{{"id":"{id}","hash":"00"}}"#))
+    .collect();
+    let table = UsesTable::read(
+        format!(
+            r#"{{"schema":1,"made_for":"a","entries":[{}]}}"#,
+            entries.join(",")
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let uses = table.calls();
+    for used in [
+        "Hooks::blocks",
+        "ClientHost::enchantments",
+        "BackendMut::discard",
+    ] {
+        assert!(uses.may_use(used), "{used}");
+    }
+    for unused in [
+        "AttachmentStore::store",
+        "AttachmentStore::discard",
+        "CommandArgumentType::kind",
+        "held-ResourceHandler<ItemResource>::store",
+        "ClientHost::enchantment",
+    ] {
+        assert!(!uses.may_use(unused), "{unused}");
+    }
 }

@@ -48,6 +48,7 @@ fn index(files: &[(&str, &[u8])]) -> Index {
             patch: crate::mixins_tool::patch_hash(),
         },
         assets,
+        skipped_assets: BTreeMap::new(),
         inputs: inputs(),
     }
 }
@@ -150,7 +151,7 @@ fn a_game_releases_copy_names_its_build_before_the_build_is_known() {
 #[test]
 fn each_bad_index_is_refused_by_name() {
     let good = json(&index(&[(ENGINE, b"engine")]));
-    let cases: [(&str, fn(&mut serde_json::Value), Refusal); 8] = [
+    let cases: [(&str, fn(&mut serde_json::Value), Refusal); 6] = [
         (
             "unknown schema",
             |v| v["schema"] = 2.into(),
@@ -168,22 +169,6 @@ fn each_bad_index_is_refused_by_name() {
             "unknown package format",
             |v| v["package_format"] = 5.into(),
             Refusal::PackageFormat(5),
-        ),
-        (
-            "unknown codec",
-            |v| v["assets"][ENGINE]["codec"] = "zstd".into(),
-            Refusal::Codec {
-                asset: ENGINE.into(),
-                codec: "zstd".into(),
-            },
-        ),
-        (
-            "unknown kind",
-            |v| v["assets"][ENGINE]["kind"] = "slice".into(),
-            Refusal::Kind {
-                asset: ENGINE.into(),
-                kind: "slice".into(),
-            },
         ),
         (
             "a path for a name",
@@ -267,6 +252,24 @@ fn a_folder_with_a_missing_or_unlisted_asset_is_refused() {
 }
 
 #[test]
+fn a_folder_check_refuses_an_index_it_cannot_read_whole() {
+    let mut value = json(&index(&[("surface.json", b"{}"), (ENGINE, b"engine")]));
+    value["assets"][ENGINE]["codec"] = "zstd".into();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("surface.json"), b"{}").unwrap();
+    assert_eq!(
+        read(&value)
+            .unwrap()
+            .verify_folder(folder.path())
+            .unwrap_err(),
+        Refusal::Codec {
+            asset: ENGINE.into(),
+            codec: "zstd".into(),
+        }
+    );
+}
+
+#[test]
 fn a_release_folders_index_lists_each_asset_and_reads_back() {
     let folder = tempfile::tempdir().unwrap();
     let write = |name: &str, bytes: &[u8]| std::fs::write(folder.path().join(name), bytes).unwrap();
@@ -324,6 +327,112 @@ fn a_route_names_its_assets_for_the_target_and_every_missing_one() {
 }
 
 #[test]
+fn unknown_asset_kinds_are_skipped_until_a_route_or_lookup_needs_them() {
+    let target = "x86_64-unknown-linux-gnu";
+    let runtime = "runtime-x86_64-unknown-linux-gnu.tar.xz";
+    let api = "api-x86_64-unknown-linux-gnu.tar.xz";
+    let future = "slice-x86_64-unknown-linux-gnu.tar.xz";
+    let mut value = json(&index(&[
+        ("surface.json", b"{}"),
+        (runtime, b"runtime"),
+        (api, b"api"),
+    ]));
+    value["assets"][future] = serde_json::json!({
+        "sha256": sha256_hex(b"future"),
+        "size": 6,
+        "kind": "slice",
+        "codec": "zstd",
+        "target": target,
+        "side": "client",
+    });
+    value["inputs"]["routes"]["future"] = serde_json::json!({
+        "sdk": ["runtime", "slice"],
+    });
+
+    let loaded = read(&value).unwrap();
+    // Known assets still load and validate normally.
+    loaded.verify("surface.json", &b"{}"[..]).unwrap();
+    loaded.verify(runtime, &b"runtime"[..]).unwrap();
+    assert_eq!(
+        loaded.skipped_assets.get(future),
+        Some(&Refusal::Kind {
+            asset: future.into(),
+            kind: "slice".into(),
+        })
+    );
+    // Looking up a skipped unknown-kind asset refuses cleanly by kind name.
+    assert_eq!(
+        loaded.asset(future).unwrap_err(),
+        Refusal::Kind {
+            asset: future.into(),
+            kind: "slice".into(),
+        }
+    );
+    // A route not needing the unknown kind succeeds.
+    assert_eq!(
+        loaded.route_assets("api", target, Side::Client).unwrap(),
+        [runtime, api]
+    );
+    // A route needing the unknown kind refuses naming it.
+    assert_eq!(
+        loaded
+            .route_assets("future", target, Side::Client)
+            .unwrap_err(),
+        Refusal::Kind {
+            asset: "route future".into(),
+            kind: "slice".into(),
+        }
+    );
+    // Absent known kinds on a route still refuse with Missing.
+    assert_eq!(
+        loaded
+            .route_assets("api", target, Side::Server)
+            .unwrap_err(),
+        Refusal::Missing(vec![
+            "runtime-x86_64-unknown-linux-gnu-server.tar.xz".into(),
+            "api-x86_64-unknown-linux-gnu-server.tar.xz".into(),
+        ])
+    );
+}
+
+#[test]
+fn an_unknown_codec_refuses_only_what_needs_that_asset() {
+    let target = "x86_64-unknown-linux-gnu";
+    let runtime = "runtime-x86_64-unknown-linux-gnu.tar.xz";
+    let api = "api-x86_64-unknown-linux-gnu.tar.xz";
+    let engine = "engine-x86_64-unknown-linux-gnu.tar.xz";
+    let mut value = json(&index(&[(runtime, b"r"), (api, b"a"), (engine, b"e")]));
+    value["assets"][engine]["codec"] = "zstd".into();
+    let refusal = |asset: &str| Refusal::Codec {
+        asset: asset.into(),
+        codec: "zstd".into(),
+    };
+
+    let loaded = read(&value).unwrap();
+    loaded.route_assets("api", target, Side::Client).unwrap();
+    assert_eq!(loaded.asset(engine).unwrap_err(), refusal(engine));
+
+    // The same asset under the new codec's own extension is not a missing one.
+    let renamed = "api-x86_64-unknown-linux-gnu.tar.zst";
+    let mut listed = value["assets"]
+        .as_object_mut()
+        .unwrap()
+        .remove(api)
+        .unwrap();
+    listed["codec"] = "zstd".into();
+    value["assets"][renamed] = listed;
+    let loaded = read(&value).unwrap();
+    assert_eq!(
+        loaded
+            .route_assets("api", target, Side::Client)
+            .unwrap_err(),
+        refusal(renamed)
+    );
+    // Also when it is asked for by name, outside any route.
+    assert_eq!(loaded.asset(api).unwrap_err(), refusal(renamed));
+}
+
+#[test]
 fn asset_names_state_kind_target_and_side() {
     for (name, parts) in [
         (
@@ -334,6 +443,7 @@ fn asset_names_state_kind_target_and_side() {
             "build-data.tar.xz",
             Some((Kind::BuildData, Codec::Xz, None, None)),
         ),
+        ("calls.json", Some((Kind::Calls, Codec::None, None, None))),
         (
             "runtime-aarch64-apple-darwin.tar.xz",
             Some((

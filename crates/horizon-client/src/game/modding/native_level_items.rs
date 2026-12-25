@@ -71,6 +71,24 @@ impl Game<'_> {
         }
         self.spawn_level_item(level, stack, at, None, 10)
     }
+    /// The dropped item entities of the level with their stacks (`level_item_entities`):
+    /// the level's entity walk, narrowed to items, each with its complete stack. None where
+    /// `level_all_entities` is None.
+    pub(super) fn level_item_entities(
+        &self,
+        level: LevelRef,
+    ) -> Option<Vec<(EntityRef, ItemStack)>> {
+        let entities = self.level_all_entities(level)?;
+        Some(
+            entities
+                .into_iter()
+                .filter_map(|entity| {
+                    let stack = self.item_entity_stack(self.item_entity(entity)?)?;
+                    Some((entity, stack))
+                })
+                .collect(),
+        )
+    }
     /// Spawns `stack` as an item entity at `x y z` (`new ItemEntity(level, x,
     /// y, z, stack)` and `addFreshEntity`): its own random motion (up 0.2, up
     /// to 0.1 either way across), with `pickup_delay` ticks before it can be
@@ -337,6 +355,7 @@ mod tests {
                         value,
                         age: 0,
                         on_ground: true,
+                        support: Default::default(),
                         count: 1,
                         fire_ticks: 0,
                         ticks,
@@ -344,6 +363,8 @@ mod tests {
                         air: 300,
                         no_gravity: true,
                         following: None,
+                        first_tick: false,
+                        size_answer: None,
                     }
                 };
                 // A takes X; B, far off, ticks after A. The award is id 160.
@@ -351,6 +372,12 @@ mod tests {
                 game.orbs.push(orb(40, 0.5, 3, 0));
                 game.orbs.push(orb(80, 0.5, 3, 1));
                 game.orbs.push(orb(120, 100.5, 3, 0));
+                // Enough for the scans to read the orb grid, where the award has moved
+                // down the list by the time it is absorbed.
+                for i in 0..14 {
+                    game.orbs
+                        .push(orb(200 + i, 200.5 + f64::from(i) * 10.0, 3, 1));
+                }
                 game.next_entity = 159;
                 // Only initial residents take turns; each scan sees hook-awarded residents.
                 let ticking: Vec<_> = game.orbs.iter().map(|orb| orb.join).collect();
@@ -360,8 +387,41 @@ mod tests {
                     }
                 }
                 let left: Vec<(u32, u32)> = game.orbs.iter().map(|o| (o.id, o.count)).collect();
-                assert_eq!(left, [(40, 2), (120, 2)]);
+                let mut expected = vec![(40, 2), (120, 2)];
+                expected.extend((200..214).map(|id| (id, 1)));
+                assert_eq!(left, expected);
             });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn level_item_entities_lists_each_drop_with_its_stack() {
+        use horizon_client::items::ItemStack;
+        use mod_api::LevelRef;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let level: LevelRef = game.level(game.dim.id()).unwrap();
+            assert_eq!(game.level_item_entities(level), Some(Vec::new()));
+            let stone = ItemStack::new("minecraft:stone", 3);
+            let first = game
+                .level_spawn_item(level, 1.5, 70.0, 2.5, stone.clone(), 10)
+                .unwrap();
+            let second = game
+                .level_spawn_item(
+                    level,
+                    4.5,
+                    70.0,
+                    2.5,
+                    ItemStack::new("minecraft:dirt", 1),
+                    10,
+                )
+                .unwrap();
+            let items = game.level_item_entities(level).unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0], (first, stone));
+            assert_eq!(items[1].0, second);
+            assert_eq!(items[1].1.count, 1);
         });
     }
 }

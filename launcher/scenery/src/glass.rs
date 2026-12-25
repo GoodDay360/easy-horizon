@@ -30,7 +30,7 @@ pub enum Kind {
 }
 
 /// A piece's place and size, its kind, the backdrop's generation, and its shape: 0 for a plate,
-/// else the device scale (×100) of a [`fillet`](tabbed)'s piece.
+/// else the device scale (×100) of a fillet's piece.
 type Key = (i32, i32, i32, i32, Kind, u32, u32);
 
 /// What a painted sky's blurred copy was made for: the night, the window's size and the blur.
@@ -49,7 +49,12 @@ struct Pieces {
     /// on no frame any more (GPUI Fast copies a view's last frame, never an older one).
     build: u64,
     pieces: HashMap<Key, (Arc<RenderImage>, u64)>,
+    /// Images waiting for a frame that repaints content before they are dropped from the atlas.
     retired: Vec<Arc<RenderImage>>,
+    /// Set by [`content_paint_ack`] / [`mark_content_painted`] when content actually paints: GPUI
+    /// Fast skips paint when it composites a cached scroll layer, so on those frames retiring an
+    /// image would free a tile the layer still draws.
+    painted: bool,
     /// The light appearance: plates are white at [`LIGHT_GLASS`] or [`LIGHT_FLOAT`] over the dawn
     /// sky, which has no blurred copy.
     light: bool,
@@ -79,6 +84,7 @@ thread_local! {
         build: 0,
         pieces: HashMap::new(),
         retired: Vec::new(),
+        painted: false,
         light: false,
         plain: false,
         edge: None,
@@ -207,11 +213,6 @@ pub fn frost_done(Frosted(key, backdrop): Frosted) {
     });
 }
 
-/// In Performance mode, the plates' solid fill; `None` while they show the blurred scene.
-pub fn plain_fill() -> Option<gpui::Hsla> {
-    PIECES.with_borrow(|p| p.plain.then(|| rgb(p.look.plate).into()))
-}
-
 /// The scene was built again (a new window size or tint), or the blur changed: plates take
 /// their pieces from this backdrop.
 /// How far below the top bar the pages' scroll area starts, so what scrolls up stops short of the
@@ -284,27 +285,47 @@ fn light_texel(kind: Kind, shape: f32) -> image::Rgba<u8> {
 }
 
 /// The launcher's pages are being built: pieces nothing drew in the last build are freed (call
-/// at the start of the launcher's render).
-pub fn begin_build(window: &mut Window) {
-    let retired = PIECES.with_borrow_mut(|p| {
-        p.build += 1;
-        let (build, generation) = (p.build, p.generation);
-        let stale: Vec<Key> = p
-            .pieces
-            .iter()
-            .filter(|(k, (_, used))| k.5 != generation || *used + 1 < build)
-            .map(|(k, _)| *k)
-            .collect();
-        for k in stale {
-            if let Some((image, _)) = p.pieces.remove(&k) {
-                p.retired.push(image);
-            }
-        }
-        std::mem::take(&mut p.retired)
+/// at the start of the launcher's render). Returns whether the previous frame painted content,
+/// so callers can defer their own atlas free on a frame that only composited a cached layer.
+pub fn begin_build(window: &mut Window) -> bool {
+    let (painted, retired) = PIECES.with_borrow_mut(|p| {
+        let painted = p.painted;
+        (painted, take_retired(p).unwrap_or_default())
     });
     for image in retired {
         let _ = window.drop_image(image);
     }
+    painted
+}
+
+/// Records that this frame painted content rather than only replaying cached layers.
+/// Called from [`content_paint_ack`] so atlas cleanup only runs after a frame that actually
+/// painted content (not just static chrome plates or cached scroll-layer replays).
+pub fn mark_content_painted() {
+    PIECES.with_borrow_mut(|p| p.painted = true);
+}
+
+/// Pieces nothing drew in the last build, plus full images retired while painting, but only on a
+/// frame that painted: a scroll-only frame's cached layer can still replay draws that reference
+/// their atlas tiles (#23953).
+fn take_retired(p: &mut Pieces) -> Option<Vec<Arc<RenderImage>>> {
+    if !std::mem::take(&mut p.painted) {
+        return None;
+    }
+    p.build += 1;
+    let (build, generation) = (p.build, p.generation);
+    let stale: Vec<Key> = p
+        .pieces
+        .iter()
+        .filter(|(k, (_, used))| k.5 != generation || *used + 1 < build)
+        .map(|(k, _)| *k)
+        .collect();
+    for k in stale {
+        if let Some((image, _)) = p.pieces.remove(&k) {
+            p.retired.push(image);
+        }
+    }
+    Some(std::mem::take(&mut p.retired))
 }
 
 /// A plate's backdrop with its corners: put it first inside a `relative` element, the content
@@ -334,23 +355,85 @@ pub fn backdrop(kind: Kind, radius: f32) -> AnyElement {
     .into_any_element()
 }
 
-/// A plate's 1 px edge: a theme's own (Hypr Neon's neon), else a faint light line, so a plate
-/// reads as a surface rather than as fog over the scene.
-fn edge() -> gpui::Hsla {
-    PIECES.with_borrow(|p| match p.edge {
-        Some(edge) if !p.light => rgb(edge).into(),
-        _ if p.light => gpui::Hsla::from(rgb(horizon_theme::glass::ON_LIGHT)).opacity(0.10),
-        _ => gpui::white().opacity(0.09),
+/// How far a section's corners round at most: sections are grounded in the pane, not cards
+/// floating over it.
+pub const SECTION_RADIUS: f32 = 10.;
+
+/// The frame's fill: the top bar and the rail, solid along the window's top and left edges (the
+/// look's plate in the dark, a light plate's white in the light).
+pub fn frame_fill() -> gpui::Hsla {
+    PIECES.with_borrow(|p| solid_fill(p, Kind::Glass))
+}
+
+/// A section's ground on the scene: the frame's colour, all but opaque, so the scene's shapes
+/// don't show through the controls on it (they read as a second layer fighting the first).
+/// Flat: no blur.
+fn section_ground() -> gpui::Hsla {
+    PIECES.with_borrow(|p| {
+        if p.light {
+            gpui::white().opacity(0.94)
+        } else {
+            gpui::Hsla::from(rgb(p.look.plate)).opacity(0.95)
+        }
     })
 }
 
-/// A `relative` div on a glass plate with `radius` corners.
+/// A no-op paint marker: place inside content so a frame that paints that content acknowledges it,
+/// including non-glass themes. Cached scroll-layer replay skips paint, so this stays silent then.
+pub fn content_paint_ack() -> impl IntoElement {
+    canvas(|_, _, _| {}, |_, (), _, _| mark_content_painted())
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
+/// How round the page's corner is where it meets the frame.
+pub const FRAME_RADIUS: f32 = 16.;
+
+/// The frame's inside corner, where the top bar meets the rail: the frame's colour filling the
+/// square of [`FRAME_RADIUS`] outside a quarter circle, so the page's corner is round instead of
+/// cut square. Put it, absolute, at the page's top-left.
+pub fn fillet() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, (), window, _| {
+            let r = f32::from(bounds.size.width.min(bounds.size.height));
+            if r <= 0. {
+                return;
+            }
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let at = |dx: f32, dy: f32| gpui::point(px(x + dx), px(y + dy));
+            // A fan from the corner through the arc, centred r in from it.
+            let mut path = gpui::Path::new(at(0., 0.));
+            const STEPS: usize = 16;
+            for i in 0..=STEPS {
+                let a = std::f32::consts::FRAC_PI_2 * i as f32 / STEPS as f32;
+                path.line_to(at(r - r * a.sin(), r - r * a.cos()));
+            }
+            window.paint_path(path, frame_fill());
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size(px(FRAME_RADIUS))
+}
+
+/// A `relative` div for a section of the page: a flat ground over the scene
+/// ([`section_ground`]), its corners at most [`SECTION_RADIUS`]. No outline, no shadow and no
+/// blur, so it lies in the page rather than floating over it.
 pub fn plate(radius: f32) -> Div {
+    let r = radius.min(SECTION_RADIUS);
+    div().relative().rounded(px(r)).bg(section_ground())
+}
+
+/// A `relative` div on the glass itself with `radius` corners: the pane under the launcher, the
+/// rail, and what floats over the page (popovers, dialogs). No outline.
+pub fn glass_plate(radius: f32) -> Div {
     div()
         .relative()
         .rounded(px(radius))
-        .border_1()
-        .border_color(edge())
         .child(backdrop(Kind::Glass, radius))
 }
 
@@ -359,47 +442,7 @@ pub fn float(radius: f32) -> Div {
     div()
         .relative()
         .rounded(px(radius))
-        .border_1()
-        .border_color(edge())
         .child(backdrop(Kind::Float, radius))
-}
-
-/// The piece at `bounds` (a plate's, or with `fillet` set to the device scale, a fillet's), made
-/// once and kept.
-fn image_at(bounds: Bounds<Pixels>, kind: Kind, fillet: f32) -> Option<Arc<RenderImage>> {
-    PIECES.with_borrow_mut(|p| {
-        let light = p.flat_light();
-        // Solid plates have square inner corners: no glass fillet beside them.
-        if p.solid() || p.source().is_none() {
-            return None;
-        }
-        let key = (
-            f32::from(bounds.origin.x).round() as i32,
-            f32::from(bounds.origin.y).round() as i32,
-            f32::from(bounds.size.width).round() as i32,
-            f32::from(bounds.size.height).round() as i32,
-            kind,
-            p.generation,
-            (fillet * 100.).round() as u32,
-        );
-        if key.2 <= 0 || key.3 <= 0 {
-            return None;
-        }
-        let build = p.build;
-        if let Some((image, used)) = p.pieces.get_mut(&key) {
-            *used = build;
-            return Some(image.clone());
-        }
-        let image = match (p.source(), light) {
-            (_, true) | (None, _) => light_piece(kind, key, fillet),
-            (Some(backdrop), false) if fillet > 0. => {
-                fillet_piece(backdrop, &p.look, kind, key, fillet)
-            }
-            (Some(backdrop), false) => piece(backdrop, &p.look, kind, key),
-        };
-        p.pieces.insert(key, (image.clone(), build));
-        Some(image)
-    })
 }
 
 fn build_dark_full_image(
@@ -431,13 +474,9 @@ fn build_dark_full_image(
 
 fn paint(bounds: Bounds<Pixels>, kind: Kind, corners: Corners<Pixels>, window: &mut Window) {
     // Solid plates need no backdrop (an OLED theme draws none): a plain quad.
-    let plain = PIECES.with_borrow(|p| p.solid().then(|| (solid_fill(p, kind), p.edge, p.light)));
-    if let Some((colour, edge, light)) = plain {
-        let mut quad = gpui::fill(bounds, colour).corner_radii(corners);
-        if let Some(edge) = edge.filter(|_| !light) {
-            quad = quad.border_widths(px(1.)).border_color(rgb(edge));
-        }
-        window.paint_quad(quad);
+    let plain = PIECES.with_borrow(|p| p.solid().then(|| solid_fill(p, kind)));
+    if let Some(colour) = plain {
+        window.paint_quad(gpui::fill(bounds, colour).corner_radii(corners));
         return;
     }
     let viewport = window.viewport_size();
@@ -502,54 +541,19 @@ fn paint(bounds: Bounds<Pixels>, kind: Kind, corners: Corners<Pixels>, window: &
     }
 }
 
-/// The tabbed panel's plate (the mockup's `TabbedPanel`): the tab strip's plate, round at 18 on
-/// top, flows into the panel's below it, round at 20 except where the strip sits, with a 16 px
-/// inward curve where the strip's right edge meets the panel's top. `strip` is the strip's size,
-/// recorded by [`measure`] inside it. Close to the panel's own width, the panel is one plate
-/// round at 20, as the mockup does.
-pub fn tabbed(strip: Rc<Cell<Option<Size<Pixels>>>>) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let tw = f32::from(bounds.size.width).round();
-            let th = f32::from(bounds.size.height).round();
-            let Some(s) = strip.get() else {
-                return paint(bounds, Kind::Glass, Corners::all(px(20.)), window);
-            };
-            let (w, h) = (f32::from(s.width).round(), f32::from(s.height).round());
-            if tw - w < 36. || th - h < 40. {
-                return paint(bounds, Kind::Glass, Corners::all(px(20.)), window);
-            }
-            let o = bounds.origin;
-            let at = |x: f32, y: f32, w: f32, h: f32| {
-                Bounds::new(o + gpui::point(px(x), px(y)), gpui::size(px(w), px(h)))
-            };
-            let r = |tl: f32, tr: f32, br: f32, bl: f32| Corners {
-                top_left: px(tl),
-                top_right: px(tr),
-                bottom_right: px(br),
-                bottom_left: px(bl),
-            };
-            paint(at(0., 0., w, h), Kind::Glass, r(18., 18., 0., 0.), window);
-            paint(
-                at(0., h, tw, th - h),
-                Kind::Glass,
-                r(0., 20., 20., 20.),
-                window,
-            );
-            let fillet = at(w, h - 16., 16., 16.);
-            if let Some(image) = image_at(fillet, Kind::Glass, window.scale_factor()) {
-                let _ = window.paint_image(fillet, fillet, Corners::default(), image, 0, false);
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+/// The tabbed panel's ground: one flat section under the tab strip and the panel together, as
+/// [`plate`] draws, its corners at [`SECTION_RADIUS`].
+pub fn tabbed() -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .rounded(px(SECTION_RADIUS))
+        .bg(section_ground())
 }
 
-/// Records the size of the element it sits in (absolute, filling it) for [`tabbed`].
+/// Records the size of the element it sits in (absolute, filling it).
 pub fn measure(into: Rc<Cell<Option<Size<Pixels>>>>) -> impl IntoElement {
     canvas(
         move |bounds, _, _| into.set(Some(bounds.size)),
@@ -561,85 +565,12 @@ pub fn measure(into: Rc<Cell<Option<Size<Pixels>>>>) -> impl IntoElement {
     .size_full()
 }
 
-/// The inward curve's piece, a texel per device pixel: the backdrop where it lies outside the
-/// circle of radius 16 centred on its top-right corner, clear inside, its edge smoothed over one
-/// device pixel. Straight alpha, as GPUI Fast blends sprites.
-fn fillet_piece(
-    backdrop: &Backdrop,
-    look: &Glass,
-    kind: Kind,
-    key: Key,
-    scale: f32,
-) -> Arc<RenderImage> {
-    let (x0, y0, w) = (key.0 as f32, key.1 as f32, key.2 as f32);
-    let n = (w * scale).round().max(1.) as u32;
-    let tint = [16, 8, 0].map(|s| ((look.plate >> s) & 255) as f32 / 255.);
-    let a = look.plate_alpha;
-    let mut buf = image::RgbaImage::new(n, n);
-    for (row, line) in buf.rows_mut().enumerate() {
-        for (col, p) in line.enumerate() {
-            let (lx, ly) = ((col as f32 + 0.5) / scale, (row as f32 + 0.5) / scale);
-            let d = ((w - lx).powi(2) + ly.powi(2)).sqrt();
-            let alpha = ((d - w) * scale + 0.5).clamp(0., 1.);
-            let c = backdrop.at(kind == Kind::Float, (x0 + lx) as f64, (y0 + ly) as f64);
-            let mixed = [0, 1, 2].map(|i| ((tint[i] * a + c[i] * (1. - a)) * 255.).round() as u8);
-            *p = image::Rgba([mixed[2], mixed[1], mixed[0], (alpha * 255.).round() as u8]);
-        }
-    }
-    Arc::new(RenderImage::new([image::Frame::new(buf)]))
-}
-
-/// A light plate's piece (or with `fillet`, a light fillet's): white at the plate's opacity, the
-/// fillet's curve cut out as [`fillet_piece`] does.
-fn light_piece(kind: Kind, key: Key, fillet: f32) -> Arc<RenderImage> {
-    let buf = if fillet > 0. {
-        let (w, scale) = (key.2 as f32, fillet);
-        let n = (w * scale).round().max(1.) as u32;
-        let mut buf = image::RgbaImage::new(n, n);
-        for (row, line) in buf.rows_mut().enumerate() {
-            for (col, p) in line.enumerate() {
-                let (lx, ly) = ((col as f32 + 0.5) / scale, (row as f32 + 0.5) / scale);
-                let d = ((w - lx).powi(2) + ly.powi(2)).sqrt();
-                *p = light_texel(kind, ((d - w) * scale + 0.5).clamp(0., 1.));
-            }
-        }
-        buf
-    } else {
-        let (cols, rows) = texels(key.2 as f32, key.3 as f32);
-        image::RgbaImage::from_pixel(cols + 2, rows + 2, light_texel(kind, 1.))
-    };
-    Arc::new(RenderImage::new([image::Frame::new(buf)]))
-}
-
 /// How many texels a piece `w` × `h` logical pixels has across and down.
 fn texels(w: f32, h: f32) -> (u32, u32) {
     (
         (w / PIECE).ceil().max(1.) as u32,
         (h / PIECE).ceil().max(1.) as u32,
     )
-}
-
-/// The plate at `key`'s place: the blurred scene under `look`'s tint, one texel per [`PIECE`]
-/// logical pixels, and a border of one texel more all round. GPUI samples its atlas linearly,
-/// so a stretched image's outer half-texels would blend in its atlas neighbour; with the border
-/// they blend in the scene just outside the plate, as a backdrop blur would.
-fn piece(backdrop: &Backdrop, look: &Glass, kind: Kind, key: Key) -> Arc<RenderImage> {
-    let (x0, y0, w, h) = (key.0 as f32, key.1 as f32, key.2 as f32, key.3 as f32);
-    let (cols, rows) = texels(w, h);
-    let tint = [16, 8, 0].map(|s| ((look.plate >> s) & 255) as f32 / 255.);
-    let a = look.plate_alpha;
-    let mut buf = image::RgbaImage::new(cols + 2, rows + 2);
-    for (row, line) in buf.rows_mut().enumerate() {
-        for (col, p) in line.enumerate() {
-            let x = x0 + (col as f32 - 0.5) * w / cols as f32;
-            let y = y0 + (row as f32 - 0.5) * h / rows as f32;
-            let c = backdrop.at(kind == Kind::Float, x as f64, y as f64);
-            let mixed = [0, 1, 2].map(|i| ((tint[i] * a + c[i] * (1. - a)) * 255.).round() as u8);
-            // BGRA, opaque.
-            *p = image::Rgba([mixed[2], mixed[1], mixed[0], 255]);
-        }
-    }
-    Arc::new(RenderImage::new([image::Frame::new(buf)]))
 }
 
 #[cfg(test)]
@@ -692,5 +623,76 @@ mod tests {
         frost_sky(&night, (20., 12.), texels);
         assert_eq!(made.get(), 3, "no painted sky");
         assert!(PIECES.with_borrow(|p| p.solid() && p.sky.is_none()));
+    }
+
+    /// A scroll-only frame must not free atlas images a cached scroll layer can still replay;
+    /// the first frame that paints again does (#23953).
+    #[test]
+    fn retired_images_wait_for_a_painted_frame() {
+        let image = || {
+            Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]))
+        };
+        let piece = image();
+        let full = image();
+        PIECES.with_borrow_mut(|p| {
+            p.pieces.clear();
+            p.retired.clear();
+            p.painted = false;
+            p.build = 1;
+            let key = (1, 1, 8, 8, Kind::Glass, p.generation, 0);
+            p.pieces.insert(key, (piece.clone(), 0));
+            p.retired.push(full.clone());
+        });
+
+        // Composited frames: nothing retired, the cached layer's tiles stay alive.
+        for _ in 0..2 {
+            assert!(PIECES.with_borrow_mut(|p| take_retired(p).is_none()));
+            assert_eq!(PIECES.with_borrow(|p| p.retired.len()), 1);
+            assert_eq!(PIECES.with_borrow(|p| p.pieces.len()), 1);
+        }
+
+        // The first frame that painted frees both the unused piece and the full image.
+        PIECES.with_borrow_mut(|p| p.painted = true);
+        let retired = PIECES.with_borrow_mut(take_retired).unwrap();
+        assert_eq!(retired.len(), 2);
+        assert!(PIECES.with_borrow(|p| p.pieces.is_empty() && p.retired.is_empty()));
+    }
+
+    /// A plate painting without a content-paint ack must not open the retirement gate.
+    /// Static/non-scrolled plates (sidebar rail, topbar) can paint on cached-content frames.
+    #[test]
+    fn plate_paint_without_ack_does_not_free_retired_images() {
+        let image = || {
+            Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]))
+        };
+        let piece = image();
+        let full = image();
+        PIECES.with_borrow_mut(|p| {
+            p.pieces.clear();
+            p.retired.clear();
+            p.painted = false;
+            p.build = 1;
+            let key = (1, 1, 8, 8, Kind::Glass, p.generation, 0);
+            p.pieces.insert(key, (piece.clone(), 0));
+            p.retired.push(full.clone());
+        });
+
+        // Building plates and backdrops must not acknowledge content paint.
+        let _ = (plate(8.), glass_plate(8.), float(8.));
+
+        assert!(!PIECES.with_borrow(|p| p.painted));
+        assert!(PIECES.with_borrow_mut(|p| take_retired(p).is_none()));
+        assert_eq!(PIECES.with_borrow(|p| p.retired.len()), 1);
+        assert_eq!(PIECES.with_borrow(|p| p.pieces.len()), 1);
+
+        // A real content paint ack still releases retired atlas images.
+        mark_content_painted();
+        let retired = PIECES.with_borrow_mut(take_retired).unwrap();
+        assert_eq!(retired.len(), 2);
+        assert!(PIECES.with_borrow(|p| p.pieces.is_empty() && p.retired.is_empty()));
     }
 }

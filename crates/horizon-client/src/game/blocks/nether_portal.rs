@@ -33,6 +33,9 @@ use {
 #[path = "nether_portal/respawn_attributes.rs"]
 mod respawn_attributes;
 
+#[path = "nether_portal/portal_destination.rs"]
+mod portal_destination;
+
 #[cfg(test)]
 #[path = "tests/portal_spawn_tests.rs"]
 mod portal_spawn_tests;
@@ -59,17 +62,28 @@ pub(super) struct Plan {
     width: f32,
     height: f32,
     /// Through an End portal: `approximate` is the End's spawn point, or the
-    /// Overworld's shared spawn.
+    /// shared spawn in its own level.
     pub(super) end: bool,
+    /// Into the End from elsewhere (`from != End`): the arrival builds the
+    /// platform at the End's spawn point and faces west. Out of the End,
+    /// even back into it when the shared spawn is there, vanilla builds no
+    /// platform and lands the entity by `adjustSpawnLocation`.
+    end_entry: bool,
 }
 
 impl Plan {
     /// `EndPortalBlock.getPortalDestination` for an entity other than a
     /// player in `from`: the End's spawn point, or out of the End the
-    /// Overworld's shared spawn `world_spawn`.
-    fn end_portal(from: Dim, world_spawn: BlockPos, width: f32, height: f32) -> Self {
+    /// shared spawn's level (`respawnData.dimension()`) at `world_spawn`.
+    fn end_portal(
+        from: Dim,
+        spawn_dim: Dim,
+        world_spawn: BlockPos,
+        width: f32,
+        height: f32,
+    ) -> Self {
         let (dim, approximate) = if from == Dim::End {
-            (Dim::Overworld, world_spawn)
+            (spawn_dim, world_spawn)
         } else {
             let [x, y, z] = super::end::END_SPAWN;
             (Dim::End, BlockPos::new(x, y, z))
@@ -82,6 +96,7 @@ impl Plan {
             width,
             height,
             end: true,
+            end_entry: from != Dim::End,
         }
     }
 }
@@ -97,9 +112,13 @@ enum TransferredArrivalState {
 struct Arrival {
     /// Teleport-only state; deliberately absent from arrival_tag.
     tnt_used_portal: bool,
+    /// In-memory wait before retrying a missing exit, not the entity's portal cooldown.
+    retry_ticks: u32,
     plan: Plan,
     tag: Tag,
     transferred: Option<TransferredArrivalState>,
+    /// Its entry in the server's list of arrivals, without which it doesn't land.
+    ticket: super::region_arrivals::Ticket,
 }
 
 /// The nether portal state of the world (`Game::portals`).
@@ -137,9 +156,18 @@ pub(super) struct Portals {
     /// has moved it on to since.
     pub(super) carried_at: HashMap<u32, Vec3>,
     loaded: bool,
-    dirty: bool,
+    /// Arrivals this game has put with the entities its next `spawn_loaded_entities` adds.
+    joining: Vec<super::region_arrivals::Ticket>,
+    /// A save the server's game has written its part of: its number on the server's list of arrivals, and the round
+    /// the regions were asked for.
+    saving: Option<(u64, u64)>,
+    /// Why the saved arrivals did not read: their file is kept before a new one takes its name.
+    unreadable: Option<String>,
     /// Per-chunk portal palette masks, kept across ticks (portal_sections).
     pub(super) sections: horizon_client::portal_sections::PortalSections,
+    /// The same for the states a player's own portal pass reads (`tick_server_travel`: a Nether portal, an End
+    /// portal, an End gateway), kept per level like `sections`.
+    pub(super) travel_sections: horizon_client::portal_sections::PortalSections,
     /// The attributes a respawn hands from the old player to the new one.
     pub(super) respawn_attributes: respawn_attributes::RespawnAttributes,
 }
@@ -162,35 +190,27 @@ pub(super) fn is_arrow(p: &horizon_client::projectiles::Projectile) -> bool {
     )
 }
 /// The projectiles besides arrows that a portal sends on: the thrown items
-/// and fireballs a chunk saves. A pearl has its own rules (it keeps its owner's
-/// dimension) and a wind charge is not saved, so both stay.
+/// and fireballs a chunk saves. A pearl then takes its owner to the level it
+/// lands in (`pearl_takes_owner`). A wind charge is not saved, so it stays.
 pub(super) fn is_portal_projectile(p: &horizon_client::projectiles::Projectile) -> bool {
     use horizon_client::projectiles::ProjectileKind;
     !is_arrow(p)
         && !matches!(
             p.kind,
-            ProjectileKind::EnderPearl
-                | ProjectileKind::WindCharge
-                | ProjectileKind::BreezeWindCharge
+            ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
         )
         && horizon_client::entity_nbt::saved_with_chunk(p)
 }
 /// Width and height of a projectile that goes through a portal.
 pub(super) fn projectile_box(p: &horizon_client::projectiles::Projectile) -> (f32, f32) {
-    if is_arrow(p) {
-        (
-            horizon_client::arrows::WIDTH,
-            horizon_client::arrows::HEIGHT,
-        )
-    } else {
-        let size = p.kind.size() as f32;
-        (size, size)
-    }
+    let [w, h, _] = p.dims();
+    (w, h)
 }
 /// `Entity.calculatePassengerTransition`: the riders under `tag`'s
 /// `Passengers`, and theirs, keep their place on the vehicle: they move by
-/// what it moved and turn by what it turned.
-fn move_passengers(tag: &mut Tag, by: Vec3, turn: f32) {
+/// what it moved and turn by what it turned, pitch included (leaving the End
+/// adds the world spawn's pitch to vehicle and riders alike).
+fn move_passengers(tag: &mut Tag, by: Vec3, turn: [f32; 2]) {
     let Tag::Compound(c) = tag else {
         return;
     };
@@ -210,8 +230,8 @@ fn move_passengers(tag: &mut Tag, by: Vec3, turn: f32) {
                 r.insert(
                     "Rotation".into(),
                     Tag::List(vec![
-                        Tag::Float((yaw + turn).to_bits()),
-                        Tag::Float(pitch.to_bits()),
+                        Tag::Float((yaw + turn[0]).to_bits()),
+                        Tag::Float((pitch + turn[1]).clamp(-90.0, 90.0).to_bits()),
                     ]),
                 );
             }
@@ -245,18 +265,34 @@ fn touches_end_portal_box(from: Vec3, to: Vec3, start: Aabb, pos: BlockPos) -> b
     );
     start.collided_along_vector(to.subtract(from), &[shape])
 }
-/// `PositionMoveRotation.calculateAbsolute` for an End portal's transition
-/// of an entity facing `[yaw, pitch]`: into the End it faces west and keeps
-/// its pitch (`Relative.X_ROT`); out of it both turn by the world spawn's
-/// angles (`Relative.ROTATION`). The pitch stays within ±90.
-fn end_portal_rotation(into_end: bool, [yaw, pitch]: [f32; 2], spawn: [f32; 2]) -> [f32; 2] {
-    let (yaw, pitch) = if into_end {
+/// How an End portal changes an entity's yaw and pitch: into the End from
+/// elsewhere it faces west (`Set(90)`) and keeps its pitch (`Turn(0)`); out of
+/// the End both turn by the world spawn's angles.
+pub(super) fn end_portal_angles(entry: bool, spawn: [f32; 2]) -> mod_api::PortalRotation {
+    use mod_api::{PortalAngle, PortalRotation};
+    if entry {
         // Direction.WEST.toYRot().
-        (90.0, pitch)
+        PortalRotation::new(PortalAngle::Set(90.0), PortalAngle::Turn(0.0))
     } else {
-        (yaw + spawn[0], pitch + spawn[1])
+        PortalRotation::new(PortalAngle::Turn(spawn[0]), PortalAngle::Turn(spawn[1]))
+    }
+}
+/// `PositionMoveRotation.calculateAbsolute` for an End portal's transition
+/// of an entity facing `[yaw, pitch]`: into the End from elsewhere it faces
+/// west and keeps its pitch (`Relative.X_ROT`); out of it (the departure
+/// branch, even back into the End) both turn by the world spawn's angles
+/// (`Relative.ROTATION`). The pitch stays within ±90.
+fn end_portal_rotation(entry: bool, [yaw, pitch]: [f32; 2], spawn: [f32; 2]) -> [f32; 2] {
+    let apply = |current: f32, angle: mod_api::PortalAngle| match angle {
+        mod_api::PortalAngle::Turn(d) => current + d,
+        mod_api::PortalAngle::Set(v) => v,
+        _ => current,
     };
-    [yaw, pitch.clamp(-90.0, 90.0)]
+    let rot = end_portal_angles(entry, spawn);
+    [
+        apply(yaw, rot.yaw),
+        apply(pitch, rot.pitch).clamp(-90.0, 90.0),
+    ]
 }
 /// Apply a resolved destination to the entity tree without resetting its cooldown.
 pub(super) fn set_arrival_pose(
@@ -264,10 +300,10 @@ pub(super) fn set_arrival_pose(
     at: Vec3,
     motion: Vec3,
     [yaw, pitch]: [f32; 2],
-    yaw_turn: f32,
+    turn: [f32; 2],
 ) {
     if let Some(was) = horizon_client::entity_nbt::position(tag) {
-        move_passengers(tag, at.subtract(was), yaw_turn);
+        move_passengers(tag, at.subtract(was), turn);
     }
     if let Tag::Compound(c) = tag {
         c.insert("Pos".into(), doubles([at.x, at.y, at.z]));
@@ -296,8 +332,23 @@ fn arrival_tag(a: &Arrival) -> Tag {
         ("width", Tag::Float(p.width.to_bits())),
         ("height", Tag::Float(p.height.to_bits())),
         ("end", Tag::Int(i32::from(p.end))),
+        ("end_entry", Tag::Int(i32::from(p.end_entry))),
         ("entity", a.tag.clone()),
     ])
+}
+/// [`arrival_tag`] of an entity that leaves the level `from`, with that level and the chunk it left. Files from
+/// before these fields don't have them, and nothing reads them yet.
+fn departure_tag(a: &Arrival, from: Dim) -> Tag {
+    let mut saved = arrival_tag(a);
+    if let Tag::Compound(fields) = &mut saved {
+        fields.insert("from_dimension".into(), Tag::String(from.id().into()));
+        if let Some(at) = horizon_client::entity_nbt::position(&a.tag) {
+            let (x, z) = Game::chunk_of(at);
+            fields.insert("from_chunk_x".into(), Tag::Int(x));
+            fields.insert("from_chunk_z".into(), Tag::Int(z));
+        }
+    }
+    saved
 }
 /// The waiting entity `arrival_tag` wrote.
 fn arrival_from_tag(a: &Tag) -> Option<Arrival> {
@@ -313,14 +364,25 @@ fn arrival_from_tag(a: &Tag) -> Option<Arrival> {
         Some(Tag::Double(v)) => Some(f64::from_bits(*v)),
         _ => None,
     };
-    let dim = Dim::from_id(&horizon_client::save::text(a.get("dimension"))?);
+    // A level of a mod or a data pack that is not there now: the entity waits in the file until it is back.
+    let dim = horizon_client::save::text(a.get("dimension"))?;
+    let dim = Dim::exists(&dim).then(|| Dim::from_id(&dim))?;
     let (Some(x), Some(y), Some(z), Some(tag)) = (int("x"), int("y"), int("z"), a.get("entity"))
     else {
         return None;
     };
+    let end = int("end").unwrap_or(0) != 0;
+    // Archives written before `end_entry` existed only reached the End as
+    // entries, at its spawn point.
+    let [ex, ey, ez] = super::end::END_SPAWN;
+    let end_entry = int("end_entry")
+        .map(|v| v != 0)
+        .unwrap_or(end && dim == Dim::End && (x, y, z) == (ex, ey, ez));
     Some(Arrival {
         tnt_used_portal: false,
+        retry_ticks: 0,
         transferred: None,
+        ticket: Default::default(),
         plan: Plan {
             dim,
             approximate: BlockPos::new(x, y, z),
@@ -332,7 +394,8 @@ fn arrival_from_tag(a: &Tag) -> Option<Arrival> {
             ),
             width: float("width").unwrap_or(0.25),
             height: float("height").unwrap_or(0.25),
-            end: int("end").unwrap_or(0) != 0,
+            end,
+            end_entry,
         },
         tag: tag.clone(),
     })
@@ -426,7 +489,38 @@ pub(super) enum Exit {
     Missing,
 }
 
+/// One open level's world and border (the level in place or a parked one),
+/// for portal planning, search and arrival calculations shared between
+/// dimension travel and `LevelRef::portal_destination`.
+pub(super) struct PortalSide<'a> {
+    pub(super) dim: Dim,
+    pub(super) world: &'a horizon_client::world::World,
+    pub(super) border: BorderBounds,
+}
+
+fn portal_rect_fits_i32(pos: BlockPos) -> bool {
+    pos.x.checked_add(21).is_some()
+        && pos.x.checked_sub(21).is_some()
+        && pos.y.checked_add(21).is_some()
+        && pos.y.checked_sub(21).is_some()
+        && pos.z.checked_add(21).is_some()
+        && pos.z.checked_sub(21).is_some()
+}
+
 impl Game<'_> {
+    /// Open level `dim` (in place or parked), without opening or reading from save.
+    pub(super) fn portal_side(&self, dim: Dim) -> Option<PortalSide<'_>> {
+        let world = if dim == self.dim {
+            &self.world
+        } else {
+            self.levels.parked_world(dim)?
+        };
+        Some(PortalSide {
+            dim,
+            world,
+            border: self.border_bounds_of(dim),
+        })
+    }
     /// The world border's extent.
     pub(super) fn border_bounds(&self) -> BorderBounds {
         self.border_bounds_of(self.dim)
@@ -434,12 +528,7 @@ impl Game<'_> {
     /// The extent of `dim`'s own border (`ServerLevel.getWorldBorder`), the level in place or a
     /// parked one.
     fn border_bounds_of(&self, dim: Dim) -> BorderBounds {
-        let border = if dim == self.dim {
-            &self.border
-        } else {
-            self.levels.parked_border(dim).unwrap_or(&self.border)
-        };
-        let [min_x, min_z, max_x, max_z] = border.bounds();
+        let [min_x, min_z, max_x, max_z] = self.border_of(dim).bounds();
         BorderBounds {
             min_x,
             min_z,
@@ -466,23 +555,53 @@ impl Game<'_> {
         height: f32,
         reset_forward: bool,
     ) -> Plan {
-        let target = if self.dim == Dim::Nether {
+        let side = self.portal_side(self.dim).expect("active level is open");
+        self.portal_plan_in(&side, entry, at, width, height, reset_forward, false)
+            .expect("travel portal_plan ignores unloaded chunks")
+    }
+    /// [`Self::portal_plan`] reading `side` (in place or parked). When `loaded_only`
+    /// is true, any unloaded chunk probed by the entry rectangle (or coordinates
+    /// at the ends of `i32`) returns [`mod_api::PortalError::ChunksNotLoaded`].
+    pub(super) fn portal_plan_in(
+        &self,
+        side: &PortalSide<'_>,
+        entry: BlockPos,
+        at: Vec3,
+        width: f32,
+        height: f32,
+        reset_forward: bool,
+        loaded_only: bool,
+    ) -> std::result::Result<Plan, mod_api::PortalError> {
+        let target = if side.dim == Dim::Nether {
             Dim::Overworld
         } else {
             Dim::Nether
         };
-        let state = self.world.block(entry.x, entry.y, entry.z);
+        let state = side.world.block(entry.x, entry.y, entry.z);
         let b = self.res.behaviours();
         let (entry_x_axis, offset) = match b.portal_axis(state) {
             Some(x_axis) => {
+                if loaded_only && !portal_rect_fits_i32(entry) {
+                    return Err(mod_api::PortalError::ChunksNotLoaded);
+                }
+                let mut missing_chunk = false;
                 let area = largest_rectangle_around(
                     entry,
                     if x_axis { Axis::X } else { Axis::Z },
                     21,
                     Axis::Y,
                     21,
-                    |p| self.world.block(p.x, p.y, p.z) == state,
+                    |p| {
+                        if loaded_only && !side.world.chunks.contains_key(&(p.x >> 4, p.z >> 4)) {
+                            missing_chunk = true;
+                            return false;
+                        }
+                        side.world.block(p.x, p.y, p.z) == state
+                    },
                 );
+                if missing_chunk {
+                    return Err(mod_api::PortalError::ChunksNotLoaded);
+                }
                 let mut offset = relative_position(area, x_axis, at, width, height);
                 if reset_forward {
                     offset.z = 0.0;
@@ -493,10 +612,10 @@ impl Game<'_> {
         };
         // DimensionType.getTeleportationScale: the coordinate scales of the two levels.
         let scale = horizon_world::dimension_type::DimensionFacts::teleportation_scale(
-            self.dimension_type(),
+            self.dimension_type_of(side.dim),
             self.dimension_type_of(target),
         );
-        Plan {
+        Ok(Plan {
             dim: target,
             // getPortalDestination clamps to the border of the level it leads to.
             approximate: self
@@ -507,7 +626,8 @@ impl Game<'_> {
             width,
             height,
             end: false,
-        }
+            end_entry: false,
+        })
     }
     /// Whether entity `id` may take `plan`'s portal: the rule on entering its
     /// dimension, then the mods (`entity_travel_to_dimension`).
@@ -518,6 +638,36 @@ impl Game<'_> {
                 plan.dim,
                 super::server_travel::TravelCause::of_plan(plan),
             )
+    }
+    /// `ThrownEnderpearl.canTeleport`: out of the End into the Overworld a
+    /// pearl goes only once its owner, a player on the server, saw the credits.
+    fn pearl_may_leave_the_end(&self, id: u32, plan: &Plan) -> bool {
+        if self.dim != Dim::End || plan.dim != Dim::Overworld {
+            return true;
+        }
+        let owner = self
+            .creatures
+            .projectiles
+            .iter()
+            .find(|p| {
+                p.id == id && p.kind == horizon_client::projectiles::ProjectileKind::EnderPearl
+            })
+            .and_then(|p| p.owner_uuid);
+        let Some((owner, host)) = owner.zip(self.lan.as_ref()) else {
+            return true;
+        };
+        let owner = horizon_client::lan::playerdata::ints_uuid(owner);
+        host.hub
+            .guests
+            .iter()
+            .find(|g| g.uuid == owner)
+            .map(|g| g.seen_credits)
+            .or_else(|| {
+                host.hub
+                    .roster_other_place(None, Some(owner))
+                    .map(|(_, _, place)| place.seen_credits)
+            })
+            .unwrap_or(true)
     }
     /// The plan of an item or mob going through the portal block at `entry`:
     /// an End portal's fixed destination, else the Nether portal's.
@@ -539,6 +689,7 @@ impl Game<'_> {
         });
         Plan::end_portal(
             self.dim,
+            Dim::from_id(self.level.spawn_dimension()),
             BlockPos::new(spawn[0], spawn[1], spawn[2]),
             width,
             height,
@@ -548,16 +699,18 @@ impl Game<'_> {
         &*self.res.facts().get(state).name == "minecraft:end_portal"
     }
     /// Where an item or mob through an End portal lands once `plan`'s level
-    /// has loaded around it: the bottom centre of the End's spawn point,
-    /// above the platform built below it (`EndPlatformFeature.createEndPlatform`);
-    /// out of the End, the top of the shared spawn's column
-    /// (`Entity.adjustSpawnLocation`).
+    /// has loaded around it: into the End, the bottom centre of its spawn
+    /// point, above the platform built below it
+    /// (`EndPlatformFeature.createEndPlatform`); out of the End, the top of
+    /// the shared spawn's column (`Entity.adjustSpawnLocation`). A shared
+    /// spawn in the End itself is still a departure: no platform is built
+    /// there, so the column top is the landing, as vanilla's is.
     fn end_portal_exit(&mut self, plan: &Plan) -> Vec3 {
         let p = plan.approximate;
         let centre = Vec3::new(f64::from(p.x) + 0.5, f64::from(p.y), f64::from(p.z) + 0.5);
-        if plan.dim == Dim::End {
+        if plan.dim == Dim::End && plan.end_entry {
             // In the End the arrival only builds the platform: no spawn search.
-            if let Err(e) = self.end_arrival(centre, &mut None) {
+            if let Err(e) = self.end_arrival(centre, &mut None, false) {
                 log::error!("End platform: {e}");
             }
             return centre;
@@ -570,26 +723,62 @@ impl Game<'_> {
     /// they are, the others as saved (each read once until it is saved again);
     /// chunks never generated have none.
     fn portal_blocks(&self, center: BlockPos, radius: i32) -> Vec<BlockPos> {
+        let side = self.portal_side(self.dim).expect("active level is open");
+        self.portal_blocks_in(&side, center, radius, true)
+            .unwrap_or_default()
+    }
+    /// [`Self::portal_blocks`] over `side` (in place or parked). When
+    /// `include_saved` is false, any unloaded chunk in the search square (or
+    /// coordinates at the ends of `i32`) returns [`mod_api::PortalError::ChunksNotLoaded`].
+    pub(super) fn portal_blocks_in(
+        &self,
+        side: &PortalSide<'_>,
+        center: BlockPos,
+        radius: i32,
+        include_saved: bool,
+    ) -> std::result::Result<Vec<BlockPos>, mod_api::PortalError> {
         let b = self.res.behaviours();
         let is_portal = |state| b.portal_axis(state).is_some();
         let chunk_radius = radius.div_euclid(16) + 1;
         let (cx, cz) = (center.x >> 4, center.z >> 4);
+        let (Some(x0), Some(x1), Some(z0), Some(z1)) = (
+            cx.checked_sub(chunk_radius),
+            cx.checked_add(chunk_radius),
+            cz.checked_sub(chunk_radius),
+            cz.checked_add(chunk_radius),
+        ) else {
+            return Err(mod_api::PortalError::ChunksNotLoaded);
+        };
         let mut out = Vec::new();
-        for z in cz - chunk_radius..=cz + chunk_radius {
-            for x in cx - chunk_radius..=cx + chunk_radius {
-                match self.world.chunks.get(&(x, z)) {
-                    Some(c) => out.extend(c.blocks_where(is_portal)),
-                    None => out.extend_from_slice(&self.save.saved_portal_blocks(
-                        x,
-                        z,
-                        self.pack.assets.registry,
-                        world_biomes!(self),
-                        is_portal,
-                    )),
-                }
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                // With a chunk alias the chunk is kept, and saved, at its stored position and names
+                // its blocks there: they move to the alias searched, or a portal at an alias was
+                // somewhere else and the way back built another.
+                let (sx, sz) = side.world.chunks.canonical((x, z));
+                let found = match side.world.chunks.get(&(sx, sz)) {
+                    Some(c) => c.blocks_where(is_portal),
+                    None if include_saved => self
+                        .save
+                        .saved_portal_blocks(
+                            sx,
+                            sz,
+                            self.pack.assets.registry,
+                            world_biomes!(self),
+                            is_portal,
+                        )
+                        .to_vec(),
+                    None => return Err(mod_api::PortalError::ChunksNotLoaded),
+                };
+                let (dx, dz) = ((x - sx) * 16, (z - sz) * 16);
+                out.extend(
+                    found
+                        .into_iter()
+                        .map(|p| BlockPos::new(p.x + dx, p.y, p.z + dz)),
+                );
             }
         }
-        out
+        Ok(out)
     }
     /// `PortalForcer.findClosestPortalPosition` and the rectangle around it,
     /// for `plan` in the loaded dimension; builds nothing. A `Game` method
@@ -609,45 +798,104 @@ impl Game<'_> {
     /// `find_exit_portal` with what the search found, including a portal
     /// whose rectangle reaches a chunk the level has not loaded.
     pub(in crate::game) fn search_exit_portal(&mut self, plan: &Plan) -> ExitSearch {
+        let side = self.portal_side(self.dim).expect("active level is open");
+        self.search_exit_portal_in(&side, plan, true)
+            .unwrap_or(ExitSearch::NoPortal)
+    }
+    /// [`Self::search_exit_portal`] over `side` (in place or parked). When
+    /// `include_saved` is false, reads loaded chunks only and returns
+    /// [`mod_api::PortalError::ChunksNotLoaded`] if any chunk in the search
+    /// radius or around the found portal's rectangle is unloaded.
+    pub(super) fn search_exit_portal_in(
+        &self,
+        side: &PortalSide<'_>,
+        plan: &Plan,
+        include_saved: bool,
+    ) -> std::result::Result<ExitSearch, mod_api::PortalError> {
         let to_nether = plan.dim == Dim::Nether;
         let radius = if to_nether { 16 } else { 128 };
-        let border = self.border_bounds();
-        let portals = self.portal_blocks(plan.approximate, radius);
+        let portals = self.portal_blocks_in(side, plan.approximate, radius, include_saved)?;
         let (min_section, max_section) = if to_nether { (0, 15) } else { (-4, 19) };
         let Some(found) = closest_portal(
             &portals,
             plan.approximate,
             to_nether,
-            &border,
+            &side.border,
             min_section,
             max_section,
         ) else {
-            return ExitSearch::NoPortal;
+            return Ok(ExitSearch::NoPortal);
         };
-        // `PoiManager.ensureLoadedAndValid` loads every chunk the search reads,
-        // so `getBlockState(pos)` is the portal's block. Here the search also
-        // reads saved chunks; until every chunk the rectangle can touch is in
-        // the level the world answers air for the others, and the rectangle
-        // would be clipped to the loaded part (`getLargestRectangleAround`).
-        // Wait for all of them instead.
-        let chunks = exit_rectangle_chunks(&portals, found);
-        if chunks
-            .iter()
-            .any(|&(x, z)| !self.world.chunks.contains_key(&(x, z)))
-        {
-            return ExitSearch::Unloaded(found, chunks);
+        if include_saved {
+            // `PoiManager.ensureLoadedAndValid` loads every chunk the search reads,
+            // so `getBlockState(pos)` is the portal's block. Here the search also
+            // reads saved chunks; until every chunk the rectangle can touch is in
+            // the level the world answers air for the others, and the rectangle
+            // would be clipped to the loaded part (`getLargestRectangleAround`).
+            // Wait for all of them instead.
+            let chunks = exit_rectangle_chunks(&portals, found);
+            if chunks
+                .iter()
+                .any(|&(x, z)| !side.world.chunks.contains_key(&(x, z)))
+            {
+                return Ok(ExitSearch::Unloaded(found, chunks));
+            }
+        } else if !portal_rect_fits_i32(found) {
+            return Err(mod_api::PortalError::ChunksNotLoaded);
         }
-        let state = self.world.block(found.x, found.y, found.z);
+        let state = side.world.block(found.x, found.y, found.z);
         let x_axis = self.res.behaviours().portal_axis(state).unwrap_or(true);
+        let mut missing_chunk = false;
         let rectangle = largest_rectangle_around(
             found,
             if x_axis { Axis::X } else { Axis::Z },
             21,
             Axis::Y,
             21,
-            |p| self.world.block(p.x, p.y, p.z) == state,
+            |p| {
+                if !include_saved && !side.world.chunks.contains_key(&(p.x >> 4, p.z >> 4)) {
+                    missing_chunk = true;
+                    return false;
+                }
+                side.world.block(p.x, p.y, p.z) == state
+            },
         );
-        ExitSearch::Found(found, rectangle)
+        if missing_chunk {
+            return Err(mod_api::PortalError::ChunksNotLoaded);
+        }
+        Ok(ExitSearch::Found(found, rectangle))
+    }
+    /// Build a nether exit portal in `plan.dim` (which must already be open,
+    /// in place or parked) via `PortalForcer.createPortal`, and fire
+    /// `portal_create`. Places no portal ticket.
+    pub(super) fn create_exit_portal(&mut self, plan: &Plan) -> Option<FoundRectangle> {
+        let target = plan.dim;
+        // `PortalForcer.createPortal` caps the search at the destination
+        // level's `getLogicalHeight` (its dimension type's `logical_height`),
+        // which a data pack can give a different value than vanilla's.
+        let logical = self.level_shapes.get(target.id()).logical_height;
+        let border = self.border_bounds_of(target);
+        let (approximate, x_axis) = (plan.approximate, plan.entry_x_axis);
+        let switched = target != self.dim;
+        let previous = self.dim;
+        if switched {
+            self.levels.parked_world(target)?;
+            self.enter_level(target).ok()?;
+        }
+        let created = self.with_level(|b, level, ticks| {
+            if level.debug && !level.client_side {
+                return None;
+            }
+            b.create_portal(level, ticks, approximate, x_axis, &border, logical)
+        });
+        let _ = self.process_level_events();
+        if switched {
+            let _ = self.enter_level(previous);
+        }
+        let exit = created?;
+        let corner = exit.min_corner;
+        self.native_portal_create(target.id(), [corner.x, corner.y, corner.z]);
+        Some(exit)
     }
     /// The exit portal of `plan` in the loaded dimension: the closest one
     /// within reach, else one built by `PortalForcer.createPortal`. A `Game`
@@ -664,8 +912,6 @@ impl Game<'_> {
     /// `nether_exit_portal` with the answer: found, still loading, or
     /// impossible to build.
     pub(super) fn resolve_exit_portal(&mut self, plan: &Plan) -> Exit {
-        let to_nether = plan.dim == Dim::Nether;
-        let border = self.border_bounds();
         match self.search_exit_portal(plan) {
             ExitSearch::Found(found, rectangle) => {
                 // NetherPortalBlock.getExitPortal: the tickets go on the
@@ -694,22 +940,9 @@ impl Game<'_> {
             }
             ExitSearch::NoPortal => {}
         }
-        let logical = if to_nether { 128 } else { 384 };
-        let (approximate, x_axis) = (plan.approximate, plan.entry_x_axis);
-        let created = self.with_level(|b, level, ticks| {
-            b.create_portal(level, ticks, approximate, x_axis, &border, logical)
-        });
-        let _ = self.process_level_events();
-        let Some(exit) = created else {
+        let Some(exit) = self.create_exit_portal(plan) else {
             return Exit::Missing;
         };
-        let dim = if to_nether {
-            "minecraft:the_nether"
-        } else {
-            "minecraft:overworld"
-        };
-        let corner = exit.min_corner;
-        self.native_portal_create(dim, [corner.x, corner.y, corner.z]);
         // A portal built for the entity: the ticket goes on the chunk it
         // arrives in (`TeleportTransition.PLACE_PORTAL_TICKET`).
         let (at, _) = self.arrival(plan, exit);
@@ -734,10 +967,27 @@ impl Game<'_> {
     /// `NetherPortalBlock.createDimensionTransition`: the arrival position
     /// and the yaw turned by.
     pub(super) fn arrival(&self, plan: &Plan, exit: FoundRectangle) -> (Vec3, f32) {
+        let side = self.portal_side(self.dim).expect("active level is open");
+        let (at, rotation, _) = self
+            .arrival_in(&side, plan, exit, false)
+            .expect("travel arrival ignores unloaded chunks");
+        (at, rotation)
+    }
+    /// [`Self::arrival`] over `side` (in place or parked), returning the arrival
+    /// position, yaw turn, and exit portal axis. When `loaded_only` is true, any
+    /// unloaded chunk probed by `collision_free_position` returns
+    /// [`mod_api::PortalError::ChunksNotLoaded`].
+    pub(super) fn arrival_in(
+        &self,
+        side: &PortalSide<'_>,
+        plan: &Plan,
+        exit: FoundRectangle,
+        loaded_only: bool,
+    ) -> std::result::Result<(Vec3, f32, bool), mod_api::PortalError> {
         let b = self.res.behaviours();
         let corner = exit.min_corner;
         let exit_x_axis = b
-            .portal_axis(self.world.block(corner.x, corner.y, corner.z))
+            .portal_axis(side.world.block(corner.x, corner.y, corner.z))
             .unwrap_or(true);
         let (bottom, rotation) = exit_position(
             exit,
@@ -747,12 +997,19 @@ impl Game<'_> {
             plan.width,
             plan.height,
         );
-        let border = self.border_bounds();
-        let at = collision_free_position(bottom, plan.width, plan.height, &border, |p| {
-            b.collision_shape(self.world.block(p.x, p.y, p.z))
+        let mut missing_chunk = false;
+        let at = collision_free_position(bottom, plan.width, plan.height, &side.border, |p| {
+            if loaded_only && !side.world.chunks.contains_key(&(p.x >> 4, p.z >> 4)) {
+                missing_chunk = true;
+                return None;
+            }
+            b.collision_shape(side.world.block(p.x, p.y, p.z))
                 .map(|s| s.moved(Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))))
         });
-        (at, rotation)
+        if missing_chunk {
+            return Err(mod_api::PortalError::ChunksNotLoaded);
+        }
+        Ok((at, rotation, exit_x_axis))
     }
 
     // ---- the player ----
@@ -848,6 +1105,33 @@ impl Game<'_> {
             return;
         }
         self.load_portal_arrivals();
+        // Idle fast path (#14221): with no entity carrying portal state and
+        // no nether/End portal or End gateway state in any loaded chunk's
+        // palette, the walk below can neither tick a cooldown/process
+        // down nor leave, `find_portals` already answers "no portal" from
+        // the same palette cache, and no start-of-tick snapshot (`before`)
+        // is owed to anyone. Gateways count here: `find_end_gateway_portals`
+        // traces items, mobs and vehicles from `before`, so a gateway
+        // loaded with no nether/End portal (an outer End island) must
+        // still snapshot or a fast entity tunnels through in one tick.
+        // A tracked entity (inside a portal, or cooling down from one)
+        // keeps the full pass; a portal or gateway placed or loaded later
+        // changes a chunk, the palette answer flips on the very next
+        // call, and entities standing in it are found (from their end
+        // position when no snapshot was taken). The snapshot semantics
+        // are kept: the vehicles' pass opens the tick by clearing last
+        // tick's, the others leave `before` as it is.
+        if self.portals.entities.is_empty() {
+            let mut sections = std::mem::take(&mut self.portals.sections);
+            let may_hold = self.level_may_hold_portal(&mut sections);
+            self.portals.sections = sections;
+            if !may_hold && !self.level_may_hold_travel_portal() {
+                if vehicles {
+                    self.portals.before.clear();
+                }
+                return;
+            }
+        }
         let mut leaving: Vec<(u32, BlockPos)> = Vec::new();
         // Positions before the entities move, and (only for an entity in a
         // portal, or cooling down from one, which has a state here) whether it
@@ -897,13 +1181,18 @@ impl Game<'_> {
         self.portals.entities.retain(|id, _| present.contains(id));
         // SulfurCube.tickFuse runs before Entity.handlePortal. A cube removed
         // there must neither decrement its cooldown nor travel before its blast.
-        let removed_before_portal: std::collections::HashSet<u32> = self
-            .mobs
-            .iter()
-            .filter(|_| !vehicles)
-            .filter(|m| horizon_client::mobs::sulfur_cube::removes_before_portal_tick(m))
-            .map(|m| m.id)
-            .collect();
+        // Only consulted per leaving id below: with nothing tracked due,
+        // walking every mob for sulfur cubes that blast first would cost
+        // the pass this gate exists to avoid.
+        let removed_before_portal: std::collections::HashSet<u32> = if ids.is_empty() || vehicles {
+            Default::default()
+        } else {
+            self.mobs
+                .iter()
+                .filter(|m| horizon_client::mobs::sulfur_cube::removes_before_portal_tick(m))
+                .map(|m| m.id)
+                .collect()
+        };
         for (id, allowed, delay) in ids {
             if removed_before_portal.contains(&id) {
                 continue;
@@ -1160,6 +1449,8 @@ impl Game<'_> {
     /// portal: only a server moves players between its levels. Elsewhere a
     /// ridden vehicle stays, rather than leave its rider behind.
     fn carries_riders(&self) -> bool {
+        // A region's game holds one level: its ridden vehicle leaves as an arrival and its riders by their
+        // hand-off (`carry_riders_through_portals`).
         self.options.dedicated.is_some()
     }
     /// The vehicles that went through a portal in `dim` with server players
@@ -1462,6 +1753,11 @@ impl Game<'_> {
     /// entity is saved and removed, and waits for its dimension to load.
     fn remove_portal_vehicle_tree(&mut self, root: u32) {
         let tree = self.passenger_tree(root);
+        // The tree leaves this level as `Entity.changeDimension` does, its
+        // riders with it.
+        for id in &tree {
+            self.note_leave(*id, mod_api::LeaveReason::ChangedDimension, None);
+        }
         self.mobs.retain(|m| !tree.contains(&m.id));
         self.persist.off_level.retain(|id, _| !tree.contains(id));
         self.boats.retain(|b| !tree.contains(&b.id));
@@ -1475,19 +1771,24 @@ impl Game<'_> {
     /// a minecart crosses as a vehicle tree with its riders.
     pub(super) fn lone_traveller_box(&self, id: u32) -> Option<(Vec3, f32, f32)> {
         if let Some(e) = self.dropped.iter().find(|e| e.id == id) {
-            return Some((e.position, 0.25, 0.25));
+            let [width, height, _] = e.dims();
+            return Some((e.position, width, height));
         }
         if let Some(t) = self.tnts.iter().find(|t| t.id == id) {
-            return Some((t.position, 0.98, 0.98));
+            let [width, height, _] = t.dims();
+            return Some((t.position, width, height));
         }
         if let Some(t) = self.tridents.iter().find(|t| t.id == id) {
-            return Some((t.position, 0.5, 0.5));
+            let [width, height, _] = t.dims();
+            return Some((t.position, width, height));
         }
         if let Some(r) = self.rockets.iter().find(|r| r.id == id) {
-            return Some((r.position, 0.25, 0.25));
+            let [width, height, _] = r.dims();
+            return Some((r.position, width, height));
         }
         if let Some(o) = self.orbs.iter().find(|o| o.id == id) {
-            return Some((o.position, 0.5, 0.5));
+            let [width, height, _] = o.dims();
+            return Some((o.position, width, height));
         }
         let entity = self.entity(id)?;
         let target = self.native_entity_target(entity)?;
@@ -1548,6 +1849,8 @@ impl Game<'_> {
             super::persist::write_attachments(&mut tag, id, &self.entity_attachments);
             let state = self.take_transferred_entity_state(id);
             // Remove only the resident body: no death, drops, or discard effects.
+            // It leaves the level as `Entity.changeDimension` does.
+            self.note_leave(id, mod_api::LeaveReason::ChangedDimension, None);
             match target {
                 Target::Stand(_) => self.armor_stands.retain(|e| e.id != id),
                 Target::Frame(_) => self.item_frames.retain(|e| e.id != id),
@@ -1557,7 +1860,9 @@ impl Game<'_> {
                 Target::Other(_) => self.others.retain(|e| e.id != id),
                 Target::Fangs(_) => self.fangs.list.retain(|e| e.id != id),
                 Target::Crystal(_) => self.crystals.retain(|e| e.id != id),
-                Target::Dragon(_) => self.discard_resident_dragon(),
+                Target::Dragon(id) => {
+                    self.remove_resident_dragon(id);
+                }
                 Target::Spawner(_) => self.ominous_spawners.retain(|e| e.id != id),
                 Target::Cloud(_) => self.breath_clouds.retain(|e| e.id != id),
                 _ => unreachable!("lone traveller kind selected above"),
@@ -1623,9 +1928,10 @@ impl Game<'_> {
         };
         super::persist::write_attachments(&mut tag, id, &self.entity_attachments);
         let state = self.take_transferred_entity_state(id);
+        self.note_leave(id, mod_api::LeaveReason::ChangedDimension, None);
         match list {
             List::Item => {
-                self.remove_dropped(i);
+                self.remove_dropped_for(i, mod_api::LeaveReason::ChangedDimension);
                 self.detach_entity(id);
             }
             List::Tnt => {
@@ -1652,7 +1958,7 @@ impl Game<'_> {
         Some((tag, state))
     }
 
-    fn send_through_portal(&mut self, id: u32, entry: BlockPos) {
+    pub(super) fn send_through_portal(&mut self, id: u32, entry: BlockPos) {
         let arrivals = self.portals.arrivals.len();
         // The entities that leave with it, whose spectators follow them
         // (`Entity.teleportSpectators` for each passenger and the vehicle):
@@ -1665,7 +1971,7 @@ impl Game<'_> {
         if let Some((at, width, height)) = self.lone_traveller_box(id) {
             let living = self.armor_stands.iter().any(|stand| stand.id == id);
             let plan = self.entity_plan(entry, at, width, height, living);
-            if !self.may_travel_through(id, &plan) {
+            if !self.pearl_may_leave_the_end(id, &plan) || !self.may_travel_through(id, &plan) {
                 return;
             }
             travellers = self.portal_travellers(id);
@@ -1673,13 +1979,8 @@ impl Game<'_> {
             let Some((tag, state)) = self.take_lone_traveller(id) else {
                 return;
             };
-            self.portals.arrivals.push(Arrival {
-                tnt_used_portal,
-                plan,
-                tag,
-                transferred: Some(TransferredArrivalState::Entity(state)),
-            });
-            self.portals.dirty = true;
+            let state = TransferredArrivalState::Entity(state);
+            self.queue_arrival(plan, tag, Some(state), Some(cooldown), tnt_used_portal);
         } else if let Some(i) = self.mobs.iter().position(|m| m.id == id) {
             let m = &self.mobs[i];
             let plan = self.entity_plan(entry, m.position, m.width(), m.height(), true);
@@ -1687,21 +1988,7 @@ impl Game<'_> {
                 return;
             }
             travellers = self.portal_travellers(id);
-            let Some((mut tag, state)) = self.take_vehicle_tree_transfer(id) else {
-                return;
-            };
-            // Entity.removeAfterChangingDimensions drops the leash.
-            if let Tag::Compound(c) = &mut tag {
-                c.remove(&"leash".into());
-            }
-            self.remove_portal_vehicle_tree(id);
-            self.portals.arrivals.push(Arrival {
-                tnt_used_portal: false,
-                plan,
-                tag,
-                transferred: Some(TransferredArrivalState::VehicleTree(state)),
-            });
-            self.portals.dirty = true;
+            self.queue_vehicle_arrival(id, plan, cooldown);
         } else if let Some(i) = self.boats.iter().position(|b| b.id == id) {
             let b = &self.boats[i];
             let (width, height) = (super::boats::WIDTH as f32, super::boats::HEIGHT as f32);
@@ -1710,18 +1997,7 @@ impl Game<'_> {
                 return;
             }
             travellers = self.portal_travellers(id);
-            self.release_vehicle_container(id);
-            let Some((tag, state)) = self.take_vehicle_tree_transfer(id) else {
-                return;
-            };
-            self.remove_portal_vehicle_tree(id);
-            self.portals.arrivals.push(Arrival {
-                tnt_used_portal: false,
-                plan,
-                tag,
-                transferred: Some(TransferredArrivalState::VehicleTree(state)),
-            });
-            self.portals.dirty = true;
+            self.queue_vehicle_arrival(id, plan, cooldown);
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id) {
             let c = &self.carts[i];
             let (width, height) = (
@@ -1733,10 +2009,32 @@ impl Game<'_> {
                 return;
             }
             travellers = self.portal_travellers(id);
+            self.queue_vehicle_arrival(id, plan, cooldown);
+        }
+        self.finish_portal_departure(arrivals, id, entry, &travellers);
+    }
+
+    /// A vehicle (a mob, a boat or a minecart) with its passengers, taken out of the level as one more waiting
+    /// arrival that lands through `plan`'s portal, with the portal cooldown `cooldown`. False when it could not be
+    /// taken.
+    fn queue_vehicle_arrival(&mut self, id: u32, plan: Plan, cooldown: i32) -> bool {
+        let is_mob = self.mobs.iter().any(|m| m.id == id);
+        let is_cart = self.carts.iter().any(|c| c.id == id);
+        if !is_mob && !is_cart && !self.boats.iter().any(|b| b.id == id) {
+            return false;
+        }
+        if !is_mob {
             self.release_vehicle_container(id);
-            let Some((mut tag, state)) = self.take_vehicle_tree_transfer(id) else {
-                return;
-            };
+        }
+        let Some((mut tag, state)) = self.take_vehicle_tree_transfer(id) else {
+            return false;
+        };
+        if is_mob {
+            // Entity.removeAfterChangingDimensions drops the leash.
+            if let Tag::Compound(c) = &mut tag {
+                c.remove(&"leash".into());
+            }
+        } else if is_cart {
             // `PositionMoveRotation.of(this)` takes the cart's `getKnownMovement`.
             let m = super::vehicle_teleport::cart_known_movement(
                 horizon_client::entity_nbt::motion(&tag),
@@ -1744,30 +2042,104 @@ impl Game<'_> {
             if let Tag::Compound(c) = &mut tag {
                 c.insert("Motion".into(), doubles([m.x, m.y, m.z]));
             }
-            self.remove_portal_vehicle_tree(id);
-            self.portals.arrivals.push(Arrival {
-                tnt_used_portal: false,
-                plan,
-                tag,
-                transferred: Some(TransferredArrivalState::VehicleTree(state)),
-            });
-            self.portals.dirty = true;
         }
+        self.remove_portal_vehicle_tree(id);
+        let state = TransferredArrivalState::VehicleTree(state);
+        self.queue_arrival(plan, tag, Some(state), Some(cooldown), false);
+        true
+    }
+
+    /// The entity `tag`, taken out of the level in place, waits to land through `plan`'s portal. It is in the
+    /// server's list of arrivals from here on, as the file keeps it, so its `tag` is complete: `cooldown` is the
+    /// portal cooldown the arriving entity restores, where `tag` does not have it.
+    fn queue_arrival(
+        &mut self,
+        plan: Plan,
+        mut tag: Tag,
+        transferred: Option<TransferredArrivalState>,
+        cooldown: Option<i32>,
+        tnt_used_portal: bool,
+    ) {
+        if let (Some(cooldown), Tag::Compound(c)) = (cooldown, &mut tag) {
+            c.insert("PortalCooldown".into(), Tag::Int(cooldown));
+        }
+        let mut arrival = Arrival {
+            tnt_used_portal,
+            retry_ticks: 0,
+            plan,
+            tag,
+            transferred,
+            ticket: Default::default(),
+        };
+        let saved = (!arrival_unsaved(&arrival)).then(|| departure_tag(&arrival, self.dim));
+        arrival.ticket = self.regions.tasks.arrivals.leave(
+            self.queue_id(),
+            saved,
+            self.regions.abandoned.as_deref(),
+        );
+        self.portals.arrivals.push(arrival);
+    }
+
+    /// Claims the arrival with this ticket, to land it here. False when another game has it now.
+    fn claim_arrival(&self, ticket: super::region_arrivals::Ticket) -> bool {
+        let abandoned = self.regions.abandoned.as_deref();
+        self.regions.tasks.arrivals.claim(ticket, abandoned)
+    }
+
+    /// The claimed arrival with this ticket is in the level.
+    pub(super) fn arrival_landed(&self, ticket: super::region_arrivals::Ticket) {
+        let abandoned = self.regions.abandoned.as_deref();
+        self.regions.tasks.arrivals.landed(ticket, abandoned);
+    }
+
+    fn discard_arrival(&self, ticket: super::region_arrivals::Ticket) {
+        let abandoned = self.regions.abandoned.as_deref();
+        self.regions.tasks.arrivals.discard(ticket, abandoned);
+    }
+
+    /// The arrivals among the loaded entities, taken with them: they have landed once those are in the level.
+    pub(super) fn take_joining_arrivals(&mut self) -> Vec<super::region_arrivals::Ticket> {
+        std::mem::take(&mut self.portals.joining)
+    }
+
+    /// The end of `Entity.handlePortal`'s teleport for an entity that left as an arrival (`arrivals` is how many
+    /// waited before): its spectators follow it, and the mods' portal event.
+    fn finish_portal_departure(
+        &mut self,
+        arrivals: usize,
+        id: u32,
+        entry: BlockPos,
+        travellers: &[u32],
+    ) {
         if self.portals.arrivals.len() > arrivals {
-            if let Some(Arrival {
-                tag: Tag::Compound(c),
-                ..
-            }) = self.portals.arrivals.last_mut()
-            {
-                c.insert("PortalCooldown".into(), Tag::Int(cooldown));
-            }
             if let Some(a) = self.portals.arrivals.last() {
                 let (plan, uuid) = (a.plan, horizon_client::entity_nbt::uuid(&a.tag));
-                self.queue_portal_spectators(&travellers, plan, uuid);
+                self.queue_portal_spectators(travellers, plan, uuid);
             }
             self.native_entity_portal(self.dim.id(), id, [entry.x, entry.y, entry.z]);
         }
     }
+
+    /// A vehicle server players ride, in a region's game, going through the portal at `entry` along `plan`: the
+    /// vehicle with its passengers leaves as an arrival for the game that owns its exit (`route_portal_arrivals`),
+    /// and the players are handed off by their own trips ([`Game::carry_riders_through_portals`]), which ride it
+    /// again once both are there. False when the vehicle could not be taken.
+    pub(super) fn send_ridden_vehicle_through_portal(
+        &mut self,
+        id: u32,
+        entry: BlockPos,
+        plan: Plan,
+    ) -> bool {
+        let arrivals = self.portals.arrivals.len();
+        let cooldown = self.dimension_changing_delay(id);
+        self.queue_vehicle_arrival(id, plan, cooldown);
+        self.finish_portal_departure(arrivals, id, entry, &[]);
+        self.portals.carried_cooldown.remove(&id);
+        self.portals.carried_motion.remove(&id);
+        self.portals.carried_at.remove(&id);
+        self.portals.arrivals.len() > arrivals
+    }
+
     /// The network ids of the tree `id` heads, when a guest watches through
     /// one of them (`Entity.teleportSpectators` runs for each).
     fn portal_travellers(&self, id: u32) -> Vec<u32> {
@@ -1797,6 +2169,20 @@ impl Game<'_> {
             .map(|a| (a.plan.approximate.x >> 4, a.plan.approximate.z >> 4))
             .collect()
     }
+    /// Advance the retry wait only at the start of the active level/region's
+    /// arrival pass, never on a late arrival pass or a direct resolve.
+    pub(super) fn tick_portal_arrivals(&mut self) {
+        if self.remote.is_some() {
+            return;
+        }
+        for arrival in &mut self.portals.arrivals {
+            if arrival.plan.dim == self.dim {
+                arrival.retry_ticks = arrival.retry_ticks.saturating_sub(1);
+            }
+        }
+        self.land_portal_arrivals();
+    }
+
     /// `ServerLevel.addDuringTeleport`: the entities that arrive in the level in
     /// place join it now, before its entities tick, so a vehicle that crossed
     /// from an earlier level this server tick moves in its new level the same
@@ -1821,10 +2207,21 @@ impl Game<'_> {
         }
         let mut i = 0;
         while i < self.portals.arrivals.len() {
+            if self.portals.arrivals[i].retry_ticks != 0 {
+                i += 1;
+                continue;
+            }
             let plan = self.portals.arrivals[i].plan;
             let (cx, cz) = (plan.approximate.x >> 4, plan.approximate.z >> 4);
+            // A region's game lands what arrives in its own ground: a chunk of the 3x3 another region holds
+            // is lit there, not here.
             let ready = plan.dim == self.dim
-                && (-1..=1).all(|dz| (-1..=1).all(|dx| self.streaming.is_lit(cx + dx, cz + dz)));
+                && (-1..=1).all(|dz| {
+                    (-1..=1).all(|dx| {
+                        self.streaming.is_lit(cx + dx, cz + dz)
+                            || (dx, dz) != (0, 0) && self.region_lacks_chunk((cx + dx, cz + dz))
+                    })
+                });
             if !ready {
                 i += 1;
                 continue;
@@ -1834,27 +2231,56 @@ impl Game<'_> {
                 mut tag,
                 transferred,
                 tnt_used_portal,
+                retry_ticks,
+                ticket,
             } = self.portals.arrivals.remove(i);
-            self.portals.dirty = true;
             let motion = horizon_client::entity_nbt::motion(&tag);
             let [yaw, pitch] = horizon_client::entity_nbt::rotation(&tag);
             let was_yaw = yaw;
-            let (at, motion, [yaw, pitch]) = if plan.end {
+            // A golem can shoot indefinitely from a ticking chunk. Snowballs
+            // normally break on impact, but a frozen exit would bank every shot.
+            let snowball = self.exploits.disable_vanilla_chunk_loaders
+                && horizon_client::entity_nbt::kind(&tag).as_deref() == Some("minecraft:snowball");
+            let (at, motion, [yaw, pitch], pitch_turn) = if plan.end {
+                // The End exit column is known before rebuilding the platform.
+                if snowball && !self.tickets.levels().entity_ticking(cx, cz) {
+                    self.discard_arrival(ticket);
+                    continue;
+                }
                 // Relative.DELTA: the motion is kept.
                 let at = self.end_portal_exit(&plan);
                 // EndPortalBlock.getPortalDestination: PLACE_PORTAL_TICKET.
                 self.place_portal_ticket(Self::chunk_of(at));
-                let into_end = plan.dim == Dim::End;
                 let turn =
-                    end_portal_rotation(into_end, [yaw, pitch], self.level.world_spawn_angle);
-                (at, motion, turn)
+                    end_portal_rotation(plan.end_entry, [yaw, pitch], self.level.world_spawn_angle);
+                // The riders turn by the spawn's pitch itself (`ROTATION`
+                // relatives), each clamped on its own result, not by what
+                // the vehicle's clamped pitch change was.
+                let pitch_turn = if plan.end_entry {
+                    0.0
+                } else {
+                    self.level.world_spawn_angle[1]
+                };
+                (at, motion, turn, pitch_turn)
             } else {
                 let exit =
                     horizon_client::spans::time("exit_portal", || self.resolve_exit_portal(&plan));
                 match exit {
                     Exit::Found(exit) => {
                         let (at, rotation) = self.arrival(&plan, exit);
-                        (at, rotate_y(motion, -rotation), [yaw + rotation, pitch])
+                        (
+                            at,
+                            rotate_y(motion, -rotation),
+                            [yaw + rotation, pitch],
+                            0.0,
+                        )
+                    }
+                    // A region's arrival whose exit has waited past `ARRIVAL_STUCK_TICKS` for ground the region
+                    // does not hold lands at the portal closest to its approximate exit (or there) in the region's
+                    // own ground, with its motion and rotation as they were: the region does not come home for it,
+                    // as it once did to let the server's game search the whole level.
+                    Exit::Waiting if self.region_arrivals_stuck() => {
+                        (self.arrival_centre(&plan), motion, [yaw, pitch], 0.0)
                     }
                     Exit::Waiting => {
                         // The exit's rectangle reaches a chunk that is not
@@ -1864,25 +2290,69 @@ impl Game<'_> {
                             i,
                             Arrival {
                                 tnt_used_portal,
+                                retry_ticks,
                                 plan,
                                 tag,
                                 transferred,
+                                ticket,
                             },
                         );
-                        self.portals.dirty = true;
                         i += 1;
                         continue;
                     }
                     Exit::Missing => {
                         log::error!("Unable to create a portal, likely target out of worldborder");
+                        let retry_ticks = match tag.get("PortalCooldown") {
+                            Some(Tag::Int(delay)) if *delay > 0 => *delay,
+                            _ => ENTITY_DELAY,
+                        } as u32;
+                        // No exit can be built now (e.g. the destination's
+                        // logical height leaves no placeable height, or the
+                        // target is outside the world border): the traveller
+                        // has already left its source level, so keep its
+                        // arrival queued for a later attempt instead of
+                        // discarding it.
+                        self.portals.arrivals.insert(
+                            i,
+                            Arrival {
+                                tnt_used_portal,
+                                retry_ticks,
+                                plan,
+                                tag,
+                                transferred,
+                                ticket,
+                            },
+                        );
+                        i += 1;
                         continue;
                     }
                 }
             };
-            set_arrival_pose(&mut tag, at, motion, [yaw, pitch], yaw - was_yaw);
+            if !self.claim_arrival(ticket) {
+                continue;
+            }
+            if snowball && !plan.end {
+                // Portal search may have chosen a different chunk from the estimate.
+                let (x, z) = Self::chunk_of(at);
+                if !self.tickets.levels().entity_ticking(x, z) {
+                    self.discard_arrival(ticket);
+                    continue;
+                }
+            }
+            set_arrival_pose(
+                &mut tag,
+                at,
+                motion,
+                [yaw, pitch],
+                [yaw - was_yaw, pitch_turn],
+            );
             preserve_arrival_cooldown(&mut tag);
             if let Some(uuid) = horizon_client::entity_nbt::uuid(&tag) {
                 self.spectators_landed(uuid, at, yaw);
+            }
+            // `ThrownEnderpearl.teleport`: placePortalTicket where it came out.
+            if horizon_client::entity_nbt::kind(&tag).as_deref() == Some("minecraft:ender_pearl") {
+                self.place_portal_ticket(Self::chunk_of(at));
             }
             // ServerLevel.addDuringTeleport: a fresh add, not loaded from disk.
             if let Some(TransferredArrivalState::VehicleTree(state)) = transferred {
@@ -1891,6 +2361,7 @@ impl Game<'_> {
                     self.native_joins_flush(false, 0);
                     self.native_entities_load(self.dim.id(), [key.0, key.1], 1);
                 }
+                self.arrival_landed(ticket);
                 continue;
             }
             super::persist::mark_fresh(&mut tag);
@@ -1907,13 +2378,16 @@ impl Game<'_> {
             if let Some(TransferredArrivalState::Entity(state)) = transferred {
                 self.spawn_teleported_entity(key, tag, Some(state));
                 self.native_entities_load(self.dim.id(), [key.0, key.1], 1);
+                self.arrival_landed(ticket);
                 continue;
             }
             if immediate {
                 self.spawn_teleported_entity(key, tag, None);
                 self.native_entities_load(self.dim.id(), [key.0, key.1], 1);
+                self.arrival_landed(ticket);
                 continue;
             }
+            self.portals.joining.push(ticket);
             match self
                 .world
                 .loaded_entities
@@ -1989,7 +2463,7 @@ impl Game<'_> {
                     &mut cells,
                     item,
                     false,
-                    &|stack| self.stack_max_size(stack).max(1),
+                    &|stack| self.item_merge_limit(stack),
                 );
             }
             let mut removed = removed.into_iter();
@@ -2081,13 +2555,7 @@ impl Game<'_> {
         } else {
             None
         };
-        self.portals.arrivals.push(Arrival {
-            tnt_used_portal: false,
-            plan,
-            tag,
-            transferred,
-        });
-        self.portals.dirty = true;
+        self.queue_arrival(plan, tag, transferred, None, false);
         // Entity.teleportSpectators: the guests watching the block go with it.
         if f.id != 0 {
             self.queue_portal_spectators(&[f.id], plan, Some(uuid));
@@ -2104,34 +2572,300 @@ impl Game<'_> {
     }
     /// The waiting entities of the open world (read once).
     pub(super) fn load_portal_arrivals(&mut self) {
-        if self.portals.loaded || self.remote.is_some() {
+        // A region's game: the server's game holds the saved ones.
+        if self.portals.loaded || self.remote.is_some() || self.regions.link.is_some() {
             return;
         }
         self.portals.loaded = true;
-        let Some(root) = horizon_client::save::read_dat(&self.arrivals_path()) else {
-            return;
+        let path = self.arrivals_path();
+        let list = match horizon_client::save::try_read_dat(&path) {
+            Ok(root) => match root.get("arrivals") {
+                Some(Tag::List(list)) => list.clone(),
+                _ => return self.keep_unreadable_arrivals("it has no list of arrivals".into()),
+            },
+            Err(horizon_client::save::DatIssue::Missing) => return,
+            Err(horizon_client::save::DatIssue::Unreadable(why)) => {
+                return self.keep_unreadable_arrivals(why);
+            }
         };
-        let Some(Tag::List(list)) = root.get("arrivals") else {
-            return;
-        };
-        self.portals
-            .arrivals
-            .extend(list.iter().filter_map(arrival_from_tag));
+        let unknown = self.place_saved_arrivals(list);
+        if unknown > 0 {
+            log::warn!(
+                "{}: {unknown} entities on their way through a portal did not read, or their level is not there; they \
+                 stay in the file",
+                path.display()
+            );
+        }
     }
-    /// Write the waiting entities when they changed.
-    pub(super) fn save_portal_arrivals(&mut self) {
-        if !self.portals.dirty || self.remote.is_some() {
+
+    /// Puts the saved arrivals of `list` on the server's list, and here to land. How many this world cannot place:
+    /// those only stay on the list.
+    fn place_saved_arrivals(&mut self, list: Vec<Tag>) -> usize {
+        let (mut known, mut arrivals, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+        for saved in list {
+            match arrival_from_tag(&saved) {
+                Some(arrival) => {
+                    known.push(saved);
+                    arrivals.push(arrival);
+                }
+                None => unknown.push(saved),
+            }
+        }
+        let left = unknown.len();
+        let tickets = (self.regions.tasks.arrivals).load(self.queue_id(), known, unknown);
+        for (arrival, ticket) in arrivals.iter_mut().zip(tickets) {
+            arrival.ticket = ticket;
+        }
+        self.portals.arrivals.extend(arrivals);
+        left
+    }
+
+    /// A mod opened a level in the running world: the saved arrivals that waited for it can land.
+    pub(super) fn place_arrivals_of_new_level(&mut self) {
+        let unknown = self.regions.tasks.arrivals.take_unknown();
+        if !unknown.is_empty() {
+            self.place_saved_arrivals(unknown);
+        }
+    }
+    /// The world starts over in place: nobody is on their way any more, and the file's entities belonged to the old
+    /// one.
+    pub(super) fn forget_portal_trips(&mut self) {
+        self.load_portal_arrivals();
+        self.regions.tasks.arrivals.clear();
+        self.portals = Portals {
+            // The active level is the mod's own: its entities' portal processes and cooldowns stay.
+            entities: std::mem::take(&mut self.portals.entities),
+            loaded: true,
+            unreadable: self.portals.unreadable.take(),
+            ..Default::default()
+        };
+    }
+    fn keep_unreadable_arrivals(&mut self, why: String) {
+        log::error!(
+            "{}: {why}; the entities in it that were on their way through a portal are missing. The file is kept",
+            self.arrivals_path().display()
+        );
+        self.portals.unreadable = Some(why);
+    }
+    /// Write the entities on their way through a portal, whichever game or queue has them, when they changed. The
+    /// metadata writer syncs the file and puts it in place; `wait` waits for that. Whether it worked is
+    /// [`Self::check_portal_arrivals_saved`]'s to say.
+    ///
+    /// The file and the chunks are not written at one moment (#25473): an entity that left or landed around a save can
+    /// be in both.
+    pub(super) fn save_portal_arrivals(&mut self, wait: bool) {
+        // The server's game writes the file for all of them.
+        if self.remote.is_some() || self.regions.link.is_some() {
             return;
         }
-        let list = self.portals.arrivals.iter().map(arrival_tag).collect();
-        let root = Tag::compound([("arrivals", Tag::List(list))]);
-        if horizon_client::save::write_dat(&self.arrivals_path(), root).is_ok() {
-            self.portals.dirty = false;
+        // Never written before it was read.
+        self.load_portal_arrivals();
+        let shared = &self.regions.tasks.arrivals;
+        let Some(list) = shared.to_save() else {
+            return;
+        };
+        let (path, failed) = (self.arrivals_path(), shared.failed());
+        if let Some(why) = &self.portals.unreadable {
+            if let Err(e) = horizon_client::save::set_aside_unreadable(&path, why) {
+                log::error!("the entities on their way through a portal are not saved: {e}");
+                failed.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            self.portals.unreadable = None;
         }
+        let root = Tag::compound([("arrivals", Tag::List(list))]);
+        let dat = horizon_client::save::LevelDat::durable(path, root).set_on_failure(failed);
+        let mut saved = self.world_writes.write(dat);
+        if wait && saved.is_ok() {
+            saved = self.world_writes.flush();
+        }
+        if let Err(e) = saved {
+            log::error!("the entities on their way through a portal may not be saved: {e}");
+        }
+    }
+
+    /// An error when the last write of the file failed. The metadata writer forgets that with its next file, and a
+    /// save without these entities is not complete.
+    pub(super) fn check_portal_arrivals_saved(&self) -> horizon_client::Result<()> {
+        if self.regions.tasks.arrivals.write_failed() {
+            let path = self.arrivals_path();
+            return Err(format!("{} was not written", path.display()).into());
+        }
+        Ok(())
+    }
+
+    /// The server's game has written the entities of all its levels for the save `save`
+    /// ([`ArrivalList::begin_save`](super::region_arrivals::ArrivalList::begin_save)), and asked the regions for
+    /// theirs with `round`.
+    pub(super) fn arrivals_saved_here(&mut self, save: u64, round: u64) {
+        self.portals.saving = Some((save, round));
+        self.finish_arrivals_save();
+    }
+
+    /// A region that wrote its part of the save rounds up to `saved` comes home. When the open save still waits for
+    /// it, that save is never complete: what landed waits for the next one.
+    pub(super) fn arrivals_region_home(&mut self, saved: u64) {
+        if (self.portals.saving).is_some_and(|(_, round)| saved < round) {
+            self.portals.saving = None;
+        }
+    }
+
+    /// Takes what a save has in its new level off the list, once every region has written its part and the writers
+    /// have it all on the disk. Whether that was now: the file is to be written again then.
+    pub(super) fn finish_arrivals_save(&mut self) -> bool {
+        let Some((save, round)) = self.portals.saving else {
+            return false;
+        };
+        if !self.regions_have_saved(round) || !self.level_saves().all(|save| save.settled()) {
+            return false;
+        }
+        self.portals.saving = None;
+        self.regions.tasks.arrivals.saved(save);
+        true
     }
 }
 
-impl Game<'_> {}
+/// Portal arrivals on their way from one game of a server to another (a region's, the server thread's).
+pub(super) struct ArrivalParcel(Vec<Arrival>);
+
+impl ArrivalParcel {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// An arrival with this ticket.
+    #[cfg(test)]
+    pub(super) fn of(ticket: super::region_arrivals::Ticket) -> Self {
+        Self(vec![Arrival {
+            tnt_used_portal: false,
+            retry_ticks: 0,
+            plan: Plan::end_portal(Dim::End, Dim::Overworld, BlockPos::new(0, 64, 0), 0.9, 1.4),
+            tag: Tag::Int(0),
+            transferred: None,
+            ticket,
+        }])
+    }
+
+    /// Only the arrivals whose ticket `keep` says yes to.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(super::region_arrivals::Ticket) -> bool) {
+        self.0.retain(|a| keep(a.ticket));
+    }
+}
+
+impl Game<'_> {
+    /// The arrivals `route` sends elsewhere (by their level and approximate chunk), taken out, one parcel for
+    /// each place in the order first met; the others stay.
+    pub(super) fn take_arrivals_by<K: PartialEq + Copy>(
+        &mut self,
+        route: impl Fn(Dim, (i32, i32)) -> Option<K>,
+    ) -> Vec<(K, ArrivalParcel)> {
+        let mut out: Vec<(K, ArrivalParcel)> = Vec::new();
+        if self.portals.arrivals.is_empty() {
+            return out;
+        }
+        let mut kept = Vec::new();
+        for a in std::mem::take(&mut self.portals.arrivals) {
+            let chunk = (a.plan.approximate.x >> 4, a.plan.approximate.z >> 4);
+            match route(a.plan.dim, chunk) {
+                None => kept.push(a),
+                Some(k) => match out.iter_mut().find(|(o, _)| *o == k) {
+                    Some((_, p)) => p.0.push(a),
+                    None => out.push((k, ArrivalParcel(vec![a]))),
+                },
+            }
+        }
+        self.portals.arrivals = kept;
+        out
+    }
+
+    /// Arrivals another game handed to this one, with both at rest: they land here once their exit is ready. A
+    /// region's game has its link by then, which says whose they are.
+    pub(super) fn give_arrivals(&mut self, mut parcel: ArrivalParcel) {
+        let shared = &self.regions.tasks.arrivals;
+        shared.hold(self.queue_id(), &mut parcel);
+        self.add_arrivals(parcel);
+    }
+
+    /// Arrivals that are this game's on the server's list already.
+    pub(super) fn add_arrivals(&mut self, parcel: ArrivalParcel) {
+        self.portals.arrivals.extend(parcel.0);
+    }
+
+    /// The arrivals the region `gone` still held when the watchdog let it go, for this game: made again from the
+    /// server's list, as after a restart. Its own copies, if it ever wakes, land nowhere.
+    pub(super) fn take_over_arrivals(&mut self, gone: super::region_map::RegionId) {
+        let shared = &self.regions.tasks.arrivals;
+        for (ticket, saved) in shared.take_over(gone, self.queue_id()) {
+            if let Some(arrival) = arrival_from_tag(&saved) {
+                self.portals.arrivals.push(Arrival { ticket, ..arrival });
+            }
+        }
+    }
+
+    /// Whether any entity portal arrivals are still waiting to land in this game.
+    pub(super) fn has_portal_arrivals(&self) -> bool {
+        !self.portals.arrivals.is_empty()
+    }
+
+    /// How many arrivals wait for the level in place.
+    pub(super) fn arrivals_waiting_here(&self) -> usize {
+        self.portals
+            .arrivals
+            .iter()
+            .filter(|a| a.plan.dim == self.dim)
+            .count()
+    }
+
+    /// Whether this is a region's game whose arrivals have waited for their exit longer than
+    /// `ARRIVAL_STUCK_TICKS`.
+    fn region_arrivals_stuck(&self) -> bool {
+        self.regions.link.is_some()
+            && self.regions.crossing.arrivals_stuck > super::region_entities::ARRIVAL_STUCK_TICKS
+    }
+
+    /// Whether chunk `chunk` belongs to another game of this level (not this region's ground, or
+    /// owned by a resident region when this is the server's game): this game's streamer will never
+    /// load or light it.
+    pub(super) fn region_lacks_chunk(&self, chunk: (i32, i32)) -> bool {
+        if let Some(l) = self.regions.link.as_ref() {
+            return l
+                .shared
+                .map
+                .owner_of_chunk(chunk)
+                .is_none_or(|o| o.id != l.id);
+        }
+        self.regions
+            .resident
+            .get(&self.dim)
+            .is_some_and(|set| !set.shared.server_owns(chunk))
+    }
+
+    /// Mob `id` on its way through a Nether portal into the level in place, its exit near `approximate`
+    /// (`send_through_portal`, without the portal it went through).
+    #[cfg(test)]
+    pub(super) fn send_mob_to_exit(&mut self, id: u32, approximate: BlockPos) {
+        let m = self.mobs.iter().find(|m| m.id == id).expect("the mob");
+        let plan = Plan {
+            dim: self.dim,
+            approximate,
+            entry_x_axis: true,
+            offset: Vec3::new(0.5, 0.0, 0.5),
+            width: m.width(),
+            height: m.height(),
+            end: false,
+            end_entry: false,
+        };
+        let (tag, state) = self.take_vehicle_tree_transfer(id).expect("its tree");
+        self.remove_portal_vehicle_tree(id);
+        let state = TransferredArrivalState::VehicleTree(state);
+        self.queue_arrival(plan, tag, Some(state), None, false);
+    }
+}
+
+fn arrival_unsaved(a: &Arrival) -> bool {
+    matches!(&a.transferred, Some(TransferredArrivalState::Entity(s)) if s.is_unsaved())
+        || matches!(&a.transferred, Some(TransferredArrivalState::VehicleTree(t)) if t.state.is_unsaved())
+}
 
 #[cfg(test)]
 mod tests {
@@ -2184,8 +2918,13 @@ mod tests {
             assert!(game.mob_object(child).is_none());
             assert!(game.mob_object(leaf).is_none());
             // Land the queued payload through the real arrival transform/adoption path.
-            game.portals.arrivals[0].plan =
-                Plan::end_portal(Dim::Overworld, BlockPos::new(0, 64, 0), 0.9, 0.9);
+            game.portals.arrivals[0].plan = Plan::end_portal(
+                Dim::Overworld,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.9,
+                0.9,
+            );
             assert_eq!(game.dim, Dim::Overworld);
             game.enter_level(Dim::End).unwrap();
             assert_eq!(game.dim, Dim::End);
@@ -2311,6 +3050,61 @@ mod tests {
         });
     }
 
+    /// #11318: a pearl goes through a portal as the other thrown items do, and
+    /// `ThrownEnderpearl.canTeleport` keeps it in the End until its owner saw the credits.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pearl_leaves_through_portals_but_not_the_end_before_its_owners_credits() {
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let entry = BlockPos::new(8, 64, 8);
+            let throw = |game: &mut Game<'_>, id| {
+                let at = Vec3::new(8.5, 64.5, 8.5);
+                let mut pearl = Projectile::new(ProjectileKind::EnderPearl, at, None);
+                pearl.id = id;
+                pearl.owner_uuid = Some(horizon_client::lan::playerdata::uuid_ints(12));
+                game.creatures.projectiles.push(pearl);
+                game.send_through_portal(id, entry);
+                game.creatures.projectiles.iter().all(|p| p.id != id)
+            };
+            let chunk = || std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0));
+            game.world.chunks.insert((0, 0), chunk());
+            assert!(throw(game, 501), "the pearl stays at a Nether portal");
+            assert_eq!(game.portals.arrivals[0].plan.dim, Dim::Nether);
+
+            game.enter_level(Dim::End).unwrap();
+            game.world.chunks.insert((0, 0), chunk());
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("execute in the_end run setblock 8 64 8 end_portal"));
+            for (id, seen_credits) in [(502, false), (503, true)] {
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| g.seen_credits = seen_credits);
+                assert_eq!(throw(game, id), seen_credits, "credits {seen_credits}");
+            }
+            assert_eq!(
+                game.portals.arrivals.last().unwrap().plan.dim,
+                Dim::Overworld
+            );
+            // The owner can be playing in another region when the pearl reaches the portal.
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |g| g.seen_credits = false);
+            hub.publish_roster();
+            let index = hub.guests.iter().position(|g| g.conn == 12).unwrap();
+            hub.guests.remove(index);
+            assert!(
+                !throw(game, 504),
+                "the owner in another region has not seen the credits"
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn portal_cooldown_follows_the_class_then_the_first_passenger() {
@@ -2409,11 +3203,67 @@ mod tests {
         assert_eq!(state.cooldown, expected - 1);
     }
 
+    /// Leaving the End turns riders by the spawn's pitch as well as yaw
+    /// (`Entity.calculatePassengerTransition` through
+    /// `PositionMoveRotation.calculateAbsolute`, clamped to ±90), like the
+    /// vehicle; a nether crossing turns neither.
+    #[test]
+    fn resolved_arrival_turns_passenger_pitch_with_the_vehicle() {
+        let rotation = |yaw: f32, pitch: f32| {
+            Tag::List(vec![Tag::Float(yaw.to_bits()), Tag::Float(pitch.to_bits())])
+        };
+        let rider = Tag::compound([
+            ("Pos", doubles([1.0, 2.0, 3.0])),
+            ("Rotation", rotation(10.0, 80.0)),
+            (
+                "Passengers",
+                Tag::List(vec![Tag::compound([
+                    ("Pos", doubles([1.0, 3.0, 3.0])),
+                    ("Rotation", rotation(-5.0, 5.0)),
+                ])]),
+            ),
+        ]);
+        let mut tag = Tag::compound([
+            ("Pos", doubles([0.0, 0.0, 0.0])),
+            ("Rotation", rotation(0.0, 0.0)),
+            ("Passengers", Tag::List(vec![rider])),
+        ]);
+        // Out of the End at a spawn pitched 20 degrees down: the rider at
+        // pitch 80 clamps to 90, the nested one takes the full turn.
+        set_arrival_pose(
+            &mut tag,
+            Vec3::new(64.0, 48.0, 64.0),
+            Vec3::ZERO,
+            [30.0, 20.0],
+            [30.0, 20.0],
+        );
+        let riders = match tag.get("Passengers") {
+            Some(Tag::List(riders)) => riders,
+            other => panic!("passengers lost: {other:?}"),
+        };
+        assert_eq!(
+            horizon_client::entity_nbt::rotation(&riders[0]),
+            [40.0, 90.0]
+        );
+        let nested = match riders[0].get("Passengers") {
+            Some(Tag::List(nested)) => nested,
+            other => panic!("nested passenger lost: {other:?}"),
+        };
+        assert_eq!(
+            horizon_client::entity_nbt::rotation(&nested[0]),
+            [25.0, 25.0]
+        );
+        assert_eq!(
+            horizon_client::entity_nbt::position(&riders[0]),
+            Some(Vec3::new(65.0, 50.0, 67.0))
+        );
+    }
+
     #[test]
     fn resolved_arrival_keeps_source_cooldown() {
         for cooldown in [2, 10, 300] {
             let mut tag = Tag::compound([("PortalCooldown", Tag::Int(cooldown))]);
-            set_arrival_pose(&mut tag, Vec3::ZERO, Vec3::ZERO, [90.0, 0.0], 90.0);
+            set_arrival_pose(&mut tag, Vec3::ZERO, Vec3::ZERO, [90.0, 0.0], [90.0, 0.0]);
             assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(cooldown)));
             assert_eq!(horizon_client::entity_nbt::position(&tag), Some(Vec3::ZERO));
         }
@@ -2639,10 +3489,18 @@ mod tests {
     #[test]
     fn portal_transfer_pending_arrival_does_not_save_transient_tnt_immunity() {
         let arrival = Arrival {
-            plan: Plan::end_portal(Dim::End, BlockPos::new(0, 64, 0), 0.98, 0.98),
+            plan: Plan::end_portal(
+                Dim::End,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.98,
+                0.98,
+            ),
             tag: Tag::compound([("id", Tag::String("minecraft:tnt".into()))]),
             tnt_used_portal: true,
+            retry_ticks: 0,
             transferred: None,
+            ticket: Default::default(),
         };
         assert!(
             !arrival_from_tag(&arrival_tag(&arrival))
@@ -2655,14 +3513,72 @@ mod tests {
     fn end_portals_lead_to_the_end_spawn_and_back_to_the_world_spawn() {
         let spawn = BlockPos::new(-7, 70, 12);
         for from in [Dim::Overworld, Dim::Nether] {
-            let plan = Plan::end_portal(from, spawn, 0.9, 1.4);
+            let plan = Plan::end_portal(from, Dim::Overworld, spawn, 0.9, 1.4);
             assert_eq!(plan.dim, Dim::End);
             assert_eq!(plan.approximate, BlockPos::new(100, 50, 0));
             assert!(plan.end);
+            assert!(plan.end_entry);
         }
-        let plan = Plan::end_portal(Dim::End, spawn, 0.25, 0.25);
+        let plan = Plan::end_portal(Dim::End, Dim::Overworld, spawn, 0.25, 0.25);
         assert_eq!(plan.dim, Dim::Overworld);
         assert_eq!(plan.approximate, spawn);
+        assert!(!plan.end_entry);
+        // Out of the End the destination is the shared spawn's own level.
+        let plan = Plan::end_portal(Dim::End, Dim::Nether, spawn, 0.25, 0.25);
+        assert_eq!(plan.dim, Dim::Nether);
+        assert_eq!(plan.approximate, spawn);
+        assert!(!plan.end_entry);
+        // A shared spawn in the End is still a departure: the destination
+        // is that spawn in the End, but entry-only platform/rotation
+        // handling must not apply to it.
+        let plan = Plan::end_portal(Dim::End, Dim::End, spawn, 0.25, 0.25);
+        assert_eq!(plan.dim, Dim::End);
+        assert_eq!(plan.approximate, spawn);
+        assert!(plan.end);
+        assert!(!plan.end_entry);
+    }
+
+    /// `entity_plan` reads the shared spawn's configured level itself:
+    /// a Nether (or End) shared spawn must reach the plan, and the default
+    /// (no configured level) stays the Overworld.
+    #[test]
+    #[ignore = "daily"]
+    fn an_end_portal_plan_reads_the_shared_spawns_dimension() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.build_registries();
+            let entry = BlockPos::new(0, 64, 0);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let portal = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:end_portal")
+                .unwrap();
+            game.world.set(entry.x, entry.y, entry.z, portal).unwrap();
+            game.dim = Dim::End;
+            game.level.world_spawn = Some([-7, 70, 12]);
+            let at = Vec3::new(0.5, 64.5, 0.5);
+            for (configured, dim, entry_plan) in [
+                (Some("minecraft:the_nether"), Dim::Nether, false),
+                (Some("minecraft:the_end"), Dim::End, false),
+                (None, Dim::Overworld, false),
+            ] {
+                game.level.world_spawn_dimension = configured.map(str::to_owned);
+                let plan = game.entity_plan(entry, at, 0.25, 0.25, false);
+                assert_eq!(plan.dim, dim, "configured spawn {configured:?}");
+                assert_eq!(plan.approximate, BlockPos::new(-7, 70, 12));
+                assert!(plan.end);
+                assert_eq!(plan.end_entry, entry_plan);
+            }
+            // From outside the End the destination is its spawn, as an entry.
+            game.dim = Dim::Overworld;
+            let plan = game.entity_plan(entry, at, 0.25, 0.25, false);
+            assert_eq!(plan.dim, Dim::End);
+            assert_eq!(plan.approximate, BlockPos::new(100, 50, 0));
+            assert!(plan.end_entry);
+        });
     }
 
     #[test]
@@ -2748,9 +3664,17 @@ mod tests {
             preserve_arrival_cooldown(&mut tag);
             let arrival = Arrival {
                 transferred: None,
-                plan: Plan::end_portal(Dim::Overworld, BlockPos::new(0, 64, 0), 1.375, 0.5625),
+                plan: Plan::end_portal(
+                    Dim::Overworld,
+                    Dim::Overworld,
+                    BlockPos::new(0, 64, 0),
+                    1.375,
+                    0.5625,
+                ),
                 tag,
                 tnt_used_portal: false,
+                retry_ticks: 0,
+                ticket: Default::default(),
             };
             let restored = arrival_from_tag(&arrival_tag(&arrival)).unwrap();
             let expected = old.filter(|n| *n > 0).unwrap_or(ENTITY_DELAY);
@@ -2767,8 +3691,10 @@ mod tests {
         for (from, dim) in [(Dim::Overworld, Dim::End), (Dim::End, Dim::Overworld)] {
             let arrival = Arrival {
                 tnt_used_portal: false,
+                retry_ticks: 0,
                 transferred: None,
-                plan: Plan::end_portal(from, BlockPos::new(3, 64, -5), 0.9, 1.4),
+                ticket: Default::default(),
+                plan: Plan::end_portal(from, Dim::Overworld, BlockPos::new(3, 64, -5), 0.9, 1.4),
                 tag: tag.clone(),
             };
             let back = arrival_from_tag(&arrival_tag(&arrival)).unwrap();
@@ -2777,17 +3703,191 @@ mod tests {
             assert!(back.plan.end);
             assert_eq!(back.tag, tag);
         }
+        // A departure back into the End (shared spawn there) keeps its
+        // non-entry destination when saved.
+        let arrival = Arrival {
+            tnt_used_portal: false,
+            retry_ticks: 0,
+            transferred: None,
+            ticket: Default::default(),
+            plan: Plan::end_portal(Dim::End, Dim::End, BlockPos::new(3, 64, -5), 0.9, 1.4),
+            tag: tag.clone(),
+        };
+        let back = arrival_from_tag(&arrival_tag(&arrival)).unwrap();
+        assert_eq!(back.plan.dim, Dim::End);
+        assert_eq!(back.plan.approximate, arrival.plan.approximate);
+        assert!(back.plan.end);
+        assert!(!back.plan.end_entry);
         // Arrivals saved before End portals were Nether portal plans.
         let mut old = arrival_tag(&Arrival {
             tnt_used_portal: false,
+            retry_ticks: 0,
             transferred: None,
-            plan: Plan::end_portal(Dim::End, BlockPos::new(0, 64, 0), 0.25, 0.25),
+            ticket: Default::default(),
+            plan: Plan::end_portal(
+                Dim::End,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.25,
+                0.25,
+            ),
             tag,
         });
         if let Tag::Compound(c) = &mut old {
             c.remove(&"end".into());
+            c.remove(&"end_entry".into());
         }
         assert!(!arrival_from_tag(&old).unwrap().plan.end);
+        // An End entry saved before `end_entry` existed defaults back to
+        // entry handling at the End's spawn point.
+        let mut old_entry = arrival_tag(&Arrival {
+            tnt_used_portal: false,
+            retry_ticks: 0,
+            transferred: None,
+            ticket: Default::default(),
+            plan: Plan::end_portal(
+                Dim::Overworld,
+                Dim::Overworld,
+                BlockPos::new(0, 64, 0),
+                0.25,
+                0.25,
+            ),
+            tag: Tag::compound([("id", Tag::String("minecraft:cow".into()))]),
+        });
+        if let Tag::Compound(c) = &mut old_entry {
+            c.remove(&"end_entry".into());
+        }
+        let restored = arrival_from_tag(&old_entry).unwrap();
+        assert!(restored.plan.end);
+        assert!(restored.plan.end_entry);
+    }
+
+    /// `FallingBlockEntity.forceTickAfterTeleportToDuplicate` gated by `[exploits]
+    /// disable_gravity_block_duplication`: when `true`, falling sand that enters an End portal
+    /// transfers to the End once and neither drops as an item nor places a block in the source
+    /// dimension.
+    #[test]
+    #[ignore = "daily"]
+    fn end_portal_falling_block_respects_disable_gravity_block_duplication() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        let registry = game.pack.assets.registry;
+        let air = registry.default_state("minecraft:air").unwrap();
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let sand = registry.default_state("minecraft:sand").unwrap();
+        let end_portal = registry.default_state("minecraft:end_portal").unwrap();
+
+        for disable_dupe in [false, true] {
+            game.exploits.disable_gravity_block_duplication = disable_dupe;
+
+            // Case 1: sand hits stone directly under an end_portal block (cannot place into
+            // end_portal, so vanilla drops a sand item in Overworld AND sends one to the End).
+            game.world.set(0, 60, 0, stone).unwrap();
+            game.world.set(0, 61, 0, end_portal).unwrap();
+            game.world.set(0, 62, 0, air).unwrap();
+            game.portals.sections = Default::default();
+            game.portals.arrivals.clear();
+            game.dropped.clear();
+            game.falling.clear();
+            let at = Vec3::new(0.5, 61.6, 0.5);
+            game.falling.push(Box::new(crate::game::FallingBlock {
+                on_ground: false,
+                attachment_lifetime: Default::default(),
+                rotation: [0.0; 2],
+                join: Default::default(),
+                id: 0,
+                state: sand,
+                start_pos: BlockPos::new(0, 62, 0),
+                position: at,
+                previous: at,
+                velocity: Vec3::new(0.0, -0.7, 0.0),
+                age: 0,
+                no_gravity: false,
+                portal: Default::default(),
+                drop_item: true,
+                fall_distance: 0.0,
+                stuck: Vec3::ZERO,
+                touched_water: false,
+                damage: Default::default(),
+                saved: None,
+                support: Default::default(),
+                size_answer: None,
+            }));
+            game.tick_one_falling(0, &[]).unwrap();
+            assert!(game.falling.is_empty());
+            assert_eq!(game.portals.arrivals.len(), 1);
+            assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
+            if !disable_dupe {
+                assert_eq!(
+                    game.dropped.len(),
+                    1,
+                    "vanilla End-portal gravity-block drop duplication stays intact when false"
+                );
+            } else {
+                assert!(
+                    game.dropped.is_empty(),
+                    "no duplicate item should drop in source dimension when disable_gravity_block_duplication = true"
+                );
+            }
+
+            // Case 2: sand sweeps through end_portal at y=62 and lands in air at y=61 on stone
+            // at y=60 (vanilla places a sand block in Overworld AND sends one to the End).
+            game.world.set(0, 60, 0, stone).unwrap();
+            game.world.set(0, 61, 0, air).unwrap();
+            game.world.set(0, 62, 0, end_portal).unwrap();
+            game.portals.sections = Default::default();
+            game.portals.arrivals.clear();
+            game.dropped.clear();
+            game.falling.clear();
+            let at = Vec3::new(0.5, 62.6, 0.5);
+            game.falling.push(Box::new(crate::game::FallingBlock {
+                on_ground: false,
+                attachment_lifetime: Default::default(),
+                rotation: [0.0; 2],
+                join: Default::default(),
+                id: 0,
+                state: sand,
+                start_pos: BlockPos::new(0, 63, 0),
+                position: at,
+                previous: at,
+                velocity: Vec3::new(0.0, -1.7, 0.0),
+                age: 0,
+                no_gravity: false,
+                portal: Default::default(),
+                drop_item: true,
+                fall_distance: 0.0,
+                stuck: Vec3::ZERO,
+                touched_water: false,
+                damage: Default::default(),
+                saved: None,
+                support: Default::default(),
+                size_answer: None,
+            }));
+            game.tick_one_falling(0, &[]).unwrap();
+            assert!(game.falling.is_empty());
+            assert_eq!(game.portals.arrivals.len(), 1);
+            assert_eq!(game.portals.arrivals[0].plan.dim, Dim::End);
+            if !disable_dupe {
+                assert_eq!(
+                    game.world.block(0, 61, 0),
+                    sand,
+                    "vanilla End-portal gravity-block placement duplication stays intact when false"
+                );
+            } else {
+                assert_eq!(
+                    game.world.block(0, 61, 0),
+                    air,
+                    "no duplicate block should place in source dimension when disable_gravity_block_duplication = true"
+                );
+                assert!(game.dropped.is_empty());
+            }
+        }
     }
 }
 
@@ -2801,6 +3901,10 @@ mod persistence_tests;
 #[cfg(test)]
 #[path = "nether_portal/arrival_effects_tests.rs"]
 pub(in crate::game) mod arrival_effects_tests;
+
+#[cfg(test)]
+#[path = "nether_portal/arrival_list_tests.rs"]
+mod arrival_list_tests;
 
 impl Game<'_> {
     /// PortalShape: an obsidian frame around 2..=21 by 3..=21 empty blocks.
@@ -2931,3 +4035,7 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/nether_portal_stand_tests.rs"]
 mod stand_tests;
+
+#[cfg(test)]
+#[path = "tests/nether_portal_region_border_tests.rs"]
+mod region_border_tests;

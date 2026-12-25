@@ -44,15 +44,46 @@ mod generated {
 }
 pub use generated::{Guest, hook, hook_name};
 
+#[cfg(target_arch = "wasm32")]
 unsafe extern "Rust" {
     /// The mod's hooks, defined by `#[mod_api::horizon_mod]` in the mod's crate.
     safe fn __horizon_mod_hooks() -> Box<dyn crate::Hooks>;
 }
 
 /// The mod's hooks, made once.
+#[cfg(target_arch = "wasm32")]
 fn hooks() -> &'static dyn crate::Hooks {
     static HOOKS: std::sync::OnceLock<Box<dyn crate::Hooks>> = std::sync::OnceLock::new();
     &**HOOKS.get_or_init(__horizon_mod_hooks)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "testing"))]
+static TEST_HOOKS: std::sync::OnceLock<&'static dyn crate::Hooks> = std::sync::OnceLock::new();
+
+/// Installs the process-wide fixture before the native loopback calls into the guest.
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "testing"))]
+pub fn set_test_hooks(hooks: &'static dyn crate::Hooks) {
+    assert!(
+        TEST_HOOKS.set(hooks).is_ok(),
+        "guest test hooks already set"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hooks() -> &'static dyn crate::Hooks {
+    struct Empty;
+    impl crate::Hooks for Empty {
+        fn subscribed(&self) -> &'static [Option<crate::HookId>] {
+            &[]
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    if let Some(hooks) = TEST_HOOKS.get() {
+        return *hooks;
+    }
+    &Empty
 }
 
 /// What one call of the mod needs: where its borrowed returns live, until it returns.
@@ -732,6 +763,26 @@ pub fn resource_scope() -> crate::wire::ResourceScope {
     generated::resource_scope()
 }
 
+/// Routes `log` records to the game's `HOST_LOG` import, carrying the level. On native the
+/// process logger hears guest code directly, so only wasm installs this.
+#[cfg(target_arch = "wasm32")]
+struct GuestLog;
+#[cfg(target_arch = "wasm32")]
+impl log::Log for GuestLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        let mut args = Writer::new();
+        args.put(&(record.level() as u8));
+        args.put_str(&record.args().to_string());
+        let _ = transport::try_log(args.bytes());
+    }
+    fn flush(&self) {}
+}
+#[cfg(target_arch = "wasm32")]
+static GUEST_LOG: GuestLog = GuestLog;
+
 /// Runs export `id` on the input the game wrote and returns where its reply is: the pointer in
 /// the high half, the length in the low. A refused call answers `REFUSED` as the length and
 /// its reason, as a string, at the pointer.
@@ -739,12 +790,18 @@ pub fn run(id: u32) -> (*const u8, u32) {
     static HOOK: std::sync::Once = std::sync::Once::new();
     // A trap says nothing about why: the game gets the panic's text first.
     HOOK.call_once(|| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = log::set_logger(&GUEST_LOG);
+            log::set_max_level(log::LevelFilter::Trace);
+        }
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // A panic can originate while the pool is borrowed, outside a guest call in a
             // native harness, or in a native harness's game while it answers. Logging must not
             // borrow the pool, require a transport or re-enter the game's answer.
             let mut args = Writer::new();
+            args.put(&(log::Level::Error as u8));
             args.put_str(&info.to_string());
             if !transport::try_log(args.bytes()) {
                 previous(info);

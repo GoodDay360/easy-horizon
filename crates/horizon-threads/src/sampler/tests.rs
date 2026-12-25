@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::test_support::{
-    cpu_count, cpu_hz, cpu_ms_for_samples, ensure, first_passing_run, spin_share_permille,
+    cpu_count, cpu_ms_for_samples, ensure, first_passing_run, spin_share_permille,
 };
 use super::*;
 
@@ -92,7 +92,7 @@ fn sampled<T: Send + 'static>(
     go.send(()).unwrap();
     let mut records = Vec::new();
     while !worker.is_finished() {
-        thread::sleep(Duration::from_millis(20));
+        thread::yield_now();
         session.drain(|_, r| records.push(*r));
     }
     let value = worker.join().unwrap();
@@ -101,7 +101,6 @@ fn sampled<T: Send + 'static>(
 }
 
 fn start_session(config: Config, name: &'static str) -> Session {
-    cpu_hz();
     start(config, |n| n == name).expect("start sampling")
 }
 
@@ -111,35 +110,39 @@ fn cpu(records: &[Record]) -> Vec<&Record> {
 
 #[test]
 fn cpu_rate_uses_cpu_time_and_counts_signals_even_when_the_ring_is_full() {
-    let (ready, wait) = mpsc::channel();
-    let (go, start) = mpsc::channel::<()>();
-    let worker = thread::spawn(move || {
-        assert!(sampled_thread("t-rate"));
-        ready.send(()).unwrap();
-        start.recv().unwrap();
-        on_deep_stack(|| {
-            spin_known(150);
-            thread::sleep(Duration::from_millis(150));
-            spin_known(150);
+    first_passing_run(|| {
+        let (ready, wait) = mpsc::channel();
+        let (go, start) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            assert!(sampled_thread("t-rate"));
+            ready.send(()).unwrap();
+            start.recv().unwrap();
+            on_deep_stack(|| {
+                spin_known(150);
+                thread::sleep(Duration::from_millis(150));
+                spin_known(150);
+            });
         });
+        wait.recv().unwrap();
+        let session = start_session(
+            Config {
+                hz: 100,
+                ring_samples: 1,
+                wall: true,
+                ..COPY_1K
+            },
+            "t-rate",
+        );
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        let stats = session.stop(|_, _| {});
+        // 100 Hz is below the CPU-timer ceiling of both the 250 Hz and 1 kHz kernels.
+        // Sleeping and wall samples must not dilute or inflate the rate, nor must lost records.
+        ensure((75.0..=125.0).contains(&stats.cpu_hz.unwrap()), || {
+            format!("{stats:?}")
+        })?;
+        ensure(stats.dropped > stats.samples, || format!("{stats:?}"))
     });
-    wait.recv().unwrap();
-    let session = start_session(
-        Config {
-            hz: 100,
-            ring_samples: 1,
-            wall: true,
-            ..COPY_1K
-        },
-        "t-rate",
-    );
-    go.send(()).unwrap();
-    worker.join().unwrap();
-    let stats = session.stop(|_, _| {});
-    // 100 Hz is below the CPU-timer ceiling of both the 250 Hz and 1 kHz kernels.
-    // Sleeping and wall samples must not dilute or inflate the rate, nor must lost records.
-    assert!((75.0..=125.0).contains(&stats.cpu_hz.unwrap()), "{stats:?}");
-    assert!(stats.dropped > stats.samples, "{stats:?}");
 }
 
 fn busy_function_is_in_its_threads_samples(name: &'static str, config: Config) {

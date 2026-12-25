@@ -23,6 +23,16 @@ use std::ops::Range;
 #[path = "native_projectiles/impact_probe.rs"]
 pub(in crate::game) mod impact_probe;
 
+/// Resolve local entity slots in the impact region before handing the
+/// event to the thrower's region.
+pub(super) struct PearlImpact {
+    pearl: u32,
+    hit_entity: Option<u32>,
+    hit_block: [i32; 3],
+    hit_face: [i32; 3],
+    hit_at: [f64; 3],
+}
+
 /// The hit target state an independent projectile decided against before a hook.
 #[derive(PartialEq)]
 pub(super) enum ImpactTarget {
@@ -175,19 +185,25 @@ impl Game<'_> {
     /// `tick_tridents` flies rather than `tick_projectiles`: it hit the mob
     /// `mob`, or with `mob` None the block at `block` on its `face`, at `at`.
     /// Whether a mod canceled it.
+    ///
+    /// The mods see the trident in the level, at `index`, and may change or remove it: a
+    /// removed one is left there for the sweep and the answer is None. One they moved or
+    /// turned has outdated the hit, which then counts as canceled.
     pub(super) fn native_trident_impact(
         &mut self,
-        trident: u32,
-        guest: Option<u32>,
+        index: usize,
+        t: super::trident::ThrownTrident,
         mob: Option<u32>,
         block: [i32; 3],
         face: [i32; 3],
         at: Vec3,
-    ) -> bool {
+    ) -> Option<(super::trident::ThrownTrident, bool)> {
         if !self.native_hears_impacts() {
-            return false;
+            return Some((t, false));
         }
-        let owner = self.native_thrower(guest);
+        let (trident, position, velocity) = (t.id, t.position, t.velocity);
+        let owner = self.native_thrower(t.guest);
+        self.tridents.insert(index.min(self.tridents.len()), t);
         let (entity, entity_kind) = match mob {
             Some(id) => {
                 let (entity, kind) = self.native_impact_entity(id);
@@ -209,16 +225,28 @@ impl Game<'_> {
             at: [at.x, at.y, at.z],
             canceled: &mut canceled,
         });
-        canceled
+        if self
+            .persist
+            .removals
+            .contains(&super::commands::Target::Trident(trident))
+        {
+            return None;
+        }
+        let index = self.tridents.iter().position(|t| t.id == trident)?;
+        let t = self.tridents.remove(index);
+        let changed = t.position != position || t.velocity != velocity;
+        Some((t, canceled || changed))
     }
 
     /// The entity id a projectile's hit on the reserved or ordinary `id` stands for: a dragon
     /// part is the dragon, an End crystal its own id. Allocates nothing.
     fn native_impact_entity_id(&self, id: u32) -> u32 {
-        if id < SPECIAL {
+        if let Some(owner) = self.dragon_part_owner_id(id) {
+            owner
+        } else if id < SPECIAL {
             id
         } else if id < CRYSTAL_IDS {
-            self.dragon.as_ref().map_or(0, |d| d.id)
+            0
         } else {
             self.crystals
                 .get((id - CRYSTAL_IDS) as usize)
@@ -230,13 +258,11 @@ impl Game<'_> {
     /// `id` stands for: a dragon part is the dragon, an End crystal its own id.
     fn native_impact_entity(&self, id: u32) -> (u32, String) {
         let entity = self.native_impact_entity_id(id);
-        if id >= SPECIAL {
-            let kind = if id < CRYSTAL_IDS {
-                "minecraft:ender_dragon"
-            } else {
-                "minecraft:end_crystal"
-            };
-            return (entity, kind.into());
+        if self.hit_dragon_part(id).is_some() {
+            return (entity, "minecraft:ender_dragon".into());
+        }
+        if id >= CRYSTAL_IDS {
+            return (entity, "minecraft:end_crystal".into());
         }
         if let Some(mob) = self.mobs.iter().find(|m| m.id == id) {
             return (id, mob_kind(mob));
@@ -258,15 +284,43 @@ impl Game<'_> {
         pearl: u32,
         from: Vec3,
         to: Vec3,
-        mut damage: f32,
+        damage: f32,
         hit: Hit,
+    ) -> ([f64; 3], f32, bool) {
+        if !mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
+            return ([to.x, to.y, to.z], damage, false);
+        }
+        self.pearl_teleport_event(owner, self.pearl_impact(pearl, hit), from, to, damage)
+    }
+
+    pub(super) fn pearl_impact(&self, pearl: u32, hit: Hit) -> PearlImpact {
+        let (hit_entity, hit_block, hit_face, hit_at) = self.pearl_hit(hit);
+        PearlImpact {
+            pearl,
+            hit_entity,
+            hit_block,
+            hit_face,
+            hit_at,
+        }
+    }
+
+    pub(super) fn pearl_teleport_event(
+        &mut self,
+        owner: mod_api::EntityRef,
+        impact: PearlImpact,
+        from: Vec3,
+        to: Vec3,
+        mut damage: f32,
     ) -> ([f64; 3], f32, bool) {
         let mut target = [to.x, to.y, to.z];
         let mut cancel = false;
-        if !mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport) {
-            return (target, damage, cancel);
-        }
-        let (hit_entity, hit_block, hit_face, hit_at) = self.pearl_hit(hit);
+        let PearlImpact {
+            pearl,
+            hit_entity,
+            hit_block,
+            hit_face,
+            hit_at,
+        } = impact;
         self.native_ender_pearl_teleport(mod_api::__private::EnderPearlTeleportCall {
             owner,
             pearl,
@@ -377,8 +431,23 @@ impl Game<'_> {
             projectiles.take_owned_pass(),
             horizon_client::join_seq::RestoreOrder::SurvivorsFirst,
         );
+        // One that ends on its hit (a skull, a snowball) is in the level too while the
+        // mods hear it, so they can look it up and discard it.
+        let mut ending = Vec::new();
+        for impact in &impacts {
+            if let Some(i) = removed.iter().position(|q| q.id == impact.before.id) {
+                let p = removed.remove(i);
+                ending.push(p.join);
+                self.creatures.projectiles.push(p);
+            }
+        }
         let canceled = self.native_projectile_impacts(&impacts);
         *projectiles = self.creatures.projectiles.lift();
+        if !ending.is_empty() {
+            for p in projectiles.extract_if(|p| ending.contains(&p.join)) {
+                removed.push(p);
+            }
+        }
         if !canceled.contains(&true) {
             return;
         }
@@ -389,11 +458,12 @@ impl Game<'_> {
             drop_hits[impact.hit_slot] = true;
             drop_events[impact.events.clone()].fill(true);
             let present = projectiles.iter().position(|q| q.id == impact.before.id);
+            let ended = removed.iter().position(|q| q.id == impact.before.id);
             if self
                 .persist
                 .removals
                 .contains(&super::commands::Target::Projectile(impact.before.id))
-                || present.is_none() && listed[impact.index]
+                || present.is_none() && (listed[impact.index] || ended.is_none())
             {
                 continue;
             }
@@ -411,10 +481,7 @@ impl Game<'_> {
                     projectiles.remove(i);
                 }
                 (None, true) => {
-                    let i = removed
-                        .iter()
-                        .position(|q| q.id == p.id)
-                        .expect("unlisted impact owner");
+                    let i = ended.expect("unlisted impact owner");
                     let mut owner = removed.remove(i);
                     horizon_client::join_seq::store_back(&mut owner, p);
                     projectiles.push(owner);
@@ -461,7 +528,12 @@ impl Game<'_> {
         let rain = self.arrow_rain();
         let scene = self.arrow_scene(&rain);
         let (keep, _) = if p.arrow.is_some() {
-            horizon_client::arrows::tick_through(&mut p, &scene, &targets)
+            if p.left_owner {
+                horizon_client::arrows::tick_through_tree(&mut p, &scene, &targets, &[], &[])
+            } else {
+                let (who, boxes) = self.thrown_ridden(p.collision_owner(), &targets);
+                horizon_client::arrows::tick_through_tree(&mut p, &scene, &targets, &who, &boxes)
+            }
         } else {
             let w = self.mob_world_base(&[]);
             p.tick_through(&ProjWorld {

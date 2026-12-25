@@ -1,6 +1,7 @@
 //! The locator bar for remote players: ServerWaypointManager and
-//! WaypointTransmitter's connections, for players (the transmitters vanilla has
-//! by default: `waypoint_transmit_range` is 0 for every other entity).
+//! WaypointTransmitter's connections, for players (the transmitters vanilla
+//! has by default: `waypoint_transmit_range` is 0 for every other entity
+//! until a write like `/attribute` raises it) and any tracked mob.
 //!
 //! Vanilla updates a player's connections each time the player's position
 //! changes (`Entity.setPosRaw`, then `ServerChunkCache.move`). The hub sees the
@@ -11,10 +12,11 @@
 //! `LivingEntity.onAttributeUpdated` does; joining or leaving a team remakes the
 //! connections with the team's colour (`ServerScoreboard.updatePlayerWaypoint`).
 use crate::fast_hash::FxHashMap as HashMap;
+use horizon_core::{identifier::Identifier, nbt::Tag};
 use horizon_protocol::packets::play::{
     Clientbound as C, TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// A waypoint packet encoded once, for every receiver it goes to.
 pub struct Encoded {
@@ -115,14 +117,47 @@ pub fn team_rgb(color: &str) -> Option<i32> {
 /// Waypoint.Icon.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
-    pub style: String,
+    pub style: Identifier,
     pub color: Option<i32>,
+}
+
+impl Icon {
+    pub const SAVE_KEY: &'static str = "locator_bar_icon";
+
+    /// `Waypoint.Icon.CODEC`: a required `style` and an optional int `color`.
+    pub fn from_nbt(icon: &Tag) -> Option<Self> {
+        let Some(Tag::String(style)) = icon.get("style") else {
+            return None;
+        };
+        let style = Identifier::parse(&style.to_string_lossy()).ok()?;
+        let color = match icon.get("color") {
+            Some(Tag::Int(rgb)) => Some(*rgb),
+            _ => None,
+        };
+        Some(Self { style, color })
+    }
+
+    /// `Waypoint.Icon.hasData`: omit the default icon, otherwise encode it with
+    /// `Waypoint.Icon.CODEC` (including the style even for a colour-only change).
+    pub fn to_nbt(&self) -> Option<Tag> {
+        if *self == Self::default() {
+            return None;
+        }
+        let style = self.style.to_string();
+        let mut fields = vec![("style", Tag::String(style.as_str().into()))];
+        if let Some(rgb) = self.color {
+            fields.push(("color", Tag::Int(rgb)));
+        }
+        Some(Tag::compound(fields))
+    }
 }
 
 impl Default for Icon {
     fn default() -> Self {
+        static DEFAULT: LazyLock<Identifier> =
+            LazyLock::new(|| Identifier::parse("minecraft:default").unwrap());
         Self {
-            style: "minecraft:default".into(),
+            style: DEFAULT.clone(),
             color: None,
         }
     }
@@ -338,6 +373,17 @@ pub struct Waypoints {
     /// Which generation of the waypoints the rows' `watch` lists belong to: the transmitters, their
     /// numbers and the receivers change it.
     epoch: u64,
+    /// Tick-scoped scratch buffers reused across ticks by [`Self::moves_by_receiver`].
+    moves_scratch: Vec<Move>,
+    jobs_scratch: Vec<Job>,
+    job_outs_scratch: Vec<Vec<(u32, Sent)>>,
+    slot_scratch: Vec<u32>,
+    move_of_scratch: Vec<u32>,
+    changed_moves_scratch: Vec<u32>,
+    changed_slots_scratch: Vec<u32>,
+    own_scratch: HashMap<u128, u32>,
+    /// Grow-only `0..n` index buffer shared by non-sparse ticks for `all_moves` and `all_slots`.
+    iota_scratch: Vec<u32>,
 }
 
 /// What every row reads this tick: the players, read only.
@@ -696,6 +742,15 @@ struct Move {
     new_view: View,
     /// It left the block it was in.
     block_changed: bool,
+}
+
+/// One receiver's row and output buffer in [`Waypoints::moves_by_receiver`].
+struct Job {
+    receiver: u128,
+    listed: bool,
+    view: View,
+    row: Row,
+    out: Vec<(u32, Sent)>,
 }
 
 /// A transmitter as the pair check reads it: its number, last-block record, position, range
@@ -1102,7 +1157,7 @@ impl Waypoints {
     /// threads, and its packets come out as the loop sends them.
     fn moves_by_receiver(&mut self, t: &mut Tick, players: &[Player]) {
         let sparse = Self::calm(&t.s, players);
-        let mut moves = Vec::new();
+        self.moves_scratch.clear();
         for player in players {
             let memo = self
                 .memo
@@ -1117,7 +1172,7 @@ impl Waypoints {
             if moved_view {
                 memo.view_center = player.chunk();
             }
-            moves.push(Move {
+            self.moves_scratch.push(Move {
                 uuid: player.uuid,
                 ticked: !player.first_tick,
                 transmits: memo.transmitting && self.waypoints.contains(&player.uuid),
@@ -1127,37 +1182,43 @@ impl Waypoints {
                 block_changed,
             });
         }
-        if moves.is_empty() {
+        if self.moves_scratch.is_empty() {
             return;
         }
         // Every row a move reaches: the receivers', and those of movers who receive but aren't
         // listed as receivers (`updatePlayer` runs on their own row all the same).
-        struct Job {
-            receiver: u128,
-            listed: bool,
-            view: View,
-            row: Row,
-            out: Vec<(u32, Sent)>,
-        }
-        let mut jobs: Vec<Job> = self
-            .players
-            .iter()
-            .map(|&receiver| (receiver, true))
-            .chain(
-                moves
-                    .iter()
-                    .filter(|m| m.receives && !self.players.contains(&m.uuid))
-                    .map(|m| (m.uuid, false)),
-            )
-            .map(|(receiver, listed)| Job {
+        self.jobs_scratch.clear();
+        for &receiver in &self.players {
+            let mut out = self
+                .job_outs_scratch
+                .pop()
+                // A receiver is sent a few dozen in a crowd: no growing by doubling.
+                .unwrap_or_else(|| Vec::with_capacity(64));
+            out.clear();
+            self.jobs_scratch.push(Job {
                 receiver,
-                listed,
+                listed: true,
                 view: t.view.get(&receiver).copied(),
                 row: self.connections.remove(&receiver).unwrap_or_default(),
-                // A receiver is sent a few dozen in a crowd: no growing by doubling.
-                out: Vec::with_capacity(64),
-            })
-            .collect();
+                out,
+            });
+        }
+        for m in &self.moves_scratch {
+            if m.receives && !self.players.contains(&m.uuid) {
+                let mut out = self
+                    .job_outs_scratch
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(64));
+                out.clear();
+                self.jobs_scratch.push(Job {
+                    receiver: m.uuid,
+                    listed: false,
+                    view: t.view.get(&m.uuid).copied(),
+                    row: self.connections.remove(&m.uuid).unwrap_or_default(),
+                    out,
+                });
+            }
+        }
         // The transmitters as the rows meet them: player, number, block, and the update packet.
         let sources: Vec<Option<Src>> = self
             .waypoints
@@ -1170,10 +1231,12 @@ impl Waypoints {
                 })
             })
             .collect();
-        let mut slot = vec![NONE; self.next_id as usize];
+        let id_len = self.next_id as usize;
+        self.slot_scratch.clear();
+        self.slot_scratch.resize(id_len, NONE);
         for (i, src) in sources.iter().enumerate() {
             if let Some(src) = src {
-                slot[src.source.id as usize] = i as u32;
+                self.slot_scratch[src.source.id as usize] = i as u32;
             }
         }
         // What a calm tick looks at (see `calm`): the movers that changed block, in the order of the
@@ -1186,45 +1249,60 @@ impl Waypoints {
         if sparse {
             tests::SPARSE_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut changed_moves: Vec<u32> = Vec::new();
-        let mut changed_slots: Vec<u32> = Vec::new();
-        let mut move_of = vec![NONE; self.next_id as usize];
-        let mut own: HashMap<u128, u32> = HashMap::default();
+        self.changed_moves_scratch.clear();
+        self.changed_slots_scratch.clear();
+        self.move_of_scratch.clear();
+        self.own_scratch.clear();
         if sparse {
-            for (i, m) in moves.iter().enumerate() {
-                own.insert(m.uuid, i as u32);
+            self.move_of_scratch.resize(id_len, NONE);
+            for (i, m) in self.moves_scratch.iter().enumerate() {
+                self.own_scratch.insert(m.uuid, i as u32);
                 if m.source.id != NONE {
-                    move_of[m.source.id as usize] = i as u32;
+                    self.move_of_scratch[m.source.id as usize] = i as u32;
                 }
                 if m.block_changed {
                     if m.ticked && m.transmits {
-                        changed_moves.push(i as u32);
+                        self.changed_moves_scratch.push(i as u32);
                     }
-                    if let Some(&at) = slot.get(m.source.id as usize)
+                    if let Some(&at) = self.slot_scratch.get(m.source.id as usize)
                         && at != NONE
                     {
-                        changed_slots.push(at);
+                        self.changed_slots_scratch.push(at);
                     }
                 }
             }
-            changed_slots.sort_unstable();
+            self.changed_slots_scratch.sort_unstable();
+        } else {
+            let need = self.moves_scratch.len().max(sources.len());
+            if need > self.iota_scratch.len() {
+                let start = self.iota_scratch.len() as u32;
+                self.iota_scratch.extend(start..need as u32);
+            }
         }
-        let all_moves: Vec<u32> = if sparse {
-            Vec::new()
+        let all_moves: &[u32] = if sparse {
+            &[]
         } else {
-            (0..moves.len() as u32).collect()
+            &self.iota_scratch[..self.moves_scratch.len()]
         };
-        let all_slots: Vec<u32> = if sparse {
-            Vec::new()
+        let all_slots: &[u32] = if sparse {
+            &[]
         } else {
-            (0..sources.len() as u32).collect()
+            &self.iota_scratch[..sources.len()]
         };
         let epoch = self.epoch + 1;
-        let (s, waypoints, moves) = (&t.s, &self.waypoints, &moves);
-        let (sources, slot, move_of, own) = (&sources, &slot, &move_of, &own);
-        let (changed_moves, changed_slots) = (&changed_moves, &changed_slots);
-        let (all_moves, all_slots) = (&all_moves, &all_slots);
-        horizon_threads::par_chunks_mut(&mut jobs, 8, |jobs| {
+        let (s, waypoints, moves) = (&t.s, &self.waypoints, &self.moves_scratch);
+        let (sources, slot, move_of, own) = (
+            &sources,
+            &self.slot_scratch,
+            &self.move_of_scratch,
+            &self.own_scratch,
+        );
+        let (changed_moves, changed_slots) =
+            (&self.changed_moves_scratch, &self.changed_slots_scratch);
+        let lanes = crate::parallel::worker_lanes();
+        crate::parallel::par_chunks_mut_on(&mut self.jobs_scratch, 8, lanes, |jobs| {
+            let mut own_moves: Vec<u32> = Vec::new();
+            let mut own_slots: Vec<u32> = Vec::new();
             for job in jobs {
                 let me = s.players.get(&job.receiver).map(|&p| Receiver {
                     conn: p.conn,
@@ -1234,8 +1312,8 @@ impl Waypoints {
                 });
                 // The moves this row meets, in order, and the waypoints it sweeps: everything, or in a
                 // calm tick what changed, the pairs this row has no block connection for, and its own.
-                let mut own_moves: Vec<u32> = Vec::new();
-                let mut own_slots: Vec<u32> = Vec::new();
+                own_moves.clear();
+                own_slots.clear();
                 if sparse {
                     let own_id = s.id(job.receiver);
                     let watch = job.row.watch_for(epoch, own_id, sources);
@@ -1331,9 +1409,11 @@ impl Waypoints {
                 }
             }
         });
-        t.out.reserve(jobs.iter().map(|j| j.out.len()).sum());
-        for job in jobs {
-            t.out.extend(job.out);
+        t.out
+            .reserve(self.jobs_scratch.iter().map(|j| j.out.len()).sum());
+        for mut job in self.jobs_scratch.drain(..) {
+            t.out.append(&mut job.out);
+            self.job_outs_scratch.push(job.out);
             self.connections.insert(job.receiver, job.row);
         }
     }
@@ -1356,613 +1436,4 @@ impl Waypoints {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A measurement's switches: the flat step off, the sparse moves off (the long way for every pair).
-    pub(super) static NO_STEP: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    pub(super) static NO_SPARSE: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    /// Ticks the moves were met by what changed alone.
-    pub(super) static SPARSE_TICKS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    fn player(uuid: u128, conn: u32, position: [f64; 3]) -> Player {
-        Player {
-            uuid,
-            conn: Some(conn),
-            position,
-            spectator: false,
-            transmit_range: PLAYER_RANGE,
-            receive_range: PLAYER_RANGE,
-            ranges_known: true,
-            first_tick: false,
-            view_distance: 4,
-            team: None,
-            icon: Icon::default(),
-        }
-    }
-
-    /// The packets to `conn`, as (operation, target).
-    fn to(out: &[(u32, Sent)], conn: u32) -> Vec<(i32, WaypointTarget)> {
-        out.iter()
-            .filter(|(c, _)| *c == conn)
-            .map(|(_, p)| match p.packet() {
-                C::TrackedWaypoint(w) => (w.operation, w.target),
-                other => panic!("{other:?}"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_new_player_shows_once_it_moves() {
-        let mut w = Waypoints::default();
-        let a = player(1, 10, [0.5, 100.0, 0.5]);
-        let mut b = player(2, 20, [5.5, 100.0, 0.5]);
-        b.first_tick = true;
-        w.tick(std::slice::from_ref(&a), &[], true);
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        // B gets A at once; A sees nothing of B while B hasn't ticked.
-        assert_eq!(to(&out, 20), [(0, WaypointTarget::Block([0, 100, 0]))]);
-        assert!(to(&out, 10).is_empty());
-        b.first_tick = false;
-        assert!(w.tick(&[a.clone(), b.clone()], &[], true).is_empty());
-        b.position[0] += 1.0;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(to(&out, 10), [(0, WaypointTarget::Block([6, 100, 0]))]);
-        // One block: an update. Three: a new connection. Out of view: a chunk.
-        b.position[0] += 1.0;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(to(&out, 10), [(2, WaypointTarget::Block([7, 100, 0]))]);
-        b.position[0] += 3.0;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(to(&out, 10), [(0, WaypointTarget::Block([10, 100, 0]))]);
-        b.position[0] = 100.5;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(to(&out, 10), [(0, WaypointTarget::Chunk([6, 0]))]);
-        // Really far: an angle.
-        b.position[0] = 1000.5;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert!(matches!(
-            to(&out, 10)[..],
-            [(0, WaypointTarget::Azimuth(_))]
-        ));
-        // Hidden: untracked; the rule off: every connection broken.
-        b.transmit_range = 0.0;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(to(&out, 10), [(1, WaypointTarget::Empty)]);
-        let out = w.tick(&[a.clone(), b.clone()], &[], false);
-        assert_eq!(to(&out, 20), [(1, WaypointTarget::Empty)]);
-        assert!(to(&out, 10).is_empty());
-        // Leaving untracks what was left.
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert!(matches!(
-            to(&out, 20)[..],
-            [(0, WaypointTarget::Azimuth(_))]
-        ));
-        let out = w.tick(&[b.clone()], &[], true);
-        assert_eq!(to(&out, 20), [(1, WaypointTarget::Empty)]);
-    }
-
-    /// What a connection to `source` shows, as (operation, style, colour).
-    fn icons(out: &[(u32, Sent)], conn: u32) -> Vec<(i32, String, Option<i32>)> {
-        out.iter()
-            .filter(|(c, _)| *c == conn)
-            .map(|(_, p)| match p.packet() {
-                C::TrackedWaypoint(w) => (w.operation, w.style.clone(), w.color),
-                other => panic!("{other:?}"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_changed_icon_is_untracked_and_tracked_again_for_whoever_sees_it() {
-        let (a, mut b) = (
-            player(1, 10, [0.5, 64.0, 0.5]),
-            player(2, 20, [4.5, 64.0, 0.5]),
-        );
-        let mut w = Waypoints::default();
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(
-            icons(&out, 10),
-            [(0, "minecraft:default".into(), None)],
-            "A sees B's default icon"
-        );
-        assert!(w.tick(&[a.clone(), b.clone()], &[], true).is_empty());
-
-        b.icon = Icon {
-            style: "example:flag".into(),
-            color: Some(0x12_34AB),
-        };
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(
-            icons(&out, 10),
-            [
-                (
-                    waypoint_operation::UNTRACK,
-                    "minecraft:default".into(),
-                    None
-                ),
-                (
-                    waypoint_operation::TRACK,
-                    "example:flag".into(),
-                    Some(0x12_34AB)
-                ),
-            ]
-        );
-        // B's own bar shows A as before: B's icon is not A's.
-        assert!(icons(&out, 20).is_empty());
-        assert!(w.tick(&[a.clone(), b.clone()], &[], true).is_empty());
-
-        // The icon is the player's own, not their team's colour, once it has one.
-        b.team = Some(("red".into(), Some(0xFF5555)));
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert_eq!(
-            icons(&out, 10).last(),
-            Some(&(
-                waypoint_operation::TRACK,
-                "example:flag".into(),
-                Some(0x12_34AB)
-            ))
-        );
-    }
-
-    #[test]
-    fn a_hidden_players_changed_icon_shows_nobody_anything() {
-        let (a, mut b) = (
-            player(1, 10, [0.5, 64.0, 0.5]),
-            player(2, 20, [4.5, 64.0, 0.5]),
-        );
-        b.transmit_range = 0.0;
-        let mut w = Waypoints::default();
-        w.tick(&[a.clone(), b.clone()], &[], true);
-        b.icon.style = "example:flag".into();
-        assert!(w.tick(&[a.clone(), b.clone()], &[], true).is_empty());
-        // Showing again carries the new style.
-        b.transmit_range = PLAYER_RANGE;
-        let out = w.tick(&[a, b], &[], true);
-        assert_eq!(
-            icons(&out, 10),
-            [(waypoint_operation::TRACK, "example:flag".into(), None)]
-        );
-    }
-
-    #[test]
-    fn a_player_leaving_the_level_loses_its_waypoints() {
-        let (a, b) = (
-            player(1, 10, [0.5, 64.0, 0.5]),
-            player(2, 20, [4.5, 64.0, 0.5]),
-        );
-        let mut w = Waypoints::default();
-        w.tick(&[a.clone(), b.clone()], &[], true);
-        let mut moved = b.clone();
-        moved.position = [5.5, 64.0, 0.5];
-        w.tick(&[a.clone(), moved], &[], true);
-        // B goes to another level: A loses B, and B (reached through `away`) loses A.
-        let out = w.tick_level(std::slice::from_ref(&a), &[(2, 20)], &[], true);
-        assert_eq!(
-            to(&out, 10),
-            vec![(waypoint_operation::UNTRACK, WaypointTarget::Empty)]
-        );
-        assert_eq!(
-            to(&out, 20),
-            vec![(waypoint_operation::UNTRACK, WaypointTarget::Empty)]
-        );
-    }
-
-    /// A player who receives nothing is still a source (`onTrackingEnd` calls `removePlayer` for
-    /// every ServerPlayer): leaving the level, or being replaced, untracks it, and it joins afresh.
-    #[test]
-    fn a_player_receiving_nothing_leaves_and_returns_like_any_other() {
-        let a = player(1, 10, [0.5, 64.0, 0.5]);
-        let mut b = player(2, 20, [4.5, 64.0, 0.5]);
-        let untrack = vec![(waypoint_operation::UNTRACK, WaypointTarget::Empty)];
-        let track = vec![(waypoint_operation::TRACK, WaypointTarget::Block([4, 64, 0]))];
-        for respawn in [false, true] {
-            let mut w = Waypoints::default();
-            w.tick(&[a.clone(), b.clone()], &[], true);
-            // Receiving nothing removes B's reception and (vanilla) its waypoint; a new transmit
-            // value tracks it again, and it is a source still.
-            b.receive_range = 0.0;
-            let out = w.tick(&[a.clone(), b.clone()], &[], true);
-            assert_eq!(to(&out, 10), untrack);
-            b.transmit_range = 10.0;
-            let out = w.tick(&[a.clone(), b.clone()], &[], true);
-            assert_eq!(to(&out, 10), track);
-            // B leaves (or respawns): A loses it, though B never was a receiver.
-            let out = if respawn {
-                w.tick_level(&[a.clone(), b.clone()], &[], &[2], true)
-            } else {
-                w.tick_level(std::slice::from_ref(&a), &[(2, 20)], &[], true)
-            };
-            assert_eq!(to(&out, 10), untrack);
-            if respawn {
-                // The new ServerPlayer shows once it has ticked and moved.
-                b.position[0] += 1.0;
-                let out = w.tick(&[a.clone(), b.clone()], &[], true);
-                assert_eq!(
-                    to(&out, 10),
-                    [(waypoint_operation::TRACK, WaypointTarget::Block([5, 64, 0]))]
-                );
-                b.position[0] -= 1.0;
-            } else {
-                assert!(!w.memo.contains_key(&2));
-                // It comes back with nothing changed: joined afresh, tracked, receiving nothing.
-                let out = w.tick(&[a.clone(), b.clone()], &[], true);
-                assert_eq!(to(&out, 10), track);
-                assert!(to(&out, 20).is_empty());
-            }
-            b.receive_range = 60_000_000.0;
-            b.transmit_range = 60_000_000.0;
-        }
-    }
-
-    /// Both ranges change in one tick: the transmit callback tracks B and the receive callback's
-    /// `addPlayer` tracks it again (`trackWaypoint` always sends), so A is told twice.
-    #[test]
-    fn both_ranges_changing_in_one_tick_track_twice() {
-        let a = player(1, 10, [0.5, 64.0, 0.5]);
-        let mut b = player(2, 20, [4.5, 64.0, 0.5]);
-        let mut w = Waypoints::default();
-        w.tick(&[a.clone(), b.clone()], &[], true);
-        b.transmit_range = 5.0e7;
-        b.receive_range = 5.0e7;
-        let out = w.tick(&[a, b], &[], true);
-        let track = (waypoint_operation::TRACK, WaypointTarget::Block([4, 64, 0]));
-        assert_eq!(to(&out, 10), vec![track; 2]);
-    }
-
-    /// A guest first read without a body has the default ranges; when its saved receive range of
-    /// zero arrives, that is how it joined, not a change: it stays a source for the others.
-    #[test]
-    fn a_guests_first_real_ranges_do_not_untrack_it() {
-        let a = player(1, 10, [0.5, 64.0, 0.5]);
-        let mut b = player(2, 20, [4.5, 64.0, 0.5]);
-        b.ranges_known = false;
-        let mut w = Waypoints::default();
-        w.tick(&[a.clone(), b.clone()], &[], true);
-        b.ranges_known = true;
-        b.receive_range = 0.0;
-        let out = w.tick(&[a.clone(), b.clone()], &[], true);
-        assert!(to(&out, 10).is_empty());
-        // It receives nothing now: it only drops A's marker.
-        assert_eq!(
-            to(&out, 20),
-            [(waypoint_operation::UNTRACK, WaypointTarget::Empty)]
-        );
-        // Moving on, A still hears of it.
-        b.position[0] += 1.0;
-        let out = w.tick(&[a, b], &[], true);
-        assert_eq!(
-            to(&out, 10),
-            [(
-                waypoint_operation::UPDATE,
-                WaypointTarget::Block([5, 64, 0])
-            )]
-        );
-    }
-
-    /// Each connection's packets as bytes, in the order it is sent them.
-    fn by_conn(out: &[(u32, Sent)]) -> std::collections::BTreeMap<u32, Vec<Vec<u8>>> {
-        let mut by = std::collections::BTreeMap::<u32, Vec<Vec<u8>>>::new();
-        for (conn, packet) in out {
-            let bytes = packet.packet().encode();
-            if let Sent::Shared(e) = packet {
-                assert_eq!(&*e.body, &bytes[..], "a shared body is its packet's bytes");
-            }
-            by.entry(*conn).or_default().push(bytes);
-        }
-        by
-    }
-
-    /// The moves worked out by receiver give every connection the bytes the one loop gives,
-    /// in its order: crowds walking, crossing chunks and going far, with joins, leaves,
-    /// respawns, hiding, team changes, spectators and the rule switched (which take the loop).
-    #[test]
-    #[ignore = "daily"]
-    fn moves_by_receiver_match_the_loop() {
-        // Most players move, as a crowd walking.
-        crowds_match_the_loop((3, 4), true);
-    }
-
-    /// A hub: most players stand still (1 in 20, then 3 in 10 move a tick), with the events that
-    /// do not take the tick off the sparse path (joins, leaves, respawns, hiding, teams, icons), and
-    /// with every event, spectators and other ranges too: the moves are met by what changed in the
-    /// first, by the whole loop in the second, and either way the bytes of every connection are
-    /// the one loop's.
-    #[test]
-    #[ignore = "daily"]
-    fn moves_by_receiver_match_the_loop_when_most_players_stand_still() {
-        let before = SPARSE_TICKS.load(std::sync::atomic::Ordering::Relaxed);
-        crowds_match_the_loop((1, 20), false);
-        crowds_match_the_loop((3, 10), false);
-        crowds_match_the_loop((1, 2), false);
-        let met = SPARSE_TICKS.load(std::sync::atomic::Ordering::Relaxed) - before;
-        assert!(met > 150, "the calm ticks took the sparse path ({met})");
-        crowds_match_the_loop((1, 20), true);
-        crowds_match_the_loop((3, 10), true);
-    }
-
-    fn crowds_match_the_loop(move_odds: (u64, u64), all_events: bool) {
-        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % n
-        };
-        let (mut sent, mut shared) = (0, 0);
-        for level in 0..16 {
-            let (mut serial, mut by_receiver) = (Waypoints::default(), Waypoints::default());
-            let count = 2 + next(60) as u32;
-            let spread = [4.0, 40.0, 400.0, 4000.0][level % 4];
-            let mut players: Vec<Player> = (0..count)
-                .map(|i| {
-                    let mut p = player(
-                        u128::from(i) * 7 + 1,
-                        100 + i,
-                        [
-                            (next(1000) as f64 / 1000.0 - 0.5) * spread,
-                            64.0,
-                            (next(1000) as f64 / 1000.0 - 0.5) * spread,
-                        ],
-                    );
-                    p.view_distance = 2 + next(10) as i32;
-                    p.first_tick = next(4) == 0;
-                    p
-                })
-                .collect();
-            let mut joined = count;
-            for tick in 0..30 {
-                let mut respawned = Vec::new();
-                let calm = tick % 3 != 0;
-                for p in &mut players {
-                    p.first_tick = p.first_tick && next(3) == 0;
-                    if next(move_odds.1) < move_odds.0 {
-                        let step = if next(20) == 0 { spread } else { 1.5 };
-                        p.position[0] += (next(1000) as f64 / 1000.0 - 0.5) * step;
-                        p.position[2] += (next(1000) as f64 / 1000.0 - 0.5) * step;
-                    }
-                    if !calm {
-                        match next(40) {
-                            0 => {
-                                p.transmit_range = if p.transmit_range > 0.0 {
-                                    0.0
-                                } else {
-                                    PLAYER_RANGE
-                                }
-                            }
-                            1 => p.team = Some(("red".into(), team_rgb("red"))),
-                            2 => p.team = None,
-                            3 if all_events => p.spectator = !p.spectator,
-                            4 => respawned.push(p.uuid),
-                            5 => {
-                                p.icon = if p.icon == Icon::default() {
-                                    Icon {
-                                        style: "example:flag".into(),
-                                        color: Some(0x12_34AB),
-                                    }
-                                } else {
-                                    Icon::default()
-                                }
-                            }
-                            6 if all_events => {
-                                p.receive_range = if p.receive_range == PLAYER_RANGE {
-                                    100.0
-                                } else {
-                                    PLAYER_RANGE
-                                }
-                            }
-                            7 if all_events => {
-                                p.transmit_range = if p.transmit_range == PLAYER_RANGE {
-                                    30.0
-                                } else {
-                                    PLAYER_RANGE
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !calm && next(3) == 0 && players.len() > 2 {
-                    players.remove(next(players.len() as u64) as usize);
-                }
-                if !calm && next(3) == 0 {
-                    joined += 1;
-                    let mut p = player(u128::from(joined) * 7 + 1, 100 + joined, [0.5, 64.0, 0.5]);
-                    p.first_tick = true;
-                    players.push(p);
-                }
-                let rule = calm || next(10) != 0;
-                let a = serial.tick_with(&players, &[], &respawned, rule, usize::MAX);
-                let b = by_receiver.tick_with(&players, &[], &respawned, rule, 0);
-                sent += a.len();
-                shared += b
-                    .iter()
-                    .filter(|(_, p)| matches!(p, Sent::Shared(_)))
-                    .count();
-                let (ba, bb) = (by_conn(&a), by_conn(&b));
-                if ba != bb {
-                    let show = |out: &[(u32, Sent)], conn: u32| -> Vec<String> {
-                        out.iter()
-                            .filter(|(c, _)| *c == conn)
-                            .map(|(_, p)| match p.packet() {
-                                C::TrackedWaypoint(w) => {
-                                    format!("{}:{:?}:{:?}", w.operation, w.id, w.target)
-                                }
-                                _ => String::new(),
-                            })
-                            .collect()
-                    };
-                    let conn = ba
-                        .keys()
-                        .chain(bb.keys())
-                        .copied()
-                        .find(|c| ba.get(c) != bb.get(c))
-                        .unwrap();
-                    panic!(
-                        "odds {move_odds:?} events {all_events} level {level}, tick {tick}, conn {conn}\n serial {:#?}\n rows {:#?}",
-                        show(&a, conn),
-                        show(&b, conn)
-                    );
-                }
-            }
-        }
-        let (least, least_shared) = match move_odds.0 * 100 / move_odds.1 {
-            0..=10 => (300, 20),
-            11..=40 => (1_000, 100),
-            _ => (4_000, 1_000),
-        };
-        assert!(
-            sent > least,
-            "the crowds were sent their waypoints ({sent}, odds {move_odds:?})"
-        );
-        assert!(
-            shared > least_shared,
-            "most updates are shared bodies ({shared}, odds {move_odds:?})"
-        );
-        assert!(shared > 1_000, "most updates are shared bodies ({shared})");
-    }
-
-    /// A crowd of `n` bots in a few chunks, `movers` percent of them walking, the moves worked out by
-    /// receiver: (updates sent, ticks). Run under `perf stat -e instructions:u,cache-misses:u,
-    /// L1-dcache-load-misses:u` with `--ignored --nocapture`: the cost of the manager alone.
-    fn crowd(n: u32, ticks: u32, movers: u32) -> (usize, usize) {
-        let mut seed = 0x1234_5678_9abc_def1_u64;
-        let mut next = move |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % m
-        };
-        let side = (f64::from(n) * 2.0).sqrt().max(8.0);
-        let mut players: Vec<Player> = (0..n)
-            .map(|i| {
-                player(
-                    u128::from(i) * 7 + 1,
-                    100 + i,
-                    [
-                        next(1000) as f64 / 1000.0 * side,
-                        -36.0,
-                        next(1000) as f64 / 1000.0 * side,
-                    ],
-                )
-            })
-            .collect();
-        let walks: Vec<bool> = (0..n).map(|_| next(100) < u64::from(movers)).collect();
-        let mut heading: Vec<f64> = (0..n).map(|_| next(6283) as f64 / 1000.0).collect();
-        let mut w = Waypoints::default();
-        w.tick_with(&players, &[], &[], true, 0);
-        let (mut sent, mut counted) = (0, 0);
-        for t in 0..ticks {
-            for ((p, h), walk) in players.iter_mut().zip(&mut heading).zip(&walks) {
-                if !walk {
-                    continue;
-                }
-                if next(40) == 0 {
-                    *h = next(6283) as f64 / 1000.0;
-                }
-                p.position[0] = (p.position[0] + 0.28 * h.cos()).clamp(0.0, side);
-                p.position[2] = (p.position[2] + 0.28 * h.sin()).clamp(0.0, side);
-                p.first_tick = false;
-            }
-            let out = w.tick_with(&players, &[], &[], true, 0);
-            if t >= 50 {
-                sent += out.len();
-                counted += 1;
-            }
-        }
-        (sent, counted)
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn crowd_cost() {
-        let var = |name: &str, default: u32| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(default)
-        };
-        NO_STEP.store(
-            std::env::var_os("NO_STEP").is_some(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        NO_SPARSE.store(
-            std::env::var_os("NO_SPARSE").is_some(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let (n, ticks, movers) = (var("CROWD", 200), var("TICKS", 600), var("MOVERS", 100));
-        let (sent, counted) = crowd(n, ticks, movers);
-        println!(
-            "crowd {n}, {movers} % walking: {sent} packets in {counted} ticks = {} a tick",
-            sent / counted
-        );
-    }
-
-    /// The floor of the receiver x mover check, on flat arrays: the source's block compared with
-    /// the one its connections last showed, and the receiver's distance to it against the range
-    /// (`ignores`). Run with `cargo test --release ... flat_pair_floor -- --ignored --nocapture`
-    /// under `perf stat -e instructions:u`: the prototype's cost per ordered pair.
-    #[test]
-    #[ignore = "daily"]
-    fn flat_pair_floor() {
-        let n = 200usize;
-        let mut seed = 12345u64;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % 1000) as f64 / 1000.0
-        };
-        let (mut x, mut y, mut z) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
-        let mut last = vec![[0i32; 3]; n];
-        for i in 0..n {
-            x[i] = rnd() * 6.0;
-            y[i] = -36.0;
-            z[i] = rnd() * 6.0;
-            last[i] = [
-                x[i].floor() as i32,
-                y[i].floor() as i32,
-                z[i].floor() as i32,
-            ];
-        }
-        let range2 = PLAYER_RANGE * PLAYER_RANGE;
-        let ticks = 2_000;
-        let mut changed = 0u64;
-        for t in 0..ticks {
-            // Each source steps a fraction of a block; its block changes now and then.
-            for i in 0..n {
-                x[i] += 0.2 * (((t + i) % 7) as f64 / 7.0);
-            }
-            for m in 0..n {
-                let b = [
-                    x[m].floor() as i32,
-                    y[m].floor() as i32,
-                    z[m].floor() as i32,
-                ];
-                for r in 0..n {
-                    if r == m {
-                        continue;
-                    }
-                    let (dx, dy, dz) = (x[r] - x[m], y[r] - y[m], z[r] - z[m]);
-                    if b == last[m] && dx * dx + dy * dy + dz * dz < range2 {
-                        continue;
-                    }
-                    changed += 1;
-                }
-                last[m] = b;
-            }
-        }
-        let pairs = (ticks * n * (n - 1)) as u64;
-        println!("flat floor: {pairs} ordered pairs, {changed} needing a packet");
-    }
-
-    #[test]
-    fn team_colours() {
-        assert_eq!(team_rgb("red"), Some(0xFF5555));
-        assert_eq!(team_rgb("black"), Some(0xFF30_3030_u32 as i32));
-        assert_eq!(team_rgb("reset"), None);
-    }
-}
+mod tests;

@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::num::NonZeroU32;
 
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
         token::{Token, TokenValue},
         Error, ErrorKind, Frontend, Result,
     },
+    proc::{LayoutError, LayoutErrorInner},
     AddressSpace, ArraySize, Handle, Span, Type, TypeInner,
 };
 
@@ -35,6 +36,20 @@ impl ParsingContext<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Maps a layout failure to a translation error at `meta`, following the
+    /// WGSL frontend: a type past the size limit is `TypeTooLarge`. Any other
+    /// layout failure is an internal inconsistency the frontend should not
+    /// produce, but is still reported rather than panicking on shader input.
+    fn layout_error(err: LayoutError, meta: Span) -> Error {
+        Error {
+            kind: match err.inner {
+                LayoutErrorInner::TooLarge => ErrorKind::TypeTooLarge,
+                _ => ErrorKind::SemanticError(format!("{err}").into()),
+            },
+            meta,
+        }
     }
 
     /// Implementation of [`Self::parse_array_specifier`] for a single array_specifier
@@ -64,7 +79,10 @@ impl ParsingContext<'_> {
                 ArraySize::Constant(size)
             };
 
-            frontend.layouter.update(ctx.module.to_ctx()).unwrap();
+            frontend
+                .layouter
+                .update(ctx.module.to_ctx())
+                .map_err(|err| Self::layout_error(err, *span))?;
             let stride = frontend.layouter[*ty].to_stride();
             *ty = ctx.module.types.insert(
                 Type {
@@ -77,6 +95,13 @@ impl ParsingContext<'_> {
                 },
                 *span,
             );
+            // Lay out the array just inserted so a declaration past the size
+            // limit is refused here, at its own span, rather than panicking
+            // (or worse) when a later declaration lays it out.
+            frontend
+                .layouter
+                .update(ctx.module.to_ctx())
+                .map_err(|err| Self::layout_error(err, *span))?;
 
             Ok(true)
         } else {
@@ -404,11 +429,16 @@ impl ParsingContext<'_> {
         Ok(())
     }
 
-    pub fn peek_type_name(&mut self, frontend: &mut Frontend) -> bool {
+    /// Whether the next token names a type. A variable hides a type of the same name for the rest
+    /// of its scope (GLSL 4.60, 4.2.2), so after `S S = f();` the name is the variable.
+    pub fn peek_type_name(&mut self, frontend: &mut Frontend, ctx: &Context) -> bool {
         self.peek(frontend).is_some_and(|t| match t.value {
             TokenValue::TypeName(_) | TokenValue::Void => true,
             TokenValue::Struct => true,
-            TokenValue::Identifier(ref ident) => frontend.lookup_type.contains_key(ident),
+            TokenValue::Identifier(ref ident) => {
+                frontend.lookup_type.contains_key(ident)
+                    && ctx.symbol_table.lookup(ident.as_str()).is_none()
+            }
             _ => false,
         })
     }

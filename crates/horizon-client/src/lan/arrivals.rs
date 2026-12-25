@@ -1090,6 +1090,9 @@ mod hub_tests {
         let (mut watcher, seen) = guest(1, 1, "Watcher");
         watcher.placed = true;
         hub.guests.push(watcher);
+        hub.publish_roster();
+        hub.sync_tab_lists();
+        let _ = ids(&seen);
         let (newcomer, mine) = guest(2, 2, "Newcomer");
         hub.guests.push(newcomer);
         table(&hub)
@@ -1189,6 +1192,9 @@ mod hub_tests {
         let (mut leaver, _mine) = guest(2, 2, "Leaver");
         leaver.placed = true;
         hub.guests.push(leaver);
+        hub.publish_roster();
+        hub.sync_tab_lists();
+        let _ = ids(&seen);
         hub.remove_guest(1, "bye");
         let told = ids(&seen);
         assert!(told.contains(&id::PLAYER_INFO_REMOVE), "{told:?}");
@@ -1696,12 +1702,7 @@ mod hub_tests {
         g.game_mode = 1;
         g.abilities.update_for_mode(g.game_mode);
         g.selected = 3;
-        g.inventory[0] = Some(ItemStack {
-            item: std::sync::Arc::from("minecraft:stone"),
-            count: 5,
-            damage: 0,
-            extra: None,
-        });
+        g.inventory[0] = Some(ItemStack::new("minecraft:stone", 5));
         hub.guests.push(g);
         (hub, 0)
     }
@@ -1994,6 +1995,8 @@ mod hub_tests {
         let (mut mover, mine) = guest(2, UUID_N, "Mover");
         mover.placed = true;
         hub.guests.push(mover);
+        hub.publish_roster();
+        hub.sync_tab_lists();
         hub.ticks = 50;
         let record = super::export_record(&mut hub, 1, true, Default::default()).unwrap();
         let handover = record["handover"].as_str().unwrap().to_owned();
@@ -2267,6 +2270,7 @@ mod hub_tests {
         let (mut watcher, seen) = guest(1, 1, "Watcher");
         watcher.placed = true;
         hub.guests.push(watcher);
+        hub.publish_roster();
         table(&hub)
             .expect(2, Duration::from_secs(10), Instant::now())
             .unwrap();
@@ -2755,8 +2759,7 @@ mod hub_tests {
 
     #[test]
     fn a_confirmation_is_refused_for_a_player_that_is_not_imported_and_changes_nothing() {
-        let (record, mut hub, seen, _mine) = held_in_a_second_hub();
-        let _ = record;
+        let (_record, mut hub, seen, _mine) = held_in_a_second_hub();
         for args in ["", "nonsense", &format!("{UUID} now")] {
             assert!(confirm(&mut hub, args)["error"].is_string(), "{args:?}");
         }
@@ -2814,26 +2817,20 @@ mod hub_tests {
     #[test]
     fn an_imported_inventory_replaces_the_one_the_target_loaded_for_the_player() {
         use crate::items::ItemStack;
-        let stack = |name: &str, count: u32| ItemStack {
-            item: std::sync::Arc::from(name),
-            count,
-            damage: 0,
-            extra: None,
-        };
         let (record, mut hub, _seen, _mine) = held_in_a_second_hub();
         // What the target's file gave the held player: items in slots the record leaves empty,
         // in the armour and the off hand, and an ender chest item.
         {
             hub.guests.update(1, |g| {
-                g.inventory[5] = Some(stack("minecraft:dirt", 3));
-                g.inventory[20] = Some(stack("minecraft:cobblestone", 9));
-                g.armor[0] = Some(stack("minecraft:iron_boots", 1));
-                g.offhand = Some(stack("minecraft:shield", 1));
+                g.inventory[5] = Some(ItemStack::new("minecraft:dirt", 3));
+                g.inventory[20] = Some(ItemStack::new("minecraft:cobblestone", 9));
+                g.armor[0] = Some(ItemStack::new("minecraft:iron_boots", 1));
+                g.offhand = Some(ItemStack::new("minecraft:shield", 1));
                 g.equipment.set(
                     horizon_items::equipment::BODY,
-                    Some(stack("minecraft:diamond", 1)),
+                    Some(ItemStack::new("minecraft:diamond", 1)),
                 );
-                g.ender_items[0] = Some(stack("minecraft:diamond", 2));
+                g.ender_items[0] = Some(ItemStack::new("minecraft:diamond", 2));
             });
         }
         import_player(
@@ -2872,12 +2869,7 @@ mod hub_tests {
         use crate::items::ItemStack;
         let (record, mut hub, _seen, _mine) = held_in_a_second_hub();
         hub.guests.update(1, |g| {
-            g.inventory[5] = Some(ItemStack {
-                item: std::sync::Arc::from("minecraft:dirt"),
-                count: 3,
-                damage: 0,
-                extra: None,
-            });
+            g.inventory[5] = Some(ItemStack::new("minecraft:dirt", 3));
         });
         let request =
             serde_json::json!({ "record": record, "parts": ["experience"], "place": false });
@@ -2959,23 +2951,22 @@ mod hub_tests {
                 food_exhaustion: 1.5,
                 food_tick_timer: 33,
                 ticks_frozen: 60,
+                tick_count: 0,
                 invulnerable: false,
                 invulnerable_time: 0,
+                no_gravity: false,
                 impulse: Default::default(),
+                spawn_extra_particles_on_fall: false,
             });
             let mut extra = Tag::Compound(Default::default());
             if let Tag::Compound(map) = &mut extra {
                 map.insert("HorizonTest".into(), Tag::Int(7));
             }
             g.saved = Some(extra);
+            g.waypoint_icon.style =
+                horizon_core::identifier::Identifier::parse("example:flag").unwrap();
         });
         super::export_record(&mut source, i, true, Default::default()).unwrap()
-    }
-
-    fn held_for(record: &serde_json::Value) -> (Hub, Receiver<Out>, Receiver<Out>) {
-        let (_, hub, seen, mine) = held_in_a_second_hub();
-        let _ = record;
-        (hub, seen, mine)
     }
 
     /// A whole import carries the whole compound: the body's values and the keys Horizon does
@@ -2984,7 +2975,7 @@ mod hub_tests {
     fn a_whole_import_keeps_the_body_and_the_keys_horizon_does_not_model() {
         use crate::save::number;
         let record = record_with_a_body();
-        let (mut hub, _seen, _mine) = held_for(&record);
+        let (_, mut hub, _seen, _mine) = held_in_a_second_hub();
         import_player(&mut hub, UUID_N, &serde_json::json!({ "record": record })).unwrap();
         let g = &hub.guests[1];
         let body = g.loaded_body.unwrap();
@@ -2998,6 +2989,7 @@ mod hub_tests {
             (2.5, [0.25, 0.0, -0.125])
         );
         let tag = crate::lan::playerdata::player_tag(g);
+        assert_eq!(g.waypoint_icon.style.to_string(), "example:flag");
         assert_eq!(number(tag.get("HorizonTest")), Some(7));
         assert_eq!(number(tag.get("Air")), Some(40));
         assert_eq!(number(tag.get("Fire")), Some(100));
@@ -3009,7 +3001,7 @@ mod hub_tests {
     #[test]
     fn the_body_values_follow_their_parts() {
         let record = record_with_a_body();
-        let (mut hub, _seen, _mine) = held_for(&record);
+        let (_, mut hub, _seen, _mine) = held_in_a_second_hub();
         let mine = crate::lan::guest::SavedBody {
             fire_ticks: -20,
             air: 300,
@@ -3018,9 +3010,12 @@ mod hub_tests {
             food_exhaustion: 0.0,
             food_tick_timer: 0,
             ticks_frozen: 0,
+            tick_count: 0,
             invulnerable: false,
             invulnerable_time: 0,
+            no_gravity: false,
             impulse: Default::default(),
+            spawn_extra_particles_on_fall: false,
         };
         {
             let value = Some(mine);
@@ -3028,10 +3023,18 @@ mod hub_tests {
         }
         {
             let value = Some([1, 2, 3, 4]);
-            hub.guests.update(1, |g| g.saved_vehicle = value);
+            hub.guests.update(1, |g| {
+                g.saved_vehicle = value;
+                g.waypoint_icon.style =
+                    horizon_core::identifier::Identifier::parse("example:mine").unwrap();
+            });
         }
         let request = serde_json::json!({ "record": record, "parts": ["health"], "place": false });
         import_player(&mut hub, UUID_N, &request).unwrap();
+        assert_eq!(
+            hub.guests[1].waypoint_icon.style.to_string(),
+            "example:mine"
+        );
         let body = hub.guests[1].loaded_body.unwrap();
         assert_eq!(
             (body.air, body.fire_ticks, body.ticks_frozen),
@@ -3067,9 +3070,12 @@ mod hub_tests {
                     food_exhaustion: 41.0,
                     food_tick_timer: 0,
                     ticks_frozen: 0,
+                    tick_count: 0,
                     invulnerable: false,
                     invulnerable_time: 0,
+                    no_gravity: false,
                     impulse: Default::default(),
+                    spawn_extra_particles_on_fall: false,
                 });
             }),
         ];

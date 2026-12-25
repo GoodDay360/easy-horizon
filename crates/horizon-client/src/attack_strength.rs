@@ -2,6 +2,9 @@
 //! `itemSwapTicker`, `getAttackStrengthScale`, `getCurrentItemAttackStrengthDelay`):
 //! the charge the attack indicator shows and attacks scale their damage by.
 
+use crate::items::ItemStack;
+use horizon_assets::item_model::ItemModels;
+
 /// `Attributes.ATTACK_SPEED` base value.
 pub const BASE_ATTACK_SPEED: f64 = 4.0;
 
@@ -25,6 +28,21 @@ pub struct HeldStack {
 pub fn delay(attack_speed: f64) -> f32 {
     (1.0 / attack_speed * 20.0) as f32
 }
+/// The charge an attack with `stack` needs: its own `minimum_attack_charge`,
+/// else its item's (1 for a spear, none for most items).
+pub fn needed_charge(models: &ItemModels, stack: &ItemStack) -> f32 {
+    let view = crate::item_render::stack_view_shared(stack);
+    models
+        .components_view(&view)
+        .get("minecraft:minimum_attack_charge")
+        .and_then(serde_json::Value::as_f64)
+        .map_or(0.0, |charge| charge as f32)
+}
+/// `Player.cannotAttackWithItem`: whether an attack after `ticks` of charging
+/// has less than the `needed` charge.
+pub fn too_early(needed: f32, ticks: i32, attack_speed: f64) -> bool {
+    needed > 0.0 && ticks as f32 / delay(attack_speed) < needed
+}
 impl AttackStrength {
     /// Whether `tick(main_hand)` would see a changed stack (`!ItemStack.matches`:
     /// item, count or components), the signal `LivingEntity.detectEquipmentUpdates`
@@ -38,8 +56,8 @@ impl AttackStrength {
     /// (`!ItemStack.matches` and `!ItemStack.isSameItem`).
     /// Whether they were reset.
     pub fn tick(&mut self, main_hand: Option<HeldStack>) -> bool {
-        self.ticker += 1;
-        self.swap_ticker += 1;
+        self.ticker = self.ticker.wrapping_add(1);
+        self.swap_ticker = self.swap_ticker.wrapping_add(1);
         let mut reset = false;
         if self.last_item != main_hand {
             let same_item = match (&self.last_item, &main_hand) {
@@ -212,5 +230,14 @@ mod tests {
             s.scale(0.5, 1.6),
             true
         ));
+    }
+    #[test]
+    fn ticker_wraps_like_java_int_increment() {
+        let mut s = AttackStrength {
+            ticker: i32::MAX,
+            ..Default::default()
+        };
+        s.tick(None);
+        assert_eq!(s.ticker, i32::MIN);
     }
 }

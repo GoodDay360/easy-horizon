@@ -1,12 +1,18 @@
 //! Resource-backed resolution of mod recipe displays.
 use crate::game::{Game, api_values::TryIntoEngine};
-use horizon_client::{crafting::Ingredient, items::ItemStack, menu::place::Stacked};
+use horizon_client::{
+    crafting::Ingredient,
+    items::ItemStack,
+    menu::place::{CraftScratch, Stacked},
+};
 use mod_api::{RecipeBookDisplay as Display, RecipeSlotDisplay as Slot};
+use std::cell::RefCell;
 
 pub(super) struct Resolver<'a, 'w> {
     game: &'a Game<'w>,
     stocks: &'a Stacked,
     placement_stocks: &'a [(ItemStack, i32)],
+    scratch: RefCell<CraftScratch>,
 }
 
 impl<'a, 'w> Resolver<'a, 'w> {
@@ -19,6 +25,7 @@ impl<'a, 'w> Resolver<'a, 'w> {
             game,
             stocks,
             placement_stocks,
+            scratch: RefCell::new(CraftScratch::default()),
         }
     }
 
@@ -54,9 +61,8 @@ impl<'a, 'w> Resolver<'a, 'w> {
                 .resolve(source)
                 .into_iter()
                 .flat_map(|stack| {
-                    horizon_client::brewing::POTIONS
-                        .iter()
-                        .map(move |p| stack.clone().with_potion(&format!("minecraft:{}", p.id)))
+                    horizon_client::brewing::all_potions()
+                        .map(move |p| stack.clone().with_potion(&p.namespaced_id()))
                 })
                 .collect(),
             Slot::OnlyWithComponent { source, component } => self
@@ -69,21 +75,11 @@ impl<'a, 'w> Resolver<'a, 'w> {
                 self.resolve(dye)
                     .iter()
                     .map(|stack| {
-                        let name = stack
-                            .data()
-                            .and_then(|data| data.other("minecraft:dye"))
-                            .and_then(|tag| match tag {
-                                horizon_core::nbt::Tag::String(value) => {
-                                    Some(value.to_string_lossy())
-                                }
-                                _ => None,
-                            })
-                            .or_else(|| items.get(&stack.item).and_then(|info| info.dye.clone()))
-                            .unwrap_or_else(|| "white".into());
-                        horizon_client::block_entity_render::DYES
-                            .iter()
-                            .position(|(id, _)| *id == name)
-                            .unwrap_or(0)
+                        horizon_client::mobs::sheep_dye::dye_color(
+                            stack,
+                            items.get(&stack.item).and_then(|info| info.dye.as_deref()),
+                        )
+                        .unwrap_or(0) as usize
                     })
                     .flat_map(|dye| targets.iter().map(move |stack| dye_stack(stack, dye)))
                     // SlotDisplay.applyDemoTransformation cycles targets fastest,
@@ -131,13 +127,13 @@ impl<'a, 'w> Resolver<'a, 'w> {
 
     pub(super) fn craftable(&self, ingredients: &[Ingredient]) -> bool {
         self.stocks
-            .can_craft(&ingredients.iter().collect::<Vec<_>>())
+            .can_craft_with(ingredients, &mut self.scratch.borrow_mut())
     }
 
     pub(super) fn search_text(&self, stacks: &[ItemStack]) -> String {
         stacks
             .iter()
-            .map(|stack| horizon_client::stations::hover_name(&self.game.pack.names, stack))
+            .map(|stack| self.game.stack_hover_name(stack))
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()

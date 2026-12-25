@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-mod-wasm/src/runtime_tests.rs b/crates/horizon-mod-wasm/src/runtime_tests.rs
-index f9b493c63a..a6826fdd8a 100644
+index 1d7dc57f61..e3ee246b71 100644
 --- a/crates/horizon-mod-wasm/src/runtime_tests.rs
 +++ b/crates/horizon-mod-wasm/src/runtime_tests.rs
 @@ -196,7 +196,7 @@ fn a_reply_reaching_past_guest_memory_is_refused_and_one_ending_at_its_edge_is_r
@@ -11,7 +11,7 @@ index f9b493c63a..a6826fdd8a 100644
              let mut input = Writer::new();
              input.put(&42u32);
              let mut output = Vec::new();
-@@ -403,7 +403,7 @@ fn calls_do_not_leave_an_active_module_ownership_cycle() {
+@@ -406,7 +406,7 @@ fn calls_do_not_leave_an_active_module_ownership_cycle() {
  }
  
  #[test]
@@ -20,7 +20,7 @@ index f9b493c63a..a6826fdd8a 100644
      crate::test_stack::on_guest_stack(|| {
          let module = module("unreachable");
          assert_eq!(call(&module), None);
-@@ -411,7 +411,7 @@ fn trap_and_deadline_stop_the_group() {
+@@ -414,7 +414,7 @@ fn trap_and_deadline_stop_the_group() {
          let module = super::runtime_tests::module("(loop br 0) unreachable");
          let started = Instant::now();
          assert_eq!(call(&module), None);
@@ -29,7 +29,7 @@ index f9b493c63a..a6826fdd8a 100644
          assert!(module.running.poisoned.load(Ordering::Relaxed));
      })
  }
-@@ -480,7 +480,7 @@ fn guest_input_pool_stays_flat_for_100k_no_import_calls() {
+@@ -483,7 +483,7 @@ fn guest_input_pool_stays_flat_for_100k_no_import_calls() {
          );
          let id = crate::boundary::export_id("Hooks", "server_stopped").unwrap();
          let mut group = module.running.group.lock().unwrap();
@@ -38,7 +38,7 @@ index f9b493c63a..a6826fdd8a 100644
          fn step(module: &WasmMod, store: &mut Store<State>, id: u32) {
              let memory = store.data().memory.unwrap();
              let input = module.input.call(&mut *store, 1).unwrap();
-@@ -852,7 +852,7 @@ fn callback_borrows_only_the_lent_context_and_restores_depth() {
+@@ -895,7 +895,7 @@ fn callback_borrows_only_the_lent_context_and_restores_depth() {
      crate::test_stack::on_guest_stack(|| {
          let module = module("i64.const 2199023255556");
          let mut group = module.running.group.lock().unwrap();
@@ -47,7 +47,7 @@ index f9b493c63a..a6826fdd8a 100644
          group.store.data_mut().depth = 1;
          group.store.data_mut().cx.frames.push(Frame::default());
          let mut context = group.store.as_context_mut();
-@@ -1045,19 +1045,54 @@ fn contended_hook_times_out_without_poisoning_the_group() {
+@@ -1088,34 +1088,54 @@ fn contended_hook_times_out_without_poisoning_the_group() {
  }
  
  #[test]
@@ -62,6 +62,21 @@ index f9b493c63a..a6826fdd8a 100644
          let entered = Cell::new(false);
          let mut random = Random(|| {
              entered.set(true);
+-            // Busy-spinning exhausts the outer thread CPU budget so a nested Load cannot replenish it.
+-            let cpu_start = thread_cpu();
+-            let spin_cap = Instant::now() + Duration::from_secs(4);
+-            while Instant::now() < spin_cap {
+-                let exhausted = matches!(
+-                    cpu_start,
+-                    Some(start)
+-                        if thread_cpu()
+-                            .is_some_and(|now| now.saturating_sub(start) >= Duration::from_millis(150))
+-                );
+-                if exhausted {
+-                    break;
+-                }
+-                std::hint::spin_loop();
+-            }
 -            for _ in 0..1000 {
 -                epoch.increment_epoch();
 -            }
@@ -107,7 +122,7 @@ index f9b493c63a..a6826fdd8a 100644
              assert_eq!(
                  module.call(
                      CallClass::Load,
-@@ -2062,11 +2097,11 @@ fn subscription_stack_refusal_is_not_cached() {
+@@ -2120,11 +2140,11 @@ fn subscription_stack_refusal_is_not_cached() {
  fn a_guest_call_that_answers_nothing_names_why() {
      assert_eq!(
          fault_reason(
@@ -116,12 +131,12 @@ index f9b493c63a..a6826fdd8a 100644
              100,
              &mut Limits::new("a+b".into(), 64)
          ),
--        "epoch deadline: the call ran past its budget of 100 ticks (about 100 ms)"
+-        "epoch deadline: the call ran past its budget of 100 ms of thread CPU time or the wall-clock backstop"
 +        "runaway guest: the call ran past its budget of 100 fuel"
      );
      assert_eq!(
          fault_reason(
-@@ -2196,7 +2231,7 @@ fn grow_until_refused(memory_mib: u32) -> i32 {
+@@ -2254,7 +2274,7 @@ fn grow_until_refused(memory_mib: u32) -> i32 {
          State::new(Limits::new("grower".into(), memory_mib)),
      );
      store.limiter(|state| &mut state.limits);
@@ -130,3 +145,102 @@ index f9b493c63a..a6826fdd8a 100644
      let memory = Memory::new(&mut store, wasmtime::MemoryType::new(1, None)).unwrap();
      let module = wasmtime::Module::new(
          &engine,
+@@ -2467,98 +2487,6 @@ fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
+     );
+ }
+ 
+-#[test]
+-fn epoch_ticker_parks_while_idle_and_interrupts_active_guest_calls() {
+-    crate::test_stack::on_guest_stack(|| {
+-        let ticker = Arc::new(EpochTicker::new());
+-        let engine = Engine::new(&engine_config()).unwrap();
+-        {
+-            let mut state = ticker.state.lock().unwrap();
+-            state.engines.push(engine.weak());
+-            state.started = true;
+-        }
+-        let thread = std::thread::spawn({
+-            let ticker = Arc::clone(&ticker);
+-            move || ticker.run()
+-        });
+-
+-        // No active guest call: the ticker stays parked and records zero ticks.
+-        std::thread::sleep(Duration::from_millis(25));
+-        assert_eq!(ticker.ticks(), 0, "epoch ticker must not tick while idle");
+-
+-        // An active guest call wakes the ticker and interrupts a runaway loop.
+-        let bytes = wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#).unwrap();
+-        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+-        let mut store = Store::new(&engine, ());
+-        store.set_epoch_deadline(10);
+-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+-        let spin = instance
+-            .get_typed_func::<(), ()>(&mut store, "spin")
+-            .unwrap();
+-
+-        let guard = ticker.enter();
+-        let started = Instant::now();
+-        let err = spin.call(&mut store, ()).unwrap_err();
+-        drop(guard);
+-
+-        assert_eq!(
+-            err.downcast_ref::<wasmtime::Trap>(),
+-            Some(&wasmtime::Trap::Interrupt),
+-            "expected epoch interrupt trap, got {err:#}"
+-        );
+-        assert!(started.elapsed() < Duration::from_secs(2));
+-        let ticks_after_call = ticker.ticks();
+-        assert!(
+-            ticks_after_call >= 10,
+-            "expected >= 10 ticks, got {ticks_after_call}"
+-        );
+-
+-        // Once the guard drops, the ticker parks again and stops ticking.
+-        std::thread::sleep(Duration::from_millis(25));
+-        assert_eq!(
+-            ticker.ticks(),
+-            ticks_after_call,
+-            "epoch ticker must stop ticking once idle again"
+-        );
+-
+-        ticker.stop();
+-        thread.join().unwrap();
+-    });
+-}
+-
+-#[test]
+-fn hook_budget_counts_cpu_time_not_wall_time() {
+-    // A descheduled or sleeping hook: wall time far past the 100 ms budget,
+-    // almost no CPU spent, so the group is not stopped.
+-    assert!(deadline_continue(
+-        100,
+-        Some(Duration::from_millis(2)),
+-        Duration::from_millis(850)
+-    ));
+-    // A genuinely looping hook spends its CPU budget and traps.
+-    assert!(!deadline_continue(
+-        100,
+-        Some(Duration::from_millis(100)),
+-        Duration::from_millis(100)
+-    ));
+-    // The wall-clock backstop interrupts at the next guest epoch check after a host call returns;
+-    // it cannot end a synchronous host call while it is blocked.
+-    assert!(!deadline_continue(
+-        100,
+-        Some(Duration::ZERO),
+-        Duration::from_secs(5)
+-    ));
+-    // Without a thread CPU clock, wall time decides as before.
+-    assert!(!deadline_continue(100, None, Duration::from_millis(100)));
+-    assert!(deadline_continue(100, None, Duration::from_millis(50)));
+-    // Load budgets keep wall-time semantics.
+-    assert!(!deadline_continue(
+-        horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS,
+-        Some(Duration::ZERO),
+-        Duration::from_millis(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS)
+-    ));
+-}
+-
+ #[test]
+ #[ignore = "daily"]
+ fn looping_constructor_of_an_import_less_group_hits_the_load_deadline() {

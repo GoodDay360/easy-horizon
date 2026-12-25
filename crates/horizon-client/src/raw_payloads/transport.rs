@@ -63,6 +63,18 @@ impl Transport {
             .as_ref()
             .and_then(|connection| connection.epoch())
     }
+    pub fn connection_type(&self) -> Option<mod_api::ConnectionType> {
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.connection_type())
+    }
+    /// The reader calls this before it ends the epoch: the MAIN payloads it received no longer
+    /// hold it, so it waits for their handlers. Closing the connection ends the wait.
+    pub fn wait_main(&self) {
+        if let Some(epoch) = self.epoch() {
+            epoch.wait_main();
+        }
+    }
     pub fn begin_configuration(&self) {
         if let Some(connection) = &self.connection {
             connection.begin_configuration();
@@ -74,11 +86,21 @@ impl Transport {
         }
         Ok(())
     }
+    pub fn accept_negotiated(
+        &self,
+        entries: &[Entry],
+        peer_negotiated: bool,
+    ) -> Result<(), String> {
+        if let Some(connection) = &self.connection {
+            connection.accept_negotiated(entries, peer_negotiated)?;
+        }
+        Ok(())
+    }
     /// [`Self::accept`] for a Horizon server from before the negotiation: its unnegotiated
     /// payloads on this side's declared channels are skipped, not refused.
     pub fn accept_from_silent_server(&self, entries: &[Entry]) -> Result<(), String> {
         if let Some(connection) = &self.connection {
-            connection.accept_marked(entries, true)?;
+            connection.accept_marked(entries, true, false)?;
         }
         Ok(())
     }

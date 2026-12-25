@@ -94,6 +94,11 @@ enum Animate {
     },
     /// A free-hanging stalactite tip that is not waterlogged.
     PointedDripstone,
+    /// A free-hanging icicle tip that is not waterlogged.
+    Icicle,
+    /// `IceBlock`: ice, frosted ice and brittle ice.
+    Ice,
+    IceCrystal,
     WitherRose,
     EndGateway,
     /// A lightning rod, by the axis it points along (0, 1, 2 for X, Y, Z).
@@ -226,6 +231,15 @@ fn classify(name: &str, prop: &dyn Fn(&str) -> Option<String>) -> Animate {
         {
             Animate::PointedDripstone
         }
+        "icicle"
+            if prop("vertical_direction").as_deref() == Some("down")
+                && prop("thickness").as_deref() == Some("tip")
+                && prop("waterlogged").as_deref() != Some("true") =>
+        {
+            Animate::Icicle
+        }
+        "ice" | "frosted_ice" | "brittle_ice" => Animate::Ice,
+        "ice_crystal" => Animate::IceCrystal,
         "wither_rose" => Animate::WitherRose,
         "end_gateway" => Animate::EndGateway,
         _ if name == "lightning_rod" || name.ends_with("_lightning_rod") => {
@@ -325,6 +339,10 @@ pub struct AnimateTables {
     poplar_leaf_logs: Vec<bool>,
     /// `#triggers_ambient_desert_dry_vegetation_block_sounds`.
     desert_dry_vegetation_sounds: Vec<bool>,
+    /// `#triggers_ambient_ice_block_sounds` (ice).
+    ice_sounds: Vec<bool>,
+    /// `#triggers_ambient_ice_crystal_sounds` (packed ice).
+    ice_crystal_sounds: Vec<bool>,
     terracotta: Vec<bool>,
     pale_oak_logs: Vec<bool>,
     /// `FireBlock.canBurn`: states with ignite odds above zero (none waterlogged).
@@ -400,6 +418,8 @@ impl AnimateTables {
             desert_dry_vegetation_sounds: by_state(
                 "minecraft:triggers_ambient_desert_dry_vegetation_block_sounds",
             ),
+            ice_sounds: by_state("minecraft:triggers_ambient_ice_block_sounds"),
+            ice_crystal_sounds: by_state("minecraft:triggers_ambient_ice_crystal_sounds"),
             terracotta: by_state("minecraft:terracotta"),
             pale_oak_logs: by_state("minecraft:pale_oak_logs"),
             burnable,
@@ -593,16 +613,30 @@ fn redstone(engine: &mut ParticleEngine, p: [f64; 3]) {
     engine.add(&ParticleOptions::dust([1.0, 0.0, 0.0], 1.0), p, [0.0; 3]);
 }
 
-/// `ClientLevel.animateTick` around the player's block position.
+/// One position `ClientLevel.animateTick` picked, for the mod API's
+/// `block_animate_tick`: the block state the pick found and a copy of the
+/// animate random as the pick found it, before the block's own animate tick
+/// drew from the stream. Drawing from the copy does not move the stream.
+pub struct AnimatePick {
+    pub state: BlockStateId,
+    pub pos: [i32; 3],
+    pub random: LegacyRandom,
+}
+
+/// `ClientLevel.animateTick` around the player's block position. With
+/// `picked`, each picked position in a loaded chunk is recorded for the mod
+/// API's `block_animate_tick`, in pick order; recording draws nothing and
+/// changes no vanilla behaviour. Without it, nothing is recorded.
 pub fn animate_tick(
     tables: &AnimateTables,
     engine: &mut ParticleEngine,
     ctx: &AnimateContext,
     player: [i32; 3],
+    mut picked: Option<&mut Vec<AnimatePick>>,
 ) {
     for _ in 0..667 {
-        do_animate_tick(tables, engine, ctx, player, 16, true);
-        do_animate_tick(tables, engine, ctx, player, 32, true);
+        do_animate_tick(tables, engine, ctx, player, 16, true, picked.as_deref_mut());
+        do_animate_tick(tables, engine, ctx, player, 32, true, picked.as_deref_mut());
     }
 }
 
@@ -626,7 +660,7 @@ pub fn animate_scene(
     }
     for _ in 0..picks {
         let pos = blocks[next_int(engine.random(), count) as usize];
-        animate_at(tables, engine, ctx, pos, pos, false);
+        animate_at(tables, engine, ctx, pos, pos, false, None);
     }
 }
 fn next_int(r: &mut LegacyRandom, bound: i32) -> i32 {
@@ -639,12 +673,13 @@ fn do_animate_tick(
     center: [i32; 3],
     r: i32,
     level: bool,
+    picked: Option<&mut Vec<AnimatePick>>,
 ) {
     let random = engine.random();
     let x = center[0] + next_int(random, r) - next_int(random, r);
     let y = center[1] + next_int(random, r) - next_int(random, r);
     let z = center[2] + next_int(random, r) - next_int(random, r);
-    animate_at(tables, engine, ctx, [x, y, z], center, level);
+    animate_at(tables, engine, ctx, [x, y, z], center, level, picked);
 }
 
 /// One picked position's animate tick: its block's and fluid's, and with `level` the
@@ -656,12 +691,20 @@ fn animate_at(
     pos: [i32; 3],
     center: [i32; 3],
     level: bool,
+    picked: Option<&mut Vec<AnimatePick>>,
 ) {
     let [x, y, z] = pos;
     if !ctx.world.loaded(x, z) {
         return;
     }
     let state = ctx.state(pos);
+    if let Some(picked) = picked {
+        picked.push(AnimatePick {
+            state,
+            pos,
+            random: engine.random().clone(),
+        });
+    }
     // A Polytone block modifier's `disable_particles` stops the block's own animate tick.
     if !engine.polytone_disables_particles(state) {
         block_animate_tick(tables, engine, ctx, state, pos, center);
@@ -1477,6 +1520,35 @@ fn block_animate_tick(
             redstone(engine, [x + xo, y, z + zo]);
         }
         Animate::PointedDripstone => dripstone_drip(tables, engine, ctx, state, pos),
+        Animate::Icicle => {
+            // IcicleBlock.animateTick: `FALLING_DUST` of a snow block, `MapColor.SNOW`.
+            if engine.random().next_float() <= 0.02 {
+                let options = ParticleOptions::block(T::FallingDust, String::new(), 0xFF_FFFF);
+                engine.add(&options, stalactite_drip_start(ctx, state, pos), [0.0; 3]);
+            }
+        }
+        Animate::Ice => {
+            // AmbientIceBlockSoundsPlayer.playAmbientIceSounds.
+            if next_int(engine.random(), 10000) == 0 && ice_sound_nearby(tables, ctx, pos) {
+                sound(
+                    engine,
+                    "minecraft:block.ice.ambient",
+                    [fx, fy, fz],
+                    1.0,
+                    1.0,
+                );
+            }
+        }
+        Animate::IceCrystal => {
+            // AmbientIceCrystalBlockSoundsPlayer.playAmbientIceCrystalSounds.
+            if next_int(engine.random(), 250) == 0 {
+                let below = ctx.state([pos[0], pos[1] - 1, pos[2]]).0 as usize;
+                if tables.ice_crystal_sounds.get(below) == Some(&true) {
+                    let name = "minecraft:block.ice_crystal.ambient";
+                    sound(engine, name, [fx, fy, fz], 1.0, 1.0);
+                }
+            }
+        }
         Animate::WitherRose => {
             // WitherRoseBlock.animateTick: smoke puffs at the centre of
             // `getShape`, the pick shape a flower's `getOffset` moves per column,
@@ -1712,7 +1784,13 @@ fn block_animate_tick(
         }
         Animate::BubbleColumn { drag } => {
             if drag {
-                add_visible(engine, T::CurrentDown, [fx + 0.5, fy + 0.8, fz], [0.0; 3]);
+                engine.add_with(
+                    &ParticleOptions::current_down(0.5),
+                    [fx + 0.5, fy + 0.8, fz],
+                    [0.0; 3],
+                    false,
+                    true,
+                );
                 let r = engine.random();
                 if next_int(r, 200) == 0 {
                     let (volume, pitch) = (0.2 + r.next_float() * 0.2, 0.9 + r.next_float() * 0.15);
@@ -1725,11 +1803,12 @@ fn block_animate_tick(
                     );
                 }
             } else {
-                add_visible(
-                    engine,
-                    T::BubbleColumnUp,
+                engine.add_with(
+                    &ParticleOptions::bubble_column_up(0.5),
                     [fx + 0.5, fy, fz + 0.5],
                     [0.0, 0.04, 0.0],
+                    false,
+                    true,
                 );
                 let r = engine.random();
                 let p = [
@@ -1737,7 +1816,13 @@ fn block_animate_tick(
                     fy + f64::from(r.next_float()),
                     fz + f64::from(r.next_float()),
                 ];
-                add_visible(engine, T::BubbleColumnUp, p, [0.0, 0.04, 0.0]);
+                engine.add_with(
+                    &ParticleOptions::bubble_column_up(0.5),
+                    p,
+                    [0.0, 0.04, 0.0],
+                    false,
+                    true,
+                );
                 let r = engine.random();
                 if next_int(r, 200) == 0 {
                     let (volume, pitch) = (0.2 + r.next_float() * 0.2, 0.9 + r.next_float() * 0.15);
@@ -1912,14 +1997,30 @@ fn dripstone_drip(
     } else {
         T::DrippingDripstoneWater
     };
+    add(engine, ty, stalactite_drip_start(ctx, state, pos), [0.0; 3]);
+}
+/// `SpeleothemBlock.spawnDripParticle`'s position.
+fn stalactite_drip_start(ctx: &AnimateContext, state: BlockStateId, pos: [i32; 3]) -> [f64; 3] {
     let offset = ctx.offset_of(state, pos);
     // STALACTITE_DRIP_START_PIXEL is the tip's lowest point, 5/16.
-    let p = [
+    [
         f64::from(pos[0]) + 0.5 + offset[0],
         f64::from(pos[1]) + 0.3125 - 0.0625,
         f64::from(pos[2]) + 0.5 + offset[2],
-    ];
-    add(engine, ty, p, [0.0; 3]);
+    ]
+}
+/// `AmbientIceBlockSoundsPlayer.shouldPlayAmbientIceSound`: ice over water and under air, with
+/// nothing but ice for eight blocks on all four sides.
+fn ice_sound_nearby(tables: &AnimateTables, ctx: &AnimateContext, pos: [i32; 3]) -> bool {
+    let [x, y, z] = pos;
+    &*ctx.facts.get(ctx.state([x, y - 1, z])).name == "minecraft:water"
+        && ctx.is_air([x, y + 1, z])
+        && [[0, -1], [1, 0], [0, 1], [-1, 0]].iter().all(|[dx, dz]| {
+            (1..=8).all(|n| {
+                let ice = ctx.state([x + dx * n, y, z + dz * n]).0 as usize;
+                tables.ice_sounds.get(ice) == Some(&true)
+            })
+        })
 }
 /// `AmbientDesertBlockSoundsPlayer.shouldPlayAmbientSandSound`: sand in the
 /// surface column eight blocks away on all four sides.
@@ -2363,6 +2464,111 @@ mod tests {
             assert_eq!(run(neighbour), expected(along_z), "{label}");
         }
     }
+    /// `block_animate_tick`'s picks: recording them changes neither the
+    /// selection nor the animate random's stream, and each pick carries the
+    /// state found and a copy of the random as the pick found it.
+    #[test]
+    fn recording_animate_picks_changes_no_vanilla_draw() {
+        use crate::{assets::Assets, chunk::Chunk};
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("block-behaviours.json").exists() {
+            return;
+        }
+        let assets = Assets::load(&root).unwrap();
+        let registry = assets.registry;
+        let facts = BlockFacts::load(&root, registry).unwrap();
+        let biomes = Biomes::load(&crate::resource_source::ResourceRoot::directory(
+            root.clone(),
+        ))
+        .unwrap();
+        let collision = crate::collisions::load(&root, registry).unwrap();
+        let tables = AnimateTables::load(&root, registry).unwrap();
+        let mut world = World::new(facts.air, 0);
+        for cx in -2..=1 {
+            for cz in -2..=1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
+            }
+        }
+        let ctx = AnimateContext {
+            world: &world,
+            facts: &facts,
+            collision: &collision,
+            biomes: &biomes,
+            registry,
+            raining_at: &|_: [i32; 3]| false,
+            height_no_leaves: &|_: [i32; 3]| 0,
+            firefly_bush_sounds: false,
+            creaking_active: false,
+            sky_darken: 0,
+            marker: None,
+            model_offset: &|_: BlockStateId, _: i32, _: i32| -> Option<[f64; 3]> { None },
+            gateway_particles: &|_: BlockStateId, _: [i32; 3]| 0,
+            thundering: false,
+            ultrawarm: false,
+            enchant_power: &EnchantPower::default(),
+        };
+        let run = |record: bool| {
+            let mut engine = ParticleEngine::new(
+                &crate::resource_source::ResourceSource::directory(Path::new("").to_path_buf()),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            engine.seed_randoms(5, 9, 0);
+            engine.created_requests = Some(Vec::new());
+            engine.camera = [0.5, 65.0, 0.5];
+            let mut picks = Vec::new();
+            animate_tick(
+                &tables,
+                &mut engine,
+                &ctx,
+                [0, 64, 0],
+                record.then_some(&mut picks),
+            );
+            let made = engine
+                .created_requests
+                .take()
+                .unwrap()
+                .into_iter()
+                .map(|(options, p, v)| (options.ty, p, v))
+                .collect::<Vec<_>>();
+            (picks, made, engine.random().state())
+        };
+        let (picks, made, state) = run(true);
+        let (none, made_unrecorded, state_unrecorded) = run(false);
+        assert!(none.is_empty());
+        assert_eq!(made, made_unrecorded);
+        assert_eq!(state, state_unrecorded);
+        // Every pick landed in a loaded chunk: 667 within 16, 667 within 32.
+        assert_eq!(picks.len(), 1334);
+        for pick in &picks {
+            assert_eq!(pick.state, facts.air);
+            assert!(
+                pick.pos[0].abs() < 32 && (pick.pos[1] - 64).abs() < 32 && pick.pos[2].abs() < 32
+            );
+        }
+        // The first pick is the r=16 selection from seed 5, and its random
+        // copy stands where that selection left the stream.
+        let mut expected = LegacyRandom::new(5);
+        let first = [
+            next_int(&mut expected, 16) - next_int(&mut expected, 16),
+            64 + next_int(&mut expected, 16) - next_int(&mut expected, 16),
+            next_int(&mut expected, 16) - next_int(&mut expected, 16),
+        ];
+        assert_eq!(picks[0].pos, first);
+        assert_eq!(picks[0].random.clone().next_long(), expected.next_long());
+    }
     #[test]
     fn redstone_colours_match_wire_table() {
         // RedstoneWireBlock.COLORS[15] = (1.0, 0.2, 0.1) before int packing.
@@ -2375,3 +2581,6 @@ mod tests {
 #[cfg(test)]
 #[path = "animate_tick_biome_tests.rs"]
 mod biome_particle_tests;
+#[cfg(test)]
+#[path = "animate_tick_ice_tests.rs"]
+mod ice_tests;

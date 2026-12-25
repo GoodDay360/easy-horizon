@@ -343,38 +343,41 @@ impl<'a> Parser<'a> {
                 value
             }
             Some(0x22 | 0x27) => self.string().map(Tag::String),
-            Some(0x2b | 0x2d | 0x2e | 0x30..=0x39) => {
-                if let Some(value) = self.float()? {
-                    Ok(value)
-                } else {
-                    let start = self.cursor;
-                    match self.integer_literal() {
-                        Ok(integer) => self.create_integer(integer, None),
-                        Err(error) => {
-                            // The number lookahead does not cut the alternatives:
-                            // the unquoted-or-builtin rule can advance further.
-                            let number_literal_failure = self.literal_failure;
-                            self.cursor = start;
-                            self.word().map_err(|word_error| {
-                                // On a tie, a terminal from the later branch cannot
-                                // replace the earlier numeral error (e.g. a missing hex digit).
-                                if self
-                                    .literal_failure
-                                    .is_some_and(|(cursor, _, _)| cursor <= error.cursor)
-                                {
-                                    self.literal_failure = number_literal_failure;
-                                }
-                                if word_error.cursor > error.cursor {
-                                    word_error
-                                } else {
-                                    error
-                                }
-                            })
+            Some(0x2b | 0x2d | 0x2e | 0x30..=0x39) => self.number(),
+            _ => self.word(),
+        }
+    }
+    // Keep the numeric alternatives and their error state out of every recursive
+    // value frame. The full 512 levels must fit on a normal debug test stack.
+    fn number(&mut self) -> Result<Tag, SnbtError> {
+        if let Some(value) = self.float()? {
+            Ok(value)
+        } else {
+            let start = self.cursor;
+            match self.integer_literal(false) {
+                Ok(integer) => self.create_integer(integer, None),
+                Err(error) => {
+                    // The number lookahead does not cut the alternatives:
+                    // the unquoted-or-builtin rule can advance further.
+                    let number_literal_failure = self.literal_failure;
+                    self.cursor = start;
+                    self.word().map_err(|word_error| {
+                        // On a tie, a terminal from the later branch cannot
+                        // replace the earlier numeral error (e.g. a missing hex digit).
+                        if self
+                            .literal_failure
+                            .is_some_and(|(cursor, _, _)| cursor <= error.cursor)
+                        {
+                            self.literal_failure = number_literal_failure;
                         }
-                    }
+                        if word_error.cursor > error.cursor {
+                            word_error
+                        } else {
+                            error
+                        }
+                    })
                 }
             }
-            _ => self.word(),
         }
     }
     fn unquoted(&mut self) -> Result<Cow<'a, str>, SnbtError> {
@@ -592,41 +595,25 @@ impl<'a> Parser<'a> {
                 None
             }
         };
-        if typed.is_none() {
-            self.cursor = start;
-        }
         if let Some(kind) = typed {
-            let mut bytes = Vec::new();
-            let mut ints = Vec::new();
-            let mut longs = Vec::new();
-            if !self.eat(b']') {
-                loop {
-                    let integer = self.integer_literal()?;
-                    let value = integer_value(self.create_integer(integer, Some(kind))?);
-                    match kind {
-                        0 => bytes.push(value as u8),
-                        2 => ints.push(value as i32),
-                        _ => longs.push(value),
-                    }
-                    if self.eat(b']') {
-                        break;
-                    }
-                    self.expect(b',')?;
-                    if self.eat(b']') {
-                        break;
-                    }
-                }
-            }
-            return Ok(match kind {
-                0 => Tag::ByteArray(bytes),
-                2 => Tag::IntArray(ints),
-                _ => Tag::LongArray(longs),
-            });
+            return self.typed_array(kind);
         }
-        let mut values = Vec::new();
+        self.cursor = start;
+        self.values(b']').map(Tag::List)
+    }
+    fn typed_array(&mut self, kind: u8) -> Result<Tag, SnbtError> {
+        let mut bytes = Vec::new();
+        let mut ints = Vec::new();
+        let mut longs = Vec::new();
         if !self.eat(b']') {
             loop {
-                values.push(self.value()?);
+                let integer = self.integer_literal(true)?;
+                let value = integer_value(self.create_integer(integer, Some(kind))?);
+                match kind {
+                    0 => bytes.push(value as u8),
+                    2 => ints.push(value as i32),
+                    _ => longs.push(value),
+                }
                 if self.eat(b']') {
                     break;
                 }
@@ -636,7 +623,27 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Tag::List(values))
+        Ok(match kind {
+            0 => Tag::ByteArray(bytes),
+            2 => Tag::IntArray(ints),
+            _ => Tag::LongArray(longs),
+        })
+    }
+    fn values(&mut self, end: u8) -> Result<Vec<Tag>, SnbtError> {
+        let mut values = Vec::new();
+        if !self.eat(end) {
+            loop {
+                values.push(self.value()?);
+                if self.eat(end) {
+                    break;
+                }
+                self.expect(b',')?;
+                if self.eat(end) {
+                    break;
+                }
+            }
+        }
+        Ok(values)
     }
     fn sign(&mut self) -> bool {
         self.eat(b'-') || {
@@ -805,8 +812,24 @@ impl<'a> Parser<'a> {
             })))
         }
     }
-    fn integer_literal(&mut self) -> Result<IntegerLiteral<'a>, SnbtError> {
+    fn integer_literal(&mut self, typed_array: bool) -> Result<IntegerLiteral<'a>, SnbtError> {
+        // Typed-array entries go straight to IntegerLiteral rather than the
+        // general value alternatives. The optional sign's literal failure
+        // precedes the numeral branches; after an explicit sign, the zero
+        // literal is first instead. Keep those terminals for LongestOnly.
+        if typed_array {
+            self.skip();
+            if !matches!(self.peek(), Some(0x2b | 0x2d)) {
+                self.record_literal(self.cursor, "+", &["+", "-"]);
+            }
+        }
         let minus = self.sign();
+        if typed_array {
+            self.skip();
+            if self.peek() != Some(u32::from(b'0')) {
+                self.record_literal(self.cursor, "0", &["0"]);
+            }
+        }
         let (digits, radix) = if self.eat(b'0') {
             if self.eat(b'x') || self.eat(b'X') {
                 (self.required_digits(16)?, 16)
@@ -931,9 +954,9 @@ impl<'a> Parser<'a> {
         let word = self.unquoted()?;
         if self.eat_alternative("(", &["("]) {
             self.enter()?;
-            let result = self.arguments(&word);
+            let arguments = self.values(b')');
             self.depth -= 1;
-            return result;
+            return self.builtin(&word, &arguments?);
         }
         if word.eq_ignore_ascii_case("true") {
             Ok(Tag::Byte(1))
@@ -946,21 +969,8 @@ impl<'a> Parser<'a> {
             Ok(Tag::String(word.as_ref().into()))
         }
     }
-    fn arguments(&mut self, word: &str) -> Result<Tag, SnbtError> {
-        let mut arguments = Vec::new();
-        if !self.eat(b')') {
-            loop {
-                arguments.push(self.value()?);
-                if self.eat(b')') {
-                    break;
-                }
-                self.expect(b',')?;
-                if self.eat(b')') {
-                    break;
-                }
-            }
-        }
-        match (word, arguments.as_slice()) {
+    fn builtin(&self, word: &str, arguments: &[Tag]) -> Result<Tag, SnbtError> {
+        match (word, arguments) {
             ("bool", [value]) => {
                 let value = match value {
                     Tag::Byte(v) => f64::from(*v),
@@ -1017,6 +1027,35 @@ fn push_code_point(units: &mut Vec<u16>, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_array_integer_diagnostics_follow_vanilla_term_precedence() {
+        // TagParser.parseAsArgument in vanilla 26.4.1.
+        for (text, expected, cursor) in [
+            ("[I;,]", "+", 3),
+            ("[B;,]", "+", 3),
+            ("[L;,]", "+", 3),
+            ("[I; ,]", "+", 4),
+            ("[I;1,,2]", "+", 5),
+            ("[I;foo]", "+", 3),
+            ("[I;.]", "+", 3),
+            ("[I;+ ,]", "0", 5),
+            ("[I;- ,]", "0", 5),
+            ("{v:[I;,]}", "+", 6),
+        ] {
+            let error = parse_snbt_argument(text).unwrap_err();
+            assert_eq!(error.key, "argument.literal.incorrect", "{text}");
+            assert_eq!(error.args, [expected], "{text}");
+            assert_eq!(error.cursor, cursor, "{text}");
+        }
+        let error = parse_snbt_argument("[I;0x]").unwrap_err();
+        assert_eq!(error.key, "snbt.parser.expected_hex_numeral");
+        assert_eq!(error.cursor, 5);
+        assert_eq!(
+            parse_snbt_argument("[I;+1,-2,]").unwrap().0,
+            Tag::IntArray(vec![1, -2])
+        );
+    }
 
     #[test]
     fn full_persistent_grammar_preserves_utf16_and_numeric_types() {

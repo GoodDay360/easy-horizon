@@ -31,7 +31,9 @@ impl Launcher {
     pub(super) fn glass_servers_page(&mut self, cx: &mut Context<Self>) -> Div {
         let head = glass_ui::page_head(
             tr("Servers"),
-            tr("Host a world for your friends with buttons and no commands. The same program runs on a rented server too."),
+            tr(
+                "Host a world for your friends with buttons and no commands. The same program runs on a rented server too.",
+            ),
         );
         // The mockup always shows a server: the open one, else the first.
         if self.servers.open.is_none() {
@@ -142,6 +144,7 @@ impl Launcher {
             .gap(px(4.));
         let panel = ui::icon_button(
             "server-panel",
+            tr("Open the server's panel"),
             "dashboard-square-01",
             32.,
             17.,
@@ -154,7 +157,7 @@ impl Launcher {
             panel.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 match servers::Api::open(&d).map(|a| a.panel_link()) {
                     Some(Ok(url)) => cx.open_url(&url),
-                    Some(Err(e)) => this.servers.problem = Some(Problem::plain(e)),
+                    Some(Err(e)) => this.servers.set_problem(Problem::plain(e)),
                     None => {}
                 }
                 cx.notify();
@@ -164,9 +167,18 @@ impl Launcher {
         });
         let folder = dir.to_path_buf();
         corner = corner.child(
-            ui::icon_button("server-folder", "folder-01", 32., 17., 10., false, &t)
-                .tooltip(ui::tip(tr("Open the server's folder")))
-                .on_click(move |_, _, cx| crate::glass_toast::open(cx, &folder)),
+            ui::icon_button(
+                "server-folder",
+                tr("Open the server's folder"),
+                "folder-01",
+                32.,
+                17.,
+                10.,
+                false,
+                &t,
+            )
+            .tooltip(ui::tip(tr("Open the server's folder")))
+            .on_click(move |_, _, cx| crate::glass_toast::open(cx, &folder)),
         );
         // Start, or Restart and Stop.
         let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
@@ -235,7 +247,7 @@ impl Launcher {
                     .gap(px(8.))
                     .child(ui::dot(tone(&status)))
                     .child(
-                        ui::text(13., FontWeight::NORMAL, ink::SOFT)
+                        ui::tabular(ui::text(13., FontWeight::NORMAL, ink::SOFT))
                             .line_height(px(19.5))
                             .child(state),
                     ),
@@ -264,7 +276,7 @@ impl Launcher {
                                     .child(name),
                             )
                             .child(
-                                ui::text(14., FontWeight::NORMAL, ink::BODY)
+                                ui::tabular(ui::text(14., FontWeight::NORMAL, ink::BODY))
                                     .mt(px(12.))
                                     .line_height(px(21.))
                                     .truncate()
@@ -358,7 +370,7 @@ impl Launcher {
                     button("problem-dismiss", "Dismiss", Kind::Ghost, &t)
                         .h(px(32.))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.servers.problem = None;
+                            this.servers.clear_problem();
                             cx.notify();
                         })),
                 ),
@@ -523,8 +535,6 @@ impl Launcher {
             .px(px(24.))
             .py(px(28.))
             .rounded(px(radius::ROW))
-            .border_1()
-            .border_color(white(0.08))
             .bg(white(0.03))
             .child(ui::icon("computer", 32., white(ink::DIM)))
             .child(
@@ -640,11 +650,7 @@ impl Launcher {
     /// How friends reach the open server: on this network, over the internet (Tailscale), and who
     /// is online now.
     fn glass_addresses(&mut self, status: &Status, cx: &mut Context<Self>) -> Div {
-        let port = self
-            .servers
-            .setting("server", "port")
-            .and_then(Value::as_u64)
-            .unwrap_or(25565) as u16;
+        let port = self.servers.shown_u64("server", "port").unwrap_or(25565) as u16;
         let lan = match servers::lan_address() {
             Some(ip) if port == 25565 => ip.to_string(),
             Some(ip) => format!("{ip}:{port}"),
@@ -657,6 +663,7 @@ impl Launcher {
         let copy = |this: &Self, id: &'static str, text: String, cx: &mut Context<Self>| {
             ui::icon_button(
                 id,
+                trf("Copy {name}", &[("name", &text)]),
                 if copied { "tick-02" } else { "copy-01" },
                 36.,
                 17.,
@@ -700,7 +707,7 @@ impl Launcher {
                 ))
                 .mt(px(4.)),
             );
-        let internet = self.glass_internet(port, cx);
+        let internet = self.glass_router_and_internet(port, cx);
         let mut card = glass::plate(radius::PANEL)
             .flex()
             .flex_col()
@@ -723,7 +730,7 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(self.head(&p.uuid, 28.).rounded(px(7.)))
+                        .child(self.head(&p.uuid, 28., 7.))
                         .child(
                             ui::text(14., FontWeight::NORMAL, ink::FULL)
                                 .flex_1()
@@ -765,6 +772,7 @@ impl Launcher {
             .map(|&(tab, label)| {
                 ui::pill_tab(
                     SharedString::from(format!("server-tab-{label}")),
+                    tr(label),
                     self.servers.tab == tab,
                     36.,
                     &t,
@@ -850,10 +858,7 @@ impl Launcher {
 
 /// The open server's port.
 fn port_of(this: &Launcher) -> u16 {
-    this.servers
-        .setting("server", "port")
-        .and_then(Value::as_u64)
-        .unwrap_or(25565) as u16
+    this.servers.shown_u64("server", "port").unwrap_or(25565) as u16
 }
 
 /// A settings row in the glass look, the mockup's `SettingRow`: the name in 15 px semibold, one
@@ -861,11 +866,11 @@ fn port_of(this: &Launcher) -> u16 {
 pub(super) fn glass_setting_row(
     name: &str,
     about: String,
-    error: Option<&'static str>,
+    error: Option<String>,
     control: AnyElement,
 ) -> Div {
     let note = match error {
-        Some(e) => ui::card_note(tr(e)).text_color(gpui::rgb(horizon_theme::glass::DANGER)),
+        Some(e) => ui::card_note(e).text_color(gpui::rgb(horizon_theme::glass::DANGER)),
         None => ui::card_note(about).text_color(white(0.6)),
     };
     div()
@@ -910,7 +915,7 @@ impl Launcher {
 
     /// A switch with its name and note: a `SettingRow` in the glass look, the switch first in
     /// the other.
-    pub(super) fn toggle_row(&self, name: &str, about: String, toggle: Stateful<Div>) -> Div {
+    pub(crate) fn toggle_row(&self, name: &str, about: String, toggle: Stateful<Div>) -> Div {
         let t = self.theme;
         if t.glass {
             return glass_setting_row(name, about, None, toggle.into_any_element());

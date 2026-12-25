@@ -42,7 +42,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
     // Equipment breaks are server notifications, with no local visual RNG.
     game.lan_acting = Some(1);
     let position = Vec3::new(4.5, 100.0, 4.5);
-    game.falling.push(FallingBlock {
+    game.falling.push(Box::new(FallingBlock {
         id: 71,
         state: game
             .pack
@@ -55,6 +55,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         previous: position,
         velocity: Vec3::ZERO,
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         join: Default::default(),
@@ -64,10 +65,13 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         drop_item: false,
         fall_distance: 0.0,
         stuck: Vec3::ZERO,
+        touched_water: false,
         damage: Default::default(),
         saved: None,
-    });
+        size_answer: None,
+    }));
     let entity = game.falling[0].id;
+    let bounds = game.falling[0].bounds();
     let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/helmet_damage.json"
@@ -114,7 +118,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
             game.world.random.set_seed(case["seed"].as_i64().unwrap());
             let source = format!("minecraft:{}", case["source"].as_str().unwrap());
             if path == 0 {
-                game.falling_hurt_player(entity, position, 8.0, &source);
+                game.falling_hurt_player(entity, position, bounds, 8.0, &source);
             } else {
                 // This is the authoritative player path used by /damage. A
                 // position avoids unrelated random-direction knockback draws.
@@ -157,8 +161,8 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         game.armor = [Some(helmet), None, None, None];
         game.apply_equipment();
         game.apply_effect_status();
-        game.falling_hurt_player(entity, position, 8.0, "minecraft:falling_anvil");
-        game.falling_hurt_player(entity, position, 8.0, "minecraft:falling_anvil");
+        game.falling_hurt_player(entity, position, bounds, 8.0, "minecraft:falling_anvil");
+        game.falling_hurt_player(entity, position, bounds, 8.0, "minecraft:falling_anvil");
         assert_eq!(game.armor[0].as_ref().map(|s| s.damage), expected);
         assert_eq!(
             game.player.as_ref().unwrap().health.health(),
@@ -167,7 +171,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         if expected.is_none() {
             // The hit that breaks the helmet still gets its 0.75 reduction;
             // only the next hit compares an unprotected 8 against lastHurt=6.
-            game.falling_hurt_player(entity, position, 8.0, "minecraft:falling_anvil");
+            game.falling_hurt_player(entity, position, bounds, 8.0, "minecraft:falling_anvil");
             assert_eq!(game.player.as_ref().unwrap().health.health(), 12.096_f32);
         }
     }
@@ -192,7 +196,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         )
         .unwrap();
     player.set_health(4.0, true).unwrap();
-    game.falling_hurt_player(entity, position, 8.0, "minecraft:falling_anvil");
+    game.falling_hurt_player(entity, position, bounds, 8.0, "minecraft:falling_anvil");
     assert_eq!(game.player.as_ref().unwrap().health.health(), 18.096_f32);
     assert_eq!(game.player.as_ref().unwrap().health.absorption(), 0.0);
     std::fs::remove_dir_all(scratch).unwrap();

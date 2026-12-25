@@ -36,7 +36,7 @@ AABB.Builder.build	skip:java		builder
 Vec3.dot	port	crates/horizon-core/src/geometry/mod.rs::Vec3::dot	-
 Vec3.add	port	crates/horizon-core/src/geometry/mod.rs::Vec3::add_vector	all three add overloads
 Vec3.distanceToSqr	port	crates/horizon-core/src/geometry/mod.rs::Vec3::distance_squared	both overloads
-Vec3.offsetRandomXZ	port	crates/horizon-world/src/level/removal.rs::jukebox_pop_position	specialised to the 0.7 offset used by the jukebox and composter
+Vec3.offsetRandomXZ	port	crates/horizon-world/src/level/removal.rs::pop_above_position	specialised to the 0.7 offset used by the jukebox and composter
 Vec3.length	port	crates/horizon-core/src/geometry/mod.rs::Vec3::length	-
 Vec3.lengthSqr	port	crates/horizon-core/src/geometry/mod.rs::Vec3::length_squared	-
 Vec3.horizontalDistanceSqr	port	crates/horizon-core/src/geometry/mod.rs::Vec3::horizontal_distance_squared	-
@@ -137,12 +137,12 @@ TrackedWaypoint.Vec3iWaypoint.yawAngleToCamera	port	crates/horizon-client/src/lo
 TrackedWaypoint.Vec3iWaypoint.pitchDirectionToCamera	port	crates/horizon-client/src/locator_bar.rs::View::pitch_direction	-
 Waypoint.addHideAttribute	skip:data		item property for the waypoint item, set in item registration
 Waypoint.Icon.hasData	missing		unsure: LivingEntity.java:798 tracks only entities whose icon has data; lan/waypoints.rs make() has no such gate
-WaypointTransmitter.EntityAzimuthConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Tick::broken	-
-WaypointTransmitter.EntityAzimuthConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Tick::connect	-
-WaypointTransmitter.EntityAzimuthConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Tick::update	-
-WaypointTransmitter.EntityBlockConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Tick::connect	-
-WaypointTransmitter.EntityBlockConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Tick::update	-
-WaypointTransmitter.EntityBlockConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Tick::broken	-
-WaypointTransmitter.EntityChunkConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Tick::connect	-
-WaypointTransmitter.EntityChunkConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Tick::update	-
-WaypointTransmitter.EntityChunkConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Tick::broken	-
+WaypointTransmitter.EntityAzimuthConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Shared::broken	-
+WaypointTransmitter.EntityAzimuthConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Shared::connect	-
+WaypointTransmitter.EntityAzimuthConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Shared::update	-
+WaypointTransmitter.EntityBlockConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Shared::connect	-
+WaypointTransmitter.EntityBlockConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Shared::update	-
+WaypointTransmitter.EntityBlockConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Shared::broken	-
+WaypointTransmitter.EntityChunkConnection.connect	port	crates/horizon-client/src/lan/waypoints.rs::Shared::connect	-
+WaypointTransmitter.EntityChunkConnection.update	port	crates/horizon-client/src/lan/waypoints.rs::Shared::update	-
+WaypointTransmitter.EntityChunkConnection.isBroken	port	crates/horizon-client/src/lan/waypoints.rs::Shared::broken	-

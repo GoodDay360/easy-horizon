@@ -25,14 +25,20 @@ use {
     horizon_platform::world::{
         nbt,
         nbt::{Limits, Tag},
+        session_lock::SessionLock,
+        world_storage::{
+            NATIVE_LEVEL, PRUNE_STAGING as STAGING, require_no_conversion_journal,
+            require_no_dimension_conversion, require_no_prune_transaction,
+        },
     },
 };
 
+mod native;
+#[cfg(test)]
+pub(crate) mod native_tests;
 mod transaction;
 
 const SECTOR: u64 = 4096;
-/// One recoverable region transaction, inside its dimension folder.
-const STAGING: &str = ".horizon-prune";
 /// The decoded bytes read first: `InhabitedTime` comes before the sections in vanilla's and Horizon's
 /// chunks, so most chunks are never decoded in full.
 const PREFIX: usize = 16 * 1024;
@@ -283,10 +289,12 @@ struct Tally {
     before: [u64; 3],
 }
 
-/// The world's spawn chunk from level.dat (`spawn.pos` in 26.3, `SpawnX`/`SpawnZ` before), else 0 0.
-fn spawn_chunk(world: &Path) -> Chunk {
+/// The world's spawn chunk from level.dat (or level.horizon.dat for native worlds; `spawn.pos` in
+/// 26.3+, `SpawnX`/`SpawnZ` before), else 0 0.
+fn spawn_chunk(world: &Path, native: bool) -> Chunk {
     let read = || -> Option<Chunk> {
-        let bytes = fs::read(world.join("level.dat")).ok()?;
+        let level_file = if native { NATIVE_LEVEL } else { "level.dat" };
+        let bytes = fs::read(world.join(level_file)).ok()?;
         let bytes = horizon_platform::world::compression::Compression::Gzip
             .decode(&bytes, Limits::saved().max_bytes)
             .ok()?;
@@ -490,14 +498,31 @@ fn stage(path: &Path, staged: &Path, gone: &Bits) -> io::Result<()> {
 
 /// Finish or roll back interrupted pruning before any server start, even with mode now off.
 pub fn recover(world: &Path) -> Result<(), String> {
-    let folders = recovery_folders(world).map_err(|e| {
+    if !world.try_exists().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    let _session = SessionLock::acquire(world).map_err(|error| error.to_string())?;
+    recover_locked(world)
+}
+
+fn recover_locked(world: &Path) -> Result<(), String> {
+    require_no_conversion_journal(world).map_err(|e| format!("{e}; the world was not opened"))?;
+    let native = horizon_platform::world::world_storage::is_native(world);
+    let folders = recovery_folders(world, native).map_err(|e| {
         format!(
             "Cannot discover pending chunk-prune recovery in {}: {e}; the world was not opened",
             world.display()
         )
     })?;
     for folder in folders {
-        transaction::recover(&folder).map_err(|e| {
+        require_no_dimension_conversion(&folder)
+            .map_err(|e| format!("{e}; the world was not opened"))?;
+        let result = if native {
+            require_no_prune_transaction(&folder)
+        } else {
+            transaction::recover(&folder)
+        };
+        result.map_err(|e| {
             format!(
                 "Chunk-prune recovery in {} failed: {e}; the world was not opened",
                 folder.display()
@@ -508,29 +533,25 @@ pub fn recover(world: &Path) -> Result<(), String> {
 }
 
 /// Unlike the best-effort scan, recovery must not silently omit an unreadable dimension.
-fn recovery_folders(world: &Path) -> io::Result<Vec<PathBuf>> {
+fn recovery_folders(world: &Path, native: bool) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for folder in [world.to_owned(), world.join("DIM-1"), world.join("DIM1")] {
         if folder.try_exists()? {
             out.push(folder);
         }
     }
-    let namespaces = match fs::read_dir(world.join("dimensions")) {
+    let dimensions_root = world.join("dimensions");
+    let namespaces = match fs::read_dir(&dimensions_root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(e),
     };
     for namespace in namespaces {
-        let namespace = namespace?.path();
-        if !namespace.metadata()?.is_dir() {
+        let entry = namespace?;
+        if !entry.file_type()?.is_dir() {
             continue;
         }
-        for entry in fs::read_dir(namespace)? {
-            let folder = entry?.path();
-            if folder.metadata()?.is_dir() {
-                out.push(folder);
-            }
-        }
+        transaction::collect_recovery_dimensions(&entry.path(), 0, native, &mut out)?;
     }
     Ok(out)
 }
@@ -541,20 +562,34 @@ pub struct Outcome {
     pub summary: String,
 }
 
-/// Scans the world and, with `delete`, prunes it. The game must not be running when `delete` is set.
+/// Scans the world and, with `delete`, prunes it. The game must not be running when `delete` is set
+/// (or during a dry run on native chunk storage).
 pub fn run(
     world: &Path,
     settings: &Settings,
     delete: bool,
     threads: usize,
 ) -> Result<Outcome, String> {
+    let exists = world.try_exists().map_err(|error| error.to_string())?;
+    let native = horizon_platform::world::world_storage::is_native(world);
+    let _session = if exists && delete {
+        Some(SessionLock::acquire(world).map_err(|error| error.to_string())?)
+    } else if exists && native {
+        SessionLock::acquire_existing(world).map_err(|error| error.to_string())?
+    } else {
+        None
+    };
+    require_no_conversion_journal(world).map_err(|error| error.to_string())?;
     if delete {
-        recover(world)?;
+        recover_locked(world)?;
+    }
+    if native {
+        return native::run_native(world, settings, delete, threads);
     }
     let started = std::time::Instant::now();
     let mut notes = Vec::new();
     let keep = listed(world, &settings.keep_files, &mut notes)?;
-    let spawn = spawn_chunk(world);
+    let spawn = spawn_chunk(world, false);
     let mut dims: Vec<Dimension> = Vec::new();
     for (id, folder, center) in dimensions(world, spawn) {
         let files = region_files(&folder.join("region"));
@@ -823,7 +858,7 @@ pub(crate) mod tests {
         horizon_platform::world::compression::Compression, horizon_platform::world::nbt::NamedTag,
     };
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("horizon-prune-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -831,7 +866,7 @@ pub(crate) mod tests {
     }
 
     /// A chunk as vanilla saves it, with `filler` bytes of sections before or after InhabitedTime.
-    fn chunk(c: Chunk, ticks: Option<i64>, filler: usize, late: bool) -> ChunkRecord {
+    pub(super) fn chunk(c: Chunk, ticks: Option<i64>, filler: usize, late: bool) -> ChunkRecord {
         let mut entries: Vec<(&str, Tag)> = vec![
             ("DataVersion", Tag::Int(4700)),
             ("xPos", Tag::Int(c.0)),
@@ -868,7 +903,7 @@ pub(crate) mod tests {
         ChunkRecord::from_nbt(&root, Compression::Zlib, 1_700_000_000, Limits::saved()).unwrap()
     }
 
-    fn write_region(path: &Path, chunks: &[(Chunk, ChunkRecord)]) {
+    pub(super) fn write_region(path: &Path, chunks: &[(Chunk, ChunkRecord)]) {
         let mut w = RegionWriter::create(path).unwrap();
         for (c, r) in chunks {
             w.write(ChunkPos::new(c.0, c.1), r).unwrap();
@@ -896,6 +931,72 @@ pub(crate) mod tests {
             spawn_radius: radius,
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn conversion_journal_is_refused_by_prune_recovery() {
+        for with_native_marker in [false, true] {
+            let suffix = if with_native_marker {
+                "journal-native"
+            } else {
+                "journal-anvil"
+            };
+            let (dir, ow) = world(suffix);
+            let world = dir.join("world");
+            interrupted_transaction(&ow, 8);
+            let before = region_snapshot(&ow);
+            if with_native_marker {
+                fs::write(
+                    world.join(horizon_platform::world::world_storage::NATIVE_LEVEL),
+                    b"native",
+                )
+                .unwrap();
+            }
+            fs::write(
+                world.join(horizon_platform::world::world_storage::CONVERT_JOURNAL),
+                b"native\n",
+            )
+            .unwrap();
+            let error = recover(&world).unwrap_err();
+            assert!(error.contains("re-run the conversion"), "{error}");
+            assert!(error.contains("world was not opened"), "{error}");
+            assert!(ow.join(STAGING).join("journal.json").is_file());
+            assert_eq!(region_snapshot(&ow), before);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_startup_refuses_pending_prune_recovery() {
+        let world = temp("native-pending-prune");
+        fs::write(
+            world.join(horizon_platform::world::world_storage::NATIVE_LEVEL),
+            b"native",
+        )
+        .unwrap();
+        recover(&world).unwrap();
+        let staging = world.join("DIM-1").join(STAGING);
+        fs::create_dir_all(&staging).unwrap();
+        let error = recover(&world).unwrap_err();
+        assert!(
+            error.contains("finish pending chunk-prune recovery"),
+            "{error}"
+        );
+        assert!(staging.is_dir());
+        fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn deleting_prune_refuses_an_open_world() {
+        let world = temp("open-prune");
+        let session = SessionLock::acquire(&world).unwrap();
+        assert!(run(&world, &settings(0), false, 1).is_ok());
+        assert!(
+            matches!(run(&world, &settings(0), true, 1), Err(error) if error.contains("already open"))
+        );
+        drop(session);
+        assert!(run(&world, &settings(0), true, 1).is_ok());
+        fs::remove_dir_all(world).unwrap();
     }
 
     #[test]
@@ -1086,14 +1187,14 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    fn region_snapshot(folder: &Path) -> Vec<Option<Vec<u8>>> {
+    pub(super) fn region_snapshot(folder: &Path) -> Vec<Option<Vec<u8>>> {
         KINDS
             .iter()
             .map(|k| fs::read(folder.join(k).join("r.2.0.mca")).ok())
             .collect()
     }
 
-    fn interrupted_transaction(folder: &Path, stop: usize) {
+    pub(super) fn interrupted_transaction(folder: &Path, stop: usize) {
         let mut gone = Bits::default();
         gone.set(slot((85, 5))); // Deletes the sole POI record, replaces the other two files.
         let mut step = 0;
@@ -1351,8 +1452,8 @@ pub(crate) mod tests {
             Compression::Gzip.encode(&bytes).unwrap(),
         )
         .unwrap();
-        assert_eq!(spawn_chunk(&dir), (81, -3));
-        assert_eq!(spawn_chunk(&dir.join("missing")), (0, 0));
+        assert_eq!(spawn_chunk(&dir, false), (81, -3));
+        assert_eq!(spawn_chunk(&dir.join("missing"), false), (0, 0));
         let _ = fs::remove_dir_all(dir);
     }
 }

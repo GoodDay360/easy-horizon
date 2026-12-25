@@ -342,27 +342,76 @@ const TEST_READ: wgpu::BufferUsages = if cfg!(test) {
 };
 
 /// What a frame's pass works from.
+#[derive(Clone, Copy)]
 pub(super) struct FrameInputs<'a> {
-    pub camera: DVec3,
+    pub(super) camera: DVec3,
     /// The level's lowest block y and its height in sections.
-    pub min_y: i32,
-    pub sections: i32,
+    pub(super) min_y: i32,
+    pub(super) sections: i32,
     /// The render distance in columns, as the walk takes it.
-    pub radius: i32,
+    pub(super) radius: i32,
     /// The frustum the walk culls with (a GPU frame has no water mirror).
-    pub frustum: &'a Frustum,
+    pub(super) frustum: &'a Frustum,
     /// The cave-culling graph, while cave culling runs and has one
     /// (`Occlusion::reach`); `None`: every section counts as reached.
-    pub reach: Option<Reach<'a>>,
+    pub(super) reach: Option<Reach<'a>>,
     /// The eye (`view::projection_center`), while solid quads facing away
     /// from it are left out (`sides_on`); `None`: every solid quad is drawn. A
     /// GPU frame has no water mirror, whose eye below would see more of them.
-    pub eye: Option<Vec3>,
+    pub(super) eye: Option<Vec3>,
     /// The world pass's view projection (gfx.rs `globals.view_proj`), and
     /// whether occlusion culling is on: frames that can run its test then
     /// do, by its gate (`GpuCulling::occluding`).
-    pub view_proj: Mat4,
-    pub occlude: bool,
+    pub(super) view_proj: Mat4,
+    pub(super) occlude: bool,
+}
+
+impl<'a> FrameInputs<'a> {
+    pub(super) fn new(
+        camera: DVec3,
+        min_y: i32,
+        sections: i32,
+        radius: i32,
+        frustum: &'a Frustum,
+    ) -> Self {
+        Self {
+            camera,
+            min_y,
+            sections,
+            radius,
+            frustum,
+            reach: None,
+            eye: None,
+            view_proj: Mat4::IDENTITY,
+            occlude: false,
+        }
+    }
+
+    pub(super) fn with_reach(mut self, reach: Option<Reach<'a>>) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    pub(super) fn with_eye(mut self, eye: Option<Vec3>) -> Self {
+        self.eye = eye;
+        self
+    }
+
+    pub(super) fn with_view_proj(mut self, view_proj: Mat4) -> Self {
+        self.view_proj = view_proj;
+        self
+    }
+
+    pub(super) fn with_occlude(mut self, occlude: bool) -> Self {
+        self.occlude = occlude;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_camera(mut self, camera: DVec3) -> Self {
+        self.camera = camera;
+        self
+    }
 }
 
 /// What `GpuCulling::prepare` made of a frame.
@@ -443,7 +492,7 @@ fn tables(input: &FrameInputs<'_>, words: &mut Vec<u32>) -> Option<Params> {
             .map(|&o| f64::from(f32::from_bits(o)).abs());
         sizes.fold(0.0, f64::max) + 24.0
     });
-    let planes = input.frustum.planes.map(|p| {
+    let planes = input.frustum.planes().map(|p| {
         if p.is_finite() {
             p.as_dvec4()
         } else {
@@ -577,6 +626,8 @@ pub(super) fn offer(
 struct Grown {
     buffer: wgpu::Buffer,
     bytes: u64,
+    /// The size `new` made: what `reset` gives back (#19332).
+    start: u64,
     label: &'static str,
     usage: wgpu::BufferUsages,
 }
@@ -591,9 +642,23 @@ impl Grown {
         Some(Self {
             buffer: try_create(device, label, bytes, usage)?,
             bytes,
+            start: bytes,
             label,
             usage,
         })
+    }
+    /// Back to the size `new` made, for a world that left (#19332): `false` where the
+    /// device has no room for it, the grown buffer kept.
+    fn reset(&mut self, device: &wgpu::Device) -> bool {
+        if self.bytes <= self.start {
+            return true;
+        }
+        let Some(buffer) = try_create(device, self.label, self.start, self.usage) else {
+            return false;
+        };
+        self.buffer = buffer;
+        self.bytes = self.start;
+        true
     }
     /// Room for `bytes`, in a power of two within the device's limits:
     /// `Some(true)` when the buffer was made anew (its contents lost), `None`
@@ -753,10 +818,25 @@ impl Records {
         self.records.clear();
         self.free.clear();
         self.first_free = 0;
-        self.dirty = Vec::new();
+        self.dirty.clear();
         self.all_dirty = false;
         self.page_sections.clear();
         self.fading = 0;
+    }
+    /// A world left (`Renderer::release_world_memory`): as `clear`, and the tables a
+    /// world grew give their room back (#19332).
+    pub fn release(&mut self) {
+        self.clear();
+        self.shrink_to_fit();
+    }
+    /// Gives back the capacity a larger view grew the tables to but the
+    /// records that left no longer use (`Renderer::release_settled_memory`,
+    /// #19332): live records keep their ids.
+    pub fn shrink_to_fit(&mut self) {
+        self.records.shrink_to_fit();
+        self.free.shrink_to_fit();
+        self.page_sections.shrink_to_fit();
+        self.dirty.shrink_to_fit();
     }
     /// The sections with a record.
     #[cfg(any(test, debug_assertions))]
@@ -794,7 +874,7 @@ impl Records {
         }
         if self.dirty.len() >= DIRTY_LIMIT {
             self.all_dirty = true;
-            self.dirty = Vec::new();
+            self.dirty.clear();
         } else {
             self.dirty.push(id);
         }
@@ -829,6 +909,11 @@ impl Fades {
     /// Every end goes; `fade_ms` stays.
     pub fn clear(&mut self) {
         self.due.clear();
+    }
+    /// As `clear`, the heap a world filled giving its room back (#19332).
+    pub fn release(&mut self) {
+        self.clear();
+        self.due.shrink_to_fit();
     }
     /// The sections an end is waited for.
     #[cfg(debug_assertions)]
@@ -889,6 +974,35 @@ struct BoxTest {
     phase2: [wgpu::ComputePipeline; 3],
 }
 
+/// GPU culling's compute stages write their workgroup memory before they read it. Vulkan leaves
+/// the zeroing WGSL asks for to the driver, and AMD's compiler for GCN 5 does it in every
+/// wave of a workgroup with no barrier after it: among 256 lanes, four waves there, a late
+/// wave can erase what an earlier one stored. The scan then counts wrong, and
+/// draws can come from slots no section filled this frame (#27799).
+const WORKGROUP_WRITTEN_FIRST: wgpu::PipelineCompilationOptions<'static> =
+    wgpu::PipelineCompilationOptions {
+        constants: &[],
+        zero_initialize_workgroup_memory: false,
+    };
+
+fn with_subgroups(source: &str, subgroups: bool) -> String {
+    if !subgroups {
+        return source.to_owned();
+    }
+    // The scan needs prefixes in local invocation order. WGSL does not require
+    // subgroup lanes to be contiguous or in that order. Only reduce the unordered
+    // statistics here, with the first active lane contributing each subgroup.
+    source.replace(
+        "add_counts(quads, hidden_one, hidden_quads);",
+        r#"let sq = subgroupAdd(quads);
+    let sh = subgroupAdd(hidden_one);
+    let shq = subgroupAdd(hidden_quads);
+    if subgroupExclusiveAdd(1u) == 0u {
+        add_counts(sq, sh, shq);
+    }"#,
+    )
+}
+
 impl BoxTest {
     /// `occlusion`: either the world pass's colour format (`Early` raster fallback)
     /// or `Cull`'s Hi-Z read layout (`Compute` Hi-Z). `None` when the device fails
@@ -897,6 +1011,8 @@ impl BoxTest {
         device: &wgpu::Device,
         occlusion: OcclusionTest<'_>,
         compute: &wgpu::BindGroupLayout,
+        source: &str,
+        occlusion_source: &str,
     ) -> Option<Self> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -931,11 +1047,10 @@ impl BoxTest {
                         entry(12, S::COMPUTE, storage(true)),
                     ],
                 });
-                let source = [
-                    include_str!("gpu_culling.wgsl"),
-                    include_str!("gpu_occlusion.wgsl"),
-                ]
-                .concat();
+                let source = with_subgroups(
+                    &[source, occlusion_source].concat(),
+                    device.features().contains(wgpu::Features::SUBGROUP),
+                );
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GPU culling Hi-Z test"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -974,12 +1089,15 @@ impl BoxTest {
                         entry(12, S::VERTEX, storage(true)),
                     ],
                 });
-                let source = [
-                    include_str!("gpu_culling.wgsl"),
-                    include_str!("gpu_occlusion.wgsl"),
-                    EARLY_FS_BOX,
-                ]
-                .concat();
+                let base_source = [source, occlusion_source, EARLY_FS_BOX].concat();
+                let box_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("GPU culling occlusion test boxes"),
+                    source: wgpu::ShaderSource::Wgsl(base_source.as_str().into()),
+                });
+                let source = with_subgroups(
+                    &base_source,
+                    device.features().contains(wgpu::Features::SUBGROUP),
+                );
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GPU culling occlusion test"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -996,7 +1114,7 @@ impl BoxTest {
                     label: Some("GPU culling occlusion test"),
                     layout: Some(&box_layout),
                     vertex: wgpu::VertexState {
-                        module: &module,
+                        module: &box_module,
                         entry_point: Some("vs_box"),
                         compilation_options: Default::default(),
                         buffers: &[],
@@ -1014,7 +1132,7 @@ impl BoxTest {
                     }),
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &module,
+                        module: &box_module,
                         entry_point: Some("fs_box"),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -1035,7 +1153,7 @@ impl BoxTest {
                 layout: Some(&compute_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: WORKGROUP_WRITTEN_FIRST,
                 cache: None,
             })
         });
@@ -1058,17 +1176,32 @@ impl BoxTest {
     /// Its bind group: the parameters, then the test list (`counts`), the
     /// origins, the stamps (`runs`) and the records.
     fn bind(&self, device: &wgpu::Device, buffers: [&wgpu::Buffer; 5]) -> wgpu::BindGroup {
-        let entries = [0, 9, 10, 11, 12]
-            .into_iter()
-            .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            });
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffers[0].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: buffers[1].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: buffers[2].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: buffers[3].as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: buffers[4].as_entire_binding(),
+            },
+        ];
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("GPU culling occlusion test"),
             layout: &self.layout,
-            entries: &entries.collect::<Vec<_>>(),
+            entries: &entries,
         })
     }
 }
@@ -1145,6 +1278,20 @@ impl GpuCulling {
     }
 
     fn create(device: &wgpu::Device, test: Option<OcclusionTest<'_>>) -> Option<Self> {
+        Self::create_with_shaders(
+            device,
+            test,
+            include_str!("gpu_culling.wgsl"),
+            include_str!("gpu_occlusion.wgsl"),
+        )
+    }
+
+    fn create_with_shaders(
+        device: &wgpu::Device,
+        test: Option<OcclusionTest<'_>>,
+        source: &str,
+        occlusion_source: &str,
+    ) -> Option<Self> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -1176,7 +1323,7 @@ impl GpuCulling {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GPU culling"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_culling.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU culling"),
@@ -1189,7 +1336,7 @@ impl GpuCulling {
                 layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: WORKGROUP_WRITTEN_FIRST,
                 cache: None,
             })
         });
@@ -1200,7 +1347,9 @@ impl GpuCulling {
             log::warn!("Horizon renderer: GPU culling unavailable ({e})");
             return None;
         }
-        let test = test.and_then(|occlusion| BoxTest::new(device, occlusion, &layout));
+        let test = test.and_then(|occlusion| {
+            BoxTest::new(device, occlusion, &layout, source, occlusion_source)
+        });
         use wgpu::BufferUsages as U;
         let readbacks = (0..READBACKS)
             .map(|_| {
@@ -1721,6 +1870,40 @@ impl GpuCulling {
     pub fn forget(&mut self) {
         self.records.all_dirty = true;
     }
+    /// A world left (`Renderer::release_world_memory`): its records, fades and the
+    /// buffers and lists they grew give their room back, and the next world's frame
+    /// binds them anew (#19332).
+    pub fn release(&mut self, device: &wgpu::Device) {
+        self.group = None;
+        if let Some(test) = &mut self.test {
+            test.group = None;
+        }
+        for buffer in [
+            &mut self.sections,
+            &mut self.tables,
+            &mut self.updates,
+            &mut self.counts,
+            &mut self.draws,
+            &mut self.origins,
+            &mut self.runs,
+            &mut self.reach,
+        ] {
+            buffer.reset(device);
+        }
+        self.reach_generation = None;
+        self.records.release();
+        self.fades.release();
+        self.pages.clear();
+        self.pages.shrink_to_fit();
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        self.words.clear();
+        self.words.shrink_to_fit();
+        self.ids = 0;
+        self.n_updates = 0;
+        self.pass_pages = 0;
+        self.hidden = None;
+    }
     pub fn submitted(&mut self) -> Option<impl FnOnce() + Send + 'static> {
         let i = self.current.take()?;
         let r = &self.readbacks[i];
@@ -1875,17 +2058,7 @@ mod tests {
     /// A frame of the overworld's 24 sections, cave culling off, every solid
     /// quad drawn.
     fn inputs(camera: DVec3, radius: i32, frustum: &Frustum) -> FrameInputs<'_> {
-        FrameInputs {
-            camera,
-            min_y: crate::chunk::MIN_Y,
-            sections: 24,
-            radius,
-            frustum,
-            reach: None,
-            eye: None,
-            view_proj: Mat4::IDENTITY,
-            occlude: false,
-        }
+        FrameInputs::new(camera, crate::chunk::MIN_Y, 24, radius, frustum)
     }
 
     /// The frustum `draw_frame` culls with for the view and projection `m`, and
@@ -1893,7 +2066,7 @@ mod tests {
     fn through(m: Mat4) -> (Frustum, Vec3) {
         let eye = super::super::view::projection_center(m).expect("a perspective");
         let planes = super::super::frustum(m);
-        (Frustum { planes }, eye)
+        (Frustum::new(planes), eye)
     }
 
     /// A view as `draw_frame` builds one, looking `yaw` and `pitch` out to
@@ -2076,6 +2249,7 @@ mod tests {
                 &naga::back::hlsl::Options::default(),
                 &naga::back::hlsl::PipelineOptions {
                     entry_point: Some((stage, entry.to_owned())),
+                    multisampled: false,
                 },
             )
             .write(&module, &info, None)
@@ -2108,13 +2282,22 @@ mod tests {
             return;
         };
         if !crate::gfx::test_gpu::supports_depth_load(&adapter) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return;
         }
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wgpu::Features::SUBGROUP,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         if !super::super::cull::compute_hiz_supported(&adapter, &device)
             || device.limits().max_storage_buffers_per_shader_stage < 8
         {
-            eprintln!("skipped: adapter lacks compute Hi-Z or 8 compute storage buffers");
+            super::super::test_gpu::skip_or_fail("lacks compute Hi-Z or 8 compute storage buffers");
             return;
         }
         let mut cull = super::super::cull::Cull::try_new(
@@ -2126,7 +2309,7 @@ mod tests {
         let hiz_layout = cull
             .hiz_read_layout()
             .expect("Compute cull must expose hiz_read_layout");
-        let mut gpu = GpuCulling::new_hiz(&device, hiz_layout)
+        let mut gpu = permuted_scan(&device, Some(OcclusionTest::Hiz(hiz_layout)))
             .expect("GpuCulling::new_hiz must succeed on qualifying adapter");
         assert!(gpu.uses_hiz());
 
@@ -2185,6 +2368,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
 
@@ -2194,32 +2378,31 @@ mod tests {
         // Three sections all in frustum and neither near nor big:
         // - (2, 0, -5): right half behind wall (max_z ~ 0.00060 < 0.001) -> occluded
         // - (1, 0, -3): right half in front of wall (max_z ~ 0.00142 > 0.001) -> visible
-        // - (-3, 0, -5): left half over sky (0.0) -> visible
+        // - (-2, 0, -3): left half over sky (0.0) -> visible
         let occluded_id = gpu
             .records
             .insert(Record::new((2, 0, -5), 0, 0, 16, section_box));
         let front_id = gpu
             .records
             .insert(Record::new((1, 0, -3), 0, 256, 16, section_box));
+        // Put both visible draws on page 0 in band 0, across the 64-ID
+        // block boundary so scan2 must preserve their order.
+        for _ in 2..64 {
+            gpu.records
+                .insert(Record::new((0, 0, 5), 0, 0, 16, section_box));
+        }
         let sky_id = gpu
             .records
-            .insert(Record::new((-3, 0, -5), 0, 512, 16, section_box));
+            .insert(Record::new((-2, 0, -3), 0, 512, 16, section_box));
+        gpu.records.remove_all(2..64);
 
         let mut uploads = Uploads::new(&device);
         let queue_wrap = Queue::new(queue, false);
         cull.bind_depth(&device, &depth);
         let mut encoder = device.create_command_encoder(&Default::default());
-        let input = FrameInputs {
-            camera: DVec3::new(0.0, 8.0, 0.0),
-            min_y: 0,
-            sections: 16,
-            radius: 8,
-            frustum: &frustum,
-            reach: None,
-            eye: None,
-            view_proj: proj,
-            occlude: true,
-        };
+        let input = FrameInputs::new(DVec3::new(0.0, 8.0, 0.0), 0, 16, 8, &frustum)
+            .with_view_proj(proj)
+            .with_occlude(true);
         let prepared = gpu.prepare(
             &device,
             &queue_wrap,
@@ -2300,9 +2483,7 @@ mod tests {
                 emitted.push((d[4], d[3]));
             }
         }
-        emitted.sort_unstable();
-        let mut expected = [(front_id, 256), (sky_id, 512)];
-        expected.sort_unstable();
+        let expected = [(front_id, 256), (sky_id, 512)];
         assert_eq!(
             emitted.as_slice(),
             expected.as_slice(),
@@ -2859,10 +3040,14 @@ mod tests {
                 (Vec3::new(0.5, f32::NAN, -0.25), false),
                 (Vec3::NEG_INFINITY, true),
             ] {
-                let input = FrameInputs {
-                    eye: Some(eye),
-                    ..inputs(DVec3::new(x, 64.5, z), radius, &frustum)
-                };
+                let input = FrameInputs::new(
+                    DVec3::new(x, 64.5, z),
+                    crate::chunk::MIN_Y,
+                    24,
+                    radius,
+                    &frustum,
+                )
+                .with_eye(Some(eye));
                 assert_eq!(tables(&input, &mut words).is_some(), fits, "eye {eye}");
             }
         }
@@ -2925,7 +3110,9 @@ mod tests {
             };
             if case == 9 {
                 // Not finite: it rejects nothing, as in `intersects`.
-                frustum.planes[3] = Vec4::NAN;
+                let mut planes = frustum.planes();
+                planes[3] = Vec4::NAN;
+                frustum = Frustum::new(planes);
             }
             let rows = if ahead { 3..6 } else { 0..24 };
             // Each section's value is its record's box.
@@ -2952,10 +3139,8 @@ mod tests {
                     inside += usize::from(frustum.contains(min, top + Vec3::splat(16.0)));
                 }
             }
-            let input = FrameInputs {
-                eye: Some(eye),
-                ..inputs(camera, radius, &frustum)
-            };
+            let input = FrameInputs::new(camera, crate::chunk::MIN_Y, 24, radius, &frustum)
+                .with_eye(Some(eye));
             let mut params =
                 tables(&input, &mut words).unwrap_or_else(|| panic!("case {case}: the planes fit"));
             params.pages = 1;
@@ -2964,7 +3149,7 @@ mod tests {
             // Every term rounds up: at least the plane's component times its
             // origin or box end, which f64 holds exactly.
             let n = nx + ny + nz;
-            let planes = frustum.planes.iter().enumerate();
+            let planes = frustum.planes().into_iter().enumerate();
             for (j, p) in planes.filter(|(_, p)| p.is_finite()) {
                 for i in 0..n {
                     let axis = usize::from(i >= nx) + usize::from(i >= nx + ny);
@@ -3096,9 +3281,7 @@ mod tests {
                 }));
                 let plane = normal.extend(-normal.dot(corner)).as_vec4();
                 let plane = plane / plane.truncate().length();
-                let frustum = Frustum {
-                    planes: [plane, Vec4::W, Vec4::W, Vec4::W, Vec4::W, Vec4::W],
-                };
+                let frustum = Frustum::new([plane, Vec4::W, Vec4::W, Vec4::W, Vec4::W, Vec4::W]);
                 let walk_keeps = |t: f64| {
                     let camera = base + normal * t;
                     let o = origin(camera, low).as_vec3();
@@ -3167,8 +3350,9 @@ mod tests {
     fn device(adapter: &wgpu::Adapter, name: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         let needed =
             wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::INDIRECT_FIRST_INSTANCE;
-        let timing = adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY
+        let optional = adapter.features()
+            & (wgpu::Features::SUBGROUP
+                | wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                 | wgpu::Features::SHADER_EARLY_DEPTH_TEST);
@@ -3179,7 +3363,7 @@ mod tests {
         }
         eprintln!("GPU culling on {} ({name})", adapter.get_info().name);
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed | timing,
+            required_features: needed | optional,
             ..Default::default()
         }))
         .ok()
@@ -3187,7 +3371,7 @@ mod tests {
 
     /// `test` on each device here that draws counts with first instances
     /// (`test_gpu::each_adapter`).
-    fn on_each_device(test: impl Fn(&wgpu::Device, &Queue)) {
+    fn on_each_device(mut test: impl FnMut(&wgpu::Device, &Queue)) {
         let mut tested = false;
         for (adapter, name) in crate::gfx::test_gpu::each_adapter() {
             if let Some((device, queue)) = device(&adapter, name) {
@@ -3196,7 +3380,7 @@ mod tests {
             }
         }
         if !tested {
-            eprintln!("no GPU with indirect count draws: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no GPU with indirect count draws");
         }
     }
 
@@ -3248,6 +3432,21 @@ mod tests {
         on_each_device(draws_match);
     }
 
+    fn permuted_scan(device: &wgpu::Device, test: Option<OcclusionTest<'_>>) -> Option<GpuCulling> {
+        // Model a GPU with adjacent local invocation IDs exchanged within
+        // each subgroup. All 256 blocks still participate, in a different
+        // order from the hardware lanes. The draw order must stay the same.
+        let swap = |source: &str| {
+            source.replace("scan_page(group.x, lane,", "scan_page(group.x, lane ^ 1u,")
+        };
+        GpuCulling::create_with_shaders(
+            device,
+            test,
+            &swap(include_str!("gpu_culling.wgsl")),
+            &swap(include_str!("gpu_occlusion.wgsl")),
+        )
+    }
+
     fn draws_match(device: &wgpu::Device, queue: &Queue) {
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         // The flags have their own sequence: the cases are otherwise as before.
@@ -3255,7 +3454,7 @@ mod tests {
         // So have the sections' buckets and whether a frame has an eye.
         let mut shapes = Rng(0x3C6E_F372_FE94_F82B);
         let (min_y, height) = (-64, 24);
-        let mut gpu = GpuCulling::new(device, None).expect("the pass");
+        let mut gpu = permuted_scan(device, None).expect("the pass");
         let mut uploads = Uploads::new(device);
         let mut held: BTreeMap<u32, (Placed, Sides)> = BTreeMap::new();
         // Fading sections the frustum and the graph keep, left to the CPU.
@@ -3301,7 +3500,9 @@ mod tests {
             }
             let (mut frustum, center) = view(&mut rng);
             if case == 9 {
-                frustum.planes[rng.below(6) as usize] = Vec4::NAN;
+                let mut planes = frustum.planes();
+                planes[rng.below(6) as usize] = Vec4::NAN;
+                frustum = Frustum::new(planes);
             }
             // The eye in two cases of three, the view's own (`projection_center`).
             let eye = if at_edge {
@@ -3428,24 +3629,14 @@ mod tests {
                 t.begin(device, queue);
             }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let input = FrameInputs {
-                camera,
-                min_y,
-                sections: height,
-                radius,
-                frustum: &frustum,
-                reach,
-                eye,
-                view_proj: Mat4::IDENTITY,
-                occlude: false,
-            };
+            let input = FrameInputs::new(camera, min_y, height, radius, &frustum)
+                .with_reach(reach)
+                .with_eye(eye)
+                .with_occlude(false);
             if case == 7 {
                 // Planes past the integers: the CPU draws that frame, nothing is
                 // written, and the records that changed wait for the next.
-                let up = FrameInputs {
-                    camera: camera + DVec3::Y * 2.0e7,
-                    ..input
-                };
+                let up = input.with_camera(camera + DVec3::Y * 2.0e7);
                 let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &up, None);
                 assert_eq!(prepared, Prepared::Cpu, "case 7");
                 assert!(gpu.records.all_dirty || !gpu.records.dirty.is_empty());
@@ -3621,6 +3812,7 @@ mod tests {
     #[test]
     fn detail_times_both_phases_and_leaves_the_draws_alone() {
         let _gpu = crate::gfx::test_gpu::lock();
+        let mut timed = false;
         on_each_device(|device, queue| {
             let mut rng = Rng(0x1F83_D9AB_FB41_BD6B);
             let (frustum, _) = view(&mut rng);
@@ -3644,6 +3836,7 @@ mod tests {
                 eprintln!("no timestamps or early depth test: skipped");
                 return;
             };
+            timed = true;
             t.set_detail(true);
             let run = |timing: &mut Option<PassTiming>| {
                 let mut gpu = GpuCulling::new(device, Some(wgpu::TextureFormat::Rgba8Unorm))
@@ -3658,17 +3851,8 @@ mod tests {
                         t.begin(device, queue);
                     }
                     let mut encoder = device.create_command_encoder(&Default::default());
-                    let input = FrameInputs {
-                        camera: DVec3::new(0.5, 70.0, 0.5),
-                        min_y: -64,
-                        sections: 24,
-                        radius: 5,
-                        frustum: &frustum,
-                        reach: None,
-                        eye: None,
-                        view_proj: Mat4::IDENTITY,
-                        occlude: true,
-                    };
+                    let input = FrameInputs::new(DVec3::new(0.5, 70.0, 0.5), -64, 24, 5, &frustum)
+                        .with_occlude(true);
                     let prepared = gpu.prepare(
                         device,
                         queue,
@@ -3723,6 +3907,10 @@ mod tests {
                 "{passes:?}"
             );
         });
+        crate::gfx::test_gpu::require_any_tested(
+            timed,
+            "no GPU with timestamps and early depth test",
+        );
     }
 
     /// The statistics come back with their frame, in place and from the submit
@@ -3748,6 +3936,7 @@ mod tests {
                     let after = gpu.submitted().map(|g| Box::new(g) as AfterSubmit);
                     let sent = after.is_some();
                     let job = Job {
+                        head: Vec::new(),
                         encoder,
                         surface: None,
                         after,
@@ -3920,6 +4109,7 @@ struct Quad {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let pixels = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3934,9 +4124,7 @@ struct Quad {
         // the distance, and draws all their quads. The second, from another
         // camera in the same column, keeps those in its view: fewer, and draws
         // those of their quads that can face its eye.
-        let all = Frustum {
-            planes: [Vec4::W; 6],
-        };
+        let all = Frustum::new([Vec4::W; 6]);
         let lens = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
         let (ahead, eye) = through(lens * crate::camera::view_matrix(0.0, 0.0));
         let frames = [
@@ -3957,17 +4145,7 @@ struct Quad {
                 }
             }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let input = FrameInputs {
-                camera,
-                min_y,
-                sections: levels,
-                radius,
-                frustum,
-                reach: None,
-                eye,
-                view_proj: Mat4::IDENTITY,
-                occlude: false,
-            };
+            let input = FrameInputs::new(camera, min_y, levels, radius, frustum).with_eye(eye);
             let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &input, None);
             assert_eq!(prepared, Prepared::Gpu, "frame {frame}");
             let mut params = tables(&input, &mut words).expect("the planes fit");
@@ -4032,6 +4210,137 @@ struct Quad {
             for (p, (got, want)) in got.chunks(4).zip(&expected).enumerate() {
                 let (i, q) = (p / row * 16 + p % row / 4, p % 4);
                 assert_eq!(got, want, "frame {frame}, section {i}, quad {q}");
+            }
+        }
+    }
+
+    /// A world that left gives its memory back (#19332): `release` returns the buffers the
+    /// pass grew to the sizes `new` made, leaves the records, fades and per-frame lists
+    /// empty, and the pass takes a record again afterwards.
+    #[test]
+    fn a_world_that_left_gives_its_buffers_back() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        on_each_device(|device, _queue| {
+            let mut gpu = GpuCulling::new(device, None).expect("the pass");
+            let (sections, updates) = (gpu.sections.bytes, gpu.updates.bytes);
+            // A world's peak: buffers grown past the sizes they were made at.
+            assert_eq!(gpu.sections.reserve(device, sections * 8), Some(true));
+            assert_eq!(gpu.updates.reserve(device, updates * 8), Some(true));
+            let end = std::time::Instant::now();
+            gpu.records.insert(Record::new((1, 2, 3), 0, 0, 4, 0));
+            gpu.fades.push(end, (1, 2, 3));
+            gpu.pages.push((0, 0, 4));
+            gpu.words.extend([0, 4]);
+            gpu.release(device);
+            assert_eq!(gpu.sections.bytes, sections, "the sections' buffer's size");
+            assert_eq!(gpu.updates.bytes, updates, "the updates' buffer's size");
+            assert_eq!(gpu.records.ids(), 0, "no records");
+            assert!(gpu.fades.due.is_empty(), "no fades");
+            assert!(
+                gpu.pages.is_empty() && gpu.words.is_empty(),
+                "no per-frame lists"
+            );
+            // The next world's sections take ids from the start again.
+            assert_eq!(gpu.records.insert(Record::new((0, 0, 0), 0, 0, 4, 0)), 0);
+        });
+    }
+
+    #[test]
+    fn non_subgroup_fallback_shader_validates() {
+        for src in [
+            with_subgroups(include_str!("gpu_culling.wgsl"), false),
+            with_subgroups(
+                &[
+                    include_str!("gpu_culling.wgsl"),
+                    include_str!("gpu_occlusion.wgsl"),
+                ]
+                .concat(),
+                false,
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        }
+    }
+
+    #[test]
+    fn subgroup_shader_validates() {
+        for src in [
+            with_subgroups(include_str!("gpu_culling.wgsl"), true),
+            with_subgroups(
+                &[
+                    include_str!("gpu_culling.wgsl"),
+                    include_str!("gpu_occlusion.wgsl"),
+                ]
+                .concat(),
+                true,
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SUBGROUP,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+
+            for ep in module
+                .entry_points
+                .iter()
+                .filter(|ep| ep.stage == naga::ShaderStage::Compute)
+            {
+                let stage = ep.stage;
+                let entry_name = &ep.name;
+
+                let mut hlsl = String::new();
+                naga::back::hlsl::Writer::new(
+                    &mut hlsl,
+                    &naga::back::hlsl::Options {
+                        shader_model: naga::back::hlsl::ShaderModel::V6_0,
+                        ..Default::default()
+                    },
+                    &naga::back::hlsl::PipelineOptions {
+                        entry_point: Some((stage, entry_name.clone())),
+                        multisampled: false,
+                    },
+                )
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{entry_name} HLSL: {e}"));
+                assert!(!hlsl.is_empty());
+
+                let (msl, _) = naga::back::msl::write_string(
+                    &module,
+                    &info,
+                    &naga::back::msl::Options {
+                        fake_missing_bindings: true,
+                        ..Default::default()
+                    },
+                    &naga::back::msl::PipelineOptions {
+                        entry_point: Some((stage, entry_name.clone())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{entry_name} MSL: {e}"));
+                assert!(!msl.is_empty());
+
+                let spv = naga::back::spv::write_vec(
+                    &module,
+                    &info,
+                    &naga::back::spv::Options::default(),
+                    Some(&naga::back::spv::PipelineOptions {
+                        shader_stage: stage,
+                        entry_point: entry_name.clone(),
+                    }),
+                )
+                .unwrap_or_else(|e| panic!("{entry_name} SPIR-V: {e}"));
+                assert!(!spv.is_empty());
             }
         }
     }

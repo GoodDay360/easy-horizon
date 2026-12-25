@@ -26,8 +26,9 @@ use super::{
 use crate::{enchant::Enchantments, items::Items};
 use horizon_core::equipment_slot::EquipmentSlot;
 use horizon_core::{geometry::Aabb, random::RandomSource};
+use mod_api::NamedSlotGroup;
 use serde_json::Value;
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 /// What a level's finalizeSpawn event decided for a mob another mob's
 /// finalizeSpawn created: the rider is dropped, added without its own rolls,
@@ -158,27 +159,18 @@ pub struct VariantRegistry {
     selectors: Vec<(usize, Option<Condition>, i32)>,
 }
 impl VariantRegistry {
-    fn load(dir: &Path, structure_tags: &dyn Fn(&str) -> Vec<String>) -> Self {
-        let mut names: Vec<String> = fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                e.file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".json"))
-                    .map(str::to_owned)
-            })
+    /// One registry's entries (`pack_variants::entries`: id and file, in
+    /// registration order) with their `spawn_conditions`.
+    fn from_entries(
+        entries: &[(String, Value)],
+        structure_tags: &dyn Fn(&str) -> Vec<String>,
+    ) -> Self {
+        let names = entries
+            .iter()
+            .map(|(id, _)| super::pack_variants::short(id).to_owned())
             .collect();
-        names.sort();
         let mut selectors = Vec::new();
-        for (i, name) in names.iter().enumerate() {
-            let Ok(bytes) = fs::read(dir.join(format!("{name}.json"))) else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
+        for (i, (_, v)) in entries.iter().enumerate() {
             for s in v["spawn_conditions"].as_array().into_iter().flatten() {
                 let priority = s["priority"].as_i64().unwrap_or(0) as i32;
                 let c = &s["condition"];
@@ -215,6 +207,9 @@ impl VariantRegistry {
                 selectors.push((i, condition, priority));
             }
         }
+        // Highest priority first, once at load: `select` reads them in this
+        // order for every spawn instead of sorting on every call.
+        selectors.sort_by_key(|s| std::cmp::Reverse(s.2));
         Self { names, selectors }
     }
     pub fn index(&self, name: &str) -> Option<usize> {
@@ -229,11 +224,16 @@ impl VariantRegistry {
         pos: [i32; 3],
         random: &mut impl RandomSource,
     ) -> Option<usize> {
-        let mut unpacked: Vec<&(usize, Option<Condition>, i32)> = self.selectors.iter().collect();
-        unpacked.sort_by_key(|s| std::cmp::Reverse(s.2));
+        // The selectors are stored highest priority first (see `load`), so
+        // the entries at the highest priority whose condition holds collect
+        // in the same order this always picked from. A registry's list is a
+        // handful long, so the picks stay in a stack buffer unless a data
+        // pack's list outgrows it.
         let mut highest = i32::MIN;
-        let mut selected = Vec::new();
-        for (entry, condition, priority) in unpacked {
+        let mut buf = [0usize; 16];
+        let mut spill: Vec<usize> = Vec::new();
+        let mut len = 0usize;
+        for (entry, condition, priority) in &self.selectors {
             if *priority < highest {
                 continue;
             }
@@ -254,13 +254,26 @@ impl VariantRegistry {
             };
             if ok {
                 highest = *priority;
-                selected.push(*entry);
+                if len < buf.len() && spill.is_empty() {
+                    buf[len] = *entry;
+                } else {
+                    if spill.is_empty() {
+                        spill.extend_from_slice(&buf[..len]);
+                    }
+                    spill.push(*entry);
+                }
+                len += 1;
             }
         }
-        if selected.is_empty() {
+        if len == 0 {
             return None;
         }
-        Some(selected[random.next_int_bound(selected.len() as i32).unwrap_or(0) as usize])
+        let pick = random.next_int_bound(len as i32).unwrap_or(0) as usize;
+        Some(if spill.is_empty() {
+            buf[pick]
+        } else {
+            spill[pick]
+        })
     }
     /// `Registry.getRandom`: any entry.
     pub fn random(&self, random: &mut impl RandomSource) -> usize {
@@ -285,28 +298,110 @@ pub struct SpawnRegistries {
     pub chicken_sound: VariantRegistry,
     pub cat_sound: VariantRegistry,
     pub wolf_sound: VariantRegistry,
+    /// The sound variant registries with the sound sets packs and mods give
+    /// ([`SpawnRegistries::install_sounds`]).
+    sound_sets: Vec<(&'static str, super::pack_variants::SoundRegistry)>,
+    /// Each registry's entry names, which a saved name must be among
+    /// ([`SpawnRegistries::install_sounds`]).
+    world_names: Vec<(&'static str, std::collections::HashSet<String>)>,
+    /// The world's `worldgen/biome` tags with its packs' over the game's own
+    /// (`TagLoader.loadTagsForExistingRegistries`), by tag id: a variant's
+    /// `#tag` biome condition reads these, as the server's tags read. The
+    /// variant entries themselves freeze when the server starts, but a
+    /// `/reload` rebuilds the tags, so they sit behind a lock the reload
+    /// refreshes ([`SpawnRegistries::refresh_biome_tags`]); every holder of
+    /// this `Arc` (the game's finalizers, the structures') sees the refresh.
+    biome_tags:
+        std::sync::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>,
 }
 impl SpawnRegistries {
-    /// Loads the variant registries from a resources directory
-    /// (`data/minecraft/<registry>/`).
+    /// The variant registries of a resources directory alone (every namespace
+    /// of `data/<ns>/<registry>/`), as a world without data packs has them.
     pub fn load(root: &Path) -> Self {
-        let data = root.join("data/minecraft");
+        let tags = crate::items::load_tags(
+            root,
+            "worldgen/structure",
+            &horizon_world::loot::PackOverlay::NONE,
+        )
+        .unwrap_or_default();
+        let biome_tags = crate::items::load_tags(
+            root,
+            "worldgen/biome",
+            &horizon_world::loot::PackOverlay::NONE,
+        )
+        .unwrap_or_default();
+        Self::load_with(
+            root,
+            &horizon_world::loot::PackOverlay::NONE,
+            &tags,
+            &biome_tags,
+        )
+    }
+    /// `RegistryDataLoader.WORLDGEN_REGISTRIES`' variant registries of a world:
+    /// the resource root's entries with the world's packs' over them (a pack's
+    /// entry is added, and the same id in a higher pack replaces the game's).
+    /// `structure_tags` are the world's structure tags, which a `structure`
+    /// spawn condition's `#tag` names, and `biome_tags` its biome tags, which
+    /// a `biome` condition's `#tag` names ([`SpawnRegistries::biome_has`]).
+    /// Each entry beyond the game's own gets the index its mobs keep
+    /// (`pack_variants::add`).
+    pub fn load_with(
+        root: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        structure_tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+        biome_tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    ) -> Self {
         let structure_tag = |tag: &str| -> Vec<String> {
-            let path = tag.strip_prefix("minecraft:").unwrap_or(tag);
-            let file = data.join(format!("tags/worldgen/structure/{path}.json"));
-            let Ok(bytes) = fs::read(file) else {
-                return Vec::new();
-            };
-            serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| v["values"].as_array().cloned())
+            let id = super::pack_variants::qualified(tag);
+            let mut members: Vec<String> = structure_tags
+                .get(&id)
                 .into_iter()
                 .flatten()
-                .filter_map(|x| x.as_str().map(str::to_owned))
-                .collect()
+                .cloned()
+                .collect();
+            members.sort();
+            members
         };
-        let r = |name: &str| VariantRegistry::load(&data.join(name), &structure_tag);
-        Self {
+        let mut sound_sets = Vec::new();
+        let mut world_names: Vec<(&'static str, std::collections::HashSet<String>)> = Vec::new();
+        let mut r = |dir: &'static str| {
+            let entries = super::pack_variants::entries(root, dir, overlay);
+            world_names.push((
+                dir,
+                entries
+                    .iter()
+                    .map(|(id, _)| super::pack_variants::short(id).to_owned())
+                    .collect(),
+            ));
+            let mut sounds = std::collections::HashMap::new();
+            for (id, value) in &entries {
+                add_variant_entry(dir, id);
+                // Every winning entry file's sounds, the game's own included:
+                // a mod may replace a game file in the resource root, and the
+                // game's files name the sounds derived from the entry's name.
+                if dir.ends_with("_sound_variant") {
+                    sounds.insert(
+                        super::pack_variants::short(id).to_owned(),
+                        super::pack_variants::SoundSet::from_json(value),
+                    );
+                }
+            }
+            if dir.ends_with("_sound_variant") {
+                let names = entries
+                    .iter()
+                    .map(|(id, _)| super::pack_variants::short(id).to_owned())
+                    .collect();
+                sound_sets.push((
+                    dir,
+                    super::pack_variants::SoundRegistry {
+                        names,
+                        sets: sounds,
+                    },
+                ));
+            }
+            VariantRegistry::from_entries(&entries, &structure_tag)
+        };
+        let mut registries = Self {
             pig: r("pig_variant"),
             cow: r("cow_variant"),
             chicken: r("chicken_variant"),
@@ -319,7 +414,49 @@ impl SpawnRegistries {
             chicken_sound: r("chicken_sound_variant"),
             cat_sound: r("cat_sound_variant"),
             wolf_sound: r("wolf_sound_variant"),
+            sound_sets: Vec::new(),
+            world_names: Vec::new(),
+            biome_tags: std::sync::RwLock::new(biome_tags.clone()),
+        };
+        registries.sound_sets = sound_sets;
+        registries.world_names = world_names;
+        registries
+    }
+    /// Makes this world's sound variants the ones mobs play and breed: the
+    /// sound sets a pack or a mod gave (`variant_sound`) and the registries'
+    /// entries ([`random_sound_variant`]). Also makes its entry names the ones a
+    /// save may name ([`world_variant_index`]). The open world's server calls it.
+    pub fn install_sounds(&self) {
+        for (dir, sounds) in &self.sound_sets {
+            super::pack_variants::install_sound_registry(dir, sounds.clone());
         }
+        for (dir, names) in &self.world_names {
+            super::pack_variants::install_world_names(dir, names.clone());
+        }
+    }
+    /// Whether `biome` is in the world's `worldgen/biome` tag `tag` (a
+    /// condition's `#tag`, with or without its namespace): Some when the
+    /// world's tags define the tag, None when they don't, so a caller with
+    /// its own tag table keeps the fall-back.
+    pub fn biome_has(&self, tag: &str, biome: &str) -> Option<bool> {
+        self.biome_tags
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&super::pack_variants::qualified(tag))
+            .map(|members| members.contains(biome))
+    }
+    /// Replaces the biome tags with a reload's (`/reload` keeps the variant
+    /// entries but rebuilds `WorldTables.pack_tags`): spawn finalization then
+    /// reads the packs' current membership, structure finalizers included,
+    /// since they hold this same registries value.
+    pub fn refresh_biome_tags(
+        &self,
+        biome_tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    ) {
+        *self
+            .biome_tags
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = biome_tags.clone();
     }
 }
 
@@ -473,6 +610,9 @@ pub struct Modifier {
 pub struct Attributes {
     pub bases: Vec<(Attr, f64)>,
     pub modifiers: Vec<Modifier>,
+    /// The instances an effect's modifiers made (`AttributeMap.getInstance`):
+    /// saved with their base after the effect ends.
+    pub made: Vec<Attr>,
     /// The transient modifiers mods added: in the value and synced, never
     /// saved.
     pub transient: Vec<Modifier>,
@@ -488,6 +628,11 @@ pub struct Attributes {
     /// The maximum health changed since the mob's last tick
     /// (`AttributeMap.getAttributesToUpdate`). Not saved.
     pub max_health_dirty: bool,
+    /// The maximum absorption changed since the mob's last tick
+    /// (`AttributeMap.getAttributesToUpdate`): a `/attribute` or mod write
+    /// to `max_absorption`, which lives in the mob's armor map, not here.
+    /// Not saved.
+    pub max_absorption_dirty: bool,
 }
 /// The attribute `/attribute` names (`follow_range`, not
 /// `minecraft:follow_range`) when gameplay reads it from this store. Armor
@@ -572,34 +717,127 @@ pub fn transient(m: &Mob, a: Attr) -> Option<(f64, Op)> {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::ZombifiedPiglin => Some((0.5, Op::AddMultipliedBase)),
         Species::Piglin => Some((f64::from(0.2f32), Op::AddMultipliedBase)),
         _ => None,
     }
 }
-/// The attribute modifier one status effect grants (`MobEffect.addAttributeModifier`),
-/// scaled by the amplifier plus one; `None` when the effect does not touch `a`.
-fn effect_modifier(effect: &str, amplifier: i32, a: Attr) -> Option<(f64, Op)> {
-    let level = f64::from(amplifier + 1);
-    match (effect.trim_start_matches("minecraft:"), a) {
-        ("strength", Attr::AttackDamage) => Some((3.0 * level, Op::AddValue)),
-        ("weakness", Attr::AttackDamage) => Some((-4.0 * level, Op::AddValue)),
-        ("speed", Attr::MovementSpeed) => Some((f64::from(0.2f32) * level, Op::AddMultipliedTotal)),
-        ("slowness", Attr::MovementSpeed) => {
-            Some((f64::from(-0.15f32) * level, Op::AddMultipliedTotal))
-        }
-        ("health_boost", Attr::MaxHealth) => Some((4.0 * level, Op::AddValue)),
+fn op_from_name(op: &str) -> Option<Op> {
+    match op {
+        "add_value" => Some(Op::AddValue),
+        "add_multiplied_base" => Some(Op::AddMultipliedBase),
+        "add_multiplied_total" => Some(Op::AddMultipliedTotal),
         _ => None,
     }
 }
-/// The attribute modifiers of the mob's effects (`MobEffect.addAttributeModifier`),
-/// scaled by the amplifier plus one.
-fn effect_modifiers(m: &Mob, a: Attr) -> impl Iterator<Item = (f64, Op)> + '_ {
-    m.extra
-        .effects
-        .iter()
-        .filter_map(move |effect| effect_modifier(effect.id, effect.amplifier, a))
+/// The modifiers one status effect puts on the attributes this store models
+/// (`MobEffect.AttributeTemplate.create`): its amount times the amplifier plus one.
+fn effect_modifiers(
+    effect: &str,
+    amplifier: i32,
+) -> impl Iterator<Item = (Attr, &'static str, f64, Op)> {
+    let level = f64::from(amplifier + 1);
+    crate::effects::effect_modifiers(effect).filter_map(move |(attribute, id, amount, op)| {
+        let attr = Attr::ALL.into_iter().find(|a| a.id() == attribute)?;
+        Some((attr, id, amount * level, op_from_name(op)?))
+    })
+}
+/// `AttributeMap.getInstance` is not null: the type's supplier has the attribute.
+/// `LivingEntity.createLivingAttributes` and `Mob.createMobAttributes` give every mob
+/// the others. A sulfur cube's armor is in its own map, not in this store.
+pub fn takes_effect_modifier(m: &Mob, a: Attr) -> bool {
+    match a {
+        Attr::AttackDamage | Attr::FlyingSpeed | Attr::SpawnReinforcements => {
+            default_value(m, a).is_some()
+        }
+        Attr::Armor => m.species() != Species::SulfurCube,
+        _ => true,
+    }
+}
+/// `MobEffect.addAttributeModifiers`, for `LivingEntity.onEffectAdded` and
+/// `onEffectUpdated`: the effect's modifiers become permanent ones of the mob, which
+/// `/attribute` finds and a save keeps. An effect loaded from `active_effects` does not
+/// come here: its modifiers are in the saved `attributes`, or nowhere.
+pub fn add_effect_modifiers(m: &mut Mob, effect: &str, amplifier: i32) {
+    for (a, id, amount, op) in effect_modifiers(effect, amplifier) {
+        if !takes_effect_modifier(m, a) {
+            continue;
+        }
+        let s = m.extra.attributes.get_or_insert_default();
+        s.modifiers.retain(|x| x.attr != a || x.id != id);
+        s.transient.retain(|x| x.attr != a || x.id != id);
+        s.modifiers.push(Modifier {
+            attr: a,
+            id: id.into(),
+            amount,
+            op,
+        });
+        effect_modifier_written(m, a, id, Some((amount, op)));
+    }
+}
+/// Whether the mob stores a modifier of `effect`.
+pub fn has_effect_modifier(m: &Mob, effect: &str) -> bool {
+    effect_modifiers(effect, 0).any(|(a, id, _, _)| has_modifier(m, a, id))
+}
+/// `MobEffect.removeAttributeModifiers`, for `LivingEntity.onEffectsRemoved`. The
+/// attribute's instance stays, as `AttributeMap.getInstance` made it.
+pub fn remove_effect_modifiers(m: &mut Mob, effect: &str) {
+    for (a, id, _, _) in effect_modifiers(effect, 0) {
+        if !takes_effect_modifier(m, a) {
+            continue;
+        }
+        if let Some(s) = m.extra.attributes.as_mut() {
+            s.modifiers.retain(|x| x.attr != a || x.id != id);
+            s.transient.retain(|x| x.attr != a || x.id != id);
+        }
+        effect_modifier_written(m, a, id, None);
+    }
+}
+/// Records the instance an effect made and takes the write to the live map in place:
+/// `invalidate` would drop the gear's modifiers until the next equipment pass.
+fn effect_modifier_written(m: &mut Mob, a: Attr, id: &str, modifier: Option<(f64, Op)>) {
+    let s = m.extra.attributes.get_or_insert_default();
+    if !s.made.contains(&a) {
+        s.made.push(a);
+    }
+    m.extra.live.keep_transient(a.id(), id, None);
+    let modifier = modifier.and_then(|(amount, op)| {
+        horizon_world::attributes::Modifier::new(id, amount, operation(op)).ok()
+    });
+    m.extra.live.set_permanent(a.id(), id, modifier);
+    refresh(m, a);
+}
+fn operation(op: Op) -> horizon_world::attributes::Operation {
+    use horizon_world::attributes::Operation;
+    match op {
+        Op::AddValue => Operation::AddValue,
+        Op::AddMultipliedBase => Operation::AddMultipliedBase,
+        Op::AddMultipliedTotal => Operation::AddMultipliedTotal,
+    }
+}
+/// Speed's and Slowness's `add_multiplied_total` modifiers, stored under their own ids.
+fn is_effect_speed(x: &Modifier) -> bool {
+    x.attr == Attr::MovementSpeed
+        && x.op == Op::AddMultipliedTotal
+        && matches!(
+            &*x.id,
+            "minecraft:effect.speed" | "minecraft:effect.slowness"
+        )
+}
+/// The factor of the stored Speed and Slowness modifiers, which `attrs.speed` leaves out:
+/// [`Mob::movement_speed`] applies it after the amounts it adds to the base (Soul Speed, a
+/// drinking witch), in `AttributeInstance.calculateValue`'s order.
+pub fn effect_speed_factor(m: &Mob) -> f64 {
+    m.extra.attributes.as_deref().map_or(1.0, |s| {
+        s.modifiers
+            .iter()
+            .chain(&s.transient)
+            .filter(|x| is_effect_speed(x))
+            .fold(1.0, |v, x| v * (1.0 + x.amount))
+            .max(0.0)
+    })
 }
 /// `AttributeInstance.getValue`: the base, then the modifiers by operation.
 pub fn value(m: &Mob, a: Attr) -> f64 {
@@ -635,7 +873,10 @@ pub fn equipment_modifiers(
         }
         let own = crate::item_attributes::attribute_modifiers(&stack, items)
             .iter()
-            .filter(|row| equip::group_matches(&row.slot, slot))
+            .filter(|row| {
+                let named = NamedSlotGroup::new(row.slot.clone(), row.coverage.clone()).ok();
+                equip::group_matches(&row.slot, slot, named.as_ref())
+            })
             .map(|row| {
                 (
                     row.attribute.clone(),
@@ -650,7 +891,10 @@ pub fn equipment_modifiers(
         let enchanted = enchantments
             .modifier_rows(&stack)
             .into_iter()
-            .filter(|row| equip::group_matches(&row.slot, slot))
+            .filter(|row| {
+                let named = NamedSlotGroup::new(row.slot.clone(), row.coverage.clone()).ok();
+                equip::group_matches(&row.slot, slot, named.as_ref())
+            })
             .map(|row| {
                 (
                     row.attribute,
@@ -704,12 +948,24 @@ fn compute_replacing(
     extra: &[(f64, Op)],
     replaced: &[(String, f64, Op)],
 ) -> f64 {
+    let result = compute_unbounded(m, a, with_transient, extra, replaced);
+    m.kind.attribute_bounds.sanitize(a, result)
+}
+/// `AttributeInstance.calculateValue` before `Attribute.sanitizeValue`.
+fn compute_unbounded(
+    m: &Mob,
+    a: Attr,
+    with_transient: bool,
+    extra: &[(f64, Op)],
+    replaced: &[(String, f64, Op)],
+) -> f64 {
     let mut base = base_value(m, a);
     let empty = Vec::new();
     let mods = m.extra.attributes.as_ref().map_or(&empty, |s| &s.modifiers);
     let mut ops: Vec<(f64, Op)> = mods
         .iter()
         .filter(|x| x.attr == a && !replaced.iter().any(|(id, _, _)| *id == x.id))
+        .filter(|x| with_transient || !is_effect_speed(x))
         .map(|x| (x.amount, x.op))
         .collect();
     if let Some(s) = m.extra.attributes.as_deref() {
@@ -717,12 +973,12 @@ fn compute_replacing(
             s.transient
                 .iter()
                 .filter(|x| x.attr == a)
+                .filter(|x| with_transient || !is_effect_speed(x))
                 .map(|x| (x.amount, x.op)),
         );
     }
     if with_transient {
         ops.extend(transient(m, a));
-        ops.extend(effect_modifiers(m, a));
     }
     ops.extend(extra.iter().copied());
     for (amount, op) in &ops {
@@ -741,7 +997,7 @@ fn compute_replacing(
             result *= 1.0 + amount;
         }
     }
-    m.kind.attribute_bounds.sanitize(a, result)
+    result
 }
 /// Copies the attribute values into the fields the game reads.
 fn refresh(m: &mut Mob, a: Attr) {
@@ -754,7 +1010,9 @@ fn refresh(m: &mut Mob, a: Attr) {
                 s.max_health_dirty = true;
             }
         }
-        Attr::MovementSpeed => m.attrs.speed = base_with_modifiers(m, a),
+        // Without the baby modifier (`speed_bonus`) and Speed and Slowness
+        // ([`effect_speed_factor`]): the speed getter of `Mob` applies them, then the bounds.
+        Attr::MovementSpeed => m.attrs.speed = compute_unbounded(m, a, false, &[], &[]),
         Attr::FollowRange => {
             m.attrs.follow_range = value(m, a);
             m.update_max_visited_nodes();
@@ -766,17 +1024,21 @@ fn refresh(m: &mut Mob, a: Attr) {
         Attr::Armor | Attr::BurningTime | Attr::FlyingSpeed => {}
     }
 }
-/// The value without the transient baby modifier (`speed_bonus` applies
-/// that one to movement speed).
-fn base_with_modifiers(m: &Mob, a: Attr) -> f64 {
-    compute(m, a, false, &[])
-}
 /// `AttributeInstance.setBaseValue`.
 pub fn set_base(m: &mut Mob, a: Attr, v: f64) {
-    let s = m.extra.attributes.get_or_insert_with(Box::default);
+    let s = m.extra.attributes.get_or_insert_default();
     match s.bases.iter_mut().find(|(x, _)| *x == a) {
         Some(b) => b.1 = v,
         None => s.bases.push((a, v)),
+    }
+    m.extra.live.invalidate();
+    refresh(m, a);
+}
+/// Drops a stored base, so the type's default answers again and no base is
+/// saved: what a load's last entry for the attribute is the default.
+pub fn clear_base(m: &mut Mob, a: Attr) {
+    if let Some(s) = m.extra.attributes.as_mut() {
+        s.bases.retain(|(x, _)| *x != a);
     }
     m.extra.live.invalidate();
     refresh(m, a);
@@ -804,7 +1066,7 @@ pub fn add_modifier(
     op: Op,
 ) {
     let id = id.into();
-    let s = m.extra.attributes.get_or_insert_with(Box::default);
+    let s = m.extra.attributes.get_or_insert_default();
     let new = Modifier {
         attr: a,
         id: id.clone(),
@@ -828,7 +1090,7 @@ pub fn has_transient_modifier(m: &Mob, a: Attr, id: &str) -> bool {
 /// `addOrUpdateTransientModifier` for a mod: the modifier counts in the value
 /// and is synced, but is not saved.
 pub fn add_transient_modifier(m: &mut Mob, a: Attr, id: &str, amount: f64, op: Op) {
-    let s = m.extra.attributes.get_or_insert_with(Box::default);
+    let s = m.extra.attributes.get_or_insert_default();
     s.transient.retain(|x| x.attr != a || x.id != id);
     s.transient.push(Modifier {
         attr: a,
@@ -838,12 +1100,7 @@ pub fn add_transient_modifier(m: &mut Mob, a: Attr, id: &str, amount: f64, op: O
     });
     // The live map is built from the saved record, so it keeps the modifier
     // itself for the next build.
-    let operation = match op {
-        Op::AddValue => horizon_world::attributes::Operation::AddValue,
-        Op::AddMultipliedBase => horizon_world::attributes::Operation::AddMultipliedBase,
-        Op::AddMultipliedTotal => horizon_world::attributes::Operation::AddMultipliedTotal,
-    };
-    let modifier = horizon_world::attributes::Modifier::new(id, amount, operation).ok();
+    let modifier = horizon_world::attributes::Modifier::new(id, amount, operation(op)).ok();
     m.extra.live.keep_transient(a.id(), id, modifier);
     m.extra.live.invalidate();
     refresh(m, a);
@@ -932,17 +1189,11 @@ pub fn max_health(m: &Mob) -> f32 {
     value(m, Attr::MaxHealth) as f32
 }
 /// The max health `LivingEntity.readAdditionalSaveData` clamps the saved
-/// Health to: the attribute as the save left it. Vanilla reads Health before
-/// a saved Health Boost adds its modifier back, so the boost doesn't count.
-/// The cached maximum counts too when no boost is in it, for the mobs that
-/// write theirs outside the attribute model.
+/// Health to: the attribute as the save left it, a Health Boost's stored
+/// modifier included. The cached maximum counts too, for the mobs that write
+/// theirs outside the attribute model.
 pub fn loaded_max_health(m: &Mob) -> f32 {
-    let saved = base_with_modifiers(m, Attr::MaxHealth) as f32;
-    if effect_modifiers(m, Attr::MaxHealth).next().is_some() {
-        saved
-    } else {
-        saved.max(m.attrs.max_health)
-    }
+    (compute(m, Attr::MaxHealth, false, &[]) as f32).max(m.attrs.max_health)
 }
 /// `LivingEntity.onAttributeUpdated(MAX_HEALTH)` after a Health Boost
 /// change: the cached maximum follows the attribute model again, and Health
@@ -960,14 +1211,32 @@ fn clamp_health(m: &mut Mob) {
         m.health = m.attrs.max_health;
     }
 }
+/// `AttributeInstance.setDirty` of `MAX_ABSORPTION`: the tick's
+/// `refreshDirtyAttributes` writes the clamped absorption amount.
+pub fn mark_max_absorption_dirty(m: &mut Mob) {
+    m.extra
+        .attributes
+        .get_or_insert_default()
+        .max_absorption_dirty = true;
+}
 /// `LivingEntity.refreshDirtyAttributes`, near the end of `LivingEntity.tick`:
 /// a maximum health changed since the last tick (`/attribute`, a modifier)
-/// lowers Health to it.
+/// lowers Health to it, and a maximum absorption changed since the last
+/// tick lowers the absorption amount to it
+/// (`LivingEntity.onAttributeUpdated` for both).
 pub fn refresh_dirty_attributes(m: &mut Mob) {
     if let Some(s) = m.extra.attributes.as_mut()
         && std::mem::take(&mut s.max_health_dirty)
     {
         clamp_health(m);
+    }
+    if let Some(s) = m.extra.attributes.as_mut()
+        && std::mem::take(&mut s.max_absorption_dirty)
+    {
+        let maximum = super::armor::max_absorption(m);
+        if m.absorption > maximum {
+            m.absorption = maximum;
+        }
     }
 }
 
@@ -1028,6 +1297,7 @@ fn zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
@@ -1060,6 +1330,7 @@ pub fn allowed_in_peaceful(kind: &str) -> bool {
             | "enderman"
             | "endermite"
             | "evoker"
+            | "frostbite"
             | "ghast"
             | "giant"
             | "guardian"
@@ -1154,9 +1425,28 @@ pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
 /// used on a mob of the same kind is a baby of that kind: it starts with
 /// the age of a baby and takes the variant and colour it is given (the
 /// parent's, but a mooshroom's colour rolled by `MushroomCow.getOffspringVariant`).
-pub fn spawn_egg_offspring(child: &mut Mob, species: Species, variant: u8, color: u8) {
+/// A villager's custom `VillagerData.type` travels with its variant index,
+/// as in `Villager.getBreedOffspring` (the egg's mate is the parent).
+pub fn spawn_egg_offspring(
+    child: &mut Mob,
+    species: Species,
+    variant: u8,
+    color: u8,
+    villager_type: Option<Arc<str>>,
+) {
     set_baby(child, true);
-    child.extra.variant = variant;
+    if species == Species::Rabbit {
+        super::rabbit::set_variant(child, variant);
+    } else {
+        child.extra.variant = variant;
+    }
+    // Only a villager breeds its type into the egg's offspring
+    // (`Villager.getBreedOffspring`): a zombie villager is no `AgeableMob`,
+    // so its egg offspring is fresh-created (`initializeZombieVillagerData`)
+    // and never takes the parent's custom type.
+    if species == Species::Villager {
+        child.extra.villager_type = villager_type;
+    }
     if species == Species::Sheep {
         child.extra.color = color;
     }
@@ -1250,6 +1540,7 @@ pub fn stored_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
 pub fn item_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
     stored_stack(m, slot).or_else(|| {
         let mut stack = crate::items::ItemStack::new(&item(m, slot)?, 1);
+        stack.stack_id = m.extra.slot_stack(slot)?.stack_id;
         stack.set_crafting_enchantments(slot_enchantments(m, slot));
         if let Some(trim) = gear::gear(m).and_then(|g| g.trims[gear_slot(slot)].clone()) {
             stack.data_mut().trim = Some(trim);
@@ -1385,13 +1676,11 @@ pub fn set_drop_chance(m: &mut Mob, slot: usize, chance: f32) {
     }
 }
 /// `Mob.setGuaranteedDrop` after a player's `Equippable.equipOnTarget` (a saddle, harness or
-/// body armour) or `AbstractHorse.equipBodyArmor` (`setItemSlotAndDropWhenKilled`). While the
-/// mob stores no chances, `drops::drop_chance` already answers 2.0 for those slots; once it
-/// stores them (a dispenser's guaranteed drop seeds them), the slot's 2.0 is stored too.
+/// body armour), `AbstractHorse.equipBodyArmor` (`setItemSlotAndDropWhenKilled`) or
+/// `Mob.createEquipmentSlotContainer` (a mount's menu). The chance is stored, so the save has
+/// it in `drop_chances` for vanilla to read.
 pub fn guarantee_equipped_drop(m: &mut Mob, slot: usize) {
-    if m.extra.drop_chances.is_some() {
-        set_drop_chance(m, slot, 2.0);
-    }
+    set_drop_chance(m, slot, 2.0);
 }
 /// The drop chance stored for a slot (`DropChances.byEquipment`).
 pub fn stored_drop_chance(m: &Mob, slot: usize) -> f32 {
@@ -1482,30 +1771,56 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
         }
         let partial = if self.difficulty.hard { 0.1 } else { 0.25 };
-        const MATERIAL: [&str; 6] = [
-            "leather",
-            "copper",
-            "golden",
-            "chainmail",
-            "iron",
-            "diamond",
+        // One material's set, head to feet (`EQUIPMENT_POPULATION_ORDER`):
+        // the ids the rolls name, spelled once instead of formatted per roll.
+        const ARMOR: [[&str; 4]; 6] = [
+            [
+                "minecraft:leather_helmet",
+                "minecraft:leather_chestplate",
+                "minecraft:leather_leggings",
+                "minecraft:leather_boots",
+            ],
+            [
+                "minecraft:copper_helmet",
+                "minecraft:copper_chestplate",
+                "minecraft:copper_leggings",
+                "minecraft:copper_boots",
+            ],
+            [
+                "minecraft:golden_helmet",
+                "minecraft:golden_chestplate",
+                "minecraft:golden_leggings",
+                "minecraft:golden_boots",
+            ],
+            [
+                "minecraft:chainmail_helmet",
+                "minecraft:chainmail_chestplate",
+                "minecraft:chainmail_leggings",
+                "minecraft:chainmail_boots",
+            ],
+            [
+                "minecraft:iron_helmet",
+                "minecraft:iron_chestplate",
+                "minecraft:iron_leggings",
+                "minecraft:iron_boots",
+            ],
+            [
+                "minecraft:diamond_helmet",
+                "minecraft:diamond_chestplate",
+                "minecraft:diamond_leggings",
+                "minecraft:diamond_boots",
+            ],
         ];
         let mut first = true;
-        // EQUIPMENT_POPULATION_ORDER: head, chest, legs, feet.
-        for (slot, piece) in [
-            (HEAD, "helmet"),
-            (CHEST, "chestplate"),
-            (LEGS, "leggings"),
-            (FEET, "boots"),
-        ] {
+        for (i, slot) in [HEAD, CHEST, LEGS, FEET].into_iter().enumerate() {
             if !first && self.float() < partial {
                 break;
             }
             first = false;
             if item(m, slot).is_none()
-                && let Some(material) = MATERIAL.get(kind as usize)
+                && let Some(piece) = ARMOR.get(kind as usize).map(|row| row[i])
             {
-                set_item(m, slot, &format!("minecraft:{material}_{piece}"));
+                set_item(m, slot, piece);
             }
         }
     }
@@ -1523,6 +1838,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                         _ => "minecraft:iron_shovel",
                     };
                     set_item(m, MAINHAND, weapon);
+                }
+            }
+            S::Frostbite => {
+                // `Frostbite.populateDefaultEquipmentSlots`: no armour or melee
+                // weapon, one in four with the ice ball it throws.
+                if self.float() > 0.75 {
+                    set_item(m, MAINHAND, "minecraft:ice_ball");
                 }
             }
             S::Drowned => {
@@ -1557,13 +1879,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             S::Piglin => {
                 if !m.is_baby() {
                     for (slot, piece) in [
-                        (HEAD, "helmet"),
-                        (CHEST, "chestplate"),
-                        (LEGS, "leggings"),
-                        (FEET, "boots"),
+                        (HEAD, "minecraft:golden_helmet"),
+                        (CHEST, "minecraft:golden_chestplate"),
+                        (LEGS, "minecraft:golden_leggings"),
+                        (FEET, "minecraft:golden_boots"),
                     ] {
                         if self.float() < 0.1 {
-                            set_item(m, slot, &format!("minecraft:golden_{piece}"));
+                            set_item(m, slot, piece);
                         }
                     }
                 }
@@ -1607,13 +1929,25 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             return;
         }
         self.enchant_slot(m, MAINHAND, 0.25);
-        // Pillager.enchantSpawnedWeapon: one crossbow in 300 pierces
-        // (`pillager_spawn_crossbow`).
+        // Pillager.enchantSpawnedWeapon: one crossbow in 300 through the
+        // `pillager_spawn_crossbow` provider.
         if m.species() == Species::Pillager
             && self.int(300) == 0
             && item(m, MAINHAND).as_deref() == Some("minecraft:crossbow")
         {
-            gear::upgrade(m, gear::MAIN, "minecraft:piercing", 1);
+            let d = self.level.spawn_data();
+            let stack = item_stack(m, MAINHAND)
+                .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:crossbow", 1));
+            let picked = d.enchantments.enchant_from_provider(
+                d.items,
+                "minecraft:pillager_spawn_crossbow",
+                self.random,
+                &stack,
+                self.special(),
+            );
+            for (enchantment, level) in picked {
+                gear::upgrade(m, gear::MAIN, &enchantment, level);
+            }
         }
         // EquipmentSlot.VALUES order: feet, legs, chest, head.
         for slot in [FEET, LEGS, CHEST, HEAD] {
@@ -1627,20 +1961,18 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         }
         self.enchant_by_cost(m, slot, &id);
     }
-    /// `EnchantmentsByCostWithDifficulty.enchant` (`mob_spawn_equipment`:
-    /// cost 5 to 5 + 17 x the special multiplier, `#on_mob_spawn_equipment`).
+    /// `EnchantmentHelper.enchantItemFromProvider` with the
+    /// `mob_spawn_equipment` provider (`EnchantmentsByCostWithDifficulty`:
+    /// cost 5 to 5 + 17 x the special multiplier, `#on_mob_spawn_equipment`,
+    /// as the loaded provider file resolves them).
     fn enchant_by_cost(&mut self, m: &mut Mob, slot: usize, id: &str) {
-        let top = 5 + (self.special() * 17.0) as i32;
-        let cost = self.random.next_int_between_inclusive(5, top).unwrap_or(5);
         let d = self.level.spawn_data();
-        let e = d.enchantments;
-        let pool = e.tag("minecraft:on_mob_spawn_equipment");
-        let picked = e.select(
+        let picked = d.enchantments.enchant_from_provider(
             d.items,
+            "minecraft:mob_spawn_equipment",
             self.random,
             &item_stack(m, slot).unwrap_or_else(|| crate::items::ItemStack::new(id, 1)),
-            cost,
-            pool,
+            self.special(),
         );
         for (enchantment, level) in picked {
             gear::upgrade(m, gear_slot(slot), &enchantment, level);
@@ -1908,8 +2240,9 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
         }
         // PiglinAi.initMemories: HUNTED_RECENTLY for 30 to 120 seconds.
-        let hunt = self.uniform(600, 2400);
-        set_memory(m, "hunted_recently", 1, i64::from(hunt));
+        let hunt = i64::from(self.uniform(600, 2400));
+        m.extra.piglin.hunt_wait = Some(hunt);
+        set_memory(m, "hunted_recently", 1, hunt);
         self.populate(m);
         self.enchant(m);
         self.mob(m, g)
@@ -2018,7 +2351,10 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
     fn villager_type(&mut self, m: &mut Mob) {
         if !super::villager::ext(m).is_some_and(|e| e.data_finalized) {
             let at = block(m);
-            m.extra.variant = self.level.mob_maps().villager_type(&self.level.biome(at));
+            self.level
+                .mob_maps()
+                .villager_type(&self.level.biome(at))
+                .apply(m);
             super::villager::ext_mut(m).data_finalized = true;
         }
     }
@@ -2027,13 +2363,14 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         let r = registry(self.level.spawn_data().registries);
         let at = block(m);
         if let Some(i) = r.select(&*self.level, at, self.random) {
-            let name = r.names[i].clone();
-            m.extra.variant = variant_index(m.species(), &name);
+            m.extra.variant = variant_index(m.species(), &r.names[i]);
         }
     }
     fn sound(&mut self, m: &mut Mob, registry: fn(&SpawnRegistries) -> &VariantRegistry) {
         let r = registry(self.level.spawn_data().registries);
-        m.extra.sound_variant = Some(r.random(self.random) as u8);
+        let i = r.random(self.random);
+        let name = r.names.get(i).map_or("", String::as_str);
+        m.extra.sound_variant = Some(sound_index(m.species(), name).unwrap_or(0));
     }
 
     /// `finalizeSpawn` of the mob's class.
@@ -2132,7 +2469,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                     }
                     _ => Group::Rabbit(Ageable::chance(1.0), variant),
                 };
-                m.extra.variant = variant;
+                super::rabbit::set_variant(m, variant);
                 self.ageable(m, Some(g))
             }
             S::Horse => {
@@ -2281,13 +2618,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                 self.ageable(m, g.or(Some(Group::Ageable(Ageable::babies(false)))))
             }
             S::Hoglin => {
-                if self.float() < 0.2 {
+                if m.kind.always_baby || self.float() < 0.2 {
                     set_baby(m, true);
                 }
                 self.ageable(m, g)
             }
             S::Zoglin => {
-                if self.float() < 0.2 {
+                if m.kind.always_baby || self.float() < 0.2 {
                     set_baby(m, true);
                 }
                 self.mob(m, g)
@@ -2358,7 +2695,9 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                 m.extra.variant3 = c;
                 Some(g)
             }
-            S::Zombie | S::ZombifiedPiglin => self.zombie(m, g, reason),
+            // RangedZombie inherits Zombie.finalizeSpawn; its own
+            // populateDefaultEquipmentSlots gives the ice ball.
+            S::Zombie | S::ZombifiedPiglin | S::Frostbite => self.zombie(m, g, reason),
             S::ZombieVillager => {
                 // `ZombieVillager.finalizeSpawn` chooses the villager type and
                 // nothing else: the profession came from the constructor.
@@ -2487,10 +2826,125 @@ fn sulfur_size(m: &mut Mob, size: i32) {
 fn cube_size(m: &mut Mob, size: i32) {
     super::cube::set_size(m, size);
 }
-/// The index the game keeps for a variant registry entry.
+/// `Parrot.Variant`'s names, in id order.
+const PARROT_VARIANTS: [&str; 5] = ["red_blue", "blue", "green", "yellow_blue", "gray"];
+/// `Rabbit.Variant`'s names for ids 0 to 5; `evil` is id 99.
+const RABBIT_VARIANTS: [&str; 6] = ["brown", "white", "black", "white_splotched", "gold", "salt"];
+/// `Fox.Variant`'s names, in id order.
+const FOX_VARIANTS: [&str; 2] = ["red", "snow"];
+/// The variant registry a species' `variant` indexes (the seven that call
+/// `VariantUtils.selectVariantToSpawn`), and how many entries the game's own has:
+/// an entry a pack or a mod adds takes an index after those.
+fn variant_registry(s: Species) -> Option<(&'static str, usize)> {
+    Some(match s {
+        Species::Pig => ("pig_variant", 3),
+        Species::Cow => ("cow_variant", 3),
+        Species::Chicken => ("chicken_variant", 3),
+        Species::Frog => ("frog_variant", 3),
+        Species::Cat => ("cat_variant", super::tame::CAT_VARIANTS.len()),
+        Species::Wolf => ("wolf_variant", super::tame::WOLF_VARIANTS.len()),
+        Species::ZombieNautilus => ("zombie_nautilus_variant", super::nautilus::VARIANTS.len()),
+        _ => return None,
+    })
+}
+/// The sound variant registry a species' `sound_variant` indexes.
+fn sound_registry(s: Species) -> Option<&'static str> {
+    Some(match s {
+        Species::Pig => "pig_sound_variant",
+        Species::Cow => "cow_sound_variant",
+        Species::Chicken => "chicken_sound_variant",
+        Species::Cat => "cat_sound_variant",
+        Species::Wolf => "wolf_sound_variant",
+        _ => return None,
+    })
+}
+/// Gives the entry `id` of the variant registry `dir` the index its mobs keep,
+/// when it is none of the game's own entries (`pack_variants::add`). Whether the
+/// entry has an index: false when its registry has no room left.
+fn add_variant_entry(dir: &'static str, id: &str) -> bool {
+    let name = super::pack_variants::short(id);
+    const SPECIES: [Species; 7] = [
+        Species::Pig,
+        Species::Cow,
+        Species::Chicken,
+        Species::Frog,
+        Species::Cat,
+        Species::Wolf,
+        Species::ZombieNautilus,
+    ];
+    for s in SPECIES {
+        if let Some((registry, builtin)) = variant_registry(s).filter(|(r, _)| *r == dir) {
+            return builtin_variant_index(s, name).is_some()
+                || super::pack_variants::add(
+                    registry,
+                    id,
+                    |n| builtin_variant_index(s, n).is_some(),
+                    256 - builtin,
+                )
+                .is_some();
+        }
+        if sound_registry(s) == Some(dir) {
+            let builtin = sound_variants(s);
+            return builtin.contains(&name)
+                || super::pack_variants::add(
+                    dir,
+                    id,
+                    |n| builtin.contains(&n),
+                    256 - builtin.len(),
+                )
+                .is_some();
+        }
+    }
+    true
+}
+/// [`variant_index`] of an entry a server's registry names: one the game does
+/// not know yet (a pack's, sent with the registries) takes an index first.
+pub fn add_variant(s: Species, name: &str) -> u8 {
+    if let Some((registry, _)) = variant_registry(s) {
+        add_variant_entry(registry, name);
+    }
+    variant_index(s, name)
+}
+/// [`sound_index`] of an entry a registry names, as [`add_variant`]: one the
+/// game does not know yet takes an index first.
+pub fn add_sound_index(s: Species, name: &str) -> Option<u8> {
+    if let Some(registry) = sound_registry(s) {
+        add_variant_entry(registry, name);
+    }
+    sound_index(s, name)
+}
+/// The index the game keeps for a variant registry entry: 0 (the default) for
+/// a name the registry doesn't have.
 pub fn variant_index(s: Species, name: &str) -> u8 {
-    let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    let i = match s {
+    find_variant_index(s, name).unwrap_or(0)
+}
+/// [`find_variant_index`] of a name a save holds (`VariantUtils.readVariant`):
+/// an entry a pack or a mod added counts only when the open world's registry
+/// has it, though another world of this process gave it an index.
+pub fn world_variant_index(s: Species, name: &str) -> Option<u8> {
+    let i = find_variant_index(s, name)?;
+    let (registry, builtin) = variant_registry(s)?;
+    ((i as usize) < builtin || super::pack_variants::world_has(registry, name)).then_some(i)
+}
+/// [`sound_index`] of a name a save holds, as [`world_variant_index`].
+pub fn world_sound_index(s: Species, name: &str) -> Option<u8> {
+    let i = sound_index(s, name)?;
+    ((i as usize) < sound_variants(s).len()
+        || super::pack_variants::world_has(sound_registry(s)?, name))
+    .then_some(i)
+}
+/// [`variant_index`], None for a name the registry doesn't have.
+pub fn find_variant_index(s: Species, name: &str) -> Option<u8> {
+    let name = super::pack_variants::short(name);
+    if let Some(i) = builtin_variant_index(s, name) {
+        return Some(i as u8);
+    }
+    let (registry, builtin) = variant_registry(s)?;
+    super::pack_variants::added_index(registry, name).map(|i| (builtin + i) as u8)
+}
+/// The game's own index of a variant (`name` without the `minecraft:` namespace).
+fn builtin_variant_index(s: Species, name: &str) -> Option<usize> {
+    match s {
         Species::Cat => super::tame::CAT_VARIANTS.iter().position(|v| *v == name),
         Species::Wolf => super::tame::WOLF_VARIANTS.iter().position(|v| v.0 == name),
         // Rabbit.Variant and Parrot.Variant, in their registry order.
@@ -2504,15 +2958,22 @@ pub fn variant_index(s: Species, name: &str) -> u8 {
             "evil" => Some(99),
             _ => None,
         },
-        Species::Parrot => ["red", "blue", "green", "cyan", "yellow"]
-            .iter()
-            .position(|v| *v == name),
+        Species::Parrot => PARROT_VARIANTS.iter().position(|v| *v == name),
         Species::ZombieNautilus => super::nautilus::VARIANTS.iter().position(|v| *v == name),
         // MushroomCow.Variant: red is the codec's default, brown the other.
         Species::Mooshroom => ["red", "brown"].iter().position(|v| *v == name),
         // Fox.Variant, read from a `minecraft:fox/variant` component; the save
         // keeps the same two names under `Type`.
-        Species::Fox => ["red", "snow"].iter().position(|v| *v == name),
+        Species::Fox => FOX_VARIANTS.iter().position(|v| *v == name),
+        // Axolotl.Variant and Salmon.Variant, read from their components.
+        Species::Axolotl => crate::entity_nbt::AXOLOTL_VARIANTS
+            .iter()
+            .position(|v| *v == name),
+        // Salmon.Variant.DEFAULT is medium.
+        Species::Salmon => crate::entity_nbt::SALMON_SIZES
+            .iter()
+            .position(|v| *v == name)
+            .or(Some(1)),
         // Horse.Variant and Llama.Variant, the coat colours their
         // `.../variant` components carry; a trader llama inherits the llama's.
         Species::Horse => super::equine::VARIANT_NAMES.iter().position(|v| *v == name),
@@ -2522,20 +2983,26 @@ pub fn variant_index(s: Species, name: &str) -> u8 {
         _ => ["temperate", "warm", "cold"]
             .iter()
             .position(|v| *v == name),
-    };
-    i.unwrap_or(0) as u8
+    }
 }
 /// The variant data component a mob reports (`Entity.get`, e.g.
 /// `Wolf.get(DataComponents.WOLF_VARIANT)`): component id and registry entry.
 pub fn variant_component(m: &Mob) -> Option<(&'static str, String)> {
     species_variant_component(m.species(), m.extra.variant)
 }
-/// [`variant_component`] of a species with the game's variant index.
+/// [`variant_component`] of a species with the game's variant index: the
+/// registry variants, and the enum ones `Parrot.get`, `Rabbit.get`, `Fox.get`,
+/// `Axolotl.get` and `Salmon.get` answer.
 pub fn species_variant_component(s: Species, variant: u8) -> Option<(&'static str, String)> {
     let component = match s {
         Species::Wolf => "minecraft:wolf/variant",
         Species::Cat => "minecraft:cat/variant",
         Species::Frog => "minecraft:frog/variant",
+        Species::Parrot => "minecraft:parrot/variant",
+        Species::Rabbit => "minecraft:rabbit/variant",
+        Species::Fox => "minecraft:fox/variant",
+        Species::Axolotl => "minecraft:axolotl/variant",
+        Species::Salmon => "minecraft:salmon/size",
         Species::Pig => "minecraft:pig/variant",
         Species::Cow => "minecraft:cow/variant",
         Species::Mooshroom => "minecraft:mooshroom/variant",
@@ -2545,7 +3012,10 @@ pub fn species_variant_component(s: Species, variant: u8) -> Option<(&'static st
         Species::Llama | Species::TraderLlama => "minecraft:llama/variant",
         _ => return None,
     };
-    Some((component, format!("minecraft:{}", variant_name(s, variant))))
+    Some((
+        component,
+        super::pack_variants::qualified(variant_name(s, variant)),
+    ))
 }
 /// Whether the mob's save keeps its variant under `variant` — the registry
 /// id `VariantUtils.writeVariant` stores — rather than under its own key (a
@@ -2575,6 +3045,53 @@ pub fn sound_variants(s: Species) -> &'static [&'static str] {
         _ => &[],
     }
 }
+/// The index the game keeps for a sound variant: the place in the game's own
+/// [`sound_variants`], or after them for an entry a pack or a mod added.
+pub fn sound_index(s: Species, name: &str) -> Option<u8> {
+    let name = super::pack_variants::short(name);
+    let builtin = sound_variants(s);
+    if let Some(i) = builtin.iter().position(|v| *v == name) {
+        return Some(i as u8);
+    }
+    let i = super::pack_variants::added_index(sound_registry(s)?, name)?;
+    Some((builtin.len() + i) as u8)
+}
+/// `Registry.getRandom` of the open world's sound variant registry of a species
+/// (`WolfSoundVariants.pickRandomSoundVariant`): one draw over all its entries,
+/// as the game's index. The game's own entries before a world installs its own.
+/// A completed draw whose entry has no index (the registry filled past what a
+/// byte holds) is drawn as the species' default, as `pack_variants::add`
+/// promises: the draw happened, so the answer is Some, never a second draw.
+pub fn random_sound_variant(s: Species, random: &mut impl RandomSource) -> Option<u8> {
+    let names = sound_registry(s).and_then(super::pack_variants::sound_names);
+    let count = names.as_ref().map_or(sound_variants(s).len(), Vec::len);
+    let i = random.next_int_bound(count as i32).ok()? as usize;
+    match names {
+        Some(names) => Some(picked_sound_index(s, &names[i])),
+        None => Some(i as u8),
+    }
+}
+/// The index of a completed sound-variant selection: its entry's, or the
+/// species' `classic` (index 0 where a species has none) when the entry's
+/// index is unrepresentable.
+fn picked_sound_index(s: Species, name: &str) -> u8 {
+    sound_index(s, name).unwrap_or_else(|| {
+        sound_variants(s)
+            .iter()
+            .position(|v| *v == "classic")
+            .map_or(0, |i| i as u8)
+    })
+}
+/// The sound variant entry at the game's index (without `minecraft:`).
+pub fn sound_name(s: Species, index: u8) -> Option<&'static str> {
+    let builtin = sound_variants(s);
+    match builtin.get(index as usize) {
+        Some(name) => Some(name),
+        None => {
+            super::pack_variants::added_name(sound_registry(s)?, index as usize - builtin.len())
+        }
+    }
+}
 /// A sound of the mob's `*_sound_variant` set (`Pig.getSoundSet`,
 /// `Wolf.getSoundSet`, `Cat.getSoundSet`, ...): `kind` is the sound's key
 /// (`ambient`, `hurt`, `step`, `growl`, `purreow`...). Babies use the species'
@@ -2596,10 +3113,14 @@ pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
     let variant = m
         .extra
         .sound_variant
-        .and_then(|i| sound_variants(species).get(i as usize))
-        .copied()
+        .and_then(|i| sound_name(species, i))
         .unwrap_or("classic");
-    let id = if m.is_baby() && species != Species::Cow {
+    // A sound set a pack or a mod defines (`*SoundVariant`'s sound events).
+    let packed = sound_registry(species)
+        .and_then(|r| super::pack_variants::sound(r, variant, kind, m.is_baby()));
+    let id = if let Some(id) = packed {
+        id
+    } else if m.is_baby() && species != Species::Cow {
         format!("entity.baby_{name}.{kind}")
     } else if variant == "classic" || (kind == "step" && species != Species::Cow) {
         format!("entity.{name}.{kind}")
@@ -2615,9 +3136,67 @@ pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
             .or_insert_with_key(|k| Box::leak(k.clone().into_boxed_str())),
     )
 }
+/// The look its variant registry entry gives `m` (`PigRenderer.extractRenderState`
+/// reads `entity.getVariant().value()`): the textures and model the server's
+/// registry names for it, None before a server sent the registry or for a
+/// species without one.
+pub fn variant_look(m: &Mob) -> Option<super::pack_variants::VariantLook> {
+    use super::pack_variants::VariantLook;
+    type Cache = (u64, Vec<(Species, u8, Option<VariantLook>)>);
+    // Drawing asks for every visible mob each frame, and the registries
+    // change only when a server sends them: the answers per species and
+    // index, kept until `pack_variants::generation` moves.
+    thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    }
+    const KEPT: usize = 64;
+    let species = m.species();
+    variant_registry(species)?;
+    let generation = super::pack_variants::generation();
+    let key = (species, m.extra.variant);
+    if let Some(found) = CACHE.with_borrow(|(at, kept)| {
+        (*at == generation)
+            .then(|| kept.iter().find(|e| (e.0, e.1) == key).map(|e| e.2))
+            .flatten()
+    }) {
+        return found;
+    }
+    let look = uncached_variant_look(m);
+    CACHE.with_borrow_mut(|(at, kept)| {
+        if *at != generation {
+            *at = generation;
+            kept.clear();
+        }
+        if kept.len() < KEPT {
+            kept.push((key.0, key.1, look));
+        }
+    });
+    look
+}
+fn uncached_variant_look(m: &Mob) -> Option<super::pack_variants::VariantLook> {
+    let (registry, builtin) = variant_registry(m.species())?;
+    let i = m.extra.variant as usize;
+    // Only an index the registry actually has (a builtin or an added entry)
+    // resolves to a name; an out-of-range index names no entry, so it draws
+    // with the fallback tables' clamp instead of the default entry's look.
+    let name = if i < builtin {
+        variant_name(m.species(), m.extra.variant)
+    } else {
+        super::pack_variants::added_name(registry, i - builtin)?
+    };
+    super::pack_variants::look(registry, name)
+}
 /// The registry name of the game's variant index.
 pub fn variant_name(s: Species, index: u8) -> &'static str {
     let i = index as usize;
+    // An entry a pack or a mod added: its name, with its namespace outside `minecraft`.
+    if let Some((registry, builtin)) = variant_registry(s)
+        && let Some(name) = i
+            .checked_sub(builtin)
+            .and_then(|i| super::pack_variants::added_name(registry, i))
+    {
+        return name;
+    }
     match s {
         Species::Cat => super::tame::CAT_VARIANTS.get(i).copied().unwrap_or("black"),
         Species::Wolf => super::tame::WOLF_VARIANTS.get(i).map_or("pale", |v| v.0),
@@ -2626,6 +3205,18 @@ pub fn variant_name(s: Species, index: u8) -> &'static str {
             .copied()
             .unwrap_or("temperate"),
         Species::Mooshroom => ["red", "brown"].get(i).copied().unwrap_or("red"),
+        Species::Parrot => PARROT_VARIANTS.get(i).copied().unwrap_or("red_blue"),
+        Species::Rabbit if index == 99 => "evil",
+        Species::Rabbit => RABBIT_VARIANTS.get(i).copied().unwrap_or("brown"),
+        Species::Fox => FOX_VARIANTS.get(i).copied().unwrap_or("red"),
+        Species::Axolotl => crate::entity_nbt::AXOLOTL_VARIANTS
+            .get(i)
+            .copied()
+            .unwrap_or("lucy"),
+        Species::Salmon => crate::entity_nbt::SALMON_SIZES
+            .get(i)
+            .copied()
+            .unwrap_or("medium"),
         Species::Horse => super::equine::VARIANT_NAMES
             .get(i)
             .copied()
@@ -2686,12 +3277,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peaceful_type_check_rejects_frostbite_but_not_passive_mobs() {
+        assert!(!allowed_in_peaceful("minecraft:frostbite"));
+        assert!(!allowed_in_peaceful("frostbite"));
+        assert!(allowed_in_peaceful("minecraft:pig"));
+        assert!(allowed_in_peaceful("chicken"));
+    }
+
+    /// A mod's replacement of a game sound file in the resource root is the
+    /// winning file, so its sounds are the entry's; the game's own files
+    /// still give the sounds their names derive.
+    #[test]
+    fn a_root_replacement_of_a_game_sound_file_supplies_its_sounds() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-sound-variant-root-{}", std::process::id()));
+        let cow = root.join("data/minecraft/cow_sound_variant");
+        let pig = root.join("data/minecraft/pig_sound_variant");
+        std::fs::create_dir_all(&cow).unwrap();
+        std::fs::create_dir_all(&pig).unwrap();
+        std::fs::write(
+            cow.join("classic.json"),
+            r#"{"ambient_sound": "test:moo", "death_sound": "test:moo_death"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pig.join("classic.json"),
+            r#"{"adult_sounds": {"ambient_sound": "minecraft:entity.pig.ambient"},
+                "baby_sounds": {"ambient_sound": "minecraft:entity.baby_pig.ambient"}}"#,
+        )
+        .unwrap();
+        let registries = SpawnRegistries::load(&root);
+        std::fs::remove_dir_all(&root).ok();
+        let set = |dir: &'static str, name: &str, kind: &str, baby: bool| {
+            registries
+                .sound_sets
+                .iter()
+                .find(|(d, _)| *d == dir)
+                .and_then(|(_, sounds)| sounds.sets.get(name))
+                .and_then(|sounds| sounds.sound(kind, baby))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            set("cow_sound_variant", "classic", "ambient", false).as_deref(),
+            Some("test:moo")
+        );
+        assert_eq!(
+            set("pig_sound_variant", "classic", "ambient", false).as_deref(),
+            Some("entity.pig.ambient")
+        );
+        assert_eq!(
+            set("pig_sound_variant", "classic", "ambient", true).as_deref(),
+            Some("entity.baby_pig.ambient")
+        );
+    }
+
+    /// A reload keeps the variant entries but rebuilds the biome tags: the
+    /// refreshed membership is what conditions then read.
+    #[test]
+    fn refreshed_biome_tags_replace_the_loaded_ones() {
+        use std::collections::{HashMap, HashSet};
+        let root = std::env::temp_dir().join(format!(
+            "horizon-biome-tags-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let tags = |members: &[&str]| -> HashMap<String, HashSet<String>> {
+            HashMap::from([(
+                "mypack:test".to_owned(),
+                members.iter().map(|m| (*m).to_owned()).collect(),
+            )])
+        };
+        let registries = SpawnRegistries::load_with(
+            &root,
+            &horizon_world::loot::PackOverlay::NONE,
+            &HashMap::new(),
+            &tags(&["minecraft:plains"]),
+        );
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            registries.biome_has("mypack:test", "minecraft:plains"),
+            Some(true)
+        );
+        registries.refresh_biome_tags(&tags(&["minecraft:desert"]));
+        assert_eq!(
+            registries.biome_has("mypack:test", "minecraft:plains"),
+            Some(false)
+        );
+        assert_eq!(
+            registries.biome_has("mypack:test", "minecraft:desert"),
+            Some(true)
+        );
+        assert_eq!(
+            registries.biome_has("mypack:other", "minecraft:desert"),
+            None
+        );
+    }
+
+    /// A completed sound-variant draw keeps its voice: an entry with no
+    /// representable index draws as the species' default, not as a deferred
+    /// selection a caller would draw again.
+    #[test]
+    fn picked_sound_index_falls_back_to_classic() {
+        assert_eq!(picked_sound_index(Species::Wolf, "classic"), 2);
+        assert_eq!(picked_sound_index(Species::Wolf, "mypack:never_added"), 2);
+        assert_eq!(picked_sound_index(Species::Pig, "mypack:never_added"), 1);
+    }
+
+    #[test]
     fn wolves_refresh_health_boost_with_default_and_stored_bases() {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:wolf".into();
         kind.species = Species::Wolf;
         kind.max_health = 8.0;
-        kind.attributes = Arc::new([(Attr::MaxHealth.id().to_owned(), 8.0)].into());
+        kind.attributes = Arc::new(
+            [(Attr::MaxHealth.id().to_owned(), 8.0)]
+                .into_iter()
+                .collect(),
+        );
         let kind = Arc::new(kind);
         // A fresh wild wolf, an owner-only load, a wild load's stored 8,
         // a newly tamed wolf's 40, and a saved custom tame maximum.
@@ -2775,6 +3478,38 @@ mod tests {
         assert_eq!(wide.attrs.max_health, 5000.0);
     }
 
+    /// Vanilla 26.4.1 reads 1024 for both (`effect_over_the_maximum` and
+    /// `effect_under_a_total_over_the_maximum` of tools/test_mob_attribute_nbt_parity.py).
+    #[test]
+    fn a_mobs_speed_is_bounded_after_every_multiplier() {
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+            "data_version": horizon_world::DATA_VERSION,
+            "attributes": [
+                {"id": "minecraft:movement_speed", "default": bits(0.7), "min": bits(0.0), "max": bits(1024.0), "syncable": true},
+            ],
+            "entities": {},
+        }))
+        .unwrap();
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.attribute_bounds = AttrBounds::of(&catalog);
+        let mut m = Mob::new(1, Arc::new(kind), horizon_core::geometry::Vec3::ZERO, 0.0);
+        set_base(&mut m, Attr::MovementSpeed, 1024.0);
+        m.add_effect("minecraft:speed", 600, 1);
+        assert_eq!(m.movement_speed(), 1024.0);
+        m.retain_effects(|_| false);
+        add_modifier(
+            &mut m,
+            Attr::MovementSpeed,
+            "test:total",
+            1.0,
+            Op::AddMultipliedTotal,
+        );
+        m.add_effect("minecraft:slowness", 600, 0);
+        assert_eq!(value(&m, Attr::MovementSpeed), 1024.0);
+        assert_eq!(m.movement_speed(), 1024.0);
+    }
+
     #[test]
     fn panda_genes_follow_the_vanilla_table() {
         assert_eq!(panda_gene(0), 1);
@@ -2804,6 +3539,72 @@ mod tests {
         // Variant.DEFAULT is red: an unknown name, or an index past brown.
         assert_eq!(variant_index(Species::Mooshroom, "minecraft:temperate"), 0);
         assert_eq!(variant_name(Species::Mooshroom, 2), "red");
+    }
+    /// `Parrot.get`, `Rabbit.get`, `Fox.get`, `Axolotl.get` and `Salmon.get`:
+    /// the enum variant each reports as its component, by the id the game
+    /// keeps, with the names of the 26.3 enums (a rabbit's `evil` is id 99).
+    #[test]
+    fn parrots_rabbits_foxes_axolotls_and_salmon_report_their_variant_component() {
+        let cases: [(Species, &str, &[(u8, &str)]); 5] = [
+            (
+                Species::Parrot,
+                "minecraft:parrot/variant",
+                &[
+                    (0, "red_blue"),
+                    (1, "blue"),
+                    (2, "green"),
+                    (3, "yellow_blue"),
+                    (4, "gray"),
+                ],
+            ),
+            (
+                Species::Rabbit,
+                "minecraft:rabbit/variant",
+                &[
+                    (0, "brown"),
+                    (1, "white"),
+                    (2, "black"),
+                    (3, "white_splotched"),
+                    (4, "gold"),
+                    (5, "salt"),
+                    (99, "evil"),
+                ],
+            ),
+            (
+                Species::Fox,
+                "minecraft:fox/variant",
+                &[(0, "red"), (1, "snow")],
+            ),
+            (
+                Species::Axolotl,
+                "minecraft:axolotl/variant",
+                &[
+                    (0, "lucy"),
+                    (1, "wild"),
+                    (2, "gold"),
+                    (3, "cyan"),
+                    (4, "blue"),
+                ],
+            ),
+            (
+                Species::Salmon,
+                "minecraft:salmon/size",
+                &[(0, "small"), (1, "medium"), (2, "large")],
+            ),
+        ];
+        for (species, component, variants) in cases {
+            for &(index, name) in variants {
+                let name = format!("minecraft:{name}");
+                assert_eq!(
+                    species_variant_component(species, index),
+                    Some((component, name.clone())),
+                    "{species:?} {index}"
+                );
+                assert_eq!(variant_index(species, &name), index, "{name}");
+            }
+        }
+        // Salmon.Variant.DEFAULT: an unknown size is medium.
+        assert_eq!(variant_index(Species::Salmon, "minecraft:huge"), 1);
     }
     /// `Horse.get(DataComponents.HORSE_VARIANT)` and
     /// `Llama.get(DataComponents.LLAMA_VARIANT)`: the coat colour a horse or a
@@ -2880,7 +3681,7 @@ mod tests {
             0.0,
         );
         assert!(!child.is_baby());
-        spawn_egg_offspring(&mut child, Species::Cow, 3, 0);
+        spawn_egg_offspring(&mut child, Species::Cow, 3, 0, None);
         // The offspring is a baby of the mob's kind.
         assert!(child.is_baby());
         // It keeps the parent's variant.
@@ -2899,6 +3700,84 @@ mod tests {
             &stack("minecraft:stick"),
             "minecraft:cow"
         ));
+    }
+    /// `SpawnEggItem.spawnOffspringFromSpawnEgg` breeds the parent with
+    /// itself (`Villager.getBreedOffspring`): a custom villager type rides
+    /// the variant index into the egg's offspring and back out of its save;
+    /// a built-in parent's offspring stays built-in.
+    #[test]
+    fn an_egg_offspring_inherits_a_custom_villager_type() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("items.json").exists() {
+            return;
+        }
+        let data = crate::mobs::MobTypes::load(&root).unwrap();
+        let kind = std::sync::Arc::new(data.types.get("minecraft:villager").unwrap().clone());
+        let offspring = |custom: Option<Arc<str>>| {
+            let mut child = crate::mobs::Mob::new(
+                2,
+                kind.clone(),
+                horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+                0.0,
+            );
+            spawn_egg_offspring(&mut child, Species::Villager, 0, 0, custom);
+            child
+        };
+        let types: std::collections::HashMap<String, std::sync::Arc<crate::mobs::MobType>> = data
+            .types
+            .iter()
+            .map(|(name, kind)| (name.clone(), std::sync::Arc::new(kind.clone())))
+            .collect();
+        let round_trip = |child: &crate::mobs::Mob| {
+            let saved = crate::entity_nbt::mob_to_nbt(child, [0; 4], None, None, |_| None);
+            let reloaded = crate::entity_nbt::mob_from_nbt(&saved, &types, 3, None).unwrap();
+            (saved, reloaded.extra.villager_type.clone())
+        };
+
+        let custom_type = |tag: &horizon_core::nbt::Tag| {
+            tag.get("VillagerData")
+                .and_then(|data| data.get("type"))
+                .cloned()
+        };
+        let child = offspring(Some("example:mars".into()));
+        assert_eq!(child.extra.villager_type.as_deref(), Some("example:mars"));
+        let (saved, reloaded) = round_trip(&child);
+        assert_eq!(reloaded.as_deref(), Some("example:mars"));
+        assert_eq!(
+            custom_type(&saved),
+            Some(horizon_core::nbt::Tag::String("example:mars".into()))
+        );
+
+        let child = offspring(None);
+        assert_eq!(child.extra.villager_type, None);
+        let (saved, reloaded) = round_trip(&child);
+        assert_eq!(reloaded, None);
+        assert_eq!(
+            custom_type(&saved),
+            Some(horizon_core::nbt::Tag::String("minecraft:plains".into()))
+        );
+
+        // A zombie villager's egg offspring is fresh-created in vanilla
+        // (no `AgeableMob.getBreedOffspring`): the parent's custom id is
+        // not copied, whatever the variant slot does.
+        let zombie_kind =
+            std::sync::Arc::new(data.types.get("minecraft:zombie_villager").unwrap().clone());
+        let mut zombie_child = crate::mobs::Mob::new(
+            4,
+            zombie_kind,
+            horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+            0.0,
+        );
+        spawn_egg_offspring(
+            &mut zombie_child,
+            Species::ZombieVillager,
+            0,
+            0,
+            Some("example:mars".into()),
+        );
+        assert_eq!(zombie_child.extra.villager_type, None);
     }
     /// #7877: `/attribute <mob> <attr> modifier add` hands `add_modifier` an
     /// id typed at run time; it lands in the value, reads back, and goes.
@@ -3037,6 +3916,11 @@ mod tests {
     #[test]
     fn weakness_slowness_and_health_boost_carry_attribute_modifiers() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let effect_modifier = |effect: &str, amplifier: i32, attr: Attr| {
+            effect_modifiers(effect, amplifier)
+                .find(|(a, ..)| *a == attr)
+                .map(|(_, _, amount, op)| (amount, op))
+        };
         let modifier = |effect: &str, amplifier: i32, attr: Attr| {
             effect_modifier(effect, amplifier, attr).expect("the effect should carry a modifier")
         };
@@ -3064,6 +3948,94 @@ mod tests {
         // An effect does not touch attributes it does not modify.
         assert!(effect_modifier("weakness", 0, Attr::MovementSpeed).is_none());
         assert!(effect_modifier("poison", 0, Attr::AttackDamage).is_none());
+    }
+    /// A content-mod effect declaring a movement-speed modifier scales a mob's
+    /// and a player's speed by `amount * (amplifier + 1)` while active, and
+    /// removes it on expiry.
+    #[test]
+    fn mod_effect_attribute_modifiers_scale_mob_and_player_speed_until_expiry() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        crate::entity_nbt::sheep_nbt_tests::register_test_mod_effects();
+        let bind_id = crate::brewing::effect("testfx:slow_bind").unwrap().id;
+
+        // Mob attribute path (`finalize::value`).
+        let kind = crate::mobs::sensor_scan_tests::kind();
+        let mut mob = crate::mobs::Mob::new(
+            1,
+            kind,
+            horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+            0.0,
+        );
+        set_base(&mut mob, Attr::MovementSpeed, 0.5);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5));
+
+        mob.add_effect(bind_id, 20, 0);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5 * (1.0 - 0.2)));
+
+        mob.add_effect(bind_id, 20, 1);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5 * (1.0 - 0.4)));
+
+        mob.retain_effects(|_| false);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5));
+
+        // Player attribute path (`PlayerEffects::modifiers` + `living_attributes::set_modifier`).
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = std::sync::Arc::new(
+            horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [
+                    { "id": "minecraft:movement_speed", "default": bits(0.7), "min": bits(0.0), "max": bits(1024.0), "syncable": true }
+                ],
+                "entities": {
+                    "minecraft:player": { "minecraft:movement_speed": bits(0.1) }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut map = crate::living_attributes::new_live(&catalog, "minecraft:player").unwrap();
+        let mut fx = crate::effects::PlayerEffects::default();
+        let mut applied: Vec<(&'static str, &'static str, f64, &'static str)> = Vec::new();
+        let sync_player = |fx: &crate::effects::PlayerEffects,
+                           applied: &mut Vec<(&'static str, &'static str, f64, &'static str)>,
+                           map: &mut crate::living_attributes::Live| {
+            if !fx.modifiers_match(applied) {
+                let next = fx.modifiers();
+                for (attr, id, _, op) in applied.iter() {
+                    crate::living_attributes::set_modifier(map, attr, id, 0.0, op, false).unwrap();
+                }
+                for (attr, id, amount, op) in &next {
+                    crate::living_attributes::set_modifier(map, attr, id, *amount, op, true)
+                        .unwrap();
+                }
+                *applied = next;
+            }
+        };
+        let speed = |map: &crate::living_attributes::Live| {
+            map.value_of(
+                "minecraft:movement_speed",
+                horizon_world::attribute_map::ValueKind::Computed,
+            )
+            .unwrap()
+        };
+
+        assert!(close(speed(&map), 0.1));
+        fx.add(crate::effects::EffectInstance::new(bind_id, 2, 0));
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1 * (1.0 - 0.2)));
+
+        fx.add(crate::effects::EffectInstance::new(bind_id, 1, 1));
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1 * (1.0 - 0.4)));
+
+        // After 1 tick, level II expires and falls back to hidden level I (1 tick left).
+        fx.tick();
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1 * (1.0 - 0.2)));
+
+        // After 1 more tick, the effect expires completely and speed returns to base.
+        fx.tick();
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1));
     }
     #[test]
     fn villager_types_by_biome() {

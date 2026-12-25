@@ -148,13 +148,14 @@ fn tick_goals(game: &mut super::super::Game<'_>, index: usize) {
 /// The same tick with a player view lent, as a server's mob tick lends a
 /// guest's, and the identity captured beside it — what a goal resolves
 /// (arismoko/horizon#1077): the real guest's uuid and entity id, never a scan per read. A
-/// lent view with no identity is a fake player's: nothing resolves.
+/// lent view with no identity is a fake player's: nothing resolves. Answers the events the tick
+/// left for the game.
 fn tick_goals_as(
     game: &mut super::super::Game<'_>,
     index: usize,
     player: Option<horizon_client::mobs::PlayerView>,
     identity: Option<([i32; 4], u32)>,
-) {
+) -> Vec<mobs::MobEvent> {
     // The native-authoritative side, whose mob tick builds the goal host.
     game.options.dedicated = Some(Vec::new());
     let mut mobs = game.mobs.lift();
@@ -185,6 +186,7 @@ fn tick_goals_as(
     }
     game.mobs
         .restore(mobs, horizon_client::join_seq::RestoreOrder::SurvivorsFirst);
+    events
 }
 
 /// The events of one mob's goal, in order.
@@ -564,6 +566,7 @@ fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
         alive: true,
         health: 20.0,
         invulnerable: false,
+        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,
@@ -577,15 +580,18 @@ fn view_player(at: [f64; 3]) -> horizon_client::mobs::PlayerView {
         armor_cover: 0.0,
         invisible: false,
         spectator: false,
+        hidden: false,
         on_climbable: false,
         gold_armor: false,
         hurt_by: None,
         last_hurt: None,
+        team: None,
         velocity: Vec3::ZERO,
         yaw: 0.0,
         sprinting: false,
         riding: false,
         hero: false,
+        knockback_resistance: 0.0,
         effects: Vec::new(),
         uuid: [1, 2, 3, 4],
         allies: Default::default(),
@@ -1085,6 +1091,219 @@ fn a_finalize_spawn_listener_keeps_the_mod_goals() {
         assert!(
             m.ai.goals.entries().any(|(_, name, _)| name == "Counter"),
             "the mod goal survives the lend"
+        );
+    });
+}
+
+/// A mod goal can read its mob's velocity (`delta_movement`), replace it
+/// (`set_delta_movement`), add to it (`add_delta_movement`), move the mob on
+/// the same tick, and non-finite inputs or sums refuse unchanged without
+/// forcing `needs_sync`.
+#[test]
+#[ignore = "daily"]
+fn goal_delta_movement_reads_sets_adds_moves_and_refuses_non_finite() {
+    #[derive(Default)]
+    struct LeapCheck {
+        leaped: bool,
+    }
+    impl Goal for LeapCheck {
+        fn flags(&self) -> GoalFlags {
+            GoalFlags::JUMP.union(GoalFlags::MOVE)
+        }
+        fn name(&self) -> &'static str {
+            "LeapCheck"
+        }
+        fn can_use(&mut self, _cx: &mut GoalContext<'_>) -> bool {
+            !self.leaped
+        }
+        fn can_continue(&mut self, _cx: &mut GoalContext<'_>) -> bool {
+            false
+        }
+        fn start(&mut self, cx: &mut GoalContext<'_>) {
+            self.leaped = true;
+            assert_eq!(cx.delta_movement(), [0.0, 0.0, 0.0]);
+
+            // Non-finite set calls refuse and leave velocity unchanged.
+            assert!(!cx.set_delta_movement([f64::NAN, 0.0, 0.0]));
+            assert!(!cx.set_delta_movement([0.0, f64::INFINITY, 0.0]));
+            assert!(!cx.set_delta_movement([0.0, 0.0, f64::NEG_INFINITY]));
+            assert_eq!(cx.delta_movement(), [0.0, 0.0, 0.0]);
+
+            // Non-finite add calls refuse and leave velocity unchanged.
+            assert!(!cx.add_delta_movement([f64::NAN, 0.0, 0.0]));
+            assert!(!cx.add_delta_movement([0.0, f64::INFINITY, 0.0]));
+            assert!(!cx.add_delta_movement([0.0, 0.0, f64::NEG_INFINITY]));
+            assert_eq!(cx.delta_movement(), [0.0, 0.0, 0.0]);
+
+            // Finite delta whose resulting sum overflows to infinity refuses unchanged.
+            assert!(cx.set_delta_movement([f64::MAX, 0.0, 0.0]));
+            assert_eq!(cx.delta_movement(), [f64::MAX, 0.0, 0.0]);
+            assert!(!cx.add_delta_movement([f64::MAX, 0.0, 0.0]));
+            assert_eq!(cx.delta_movement(), [f64::MAX, 0.0, 0.0]);
+
+            // Leap velocity set + add are immediately visible via delta_movement.
+            assert!(cx.set_delta_movement([0.4, 0.4, 0.0]));
+            assert_eq!(cx.delta_movement(), [0.4, 0.4, 0.0]);
+            assert!(cx.add_delta_movement([0.1, 0.0, 0.0]));
+            assert_eq!(cx.delta_movement(), [0.5, 0.4, 0.0]);
+        }
+    }
+    struct Leapers;
+    #[mod_api::horizon_part]
+    impl EntityPart for Leapers {
+        fn register_goals(&self, goals: &mut GoalRegistrar<'_>) {
+            goals.add_goal(4, LeapCheck::default());
+        }
+    }
+    struct LeapMod;
+    #[mod_api::__subscriptions]
+    impl Hooks for LeapMod {
+        fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+            r.entity_part("minecraft:zombie", Leapers);
+        }
+    }
+
+    mod_platform::__private::install(vec![ModEntry::new("leapers", Box::new(LeapMod))].into());
+    crate::game::api_values::install_parts(&[ModEntry::new("leapers", Box::new(LeapMod))]).unwrap();
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+            let mut chunk = crate::chunk::Chunk::empty(x, z);
+            chunk.lit = true;
+            game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+        }
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                game.world.set(x, 64, z, stone).unwrap();
+            }
+        }
+        zombie(game, 85, [3.5, 65.0, 3.5]);
+        game.mobs[0].ai.goals.clear();
+        mobs::part_goals::attach(&mut game.mobs[0]);
+        game.mobs[0].needs_sync = false;
+
+        // Running the goal alone writes velocity immediately without forcing needs_sync.
+        tick_goals(game, 0);
+        assert_eq!(game.mobs[0].velocity, Vec3::new(0.5, 0.4, 0.0));
+        assert!(
+            !game.mobs[0].needs_sync,
+            "GoalContext velocity writes do not force needs_sync"
+        );
+
+        // Ticking the mob moves it forward and upward from the leap velocity.
+        game.world.game_time += 1;
+        game.tick_mobs().unwrap();
+        assert!(
+            game.mobs[0].position.x > 3.5,
+            "mob moved forward along +x after leap: {:?}",
+            game.mobs[0].position
+        );
+        assert!(
+            game.mobs[0].position.y > 65.0,
+            "mob rose above the floor after leap: {:?}",
+            game.mobs[0].position
+        );
+    });
+}
+
+/// A mod goal deals its mob's own blow from inside the mob's tick, where the mob's handle is held
+/// out: a mob target loses the zombie's 3.0, the player the tick sees gets the same hit, and the
+/// mob itself, a target it may not attack and a stale handle are refused.
+#[test]
+#[ignore = "daily"]
+fn a_goal_strikes_with_the_ticking_mobs_own_blow() {
+    static TARGET: Mutex<Option<EntityRef>> = Mutex::new(None);
+    static ANSWERS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    struct Strike;
+    impl Goal for Strike {
+        fn flags(&self) -> GoalFlags {
+            GoalFlags::MOVE
+        }
+        fn name(&self) -> &'static str {
+            "Strike"
+        }
+        // Never starts: each tick asks afresh and strikes once.
+        fn can_use(&mut self, cx: &mut GoalContext<'_>) -> bool {
+            if let Some(target) = TARGET.lock().unwrap().take() {
+                let struck = cx.attack(LivingRef::new(target));
+                ANSWERS.lock().unwrap().push(struck);
+            }
+            false
+        }
+    }
+    struct Strikers;
+    #[mod_api::horizon_part]
+    impl EntityPart for Strikers {
+        fn register_goals(&self, goals: &mut GoalRegistrar<'_>) {
+            goals.add_goal(2, Strike);
+        }
+    }
+    struct StrikeMod;
+    #[mod_api::__subscriptions]
+    impl Hooks for StrikeMod {
+        fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+            r.entity_part("minecraft:zombie", Strikers);
+        }
+    }
+    mod_platform::__private::install(vec![ModEntry::new("strikers", Box::new(StrikeMod))].into());
+    crate::game::api_values::install_parts(&[ModEntry::new("strikers", Box::new(StrikeMod))])
+        .unwrap();
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        let mut chunk = crate::chunk::Chunk::empty(0, 0);
+        chunk.lit = true;
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+        zombie(game, 95, [3.5, 65.0, 3.5]);
+        mob_of(game, 96, "minecraft:pig", [4.5, 65.0, 3.5]);
+        mob_of(game, 97, "minecraft:ghast", [12.5, 65.0, 12.5]);
+        for mob in game.mobs.iter_mut() {
+            mob.ai.goals.clear();
+            mob.ai.targets.clear();
+        }
+        mobs::part_goals::attach(&mut game.mobs[0]);
+        let health = |game: &super::super::Game<'_>, id| {
+            game.mobs.iter().find(|m| m.id == id).unwrap().health
+        };
+        let (pig, ghast) = (health(game, 96), health(game, 97));
+        let epoch = game.entity(96).unwrap().epoch();
+        let stale = EntityRef::new(mod_api::WorldEpoch::new(epoch.get() + 1), 96);
+        for (target, struck) in [
+            (stale, false),
+            (EntityRef::new(epoch, 95), false),
+            (EntityRef::new(epoch, 97), false),
+            (EntityRef::new(epoch, 96), true),
+        ] {
+            *TARGET.lock().unwrap() = Some(target);
+            // A selector asks for new goals every other tick.
+            for _ in 0..2 {
+                game.world.game_time += 1;
+                game.tick_mobs().unwrap();
+            }
+            assert_eq!(ANSWERS.lock().unwrap().pop(), Some(struck), "{target:?}");
+            let want = if struck { pig - 3.0 } else { pig };
+            assert_eq!(health(game, 96), want, "after {target:?}");
+        }
+        assert_eq!(health(game, 97), ghast);
+        let struck = game.living(game.entity(96).unwrap()).unwrap();
+        assert_eq!(
+            struck.last_attacker(game).map(|attacker| attacker.id()),
+            Some(95)
+        );
+        *TARGET.lock().unwrap() = Some(EntityRef::new(epoch, 5000));
+        let view = view_player([4.5, 65.0, 3.5]);
+        let events = tick_goals_as(game, 0, Some(view), Some(([1, 2, 3, 4], 5000)));
+        assert_eq!(ANSWERS.lock().unwrap().pop(), Some(true));
+        assert!(
+            events
+                .iter()
+                .any(|event| format!("{event:?}").contains("AttackPlayer(3.0")),
+            "{events:?}"
         );
     });
 }

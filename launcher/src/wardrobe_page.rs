@@ -84,7 +84,12 @@ pub(super) struct Wardrobe {
 
 /// What a background trip to the service brings back.
 struct Trip {
+    /// The account it was started for: a reply for another one is not this page's.
+    uuid: String,
     saved: Saved,
+    /// The changes already waiting when it started, which its own sync takes care
+    /// of; only what was added after them must be put back.
+    started_with: Vec<Change>,
     items: HashMap<String, Arc<Item>>,
     session: Option<Arc<Session>>,
     result: Result<(), Error>,
@@ -442,8 +447,11 @@ impl Launcher {
         });
         let task = cx.background_executor().spawn(async move {
             let service = Service::live();
+            let (uuid, started_with) = (account.uuid.clone(), saved.pending.clone());
             let mut trip = Trip {
+                uuid,
                 saved,
+                started_with,
                 items: HashMap::new(),
                 session,
                 result: Ok(()),
@@ -540,12 +548,24 @@ impl Launcher {
         let Some(w) = self.wardrobe.as_mut() else {
             return;
         };
+        // The player switched accounts while it was away: its outfit is not this
+        // page's, and its changes were saved under its own account already.
+        if w.uuid != trip.uuid {
+            return;
+        }
         w.busy = false;
         if !trip.items.is_empty() {
             w.items = trip.items;
         }
         w.session = trip.session;
-        w.saved = trip.saved;
+        // A change made while the service was answering is not in the trip's
+        // clone; it waits for the next sync instead of being reverted.
+        let mut saved = trip.saved;
+        saved.absorb(&w.saved, &trip.started_with);
+        if let Err(e) = saved.save(&dir(), &w.uuid) {
+            eprintln!("Horizon: the outfit is not saved: {e}");
+        }
+        w.saved = saved;
         if trip.result.is_ok() {
             tell_the_game(&w.uuid, &w.saved);
         }
@@ -631,13 +651,16 @@ impl Launcher {
         }
         w.busy = true;
         let (uuid, mut saved) = (w.uuid.clone(), w.saved.clone());
+        let started_with = saved.pending.clone();
         let task = cx.background_executor().spawn(async move {
             let result = Service::live().sync(&session, &mut saved);
             if let Err(e) = saved.save(&dir(), &uuid) {
                 eprintln!("Horizon: the outfit is not saved: {e}");
             }
             Trip {
+                uuid,
                 saved,
+                started_with,
                 items: HashMap::new(),
                 session: None,
                 result,
@@ -681,8 +704,11 @@ impl Launcher {
                 Ok(()) => tr("The Founder Set is yours.").to_string(),
                 Err(e) => e.message(),
             };
+            let started_with = saved.pending.clone();
             let trip = Trip {
+                uuid,
                 saved,
+                started_with,
                 items: HashMap::new(),
                 session: None,
                 // The page itself still stands when the service refuses: say why instead.
@@ -802,7 +828,6 @@ impl Launcher {
                 .iter()
                 .map(|i| Entry {
                     id: i.id.clone(),
-                    hash: String::new(),
                     slot: slot(i).to_owned(),
                     names: [("en_us".to_owned(), title_case(&i.id))].into(),
                     ..Default::default()
@@ -1061,6 +1086,7 @@ impl Launcher {
         let tag = tag_id
             .and_then(|id| w.items.get(id))
             .filter(|i| i.tag.is_some());
+        // The tag's own line under the name: part of what the player wears, not an outline.
         let line = tag
             .and_then(|i| i.tag)
             .map(|g| gpui::rgb(u32::from_be_bytes([0, g.line[0], g.line[1], g.line[2]])));
@@ -1187,19 +1213,17 @@ impl Launcher {
                 .p(px(12.))
                 .rounded(px(radius::LARGE))
                 .cursor_pointer()
-                .bg(ui::white(0.045))
-                .when(on, |d| {
-                    d.border_2().border_color(ui::color(if ui::light() {
+                .bg(if on {
+                    ui::color(if ui::light() {
                         look.accent
                     } else {
                         look.accent_soft
-                    }))
+                    })
+                    .opacity(0.16)
+                } else {
+                    ui::white(0.045)
                 })
-                .when(!on, |d| {
-                    d.border_1()
-                        .border_color(ui::white(0.10))
-                        .hover(|s| s.bg(ui::white(0.08)))
-                })
+                .when(!on, |d| d.hover(|s| s.bg(ui::white(0.08))))
                 .child(ui::text(14., FontWeight::MEDIUM, ink::FULL).child(title))
                 .child(if on {
                     purchases::chip(true, under).mt(px(2.)).self_start()

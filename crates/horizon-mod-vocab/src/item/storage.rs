@@ -21,10 +21,35 @@
 //! networks that sleep while idle.
 use crate::content::resource::{Ends, move_once};
 use crate::{
-    BlockSide, Capability, CapabilityKey, ITEMS, ItemResource, ResourceHandler, ServerHost,
-    Transaction,
+    BlockSide, Capability, CapabilityKey, ITEMS, ItemResource, LevelRef, ResourceHandler,
+    ServerHost, Transaction,
 };
 use std::marker::PhantomData;
+
+/// Canonical backing-slot identity for a container slot owned by a block entity: `slot` of the
+/// container at `pos` in `level` (matching [`MenuSlotBacking::BlockEntity`](crate::MenuSlotBacking::BlockEntity)).
+///
+/// Returned by [`ResourceHandler::backing`](crate::ResourceHandler::backing) and
+/// [`ItemPlace::backing`](crate::ItemPlace::backing) so storage mods can count a furnace's
+/// shared sides, both halves of a double chest, or a multiblock's blocks once without ad hoc
+/// position logic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+// exhaustive: a plain value record (level, pos, slot)
+pub struct StorageSlot {
+    /// The level the owning block entity is in.
+    pub level: LevelRef,
+    /// The owning block entity's position.
+    pub pos: [i32; 3],
+    /// The slot's index in the owning block entity's container.
+    pub slot: usize,
+}
+
+impl StorageSlot {
+    /// Identifies a slot in its owning container, independent of the access face.
+    pub fn new(level: LevelRef, pos: [i32; 3], slot: usize) -> Self {
+        Self { level, pos, slot }
+    }
+}
 
 /// The most entries one [`StoragePage`] holds: the host's cap, whatever limit a caller asks.
 pub const MAX_STORAGE_PAGE: usize = 256;
@@ -198,6 +223,8 @@ pub const STORAGE: CapabilityKey<dyn ItemStorage> = CapabilityKey {
             Some(_) => Box::new(Slots(slots)),
         })
     }),
+    fallback: None,
+    crossing: None,
     handler: PhantomData,
 };
 
@@ -438,11 +465,27 @@ pub fn transfer(
 /// full page ([`MAX_STORAGE_PAGE`]) at a time, into the one page this call allocates, and each
 /// kind moved with [`transfer`]; a pass that moved something is followed by another, as a kind
 /// emptied mid-listing can shift another past the cursor.
+///
+/// Use [`transfer_matching_with_host`] when `filter` needs access to `host` to consult
+/// host-backed container or world rules.
 pub fn transfer_matching(
     host: &mut dyn ServerHost,
     from: &Capability<dyn ItemStorage>,
     to: &Capability<dyn ItemStorage>,
     filter: impl Fn(&ItemResource) -> bool,
+    max: u64,
+    tx: &Transaction,
+) -> Result<u64, StorageError> {
+    transfer_matching_with_host(host, from, to, |_, resource| filter(resource), max, tx)
+}
+
+/// Like [`transfer_matching`], passing `host` to `filter` alongside each candidate resource so
+/// selection can consult host-backed container or world rules.
+pub fn transfer_matching_with_host(
+    host: &mut dyn ServerHost,
+    from: &Capability<dyn ItemStorage>,
+    to: &Capability<dyn ItemStorage>,
+    mut filter: impl FnMut(&mut dyn ServerHost, &ItemResource) -> bool,
     max: u64,
     tx: &Transaction,
 ) -> Result<u64, StorageError> {
@@ -452,13 +495,12 @@ pub fn transfer_matching(
         let (mut cursor, mut moved_in_pass) = (Some(0), 0);
         while let Some(at) = cursor {
             cursor = from.page(host, at, &mut page)?;
-            for (resource, _) in page
-                .entries()
-                .iter()
-                .filter(|(resource, _)| filter(resource))
-            {
+            for (resource, _) in page.entries() {
                 if moved == max {
                     return Ok(moved);
+                }
+                if !filter(host, resource) {
+                    continue;
                 }
                 let went = transfer(host, from, to, resource, max - moved, tx)?;
                 moved += went;
@@ -792,6 +834,33 @@ mod tests {
         assert_eq!(moved, Ok(27));
         assert_eq!(from.amount(host, &r[0]), Ok(30));
         assert_eq!(into_store.held.borrow().get(&r[0]), None);
+    }
+
+    #[test]
+    fn transfer_matching_with_host_lets_the_filter_consult_host_state() {
+        let (mut host, r) = host_with(&["minecraft:stone", "minecraft:dirt"]);
+        chest(
+            &mut host,
+            [0, 64, 0],
+            &[Some((&r[0], 30)), Some((&r[1], 20)), Some((&r[1], 7))],
+        );
+        let from = storage_at(&mut host, [0, 64, 0]);
+        let (into_store, into) = bulk(u64::MAX, &[(&r[1], 5)]);
+        let host: &mut dyn ServerHost = &mut host;
+        let moved = host.transaction(|host, tx| {
+            transfer_matching_with_host(
+                host,
+                &from,
+                &into,
+                |host, res| into.amount(host, res).unwrap_or(0) > 0,
+                u64::MAX,
+                tx,
+            )
+        });
+        assert_eq!(moved, Ok(27));
+        assert_eq!(from.amount(host, &r[0]), Ok(30));
+        assert_eq!(into_store.held.borrow().get(&r[0]), None);
+        assert_eq!(into_store.held.borrow().get(&r[1]), Some(&32));
     }
 
     #[test]

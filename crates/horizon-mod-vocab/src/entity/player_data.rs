@@ -25,6 +25,11 @@ pub enum PlayerDataRefusal {
     /// The game's item conversion boundary refused the supplied stack: an item the world
     /// lacks, a count or damage the item does not allow, malformed components.
     Stack(crate::StackWriteError),
+    /// The slot holds a stack the inventory reads leave out because it does not convert for mods
+    /// (an item the world lacks, as a removed mod leaves in a save). Empty the slot with None to
+    /// give that stack up.
+    #[wire(since = 4, absent = Self::Stack(crate::StackWriteError::UnknownItem))]
+    Unreadable,
 }
 
 impl From<crate::StackWriteError> for PlayerDataRefusal {
@@ -115,6 +120,10 @@ pub enum PlayerInventoryError {
     InvalidStack,
     /// A transaction is active and the file write cannot be rolled back.
     Transaction,
+    /// The player is on another region's game (regions on): only that region can read or change
+    /// their live inventory. Ask it with `schedule_entity_task` and make the call in the task.
+    #[wire(since = 3, absent = Self::File("the player is on another region's game".into()))]
+    Elsewhere,
     /// The player file cannot keep the moved stack: it nests past the save's
     /// depth limit, so writing it would drop it.
     Unsaveable,
@@ -139,10 +148,17 @@ impl std::fmt::Display for PlayerInventoryError {
             Self::NoRoom => "no room",
             Self::InvalidStack => "the stack cannot be represented",
             Self::Transaction => "inside an open transaction",
+            Self::Elsewhere => "the player is on another region",
             Self::Unsaveable => "the player's file cannot keep that stack",
             Self::BackupOnly => "only the player's backup file is readable",
             Self::File(error) => return write!(f, "the player's file: {error}"),
         })
+    }
+}
+impl From<crate::StackWriteError> for PlayerInventoryError {
+    /// A stack the game's item boundary refuses (an unknown item, a count it does not allow) cannot be kept.
+    fn from(_: crate::StackWriteError) -> Self {
+        Self::InvalidStack
     }
 }
 impl std::error::Error for PlayerInventoryError {}
@@ -167,5 +183,6 @@ pub enum OfflinePlayerDataRefusal {
     Write,
     /// `create_offline_player_data` found a player file for the UUID already, or the UUID
     /// is the world's own player: nothing was written.
+    #[wire(since = 2)]
     Exists,
 }

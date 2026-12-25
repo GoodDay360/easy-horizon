@@ -185,10 +185,12 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
         game.orb_moved(
             i,
             OrbMove {
+                skipped: false,
                 from,
                 moved: down,
                 in_water: false,
                 reset_fall: false,
+                clear_freeze: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 2.5);
@@ -197,10 +199,12 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
         game.orb_moved(
             i,
             OrbMove {
+                skipped: false,
                 from,
                 moved: down,
                 in_water: false,
                 reset_fall: false,
+                clear_freeze: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 0.0);
@@ -208,10 +212,12 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
         game.orb_moved(
             i,
             OrbMove {
+                skipped: false,
                 from,
                 moved: down,
                 in_water: true,
                 reset_fall: false,
+                clear_freeze: false,
             },
         );
         let events: Vec<_> = crate::game::sculk::TEST_POSTED_EVENTS.with(|v| {
@@ -273,10 +279,12 @@ fn a_landing_orb_runs_the_blocks_fall_on() {
             game.orb_moved(
                 0,
                 OrbMove {
+                    skipped: false,
                     from: Vec3::new(6.5, 201.5, 10.5),
                     moved: Vec3::new(0.0, -0.5, 0.0),
                     in_water: false,
                     reset_fall: false,
+                    clear_freeze: false,
                 },
             );
             assert_eq!(game.orbs[0].fall_distance, 0.0);
@@ -449,6 +457,39 @@ fn an_anvils_wear_leaves_the_level_random_alone() {
             .unwrap();
         assert!(husk.health < 100.0, "the anvil hit the husk");
         assert_eq!(game.world.random.clone().next_long(), level.next_long());
+    });
+}
+/// 26.4.1 `IcicleBlock` is a `SpeleothemBlock`: what it falls on is hurt by
+/// `falling_stalactite`, and it breaks with its own level event, 1055.
+#[test]
+#[ignore = "daily"]
+fn a_falling_icicle_hurts_as_a_stalactite_and_breaks_with_its_own_event() {
+    use horizon_client::mobs::{DamageKind, Species};
+    use horizon_world::level::LevelEvent;
+    with_game(|game| {
+        assert!(game.run_command("summon husk 6.5 200 10.5 {NoAI:1b,Silent:1b}"));
+        assert!(game.run_command(
+            "summon falling_block 6.5 200 10.5 {BlockState:{id:\"minecraft:icicle\"},Time:1,HurtEntities:1b,FallHurtAmount:1f,FallHurtMax:40}"
+        ));
+        let mut icicle = game.falling.last().unwrap().clone();
+        icicle.damage.cancel_drop = true;
+        game.falling_block_impact(&mut icicle, 5.0);
+        let husk = (game.mobs.iter())
+            .find(|m| m.species() == Species::Husk)
+            .unwrap();
+        assert_eq!(
+            husk.last_damage.map(|(damage, _)| damage.kind),
+            Some(DamageKind::FallingStalactite)
+        );
+        game.level_events.clear();
+        game.finish_falling_block(icicle, [6, 200, 10]);
+        let events: Vec<_> = (game.level_events.iter())
+            .filter_map(|event| match event {
+                LevelEvent::LevelEvent { id, pos, .. } => Some((*id, [pos.x, pos.y, pos.z])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, [(1055, [6, 200, 10])]);
     });
 }
 #[test]
@@ -632,7 +673,7 @@ fn rocket_and_mob_trident_post_only_on_their_first_tick() {
                 assert!(game.run_command("summon breeze 6.5 201.5 7.5 {NoAI:1b,NoGravity:1b}"));
             }
             let mut p = Projectile::new(
-                ProjectileKind::Trident,
+                ProjectileKind::Trident { critical: false },
                 Vec3::new(6.5, 201.5, 6.5),
                 Some(Who::Mob(owner(game))),
             );
@@ -828,6 +869,9 @@ fn a_bullet_a_mob_shot_saves_its_owner() {
             Some(Who::Mob(shooter)),
         );
         bullet.velocity = Vec3::ZERO;
+        // A command finds an entity by its id.
+        game.next_entity += 1;
+        bullet.id = game.next_entity;
         game.creatures.projectiles.push(bullet);
         let index = game.creatures.projectiles.len() - 1;
         assert_eq!(game.projectile_owner_uuid(index), Some([114, 0, 0, 99]));

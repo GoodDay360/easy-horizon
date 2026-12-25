@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-mod-wasm/src/module_cache_tests.rs b/crates/horizon-mod-wasm/src/module_cache_tests.rs
-index 1a7207b93f..534de52338 100644
+index f18eedb7b4..cf1bbd44f0 100644
 --- a/crates/horizon-mod-wasm/src/module_cache_tests.rs
 +++ b/crates/horizon-mod-wasm/src/module_cache_tests.rs
 @@ -22,8 +22,8 @@ pub(super) fn entry(cache: &ModuleCache, engine: &Engine, bytes: &[u8]) -> PathB

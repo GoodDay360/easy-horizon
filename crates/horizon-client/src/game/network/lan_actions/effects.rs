@@ -1,9 +1,17 @@
 use super::*;
 
 impl Game<'_> {
-    /// `level.playSound(player, ...)` of a guest's use it predicted (`remote::hand_operated`
-    /// blocks only, as the guest decides): the others hear it now, the guest already did.
-    pub(super) fn guest_use_sounds(&mut self, conn: u32, logged: usize, heard: usize) {
+    /// `level.playSound(player, ...)` of a guest's use of the block at `clicked`: the others
+    /// hear it now, the guest's own client played it. Only the clicked block's own sound
+    /// (`flip::use_sound_is_the_users`, as the guest decides): what the use set off around it
+    /// stays captured, for everybody.
+    pub(super) fn guest_use_sounds(
+        &mut self,
+        conn: u32,
+        clicked: [i32; 3],
+        logged: usize,
+        heard: usize,
+    ) {
         if self.lan.is_none() {
             return;
         }
@@ -13,7 +21,6 @@ impl Game<'_> {
             .as_ref()
             .map_or(&[][..], |log| log.get(logged..).unwrap_or(&[]))
             .to_vec();
-        let facts = self.res.facts();
         // BlockItem.place: `playSound(player, ...)`, for the others only. The
         // placer's client plays it as its block appears. The place sound is the
         // one the block's parts answered the placement with (`place_sound_type`).
@@ -32,6 +39,14 @@ impl Game<'_> {
                 (at, name.trim_start_matches("minecraft:").to_owned())
             })
             .collect();
+        // A use changes its own block first. A block placed against a gate changes first
+        // instead, and the gate it powers opens for everybody.
+        let [x, y, z] = clicked;
+        let used = (changed.first() == Some(&(x, y, z))
+            && horizon_world::level::flip::use_sound_is_the_users(
+                self.res.behaviours().data(self.world.block(x, y, z)),
+            ))
+        .then(|| clicked.map(|c| f64::from(c) + 0.5));
         let mut sounds = Vec::new();
         if let Some(capture) = self.audio.capture.as_mut() {
             let mut i = heard.min(capture.len());
@@ -40,19 +55,12 @@ impl Game<'_> {
                 let place = placed
                     .iter()
                     .any(|(p, n)| p == at && name.trim_start_matches("minecraft:") == n.as_str());
-                if place {
+                if place || used.as_ref() == Some(at) {
                     sounds.push(capture.remove(i));
                 } else {
                     i += 1;
                 }
             }
-        }
-        let hand_operated = !changed.is_empty()
-            && changed.iter().all(|&(x, y, z)| {
-                crate::game::remote::hand_operated(&facts.get(self.world.block(x, y, z)).name)
-            });
-        if hand_operated && let Some(capture) = self.audio.capture.as_mut() {
-            sounds.extend(capture.drain(heard.min(capture.len())..));
         }
         for sound in sounds {
             self.send_captured_level_sound(sound, Some(conn));
@@ -177,18 +185,27 @@ impl Game<'_> {
         if !paused {
             self.combat.stuck.tick();
         }
-        host.hub.guests.update_all(|g| {
-            g.shoulders = crate::game::shoulders::shoulder_variants(g.saved.as_ref());
-            g.stuck = match self.guest_combat.get_mut(&g.conn) {
-                Some(combat) => {
-                    if !paused {
-                        combat.stuck.tick();
+        // A guest is edited only when its shoulders or counts differ from what it has: the pass
+        // visits every player each tick and almost none of them changes.
+        host.hub.guests.update_with(
+            |g| {
+                let shoulders = crate::game::shoulders::shoulder_variants(g.saved.as_ref());
+                let stuck = match self.guest_combat.get_mut(&g.conn) {
+                    Some(combat) => {
+                        if !paused {
+                            combat.stuck.tick();
+                        }
+                        (combat.stuck.arrows, combat.stuck.stingers)
                     }
-                    (combat.stuck.arrows, combat.stuck.stingers)
-                }
-                None => (0, 0),
-            };
-        });
+                    None => (0, 0),
+                };
+                (shoulders != g.shoulders || stuck != g.stuck).then_some((shoulders, stuck))
+            },
+            |g, (shoulders, stuck)| {
+                g.shoulders = shoulders;
+                g.stuck = stuck;
+            },
+        );
     }
 
     /// The guests' items in use and Riptide spins, for the players around
@@ -231,6 +248,9 @@ impl Game<'_> {
 
     /// The tick's arm swings for the players around (each guest's to everyone
     /// else), and `LivingEntity.updateSwingTime` for the guests' bodies here.
+    /// The host's own in-place swings go the same way: `LivingEntity.swing`
+    /// sends the packet to the tracking players, and the host's own window
+    /// already plays its swing locally, as a guest's client does.
     pub(in crate::game) fn lan_swings(&mut self) {
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -241,14 +261,39 @@ impl Game<'_> {
             let Some(g) = host.hub.guest(conn) else {
                 continue;
             };
-            let (id, at, here) = (g.entity_id, g.position, host.hub.here(g));
+            let (id, at, active) = (
+                g.entity_id,
+                g.position,
+                host.hub.here(g) && g.body_present(),
+            );
             let play = host.play.get_mut(&conn).expect("play");
             let swung = std::mem::take(&mut play.swings) > 0;
-            if let (true, true, Some(c)) = (swung, here, play.swing.current) {
+            if !active {
+                play.swing.current = None;
+            } else if let (true, Some(c)) = (swung, play.swing.current) {
                 let packet = swing_packet(id, c.hand, c.animation);
                 host.hub.broadcast_near(at, 128.0, &packet, Some(conn));
             }
             play.swing.tick();
+        }
+        if self.lan_acting.is_none() {
+            let swung = self.swings_started.wrapping_sub(self.host_swings_sent) > 0;
+            self.host_swings_sent = self.swings_started;
+            if swung
+                && let (Some(owner), Some(c), Some(p)) = (
+                    host.hub
+                        .singleplayer_owner
+                        .and_then(|uuid| host.hub.guests.iter().find(|g| g.uuid == uuid)),
+                    self.swing.current,
+                    self.player.as_ref(),
+                )
+                && host.hub.here(owner)
+            {
+                let packet = swing_packet(owner.entity_id, c.hand, c.animation);
+                let at = [p.position.x, p.position.y, p.position.z];
+                host.hub
+                    .broadcast_near(at, 128.0, &packet, Some(owner.conn));
+            }
         }
     }
 }

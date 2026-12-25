@@ -2,7 +2,7 @@
 //! breezes shoot, and the burst they make (`ServerExplosion` with
 //! `TRIGGER_BLOCK`: no damage, only knockback and the blocks that react).
 use super::Game;
-use super::entity::{Blast, Entity as _, for_each_entity_mut};
+use super::entity::{Blast, Entity as _, finite_velocity_add, for_each_entity_mut};
 use horizon_client::advancements::EntityView;
 use horizon_client::chunk::LevelShape;
 use horizon_client::join_seq::Joined as _;
@@ -155,6 +155,7 @@ impl Source {
                 owner: None,
                 guest: None,
                 exploding: false,
+                source_bounds: None,
             },
         }
     }
@@ -177,6 +178,7 @@ impl Source {
                 owner: None,
                 guest: None,
                 exploding: false,
+                source_bounds: None,
             },
         }
     }
@@ -197,6 +199,7 @@ impl Source {
             owner: None,
             guest: None,
             exploding: false,
+            source_bounds: None,
         },
     };
 }
@@ -245,22 +248,34 @@ pub(super) fn reverse(p: &mut Projectile) {
 pub(super) fn above_the_top(shape: LevelShape, y: f64) -> bool {
     y >= f64::from(shape.max_y() + 30)
 }
-/// Whether a block reacts to a wind charge's burst by being used.
-fn triggers(name: &str) -> bool {
-    let n = name.trim_start_matches("minecraft:");
-    // Doors and trapdoors open unless iron; gates, buttons, levers and bells react.
-    (n.ends_with("_door") || n.ends_with("_trapdoor")) && !n.starts_with("iron_")
-        || n.ends_with("_fence_gate")
-        || n.ends_with("_button")
-        || n == "lever"
-        || n == "bell"
+/// Whether a block reacts to a wind charge's burst by being used. The rule is
+/// the engine's (`horizon_world::level::flip`): the block's class and, for a
+/// door or trapdoor, its `BlockSetType` flags — never the id.
+fn triggers(data: &horizon_world::level::data::BlockData) -> bool {
+    horizon_world::level::flip::flips_by_wind_charge(data)
+}
+
+/// The blocks a player's hand flips, which a guest's client predicts: the same
+/// classes [`triggers`] walks, asking the hand's flag instead of the burst's.
+pub(in crate::game) fn hand_operated(data: &horizon_world::level::data::BlockData) -> bool {
+    horizon_world::level::flip::flips_by_hand(data)
 }
 impl Game<'_> {
     /// `Player.itemAttackInteraction` applies trigger-only held-item effects
     /// after an EnderDragonPart is successfully hit.
-    pub(super) fn post_attack_dragon_burst(&mut self) {
+    pub(super) fn post_attack_dragon_burst(&mut self, dragon_id: u32) {
         if let Some(held) = self.held().cloned() {
-            self.post_attack_bursts(&held, "minecraft:ender_dragon");
+            let origin = self
+                .dragon
+                .get(dragon_id)
+                .map(|d| [d.position.x, d.position.y, d.position.z]);
+            self.post_attack_bursts(
+                &held,
+                "minecraft:ender_dragon",
+                origin,
+                Some("minecraft:player"),
+                "minecraft:player",
+            );
         }
     }
 
@@ -268,6 +283,17 @@ impl Game<'_> {
     /// as Wind Burst. The dragon is not in the normal entity lists, but its
     /// body still receives the blast impulse (without taking damage).
     pub(super) fn wind_burst_knockback(
+        &mut self,
+        center: [f64; 3],
+        radius: f32,
+        multiplier: f32,
+        blocks: &[[i32; 3]],
+    ) {
+        self.each_dragon(None, |game, _| {
+            game.wind_burst_dragon(center, radius, multiplier, blocks)
+        });
+    }
+    fn wind_burst_dragon(
         &mut self,
         center: [f64; 3],
         radius: f32,
@@ -291,12 +317,13 @@ impl Game<'_> {
             *component *= f64::from(multiplier);
         }
         self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
-        if let Some(d) = self.dragon.as_mut() {
-            d.velocity = Vec3::new(
-                d.velocity.x + push[0],
-                d.velocity.y + push[1],
-                d.velocity.z + push[2],
-            );
+        // As in `explosion_hits_special`: the dragon is stored apart from
+        // the mobs, so the finite gate is applied here whole or not at all.
+        if let Some(d) = self.dragon.as_mut()
+            && let Some(summed) =
+                finite_velocity_add(d.velocity, Vec3::new(push[0], push[1], push[2]))
+        {
+            d.velocity = summed;
         }
     }
 
@@ -312,8 +339,15 @@ impl Game<'_> {
         proj.shoot_from_rotation(self.pitch, self.yaw, 0.0, 1.5, 1.0, velocity, on_ground);
         self.spawn_projectile(proj, stack);
         let pitch = 0.4 / (self.world.random.next_float() * 0.4 + 0.8);
-        self.audio
-            .play("minecraft:entity.wind_charge.throw", Some(eye), 0.5, pitch);
+        // `level.playSound(null, player.getX/Y/Z, WIND_CHARGE_THROW, NEUTRAL,
+        // ...)`: at the feet, not the eye the charge spawns at.
+        self.audio.play_on(
+            mod_api::SoundSource::Neutral.index(),
+            "minecraft:entity.wind_charge.throw",
+            Some([pos.x, pos.y, pos.z]),
+            0.5,
+            pitch,
+        );
         self.award_stat("used", "minecraft:wind_charge", 1);
         self.swing_arm();
         if !self.creative
@@ -349,7 +383,10 @@ impl Game<'_> {
         };
         // The charge owner is the indirect source of the explosion.
         let owner = match p.owner {
-            Some(Who::Player) => Some(self.own_entity_id() as u32),
+            Some(Who::Player) => self.combat.enchantment_projectile_attacker.or_else(|| {
+                self.player_entity_id_by_connection(p.guest)
+                    .map(|id| id as u32)
+            }),
             Some(Who::Mob(id)) => self.mobs.iter().any(|m| m.id == id).then_some(id),
             None => None,
         };
@@ -455,16 +492,14 @@ impl Game<'_> {
             }
             // An ender dragon part takes the point of damage too; a crystal is
             // not hit (`AbstractWindCharge.canHitEntity`).
-            Who::Mob(id) if id >= super::dragon::SPECIAL => {
-                if id < super::dragon::SPECIAL + 8 {
-                    self.hit_special(
-                        id,
-                        1.0,
-                        p.owner == Some(Who::Player),
-                        horizon_client::mobs::DamageKind::WindCharge,
-                        Some(p),
-                    );
-                }
+            Who::Mob(id) if self.hit_dragon_part(id).is_some() => {
+                self.hit_special(
+                    id,
+                    1.0,
+                    p.owner == Some(Who::Player),
+                    horizon_client::mobs::DamageKind::WindCharge,
+                    Some(p),
+                );
             }
             // A boat or a minecart (`VehicleEntity.hurtServer`): the point of
             // damage shakes it, and the fifth one in a row breaks it.
@@ -479,6 +514,8 @@ impl Game<'_> {
                     attacker: p.owner,
                     from: Some([p.previous.x, p.previous.y, p.previous.z]),
                     attacker_species: owner_breeze.then_some(Species::Breeze),
+                    direct: true,
+                    direct_on_fire: false,
                 };
                 let mut hurt = false;
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -491,12 +528,18 @@ impl Game<'_> {
                     if horizon_client::mobs::wither::armor_refuses(m, &p.kind) {
                         return;
                     }
-                    hurt = m.damage(
+                    // `Mob.damage_by`: the charge itself is the direct
+                    // entity (`windCharge(this, owner)`), which the source
+                    // cannot carry, so a killing blow records it —
+                    // Blowback reads it (#20394).
+                    hurt = m.damage_by(
                         crate::game::entity::damage_level_of!(self, scoped),
                         1.0,
                         source,
+                        p.kind.id(),
                     );
                 }
+                self.settle_creaking_hurt(id);
                 if p.owner == Some(Who::Player) {
                     self.remember_mob_player_credit(id);
                 }
@@ -565,6 +608,56 @@ impl Game<'_> {
         }
         set.into_iter().collect()
     }
+    /// The connections of the guests a wind burst at `center` swaps in, in row order: those in the level, loaded and
+    /// alive, whose feet are within twice the radius. `wind_push_player` leaves anyone farther away alone, so only the
+    /// guests in reach are swapped in. The rows whose box meets the cube around the burst come from the hub's box
+    /// index (a guest's feet are inside its box, and the cube is a block wider than the reach, so every guest the test
+    /// takes is among them), in row order, and the same test picks from them.
+    pub(in crate::game) fn wind_reach_guests(&self, center: [f64; 3], radius: f32) -> Vec<u32> {
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let reach = f64::from(radius) * 2.0;
+        let area = horizon_core::geometry::Aabb::new(
+            Vec3::new(
+                center[0] - reach - 1.0,
+                center[1] - reach - 1.0,
+                center[2] - reach - 1.0,
+            ),
+            Vec3::new(
+                center[0] + reach + 1.0,
+                center[1] + reach + 1.0,
+                center[2] + reach + 1.0,
+            ),
+        );
+        let mut rows: Vec<usize> = Vec::new();
+        host.hub.guests.each_meeting(area, |i, _| rows.push(i));
+        rows.sort_unstable();
+        rows.dedup();
+        rows.into_iter()
+            .map(|i| &host.hub.guests[i])
+            .filter(|g| wind_in_reach(&host.hub, g, center, reach))
+            .map(|g| g.conn)
+            .collect()
+    }
+    /// [`Self::wind_reach_guests`] from a walk over every guest: the reference the box index is compared with.
+    #[cfg(test)]
+    pub(in crate::game) fn wind_reach_guests_walk(
+        &self,
+        center: [f64; 3],
+        radius: f32,
+    ) -> Vec<u32> {
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let reach = f64::from(radius) * 2.0;
+        host.hub
+            .guests
+            .iter()
+            .filter(|g| wind_in_reach(&host.hub, g, center, reach))
+            .map(|g| g.conn)
+            .collect()
+    }
     /// `ServerExplosion.hurtEntities` for a calculator that damages nothing:
     /// knockback scaled by distance, exposure and the multiplier. Returns the
     /// guests it pushed and by how much (`hitPlayers`), which their clients
@@ -589,14 +682,8 @@ impl Game<'_> {
         // burst) the player is that guest.
         let own = self.wind_push_player(center, radius, multiplier, src, blocks);
         let mut pushed: Vec<_> = self.lan_acting.zip(own).into_iter().collect();
-        if let Some(host) = self.lan.as_ref() {
-            let guests: Vec<u32> = host
-                .hub
-                .guests
-                .iter()
-                .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
-                .map(|g| g.conn)
-                .collect();
+        {
+            let guests = self.wind_reach_guests(center, radius);
             for conn in guests {
                 let push = self.as_guest(conn, |g| {
                     g.wind_push_player(center, radius, multiplier, src, blocks)
@@ -800,18 +887,22 @@ impl Game<'_> {
         );
         let power = (1.0 - dist) * f64::from(exposure) * f64::from(multiplier) * (1.0 - resistance);
         let l = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt();
-        let mut push = if l < 1.0e-5 {
+        let mut push = if flying || l < 1.0e-5 {
             [0.0; 3]
         } else {
             eye.map(|d| d / l * power)
         };
         self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
         let p = self.player.as_mut()?;
-        p.velocity = Vec3::new(
-            p.velocity.x + push[0],
-            p.velocity.y + push[1],
-            p.velocity.z + push[2],
-        );
+        // A rejected (non-finite) push leaves the velocity standing and is
+        // not reported in the packet; the burst still reaches the player.
+        let applied = match finite_velocity_add(p.velocity, Vec3::new(push[0], push[1], push[2])) {
+            Some(summed) => {
+                p.velocity = summed;
+                true
+            }
+            None => false,
+        };
         // ServerPlayer.onExplosionHit: a wind charge's burst cancels the
         // fall; any other burst ends the grace of the last impulse.
         let at = p.position;
@@ -831,7 +922,7 @@ impl Game<'_> {
             ..EntityView::default()
         });
         self.adv.marks.blast = Some(([at.x, at.y, at.z], cause));
-        (!flying).then_some(push)
+        (!flying && applied).then_some(push)
     }
     /// The burst: knockback, the blocks that react, the gust and the sound.
     pub(super) fn wind_burst(
@@ -939,7 +1030,7 @@ impl Game<'_> {
         };
         self.particles
             .add(&ParticleOptions::simple(ty), center, [1.0, 0.0, 0.0]);
-        self.lan_wind_burst(center, radius, src.sound, block_count, &pushed);
+        self.lan_wind_burst(center, radius, block_count, &pushed);
         Ok(())
     }
     /// The bursts guests' turns put off.
@@ -982,8 +1073,9 @@ impl Game<'_> {
     /// `BlockBehaviour.onExplosionHit` for `TRIGGER_BLOCK`: doors, gates,
     /// buttons, levers and bells react as if used; candles go out.
     fn wind_trigger_block(&mut self, pos: [i32; 3]) -> Result<()> {
+        use horizon_world::level::classes::Class;
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let name = self.res.facts().get(state).name.clone();
+        let data = self.res.behaviours().data(state);
         let prop = |game: &Self, key: &str| {
             game.pack
                 .assets
@@ -991,23 +1083,27 @@ impl Game<'_> {
                 .state(state)
                 .and_then(|s| s.properties.get(key).cloned())
         };
-        if name.ends_with("candle") || name.ends_with("candle_cake") {
+        if data.is(Class::AbstractCandle) {
             // AbstractCandleBlock.onExplosionHit: extinguish(null, ...), the
-            // candle's own sound and a block-change game event (the smoke is a
-            // client-level particle, which a server level never draws).
-            self.with_level(|b, level, ticks| {
+            // candle's own sound and a block-change game event; on this
+            // client's own turn the wick smoke is drawn too, as the candle
+            // click path draws it.
+            let extinguished = self.with_level(|b, level, ticks| {
                 b.extinguish_candle(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
+            if extinguished && self.lan_acting.is_none() {
+                self.candle_smoke(pos, state);
+            }
             self.process_level_events()?;
             return Ok(());
         }
-        if !triggers(&name) {
+        if !triggers(data) {
             return Ok(());
         }
         // BellBlock.onExplosionHit: attemptToRing with no direction, so the bell
         // rings toward its facing, not the face the burst came from,
         // powered or not.
-        if &*name == "minecraft:bell" {
+        if data.is(Class::Bell) {
             self.with_level(|b, level, ticks| {
                 b.bell_attempt_to_ring(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
@@ -1016,15 +1112,15 @@ impl Game<'_> {
         }
         // Doors react in their lower half only; powered ones and pressed
         // buttons stay as they are.
-        if name.ends_with("_door") && prop(self, "half").as_deref() != Some("lower") {
+        if data.is(Class::Door) && prop(self, "half").as_deref() != Some("lower") {
             return Ok(());
         }
-        if prop(self, "powered").as_deref() == Some("true") && &*name != "minecraft:lever" {
+        if prop(self, "powered").as_deref() == Some("true") && !data.is(Class::Lever) {
             return Ok(());
         }
         // FenceGateBlock.onExplosionHit toggles the gate without turning it
         // towards anyone, as a click would.
-        if name.ends_with("_fence_gate") {
+        if data.is(Class::FenceGate) {
             self.with_level(|b, level, ticks| {
                 b.fence_gate_exploded(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
@@ -1110,6 +1206,23 @@ impl Game<'_> {
         }
     }
 }
+
+/// Whether a guest is in the level, loaded, alive and within `reach` of `center` (feet).
+fn wind_in_reach(
+    hub: &horizon_client::lan::hub::Hub,
+    g: &horizon_client::lan::guest::Guest,
+    center: [f64; 3],
+    reach: f64,
+) -> bool {
+    hub.here(g)
+        && g.loaded
+        && !g.dead
+        && (0..3)
+            .map(|k| (g.position[k] - center[k]).powi(2))
+            .sum::<f64>()
+            <= reach * reach
+}
+
 #[cfg(test)]
 #[path = "tests/wind_charged_tests.rs"]
 mod wind_charged_tests;
@@ -1122,17 +1235,84 @@ mod wind_dragon_tests;
 mod tests {
     use super::*;
 
+    /// The prepared vanilla data, read once: the block classes and their set
+    /// types. Panics without it (this test is `#[ignore = "daily"]`).
+    fn prepared() -> (
+        &'static horizon_world::registry::BlockRegistry,
+        &'static horizon_world::level::Behaviours,
+    ) {
+        static DATA: std::sync::OnceLock<(
+            &'static horizon_world::registry::BlockRegistry,
+            &'static horizon_world::level::Behaviours,
+        )> = std::sync::OnceLock::new();
+        *DATA.get_or_init(|| {
+            let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../.local/horizon-client/26.4.1")
+                });
+            assert!(
+                root.join("block-behaviours.json").exists(),
+                "missing prepared resources at {}",
+                root.display()
+            );
+            let assets = horizon_client::assets::Assets::load(&root).expect("load assets");
+            let registry = assets.registry;
+            let behaviours =
+                horizon_world::level::Behaviours::load(registry, &root).expect("load behaviours");
+            (registry, Box::leak(Box::new(behaviours)))
+        })
+    }
+
+    /// A burst's block list is the block's class: a door or trapdoor asks its
+    /// `BlockSetType.canOpenByWindCharge` (iron's is false, wood's and copper's
+    /// true) and a fence gate, button, lever or bell always reacts. Vanilla
+    /// asks the class, so a content block of one of those templates counts and
+    /// a name that only ends in `_door` does not.
     #[test]
-    fn a_burst_opens_wooden_doors_but_not_iron_ones() {
+    #[ignore = "daily"]
+    fn a_burst_acts_on_classes_and_the_set_types_wind_charge_flag() {
+        let (registry, behaviours) = prepared();
+        let triggers = |name: &str| {
+            let state = registry
+                .default_state(name)
+                .unwrap_or_else(|| panic!("{name}"));
+            super::triggers(behaviours.data(state))
+        };
         assert!(triggers("minecraft:oak_door"));
         assert!(triggers("minecraft:copper_trapdoor"));
         assert!(!triggers("minecraft:iron_door"));
         assert!(!triggers("minecraft:iron_trapdoor"));
-        assert!(triggers("minecraft:lever"));
+        assert!(triggers("minecraft:oak_fence_gate"));
         assert!(triggers("minecraft:stone_button"));
+        assert!(triggers("minecraft:lever"));
         assert!(triggers("minecraft:bell"));
         assert!(!triggers("minecraft:stone"));
+        // The flag itself: the same list by hand asks `canOpenByHand`.
+        assert!(super::hand_operated(
+            behaviours.data(registry.default_state("minecraft:oak_door").unwrap())
+        ));
+        assert!(!super::hand_operated(
+            behaviours.data(registry.default_state("minecraft:iron_door").unwrap())
+        ));
+        for name in [
+            "minecraft:cauldron",
+            "minecraft:water_cauldron",
+            "minecraft:lava_cauldron",
+            "minecraft:powder_snow_cauldron",
+        ] {
+            assert!(super::hand_operated(
+                behaviours.data(registry.default_state(name).unwrap())
+            ));
+        }
+        // A cauldron is no burst target and a bell is no hand flip.
+        assert!(!triggers("minecraft:water_cauldron"));
+        assert!(!super::hand_operated(
+            behaviours.data(registry.default_state("minecraft:bell").unwrap())
+        ));
     }
+
     /// ServerLevel ticks entities in join order: an orb, falling block or TNT that
     /// joined before the charge has moved by the time the charge bursts, so the
     /// push belongs to its next tick; one that joined after has not.
@@ -1163,6 +1343,7 @@ mod tests {
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
         let tnt = crate::game::tnt::PrimedTnt {
+            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             id: 1,
@@ -1171,16 +1352,19 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             no_gravity: false,
             power: 4.0,
             used_portal: false,
             block_state: None,
             join: Default::default(),
+            size_answer: None,
         };
         assert!(Entity::ticks_after_projectiles(&tnt));
         let arrow = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);

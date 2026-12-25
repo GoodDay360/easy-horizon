@@ -104,12 +104,29 @@ pub fn parse_change(
         .split_once('.')
         .ok_or_else(|| format!("{key:?}: name a setting as section.name, like server.port"))?;
     let text = text.trim();
+    // `[engine] parallel_tick` is the one setting that is a boolean or a word (`true`, `false`,
+    // `"auto"`), so its own type says nothing about what it takes (config.rs, `ParallelTick`).
+    if (section, field) == ("engine", "parallel_tick") {
+        let value = match text {
+            "true" | "on" | "yes" => toml::Value::Boolean(true),
+            "false" | "off" | "no" => toml::Value::Boolean(false),
+            "auto" => toml::Value::String("auto".into()),
+            _ => {
+                return Err(format!(
+                    "{key} is {text:?}: use true, false or auto (auto: the game decides)"
+                ));
+            }
+        };
+        return Ok((section.to_owned(), field.to_owned(), value));
+    }
     let value = if section == "properties" {
         config::loose_value(text)
     } else {
         let like = current
             .get(section)
-            .and_then(|s| s.get(field))
+            .and_then(|s| lookup_field(s, field))
+            .cloned()
+            .or_else(|| optional_setting_type(current, section, field))
             .ok_or_else(|| {
                 format!("{key} is not a setting (`horizon-server config` lists them)")
             })?;
@@ -122,6 +139,11 @@ pub fn parse_change(
             toml::Value::Integer(_) => toml::Value::Integer(
                 text.parse()
                     .map_err(|_| format!("{key} is a number, not {text:?}"))?,
+            ),
+            toml::Value::Array(_) => toml::Value::Array(
+                toml::de::ValueDeserializer::parse(text)
+                    .and_then(serde::Deserialize::deserialize)
+                    .map_err(|_| format!("{key} is a list: use a TOML array literal"))?,
             ),
             _ => toml::Value::String(text.to_owned()),
         }
@@ -136,6 +158,59 @@ pub fn parse_change(
         ));
     }
     Ok((section.to_owned(), field.to_owned(), value))
+}
+
+/// Looks up a flat key or one-level nested subtable key (`sub.leaf`) inside a section table.
+fn lookup_field<'a>(section_val: &'a toml::Value, field: &str) -> Option<&'a toml::Value> {
+    if let Some(direct) = section_val.get(field) {
+        return Some(direct);
+    }
+    let (sub, leaf) = field.split_once('.')?;
+    section_val.get(sub)?.get(leaf)
+}
+
+/// An empty local_hosts is omitted from serialization. Only a mod that already has a rule
+/// may acquire this optional grant through config set.
+fn existing_local_hosts(current: &toml::Table, section: &str, field: &str) -> bool {
+    section == "mod_http"
+        && field.split_once('.').is_some_and(|(id, leaf)| {
+            leaf == "local_hosts"
+                && current
+                    .get(section)
+                    .and_then(|rules| rules.get(id))
+                    .is_some_and(toml::Value::is_table)
+        })
+}
+
+/// Type prototypes for optional settings omitted from the serialized default table
+/// (`skip_serializing_if`), so `config set` accepts them on a default `server.toml`.
+fn optional_setting_type(current: &toml::Table, section: &str, field: &str) -> Option<toml::Value> {
+    match (section, field) {
+        _ if existing_local_hosts(current, section, field) => Some(toml::Value::Array(Vec::new())),
+        ("entities", "despawn_range_hard" | "despawn_range_soft") => Some(toml::Value::Integer(0)),
+        (
+            "entities",
+            "spawn_limits.monster"
+            | "spawn_limits.creature"
+            | "spawn_limits.ambient"
+            | "spawn_limits.axolotls"
+            | "spawn_limits.underground_water_creature"
+            | "spawn_limits.water_creature"
+            | "spawn_limits.water_ambient",
+        ) => Some(toml::Value::Integer(0)),
+        (
+            "exploits",
+            "disable_rail_duplication"
+            | "disable_carpet_duplication"
+            | "disable_gravity_block_duplication"
+            | "disable_tnt_duplication"
+            | "disable_vanilla_chunk_loaders",
+        ) => Some(toml::Value::Boolean(false)),
+        ("virtual_operator", "enabled") => Some(toml::Value::Boolean(false)),
+        ("virtual_operator", "name" | "uuid") => Some(toml::Value::String(String::new())),
+        ("virtual_operator", "log_capacity") => Some(toml::Value::Integer(0)),
+        _ => None,
+    }
 }
 
 /// The values vanilla uses for the numbers it clamps (`ChunkMap.setServerViewDistance` keeps the view
@@ -154,13 +229,27 @@ pub(crate) fn range(section: &str, field: &str) -> Option<std::ops::RangeInclusi
         ) => Some(0..=1_048_576),
         ("server", "max_players") => Some(1..=1000),
         ("backups", "keep") => Some(config::BACKUPS_KEEP),
+        ("backups", "replaced_keep") => Some(config::BACKUPS_REPLACED_KEEP),
+        ("entities", "despawn_range_hard") => Some(1..=128),
+        ("entities", "despawn_range_soft") => Some(1..=127),
+        (
+            "entities",
+            "spawn_limits.monster"
+            | "spawn_limits.creature"
+            | "spawn_limits.ambient"
+            | "spawn_limits.axolotls"
+            | "spawn_limits.underground_water_creature"
+            | "spawn_limits.water_creature"
+            | "spawn_limits.water_ambient",
+        ) => Some(0..=i64::from(config::MAX_SPAWN_LIMIT)),
+        ("virtual_operator", "log_capacity") => Some(16..=4096),
         _ => None,
     }
 }
 
 /// The control line that applies a setting to a running game, if there is a way to: a console command, or the
-/// management setting (`serversettings/motd/set`, `serversettings/max_players/set`) that the management
-/// protocol uses; `Some("")` for the settings the supervisor itself reads every time (backups, updates).
+/// management setting (`serversettings/motd/set` and the like) that the management protocol uses;
+/// `Some("")` for the settings the supervisor itself reads every time (backups, updates).
 pub fn live_line(section: &str, field: &str, value: &toml::Value) -> Option<String> {
     let setting = |name: &str, value: Value| {
         let request = json!({ "method": format!("serversettings/{name}/set"), "value": value });
@@ -169,7 +258,11 @@ pub fn live_line(section: &str, field: &str, value: &toml::Value) -> Option<Stri
     };
     match (section, field, value) {
         ("server", "motd", toml::Value::String(text)) => setting("motd", json!(text)),
-        ("server", "max_players", toml::Value::Integer(n)) => setting("max_players", json!(n)),
+        (
+            "server",
+            "max_players" | "view_distance" | "simulation_distance",
+            toml::Value::Integer(n),
+        ) => setting(field, json!(n)),
         _ => live_command(section, field, value).map(|line| {
             if line.is_empty() {
                 line
@@ -249,7 +342,13 @@ pub fn apply(
     outcome.running = true;
     for (section, field, value) in &parsed {
         let key = format!("{section}.{field}");
-        let unchanged = current.get(section).and_then(|s| s.get(field)) == Some(value);
+        let old = current.get(section).and_then(|s| lookup_field(s, field));
+        // A missing canonical local_hosts is an empty grant, not a setting change.
+        // Other optional type prototypes do not necessarily describe their actual defaults.
+        let unchanged = old == Some(value)
+            || (old.is_none()
+                && existing_local_hosts(&current, section, field)
+                && value.as_array().is_some_and(Vec::is_empty));
         match live_line(section, field, value) {
             _ if unchanged => {}
             Some(line) if line.is_empty() => outcome.applied.push(key),
@@ -275,19 +374,24 @@ pub fn changeable_remotely(key: &str) -> bool {
     }
     let (section, field) = key.split_once('.').unwrap_or((key, ""));
     !matches!(section, "engine" | "panel" | "api" | "discord")
-        // Files the game writes player text to, or reads its word list from.
-        && !(matches!(section, "chat_filter" | "anticheat")
-            && matches!(field, "log" | "words_file" | "strikes"))
+        // Selecting a backup directory is local server administration, not a remote API setting.
+        && !(section == "backups" && field == "path")
+        // Files the game writes to.
+        && !(matches!(section, "anticheat" | "antidupe") && matches!(field, "log" | "strikes"))
         && !(section == "properties"
             && (field.starts_with("rcon.")
                 || field.starts_with("management-server-")
                 || matches!(field, "enable-rcon" | "enable-query" | "query.port")))
 }
 
-/// The settings as JSON, the API's token and the Discord webhook hidden.
+/// The settings as JSON, the API's secrets and the Discord webhook hidden.
 pub fn shown(dir: &Path) -> Result<Value, String> {
     let mut table = toml::Table::try_from(config::Config::load(dir)?).map_err(|e| e.to_string())?;
-    for (section, field) in [("api", "token"), ("discord", "webhook")] {
+    for (section, field) in [
+        ("api", "token"),
+        ("api", "tls_keystore_password"),
+        ("discord", "webhook"),
+    ] {
         if let Some(secret) = table
             .get_mut(section)
             .and_then(|a| a.get_mut(field))
@@ -313,26 +417,55 @@ mod tests {
             " properties.enable-rcon",
             "properties. rcon.password",
             "panel\n.allow_public",
-            "chat_filter.log",
-            "chat_filter.words_file",
             "anticheat.log",
             "anticheat.strikes",
             "anticheat.strikes=",
+            "antidupe.log",
             "engine.path=x",
             "properties.rcon.password=",
+            "backups.path",
+            " backups.path",
         ] {
             assert!(!changeable_remotely(key), "{key:?}");
         }
         assert!(changeable_remotely("world.difficulty"));
         assert!(changeable_remotely("properties.motd"));
-        assert!(changeable_remotely("chat_filter.enabled"));
         assert!(changeable_remotely("anticheat.alerts"));
+        assert!(changeable_remotely("antidupe.alerts"));
     }
 
     #[test]
     fn backups_keep_zero_is_refused() {
         let table = toml::Table::try_from(config::Config::default()).unwrap();
         assert!(parse_change(&table, "backups.keep=0").is_err());
+        assert!(parse_change(&table, "backups.replaced_keep=1001").is_err());
+        assert!(parse_change(&table, "backups.replaced_keep=0").is_ok());
+    }
+
+    #[test]
+    fn backups_path_is_saved_and_applies_live() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-backup-path-setting-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        let outcome = apply(
+            &dir,
+            &["backups.path=/mnt/hdd/backups"],
+            Some(&|_: &str| false),
+        )
+        .unwrap();
+        assert_eq!(outcome.saved, ["backups.path"]);
+        assert_eq!(outcome.applied, ["backups.path"]);
+        assert!(outcome.restart.is_empty());
+        assert_eq!(
+            config::Config::load(&dir).unwrap().backups.path,
+            "/mnt/hdd/backups"
+        );
+        assert!(shown(&dir).unwrap()["backups"]["path"] == "/mnt/hdd/backups");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn table() -> toml::Table {
@@ -392,6 +525,40 @@ mod tests {
         }
     }
 
+    /// `[engine] parallel_tick` is the one setting whose values are a boolean or a word, so
+    /// `config set` takes `true`, `false` and `auto`, and refuses anything else.
+    #[test]
+    fn parallel_tick_takes_true_false_and_auto() {
+        let t = table();
+        let value = |change: &str| parse_change(&t, change).unwrap().2;
+        assert_eq!(
+            value("engine.parallel_tick=true"),
+            toml::Value::Boolean(true)
+        );
+        assert_eq!(
+            value("engine.parallel_tick=off"),
+            toml::Value::Boolean(false)
+        );
+        assert_eq!(
+            parse_change(&t, "engine.parallel_tick=auto").unwrap(),
+            (
+                "engine".into(),
+                "parallel_tick".into(),
+                toml::Value::String("auto".into())
+            )
+        );
+        // What `config set` writes, `server.toml` reads back as Auto.
+        assert_eq!(
+            config::Config::parse("[engine]\nparallel_tick = \"auto\"\n")
+                .unwrap()
+                .engine
+                .parallel_tick,
+            config::ParallelTick::Auto
+        );
+        let e = parse_change(&t, "engine.parallel_tick=sometimes").unwrap_err();
+        assert!(e.contains("true, false or auto"), "{e}");
+    }
+
     #[test]
     fn vanilla_changes_these_live() {
         let s = |v: &str| toml::Value::String(v.into());
@@ -412,22 +579,45 @@ mod tests {
             Some("")
         );
         assert_eq!(
-            live_command("server", "view_distance", &toml::Value::Integer(8)),
+            live_command("backups", "path", &s("/mnt/hdd/backups")).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            live_command("backups", "replaced_keep", &toml::Value::Integer(2)).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            live_command("server", "max_view_distance", &toml::Value::Integer(8)),
             None
         );
     }
 
     #[test]
-    fn the_message_and_the_player_limit_go_to_the_management_settings() {
+    fn the_message_and_the_limits_go_to_the_management_settings() {
         let s = |v: &str| toml::Value::String(v.into());
         assert_eq!(
             live_line("server", "motd", &s("Friends \"only\"")).as_deref(),
             Some(r#"management 0 {"method":"serversettings/motd/set","value":"Friends \"only\""}"#)
         );
-        assert_eq!(
-            live_line("server", "max_players", &toml::Value::Integer(8)).as_deref(),
-            Some(r#"management 0 {"method":"serversettings/max_players/set","value":8}"#)
-        );
+        for (field, line) in [
+            (
+                "max_players",
+                r#"management 0 {"method":"serversettings/max_players/set","value":8}"#,
+            ),
+            (
+                "view_distance",
+                r#"management 0 {"method":"serversettings/view_distance/set","value":8}"#,
+            ),
+            (
+                "simulation_distance",
+                r#"management 0 {"method":"serversettings/simulation_distance/set","value":8}"#,
+            ),
+        ] {
+            assert_eq!(
+                live_line("server", field, &toml::Value::Integer(8)).as_deref(),
+                Some(line)
+            );
+        }
         // The console ones keep their command, the supervisor's own settings need none.
         assert_eq!(
             live_line("world", "difficulty", &s("hard")).as_deref(),
@@ -435,7 +625,7 @@ mod tests {
         );
         assert_eq!(live_line("backups", "every", &s("1h")).as_deref(), Some(""));
         assert_eq!(
-            live_line("server", "view_distance", &toml::Value::Integer(8)),
+            live_line("server", "max_view_distance", &toml::Value::Integer(8)),
             None
         );
     }
@@ -457,17 +647,22 @@ mod tests {
                 "server.motd=Back at noon",
                 "server.max_players=5",
                 "server.view_distance=9",
+                "server.max_view_distance=48",
             ],
             Some(&game),
         )
         .unwrap();
-        assert_eq!(outcome.applied, ["server.motd", "server.max_players"]);
-        assert_eq!(outcome.restart, ["server.view_distance"]);
+        assert_eq!(
+            outcome.applied,
+            ["server.motd", "server.max_players", "server.view_distance"]
+        );
+        assert_eq!(outcome.restart, ["server.max_view_distance"]);
         assert_eq!(
             *sent.borrow(),
             [
                 r#"management 0 {"method":"serversettings/motd/set","value":"Back at noon"}"#,
                 r#"management 0 {"method":"serversettings/max_players/set","value":5}"#,
+                r#"management 0 {"method":"serversettings/view_distance/set","value":9}"#,
             ]
         );
         // The same values again change nothing, so nothing is sent.
@@ -633,7 +828,7 @@ mod tests {
     }
 
     /// `horizon-server help` says which settings `config set` gives a running server at once; every setting it
-    /// names has a way to apply it (`live_line`), and `view_distance`, which has none, is not named.
+    /// names has a way to apply it (`live_line`).
     #[test]
     fn the_help_names_what_config_set_applies_at_once() {
         let help = crate::HELP;
@@ -654,6 +849,13 @@ mod tests {
             ),
             ("message of the day", "server", "motd", text("Hi")),
             ("player limit", "server", "max_players", number(8)),
+            ("view distance", "server", "view_distance", number(8)),
+            (
+                "simulation distance",
+                "server",
+                "simulation_distance",
+                number(8),
+            ),
             ("backup", "backups", "keep", number(3)),
             ("update", "updates", "keep", number(2)),
         ] {
@@ -666,7 +868,394 @@ mod tests {
                 "the help names {named:?}: {paragraph}"
             );
         }
-        assert!(live_line("server", "view_distance", &number(8)).is_none());
-        assert!(!paragraph.contains("view distance"));
+    }
+
+    #[test]
+    fn optional_entity_spawning_settings_work_with_config_set_on_a_default_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-entity-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+
+        let outcome = apply(&dir, &["entities.despawn_range_soft=24"], None).unwrap();
+        assert_eq!(outcome.saved, ["entities.despawn_range_soft"]);
+        let cfg = config::Config::load(&dir).unwrap();
+        assert_eq!(cfg.entities.despawn_range_soft, Some(24));
+        assert_eq!(cfg.entities.despawn_range_hard, None);
+
+        let outcome = apply(
+            &dir,
+            &[
+                "entities.despawn_range_hard=80",
+                "entities.spawn_limits.monster=35",
+                "entities.spawn_limits.ambient=0",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.saved,
+            [
+                "entities.despawn_range_hard",
+                "entities.spawn_limits.monster",
+                "entities.spawn_limits.ambient",
+            ]
+        );
+        let cfg = config::Config::load(&dir).unwrap();
+        assert_eq!(cfg.entities.despawn_range_soft, Some(24));
+        assert_eq!(cfg.entities.despawn_range_hard, Some(80));
+        assert_eq!(cfg.entities.spawn_limits.monster, Some(35));
+        assert_eq!(cfg.entities.spawn_limits.ambient, Some(0));
+        assert_eq!(cfg.entities.spawn_limits.creature, None);
+
+        // Invalid values are refused without overwriting the saved file.
+        assert!(apply(&dir, &["entities.despawn_range_hard=20"], None).is_err());
+        assert!(apply(&dir, &["entities.despawn_range_hard=0"], None).is_err());
+        assert!(apply(&dir, &["entities.spawn_limits.monsters=35"], None).is_err());
+        assert_eq!(config::Config::load(&dir).unwrap(), cfg);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_updates_a_nested_inline_spawn_limit_without_losing_its_sibling() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-inline-spawn-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        std::fs::write(
+            &file,
+            "[entities]\nspawn_limits = { monster = 70, ambient = 2 } # my spawn caps\n",
+        )
+        .unwrap();
+
+        let outcome = apply(&dir, &["entities.spawn_limits.monster=35"], None).unwrap();
+        assert_eq!(outcome.saved, ["entities.spawn_limits.monster"]);
+        let saved = config::Config::load(&dir).unwrap();
+        assert_eq!(saved.entities.spawn_limits.monster, Some(35));
+        assert_eq!(saved.entities.spawn_limits.ambient, Some(2));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("# my spawn caps")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_accepts_typed_discord_event_arrays_and_rejects_bad_lists() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-event-list-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        std::fs::write(&file, config::TEMPLATE).unwrap();
+
+        let outcome = apply(&dir, &[r#"discord.events=["chat", "kick"]"#], None).unwrap();
+        assert_eq!(outcome.saved, ["discord.events"]);
+        assert_eq!(
+            config::Config::load(&dir).unwrap().discord.events,
+            ["chat", "kick"]
+        );
+        let before = std::fs::read_to_string(&file).unwrap();
+        for bad in [
+            "discord.events=chat",
+            "discord.events=1",
+            r#"discord.events=["chat", "unknown-event"]"#,
+            r#"discord.events=[1]"#,
+            r#"discord.events=["chat""#,
+            "discord.events=[\"chat\"]\nenabled = false",
+        ] {
+            assert!(apply(&dir, &[bad], None).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "{bad}");
+        }
+        // An empty event list is valid too. A vanilla property remains a scalar string,
+        // even when the value happens to look like a list.
+        apply(
+            &dir,
+            &["discord.events=[]", r#"properties.horizon-test=["chat"]"#],
+            None,
+        )
+        .unwrap();
+        let saved = config::Config::load(&dir).unwrap();
+        assert!(saved.discord.events.is_empty());
+        assert_eq!(
+            saved.properties.get("horizon-test"),
+            Some(&toml::Value::String(r#"["chat"]"#.into()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_populates_empty_local_hosts_for_an_existing_mod() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        for optional in ["", "local_hosts = [] # keep this grant\n"] {
+            std::fs::write(
+                &file,
+                format!("[mod_http.audit]\nhosts = [\"api.example.com\"] # keep public hosts\n{optional}"),
+            )
+            .unwrap();
+            let key = r#"mod_http.audit.local_hosts=["nas.lan:8080"]"#;
+            let outcome = apply(&dir, &[key], None).unwrap();
+            assert_eq!(outcome.saved, ["mod_http.audit.local_hosts"]);
+            let saved = config::Config::load(&dir).unwrap();
+            assert_eq!(saved.mod_http.0["audit"].local_hosts, ["nas.lan:8080"]);
+            assert_eq!(saved.mod_http.0["audit"].hosts, ["api.example.com"]);
+            assert!(
+                std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains("# keep public hosts")
+            );
+
+            // Clearing a grant removes it from the canonical settings table again,
+            // but must not prevent the owner from subsequently setting it.
+            apply(&dir, &["mod_http.audit.local_hosts=[]"], None).unwrap();
+            assert!(
+                config::Config::load(&dir).unwrap().mod_http.0["audit"]
+                    .local_hosts
+                    .is_empty()
+            );
+            apply(&dir, &[key], None).unwrap();
+            assert_eq!(
+                config::Config::load(&dir).unwrap().mod_http.0["audit"].local_hosts,
+                ["nas.lan:8080"]
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_reports_only_effective_local_hosts_changes_for_a_running_server() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-running-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let live = |line: &str| panic!("local host grants are not live commands: {line}");
+        let clear = "mod_http.audit.local_hosts=[]";
+        let set = r#"mod_http.audit.local_hosts=["nas.lan:8080"]"#;
+        let key = "mod_http.audit.local_hosts";
+        for optional in ["", "local_hosts=[]\n"] {
+            std::fs::write(
+                &file,
+                format!("[mod_http.audit]\nhosts = [\"api.example.com\"]\n{optional}"),
+            )
+            .unwrap();
+            for (change, restart, hosts) in [
+                (clear, false, &[][..]),
+                (set, true, &["nas.lan:8080"][..]),
+                (set, false, &["nas.lan:8080"][..]),
+                (clear, true, &[][..]),
+                (clear, false, &[][..]),
+            ] {
+                let outcome = apply(&dir, &[change], Some(&live)).unwrap();
+                assert!(outcome.running);
+                assert_eq!(outcome.saved, [key]);
+                assert!(outcome.applied.is_empty());
+                assert_eq!(outcome.restart, if restart { vec![key] } else { vec![] });
+                let saved = config::Config::load(&dir).unwrap();
+                assert_eq!(saved.mod_http.0["audit"].local_hosts, hosts);
+                assert_eq!(saved.mod_http.0["audit"].hosts, ["api.example.com"]);
+            }
+            let before = std::fs::read(&file).unwrap();
+            for bad in [
+                "mod_http.unknown.local_hosts=[]",
+                "mod_http.audit.local_hosts=[1]",
+            ] {
+                assert!(
+                    apply(
+                        &dir,
+                        &[r#"mod_http.audit.hosts=["api.example.org"]"#, bad],
+                        Some(&live),
+                    )
+                    .is_err()
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_refuses_invalid_local_hosts_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-invalid-local-host-settings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let original = "[mod_http.audit]\nhosts = [\"api.example.com\"]\n";
+        std::fs::write(&file, original).unwrap();
+        for bad in [
+            "mod_http.audit.local_hosts=nas.lan",
+            "mod_http.audit.local_hosts=[1]",
+            r#"mod_http.audit.local_hosts=["http://nas.lan"]"#,
+            r#"mod_http.audit.local_hosts=["nas.lan""#,
+            r#"mod_http.unknown.local_hosts=["nas.lan"]"#,
+        ] {
+            assert!(
+                apply(
+                    &dir,
+                    &[r#"mod_http.audit.hosts=["api.example.org"]"#, bad],
+                    None
+                )
+                .is_err(),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_preserves_inline_rules_and_rejects_bad_updates_atomically() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-velocity-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        let original =
+            "[antidupe]\nenabled = true # keep enabled\n[antidupe.velocity]\nrule = [] # limits\n";
+        std::fs::write(&file, original).unwrap();
+        let rule = r#"antidupe.velocity.rule=[{items=["minecraft:diamond"],per="player",max=1}]"#;
+        apply(&dir, &[rule], None).unwrap();
+        let saved = config::Config::load(&dir).unwrap();
+        assert_eq!(saved.antidupe.velocity.rule[0].items, ["minecraft:diamond"]);
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(before.contains("enabled = true # keep enabled"));
+        assert!(before.contains(" # limits"));
+        assert!(
+            apply(
+                &dir,
+                &["antidupe.enabled=false", "antidupe.velocity.rule=[1]"],
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_toggles_exploits_from_default_server_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-exploit-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+
+        let outcome = apply(
+            &dir,
+            &[
+                "exploits.disable_rail_duplication=true",
+                "exploits.disable_carpet_duplication=true",
+                "exploits.disable_gravity_block_duplication=true",
+                "exploits.disable_tnt_duplication=true",
+                "exploits.disable_vanilla_chunk_loaders=true",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.saved,
+            [
+                "exploits.disable_rail_duplication",
+                "exploits.disable_carpet_duplication",
+                "exploits.disable_gravity_block_duplication",
+                "exploits.disable_tnt_duplication",
+                "exploits.disable_vanilla_chunk_loaders",
+            ]
+        );
+        let cfg = config::Config::load(&dir).unwrap();
+        assert!(cfg.exploits.disable_rail_duplication);
+        assert!(cfg.exploits.disable_carpet_duplication);
+        assert!(cfg.exploits.disable_gravity_block_duplication);
+        assert!(cfg.exploits.disable_tnt_duplication);
+        assert!(cfg.exploits.disable_vanilla_chunk_loaders);
+        assert!(apply(&dir, &["exploits.disable_rail_duplication=maybe"], None).is_err());
+        assert!(apply(&dir, &["exploits.unknown_toggle=true"], None).is_err());
+        assert_eq!(config::Config::load(&dir).unwrap(), cfg);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_updates_virtual_operator_from_default_server_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-vop-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+
+        let outcome = apply(
+            &dir,
+            &[
+                "virtual_operator.enabled=true",
+                "virtual_operator.name=OpsBot",
+                "virtual_operator.uuid=01234567-89ab-cdef-0123-456789abcdef",
+                "virtual_operator.log_capacity=512",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.saved,
+            [
+                "virtual_operator.enabled",
+                "virtual_operator.name",
+                "virtual_operator.uuid",
+                "virtual_operator.log_capacity",
+            ]
+        );
+        let cfg = config::Config::load(&dir).unwrap();
+        assert!(cfg.virtual_operator.enabled);
+        assert_eq!(cfg.virtual_operator.name, "OpsBot");
+        assert_eq!(
+            cfg.virtual_operator.uuid.as_deref(),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert_eq!(cfg.virtual_operator.log_capacity, 512);
+        assert!(apply(&dir, &["virtual_operator.log_capacity=4"], None).is_err());
+        assert!(apply(&dir, &["virtual_operator.enabled=maybe"], None).is_err());
+        assert!(apply(&dir, &["virtual_operator.unknown=1"], None).is_err());
+        assert_eq!(config::Config::load(&dir).unwrap(), cfg);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shown_hides_api_tls_keystore_password() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-settings-tls-pw-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = config::TEMPLATE.replace(
+            "tls_keystore_password = \"\"",
+            "tls_keystore_password = \"super-secret-keystore-pass\"",
+        );
+        std::fs::write(dir.join(config::FILE), toml).unwrap();
+        let shown = shown(&dir).unwrap();
+        assert!(shown["config"].is_null());
+        assert_eq!(shown["api"]["tls_keystore_password"], "(set)");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

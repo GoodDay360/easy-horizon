@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools import parity_fuzz as fuzz
 from tools import parity_fuzz_scenarios as families
@@ -49,7 +50,11 @@ class DispenserSyncTests(unittest.TestCase):
         ops = fuzz.render(pulse, 0)
         syncs = [i for i, op in enumerate(ops) if op['op'] == 'sync_randoms']
         self.assertEqual(len(syncs), 2)  # the scenario's own, then the one at the fire
-        self.assertEqual(ops[syncs[0]], ops[syncs[1]])  # the same state, drawn from again at the fire
+        initial, resync = (ops[index] for index in syncs)
+        self.assertEqual(initial['uniquifier'], resync['uniquifier'])
+        self.assertEqual(initial['level_seed'], resync['level_seed'])
+        self.assertGreater(resync['entity_id'], initial['entity_id'])
+        self.assertEqual(resync['entity_id'] % 4, initial['entity_id'] % 4)
         self.assertEqual(ops[syncs[1] + 1]['op'], 'tick')  # the firing tick is the next op
         quiet = next(s for s in scenarios if not fires_a_dispenser(s))
         self.assertEqual(sum(op['op'] == 'sync_randoms' for op in fuzz.render(quiet, 0)), 1)
@@ -90,6 +95,49 @@ class SnbtDiffTests(unittest.TestCase):
                          'UUID: [I; 1, 2, 3, 4], Tags: ["a b"], Motion: [0.0d, 0.1d, 0.0d]}')
         self.assertEqual(fuzz.compare(vanilla, vanilla), [])
         self.assertEqual(fuzz.compare(vanilla, horizon), [('OnGround', '1b', '0b')])
+
+    def test_quoted_compound_keys_keep_quote_characters_inside_delimiters(self):
+        # TextComponentTagVisitor prints the opposite quote delimiter for a key
+        # containing a quote. Stripping both quote characters loses the real key.
+        for label, left, right, expected in (
+                ('ordinary key next to apostrophe',
+                 '{owner: 1, "owner\'": 2}', '{owner: 9, "owner\'": 2}',
+                 [('owner', '1', '9')]),
+                ('trailing apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 9}',
+                 [("owner'", '2', '9')]),
+                ('lost apostrophe key',
+                 '{owner: 1, "owner\'": 2}', '{owner: 2}',
+                 [('owner', '1', '2'), ("owner'", '2', None)]),
+                ('leading apostrophe key',
+                 '{owner: 2, "\'owner": 1}', '{owner: 2, "\'owner": 9}',
+                 [("'owner", '1', '9')]),
+                ('ordinary key next to double quote',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 9, \'owner"\': 2}',
+                 [('owner', '1', '9')]),
+                ('trailing double quote key',
+                 '{owner: 1, \'owner"\': 2}', '{owner: 1, \'owner"\': 9}',
+                 [('owner"', '2', '9')]),
+                ('leading double quote key',
+                 '{owner: 2, \'"owner\': 1}', '{owner: 2, \'"owner\': 9}',
+                 [('"owner', '1', '9')]),
+                ('nested compound',
+                 '{outer: {owner: 1, "owner\'": 2}}', '{outer: {owner: 9, "owner\'": 2}}',
+                 [('outer.owner', '1', '9')]),
+                ('canonical escaped backslash',
+                 '{owner: 1, "owner\\\\": 3, "owner\'": 2}', '{owner: 1, "owner\\\\": 9, "owner\'": 2}',
+                 [('owner\\\\', '3', '9')]),
+                ('identical quoted keys',
+                 '{owner: 1, "owner\'": 2}', '{owner: 1, "owner\'": 2}',
+                 []),
+                ('ordinary key control',
+                 '{owner: 2}', '{owner: 7}',
+                 [('owner', '2', '7')]),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(fuzz.compare(
+                    record('Pig has the following entity data: ' + left),
+                    record('Pig has the following entity data: ' + right)), expected)
 
     def test_list_lengths_names_and_missing_data_differ(self):
         self.assertEqual(fuzz.diff({'Items': ['1', '2']}, {'Items': ['1']}), [('Items[#]', 2, 1)])
@@ -317,6 +365,29 @@ class StackTests(unittest.TestCase):
             # The slices' work folders are the stand-in checkout's.
             self.assertEqual(sorted(path.name for path in (out / 'checkout/.local/parity-fuzz').iterdir()),
                              ['slice-10', 'slice-20', 'slice-30', 'slice-7', 'slice-9'])
+
+    def test_a_timed_out_slice_stages_the_results_it_wrote(self):
+        import argparse
+        import io
+
+        stub = ('import sys, time\n'
+                'from pathlib import Path\n'
+                'work = Path(sys.argv[sys.argv.index("--work-dir") + 1])\n'
+                f'(work / "found.json").write_text({FOUND!r}, encoding="utf-8")\n'
+                'print("compared one scenario", flush=True)\n'
+                'time.sleep(30)\n')
+        with stand_in(stub) as (probe, folder):
+            out = folder / 'results'
+            args = argparse.Namespace(family='commands', seed=5, count=1, slices=1, seeds=None,
+                                      shrink_rounds=0, ordinary=False, binary=folder / 'game', limit=3, out=out)
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log), self.assertRaises(SystemExit) as finished:
+                probe.slices(args)
+            self.assertEqual(finished.exception.code, 0)
+            self.assertIn('slice 5: stopped after 3 s', log.getvalue())
+            self.assertEqual(json.loads((out / 'slice-5/found.json').read_text(encoding='utf-8')),
+                             json.loads(FOUND))
+            self.assertIn('compared one scenario', (out / 'slice-5/output.txt').read_text(encoding='utf-8'))
 
     def test_slices_refuse_a_seed_twice_no_slice_and_a_results_folder_they_must_not_remove(self):
         import argparse
@@ -620,6 +691,32 @@ class StackTests(unittest.TestCase):
         self.assertEqual(merged['totals']['scenarios'], 50)
         self.assertEqual(merged['lost'], ['fuzz_probe#3.first-run.log'])
 
+    def test_merge_prefers_the_newest_complete_shard_report(self):
+        import subprocess
+        import sys
+        from tools import parity_fuzz_probe as probe
+
+        first_report = {'scenarios': 25, 'invalid': [], 'refused': [], 'groups': [
+            {'signature': 'commands|read|live|match', 'seeds': [9], 'where': [[9, '/say x', [['match', 'a', 'b']]]]},
+        ]}
+        incomplete = {'scenarios': 15, 'groups': []}
+        complete = {**incomplete, 'invalid': [], 'refused': []}
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / 'fuzz_probe#1.first-run.log'
+            retry = Path(folder) / 'fuzz_probe#1.log'
+            first.write_text('=== found.json ===\n' + json.dumps(first_report), encoding='utf-8')
+            for report, expected_scenarios, expected_groups in ((incomplete, 25, 1), (complete, 15, 0)):
+                with self.subTest(report=report):
+                    retry.write_text('=== found.json ===\n' + json.dumps(report), encoding='utf-8')
+                    run = subprocess.run([sys.executable, probe.__file__, 'merge', '--expect', '1', first, retry],
+                                         capture_output=True, encoding='utf-8', timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    summary = json.loads(run.stdout.splitlines()[0])
+                    self.assertEqual(summary['counted'], 1)
+                    self.assertEqual(summary['lost'], [])
+                    self.assertEqual(summary['totals']['scenarios'], expected_scenarios)
+                    self.assertEqual(summary['distinct'], expected_groups)
+
     def test_a_stack_patched_where_it_lies_is_placed_within_the_bare_items_limit(self):
         from tools import parity_fuzz_data as data
         old = dict(data.PROTOTYPES), dict(data.GAME)
@@ -705,10 +802,26 @@ class CommandTreeTests(unittest.TestCase):
             commands.TREE.clear()
             commands.TREE.update(old)
 
+    def test_a_walk_reads_nested_argument_types_and_selector_flags(self):
+        from tools import parity_fuzz_commands as commands
+
+        def branch(players_only):
+            return {'type': 'literal', 'children': {'target': {
+                'type': 'argument', 'argument': {'type': 'minecraft:entity', 'players_only': players_only,
+                                                 'single_result': True}, 'children': {'add': {
+                    'type': 'literal', 'children': {'name': {
+                        'type': 'argument', 'argument': {'type': 'minecraft:word'}, 'executable': True}}}}}}}
+
+        tree = {'type': 'root', 'children': {'effect': branch(True), 'tag': branch(False)}}
+        with patch.object(commands, 'TREE', tree):
+            made = [commands.command(random.Random(seed), 7) for seed in range(40)]
+        self.assertIn(('tag @e[tag=fz7,limit=1,sort=nearest] add fz', 'tag add'), made)
+        self.assertTrue(all(result[0].startswith('tag ') and result[0].endswith(' add fz') for result in made))
+
 
 class ShulkerHitTests(unittest.TestCase):
     def test_live_bullet_scenario_requires_the_vanilla_target_to_take_damage(self):
-        scenario = families.shulker(random.Random(10), 10)
+        scenario = families.shulker(random.Random(11), 11)
         guard, = (op for op in fuzz.render(scenario, 0) if op.get('guard'))
         missed, hit = {'results': [[True, 30]]}, {'results': [[True, 26]]}
         invalid, failure = fuzz.witness('shulker', guard, missed, missed)
@@ -731,6 +844,58 @@ class ShulkerHitTests(unittest.TestCase):
         ticks = [i for i, op in enumerate(ops) if op['op'] == 'tick']
         self.assertLess(ops.index(player_modes[0]), min(ticks))
         self.assertGreater(ops.index(player_modes[1]), max(ticks))
+
+
+class PlayerTests(unittest.TestCase):
+    scenario = {'family': 'player', 'seed': 1, 'player_at': [7.5, 0, 4.5], 'look': [0, 30], 'steps': [
+        {'k': 'use', 'at': [7, 0, 7], 'face': 1, 'cursor': [0.5, 1.0, 0.5]},
+        {'k': 'states', 'from': [6, 0, 6], 'to': [8, 1, 8], 'subject': 'use pot'},
+        {'k': 'read_player', 'path': 'Inventory', 'subject': 'use pot>player'}]}
+
+    def test_the_player_looks_at_the_block_and_leaves_nothing_for_the_next_scenario(self):
+        ops = fuzz.render(self.scenario, 0)
+        teleport = next(op['cmd'] for op in ops if op.get('cmd', '').startswith('/tp'))
+        use = next(i for i, op in enumerate(ops) if op['op'] == 'use_block')
+        x, y, z = ops[use]['pos']
+        self.assertEqual(teleport, f'/tp @a {x + 0.5} {y} {z - 2.5} 0 30')
+        after = [op.get('cmd', op['op']) for op in ops[use:]]
+        self.assertLess(after.index('close_menu'), after.index('/clear @s'))
+        self.assertIn('/ride @s dismount', after)
+        # `/item replace` stops after its one stack of air; `fill` empties every slot.
+        self.assertIn('/item fill entity @s enderchest.* with minecraft:air', after)
+
+    def test_every_player_action_is_in_the_family(self):
+        kinds = {step['k'] for seed in range(100) for step in families.FAMILIES['player'](random.Random(seed), seed)['steps']}
+        self.assertLessEqual({'use', 'break', 'interact', 'click', 'close'}, kinds)
+
+    def test_a_changed_block_state_is_a_divergence_at_its_place(self):
+        states = [{'cmd': '#block_states', 'messages': [], 'results': [], 'state': {'1 0 1': state}}
+                  for state in ('minecraft:comparator[powered=true]', 'minecraft:comparator[powered=false]')]
+        self.assertEqual(fuzz.compare(states[0], states[0]), [])
+        (path, vanilla, horizon), = fuzz.compare(*states)
+        self.assertIn('1 0 1', path)
+        self.assertNotEqual(vanilla, horizon)
+
+    def test_a_scenario_that_reads_only_block_states_still_shrinks(self):
+        only = {**self.scenario, 'steps': [{'k': 'tick', 'n': 3}, *self.scenario['steps'][:2]]}
+        self.assertTrue(fuzz.runnable(fuzz.reduce(only, {('drop', 0)})))
+        self.assertFalse(fuzz.runnable(fuzz.reduce(only, {('drop', 2)})))
+
+    def test_an_ender_chest_and_what_dropped_are_read_after_the_ticks_too(self):
+        for seed in range(400):
+            steps = families.FAMILIES['player'](random.Random(seed), seed)['steps']
+            tick = max(i for i, step in enumerate(steps) if step['k'] == 'tick')
+            after = steps[tick + 1:]
+            self.assertTrue(any(step['k'] == 'read_near' for step in after), seed)
+            if any(step.get('subject') == 'menu ender_chest' for step in steps):
+                self.assertTrue(any(step.get('path') == 'EnderItems' for step in after), seed)
+
+    def test_shrinking_keeps_where_the_player_looks(self):
+        reduced = fuzz.reduce(self.scenario, {('drop', 2)})
+        self.assertEqual((reduced['look'], len(reduced['steps'])), ([0, 30], 2))
+        self.assertEqual(fuzz.strip_scenario({**self.scenario, 'commands': []}), self.scenario)
+        with self.assertRaises(ValueError):
+            fuzz.validate_scenario({**self.scenario, 'look': [0]})
 
 
 class ReloadWitnessTests(unittest.TestCase):

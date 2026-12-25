@@ -1,10 +1,3 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">
-    <img src="docs/media/readme/title-light.png" alt="Horizon" width="320">
-  </picture>
-</p>
-
 <h1 align="center">Easy Horizon</h1>
 
 <p align="center">
@@ -31,13 +24,19 @@ To remove it: `curl -fsSL https://raw.githubusercontent.com/GoodDay360/easy-hori
 > (3–16 letters, digits or `_`) and play as it. Skins, capes, the Wardrobe and the Shop need a
 > Microsoft account, so they aren't here, and online-mode servers won't let an offline name join.
 >
-> **You still need Minecraft 26.3 files on your PC.** Easy Horizon takes the game's files from a
-> Minecraft: Java Edition 26.3 install you already have (the official launcher, Modrinth App or
-> similar), since it can't download them from Mojang without a sign-in.
+> **The game files download for you.** On first Play, Easy Horizon downloads the Minecraft: Java
+> Edition files it needs (the client jar, libraries and assets) directly from Mojang's public
+> servers and prepares them, with no Microsoft sign-in and no Minecraft install needed. It reads
+> the game version from the installed Horizon build, so newer Minecraft releases work as soon as
+> Horizon supports them.
 
 What Easy Horizon changes from upstream Horizon:
 
 - **Offline names** instead of Microsoft accounts.
+- **Direct game download:** the Minecraft files come straight from Mojang; no existing install or
+  copying from another launcher.
+- **Cloudflare Tunnel:** join servers shared through a Cloudflare Tunnel from a built-in bridge;
+  no cloudflared install, and the bridge stays up after the launcher closes.
 - **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and
   Nightly adds upstream's mirror builds too.
 - **Updates itself** from this repository's releases, signed with this project's own key.
@@ -49,14 +48,27 @@ Microsoft. Everything below is upstream Horizon's own README.
 ---
 
 <p align="center">
-  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">
+    <img src="docs/media/readme/title-light.png" alt="Horizon" width="320">
+  </picture>
+</p>
+
+<p align="center">
+  <b>Minecraft 26.4.1, rewritten from scratch in Rust.</b><br>
   Play on existing worlds and servers.
+</p>
+
+<p align="center">
+  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
+  <sub>You need your own copy of Minecraft: Java Edition. Download Horizon only from playhorizon.dev or this repository's <a href="https://github.com/horizon-rust/horizon/releases">Releases</a>. Other sources are not Horizon. See <a href="docs/security.md#official-download-sources">official download sources</a>.</sub>
 </p>
 
 <p align="center">
   <a href="https://playhorizon.dev/docs/install"><b>Install guide</b></a> ·
   <a href="https://playhorizon.dev/docs/"><b>Docs</b></a> ·
   <a href="https://playhorizon.dev/mods"><b>Mods</b></a> ·
+  <a href="#official-smp"><b>SMP</b></a> ·
   <a href="https://discord.gg/playhorizon"><b>Discord</b></a>
 </p>
 
@@ -69,7 +81,14 @@ Microsoft. Everything below is upstream Horizon's own README.
 </p>
 
 <p align="center">
-  <sub>*Against Java Edition with Sodium, Lithium, FerriteCore and ImmediatelyFast on a Ryzen 7 9800X3D with an RTX 5080. More computers on the <a href="https://playhorizon.dev/benchmarks">benchmarks page</a>.</sub>
+  <sub>*<a href="benchmarks/perf/windows-9800x3d-5080-2026-10-29.md">October 2026 benchmark</a> of Horizon v0.2.97 against Java Edition 26.3 with Sodium, Lithium, FerriteCore and ImmediatelyFast on a Ryzen 7 9800X3D with an RTX 5080. More computers on the <a href="https://playhorizon.dev/benchmarks">benchmarks page</a>.</sub>
+</p>
+
+<h2 align="center">Official SMP</h2>
+
+<p align="center">
+  Our community survival server at <code>play.playhorizon.dev</code> runs on Horizon's own Rust server.<br>
+  Everyone is welcome with Horizon or any 26.3+ client.
 </p>
 
 <h2 align="center">What you get</h2>
@@ -82,7 +101,7 @@ Microsoft. Everything below is upstream Horizon's own README.
 
 <h2 align="center">What you need</h2>
 
-- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.3 and start it once.
+- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.4.1 and start it once.
 - **Windows, macOS or Linux:** Windows on x64 or ARM64, macOS 12 or later, Linux on x86-64.
 
 <h2 align="center">Made by the Horizon Team</h2>
@@ -101,17 +120,18 @@ Microsoft. Everything below is upstream Horizon's own README.
 
 <p align="center">
   <sub>and everyone who has contributed</sub><br><br>
-  <a href="https://gitlab.com/horizon-rust/horizon/-/graphs/main">Everyone who has contributed to Horizon</a>
+  <a href="https://github.com/horizon-rust/horizon/graphs/contributors">Everyone who has contributed to Horizon</a>
 </p>
 
 <p align="center">
-  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280"></a>
+  <sub>Sponsored by</sub><br><br>
+  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280" align="middle"></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://coderabbit.link/horizon">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/coderabbit-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="docs/media/readme/coderabbit-light.png">
-      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="220">
+      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="260" align="middle">
     </picture>
   </a>
 </p>
@@ -124,6 +144,6 @@ Microsoft. Everything below is upstream Horizon's own README.
   <a href="https://opencollective.com/horizonrust"><b>Sponsor</b></a>
 </p>
 
-<sub>Horizon is released under the [GNU LGPL, version 3 or later](LICENSE), for the project's original work. Code merged before the move from MIT stays available under the [MIT licence](LICENSES/MIT.txt). Dependencies keep their own licences, see the [notices](THIRD_PARTY_NOTICES.md). Founded by [Ludovic Marie](https://lu4ovic.com) and built by the Horizon Team and [its contributors](https://gitlab.com/horizon-rust/horizon/-/graphs/main). You can support it on [Open Collective](https://opencollective.com/horizonrust) (fiscally hosted by [Open Source Collective](https://opencollective.com/opensource)), where every income and expense is public.</sub>
+<sub>Horizon is released under the [GNU LGPL, version 3 or later](LICENSE), for the project's original work. Code merged before the move from MIT stays available under the [MIT licence](LICENSES/MIT.txt). Dependencies keep their own licences, see the [notices](THIRD_PARTY_NOTICES.md). Founded by [Ludovic Marie](https://lu4ovic.com) and built by the Horizon Team and [its contributors](https://github.com/horizon-rust/horizon/graphs/contributors) (GitLab period: [credits](docs/gitlab-period-credits.md)). You can support it on [Open Collective](https://opencollective.com/horizonrust) (fiscally hosted by [Open Source Collective](https://opencollective.com/opensource)), where every income and expense is public.</sub>
 
 <sub>NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT. Minecraft is a trademark of Mojang Synergies AB; its code and assets belong to Mojang and Microsoft under the [Minecraft EULA](https://www.minecraft.net/en-us/eula).</sub>

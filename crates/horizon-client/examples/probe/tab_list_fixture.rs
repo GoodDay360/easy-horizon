@@ -134,7 +134,7 @@ pub fn main() -> Result<()> {
                         _ => skins::Download::Ready,
                     }
                 };
-                if let Some(skin) = skins::lookup(&textures, !local, download) {
+                if let Some(Some(skin)) = skins::lookup(&textures, !local, download) {
                     player.skin = skin;
                 }
             }
@@ -165,6 +165,7 @@ pub fn main() -> Result<()> {
             if visible {
                 let up = |id: u128| upside.contains(&id);
                 let inputs = TabInputs {
+                    replaced: None,
                     players: &players,
                     board: &board,
                     objective: objective_name.as_deref().and_then(|n| board.objective(n)),

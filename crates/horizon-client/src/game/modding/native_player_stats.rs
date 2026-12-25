@@ -89,6 +89,27 @@ impl Game<'_> {
         };
         serde_json::to_string(&json).ok()
     }
+    /// The most a stats file may be for `offline_player_statistics` to read it.
+    const OFFLINE_STATS_LIMIT: u64 = 4 << 20;
+
+    /// The statistics file of the player `uuid` (`players/stats/<uuid>.json`), upgraded as it is
+    /// read (`ServerStatsCounter.parse`, like `Stats::read`), read strictly as
+    /// `player_set_statistics` takes a snapshot and written out as `player_statistics` does.
+    pub(super) fn offline_player_statistics(&self, uuid: u128) -> Option<String> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let path = super::stats::player_json(
+            &self.world_root,
+            "stats",
+            horizon_client::lan::playerdata::uuid_ints(uuid),
+        );
+        if std::fs::metadata(&path).ok()?.len() > Self::OFFLINE_STATS_LIMIT {
+            return None;
+        }
+        let json = super::stats::read_stats_json(&path)?;
+        serde_json::to_string(&Stats::from_snapshot(&json)?.to_json()).ok()
+    }
     /// `ServerStatsCounter.parseLocal`'s counters of `json` in place of the player's own,
     /// each set as `StatsCounter.setValue` sets it.
     pub(super) fn player_set_statistics(&mut self, player: PlayerRef, json: &str) -> bool {
@@ -273,6 +294,73 @@ mod tests {
         });
     }
 
+    /// A stats file is read by UUID, whole and strictly, and written out as `player_statistics`
+    /// writes them; a missing, malformed, partly valid or oversized file is None.
+    #[test]
+    #[ignore = "daily"]
+    fn offline_statistics_are_read_from_the_stats_file() {
+        with_game(|game| {
+            let dir =
+                std::env::temp_dir().join(format!("horizon-offline-stats-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            game.world_root = dir.clone();
+            let path = super::super::stats::player_json(&dir, "stats", [0, 0, 0, 7]);
+            assert_eq!(game.offline_player_statistics(7), None, "no file yet");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                r#"{"stats":{"minecraft:custom":{"minecraft:jump":9},"minecraft:killed":{"minecraft:zombie":1},"minecraft:mined":{}},"DataVersion":4000}"#,
+            )
+            .unwrap();
+            let read: serde_json::Value =
+                serde_json::from_str(&game.offline_player_statistics(7).unwrap()).unwrap();
+            assert_eq!(read["stats"]["minecraft:custom"]["minecraft:jump"], 9);
+            assert_eq!(read["stats"]["minecraft:killed"]["minecraft:zombie"], 1);
+            assert!(
+                read["stats"].get("minecraft:mined").is_none(),
+                "empty types are left out"
+            );
+            assert_eq!(read["DataVersion"], horizon_world::WORLD_DATA_VERSION);
+            // An older file is upgraded as it is read: 1.16.5's `play_one_minute` (2586) is
+            // 1.17's `play_time` (V2710).
+            std::fs::write(
+                &path,
+                r#"{"stats":{"minecraft:custom":{"minecraft:play_one_minute":40}},"DataVersion":2586}"#,
+            )
+            .unwrap();
+            let read: serde_json::Value =
+                serde_json::from_str(&game.offline_player_statistics(7).unwrap()).unwrap();
+            assert_eq!(read["stats"]["minecraft:custom"]["minecraft:play_time"], 40);
+            assert!(
+                read["stats"]["minecraft:custom"]
+                    .get("minecraft:play_one_minute")
+                    .is_none(),
+                "the old key is upgraded away: {read}"
+            );
+            assert_eq!(game.offline_player_statistics(8), None, "another UUID");
+            // The current version: an older file's broken `stats` is dropped by the upgrade.
+            let current = |rest: &str| {
+                format!(
+                    r#"{{"DataVersion":{}{rest}}}"#,
+                    horizon_world::WORLD_DATA_VERSION
+                )
+            };
+            for bad in [
+                "not json",
+                "[]",
+                &current(""),
+                &current(r#","stats":{"minecraft:custom":{"minecraft:jump":"x"}}"#),
+                &current(r#","stats":{"minecraft:custom":{"minecraft:jump":4294967297}}"#),
+            ] {
+                std::fs::write(&path, bad).unwrap();
+                assert_eq!(game.offline_player_statistics(7), None, "{bad}");
+            }
+            std::fs::write(&path, vec![b' '; (4 << 20) + 1]).unwrap();
+            assert_eq!(game.offline_player_statistics(7), None, "over 4 MiB");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     /// All statistics read as the stats file has them go back in whole: one the text lacks
     /// is 0 again, each change is reset then set for the scoreboard criteria, and the client
     /// is told on its next request.
@@ -290,7 +378,7 @@ mod tests {
             let read: serde_json::Value =
                 serde_json::from_str(&game.player_statistics(b).unwrap()).unwrap();
             assert_eq!(read["stats"]["minecraft:custom"]["minecraft:jump"], 7);
-            assert_eq!(read["DataVersion"], horizon_world::DATA_VERSION);
+            assert_eq!(read["DataVersion"], horizon_world::WORLD_DATA_VERSION);
             let json = r#"{"stats":{"minecraft:custom":{"minecraft:jump":9},"minecraft:killed":{"minecraft:zombie":1}},"DataVersion":4000}"#;
             assert!(game.player_set_statistics(b, json));
             assert_eq!(game.player_stat(b, StatType::Custom, "jump"), Some(9));

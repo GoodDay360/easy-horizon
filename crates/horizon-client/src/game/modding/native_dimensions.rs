@@ -47,6 +47,15 @@ fn dimension_type(settings: &DimensionSettings) -> Value {
             },
         },
     });
+    if settings.hide_sun || settings.hide_moon || settings.hide_sunrise {
+        json["horizon"] = json!({
+            "sky": {
+                "hide_sun": settings.hide_sun,
+                "hide_moon": settings.hide_moon,
+                "hide_sunrise": settings.hide_sunrise,
+            }
+        });
+    }
     let attributes = json["attributes"]
         .as_object_mut()
         .expect("attributes is an object");
@@ -73,6 +82,13 @@ fn dimension_type(settings: &DimensionSettings) -> Value {
         json["default_clock"] = json!(clock);
     }
     json
+}
+/// Holds the level at `time`. 26.3's type has no value: the level's time stands still by holding a
+/// clock of its own at it, named by the level's own id, so no other level follows that clock.
+fn hold_time(dimension_type: &mut Value, level_id: &str, time: i64) {
+    dimension_type["has_fixed_time"] = json!(true);
+    dimension_type["horizon"]["fixed_time"] = json!(time);
+    dimension_type["default_clock"] = json!(level_id);
 }
 /// The level stem's `biome_source`.
 fn biome_source(settings: &DimensionSettings) -> Value {
@@ -116,6 +132,35 @@ fn biome_source(settings: &DimensionSettings) -> Value {
     }
 }
 
+/// The level stem's `generator`: a `minecraft:flat` one carries its layers in `settings`
+/// (`FlatLevelGeneratorSettings`), as a data pack's flat level stem does; any other names its
+/// noise settings and biome source.
+fn generator(settings: &DimensionSettings) -> Value {
+    if settings.generator == mod_api::FLAT_GENERATOR {
+        let flat = &settings.flat;
+        let layers: Vec<Value> = flat
+            .layers
+            .iter()
+            .map(|layer| json!({"block": layer.block, "height": layer.height}))
+            .collect();
+        return json!({
+            "type": settings.generator,
+            "settings": {
+                "layers": layers,
+                "biome": settings.biome,
+                "features": flat.features,
+                "lakes": flat.lakes,
+                "structure_overrides": flat.structure_sets,
+            },
+        });
+    }
+    json!({
+        "type": settings.generator,
+        "settings": settings.noise_settings,
+        "biome_source": biome_source(settings),
+    })
+}
+
 /// The actual engine dimension-type codec, called before registration is installed.
 pub(in crate::game) fn valid_shape(settings: &DimensionSettings) -> bool {
     LevelHeight::of_json(&dimension_type(settings)).is_some()
@@ -125,18 +170,15 @@ pub(in crate::game) fn installed_dimensions() -> Vec<ModDimension> {
     mod_api::__private::dimension_declarations()
         .into_iter()
         .map(|(id, settings)| {
-            let stem = json!({
-                "type": id,
-                "generator": {
-                    "type": settings.generator,
-                    "settings": settings.noise_settings,
-                    "biome_source": biome_source(&settings),
-                },
-            });
+            let stem = json!({"type": id, "generator": generator(&settings)});
+            let mut dimension_type = dimension_type(&settings);
+            if let Some(time) = mod_api::__private::dimension_fixed_time(&id) {
+                hold_time(&mut dimension_type, &id, time);
+            }
             ModDimension {
                 id,
                 stem: stem.to_string(),
-                dimension_type: dimension_type(&settings).to_string(),
+                dimension_type: dimension_type.to_string(),
                 sea_level: settings.sea_level,
             }
         })
@@ -308,6 +350,142 @@ mod tests {
         assert!(errors[2].contains("test declares invalid identifier \"test:\""));
     }
 
+    /// A `minecraft:flat` level (#23307) needs no chunk generator of the mod's own: its stem is
+    /// a data pack's flat level stem, with the layers bottom up, the settings' biome, and the
+    /// structure sets it allows; with no layers it is a void level.
+    #[test]
+    fn a_flat_dimension_registers_as_a_flat_level_stem() {
+        struct Flat;
+        #[mod_api::__subscriptions]
+        impl Hooks for Flat {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_dimension(
+                    "plain",
+                    mod_api::DimensionSettings {
+                        generator: mod_api::FLAT_GENERATOR.into(),
+                        biome: "minecraft:desert".into(),
+                        flat: mod_api::FlatGenerator {
+                            layers: vec![
+                                mod_api::FlatLayer::new("minecraft:bedrock", 1),
+                                mod_api::FlatLayer::new("minecraft:sandstone", 3),
+                            ],
+                            features: true,
+                            structure_sets: vec!["minecraft:villages".into()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+                r.register_dimension(
+                    "void",
+                    mod_api::DimensionSettings {
+                        generator: mod_api::FLAT_GENERATOR.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        install_parts(&[ModEntry::new("test", Box::new(Flat))]).unwrap();
+        let dimensions = installed_dimensions();
+        let stem = |id: &str| -> serde_json::Value {
+            let d = dimensions.iter().find(|d| d.id == id).unwrap();
+            serde_json::from_str(&d.stem).unwrap()
+        };
+        assert_eq!(
+            stem("test:plain")["generator"],
+            serde_json::json!({
+                "type": "minecraft:flat",
+                "settings": {
+                    "layers": [
+                        {"block": "minecraft:bedrock", "height": 1},
+                        {"block": "minecraft:sandstone", "height": 3},
+                    ],
+                    "biome": "minecraft:desert",
+                    "features": true,
+                    "lakes": false,
+                    "structure_overrides": ["minecraft:villages"],
+                },
+            })
+        );
+        assert_eq!(
+            stem("test:void")["generator"],
+            serde_json::json!({
+                "type": "minecraft:flat",
+                "settings": {
+                    "layers": [],
+                    "biome": "minecraft:plains",
+                    "features": false,
+                    "lakes": false,
+                    "structure_overrides": [],
+                },
+            })
+        );
+    }
+
+    /// What `FlatLevelGeneratorSettings.CODEC` refuses refuses the mod at startup, naming it: a
+    /// layer outside 0..=4064, layers over 4064 in all, a layer with no block, and any biome
+    /// source but the fixed one. A mod can't take the flat generator's id either.
+    #[test]
+    fn a_flat_dimension_the_codec_refuses_refuses_registration() {
+        fn flat(layers: Vec<mod_api::FlatLayer>) -> mod_api::DimensionSettings {
+            mod_api::DimensionSettings {
+                generator: mod_api::FLAT_GENERATOR.into(),
+                flat: mod_api::FlatGenerator {
+                    layers,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+        struct Bad;
+        #[mod_api::__subscriptions]
+        impl Hooks for Bad {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_dimension("deep", flat(vec![mod_api::FlatLayer::new("stone", 4065)]));
+                r.register_dimension("negative", flat(vec![mod_api::FlatLayer::new("stone", -1)]));
+                r.register_dimension(
+                    "tall",
+                    flat(vec![
+                        mod_api::FlatLayer::new("stone", 4000),
+                        mod_api::FlatLayer::new("dirt", 65),
+                    ]),
+                );
+                r.register_dimension("nameless", flat(vec![mod_api::FlatLayer::new("", 1)]));
+                r.register_dimension(
+                    "checkered",
+                    mod_api::DimensionSettings {
+                        biome_source: mod_api::BiomeSourceKind::Checkerboard,
+                        biomes: vec!["minecraft:plains".into()],
+                        ..flat(Vec::new())
+                    },
+                );
+                r.register_chunk_generator("flat", Void);
+            }
+        }
+        let errors = install_parts(&[ModEntry::new("minecraft", Box::new(Bad))]).unwrap_err();
+        assert_eq!(errors.len(), 6, "{errors:?}");
+        for (name, why) in [
+            ("deep", "a height from 0 to 4064"),
+            ("negative", "a height from 0 to 4064"),
+            ("tall", "add up to at most 4064"),
+            ("nameless", "needs a block"),
+            ("checkered", "one fixed biome"),
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("minecraft:{name} ")) && e.contains(why)),
+                "{name}: {errors:?}"
+            );
+        }
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("minecraft:flat, which is the game's own")),
+            "{errors:?}"
+        );
+    }
+
     /// A mod with vanilla's id can't take over every noise level.
     #[test]
     fn the_noise_generator_refuses_registration() {
@@ -355,16 +533,22 @@ mod tests {
         let stem: serde_json::Value = serde_json::from_str(&dimensions[0].stem).unwrap();
         assert_eq!(stem["generator"]["type"], "later:void");
         let generators = crate::game::native_chunk_generator::installed_chunk_generators();
-        assert!(generators.contains_key("later:void"));
+        assert!(
+            generators
+                .contains_key(&horizon_core::identifier::Identifier::parse("later:void").unwrap())
+        );
     }
 
     /// What the engine calls is the mod's own code, under its namespaced id.
     #[test]
     fn a_registered_generator_reaches_the_engine() {
-        use mod_api::{ChunkAccess, ChunkPos};
+        use mod_api::{ChunkAccess, ChunkBiomes, ChunkPos, Compound};
+        use std::borrow::Cow;
         // The engine's chunk: what the worker threads hand the generator.
         use horizon_world::registry::BlockStateId;
-        use horizon_world::worldgen::mod_generators::ChunkAccess as EngineChunk;
+        use horizon_world::worldgen::mod_generators::{
+            ChunkAccess as EngineChunk, ChunkBiomes as EngineChunkBiomes,
+        };
         struct Marker(mod_api::BlockKey);
         impl mod_api::ChunkGenerator for Marker {
             fn build_terrain(&self, chunk: &mut dyn ChunkAccess) {
@@ -375,6 +559,25 @@ mod tests {
                 let invalid =
                     mod_api::BlockState::from(mod_api::BlockStateRecord::new(self.0, u16::MAX));
                 assert!(!chunk.set_block([2, chunk.min_y(), 2], invalid));
+                let mut nbt = Compound::default();
+                nbt.insert(
+                    "id".into(),
+                    horizon_core::nbt::Tag::String("minecraft:chest".into()),
+                );
+                nbt.insert("x".into(), horizon_core::nbt::Tag::Int(1));
+                nbt.insert("y".into(), horizon_core::nbt::Tag::Int(chunk.min_y()));
+                nbt.insert("z".into(), horizon_core::nbt::Tag::Int(2));
+                chunk.set_block_entity_nbt(nbt);
+            }
+            fn create_biomes(&self, chunk: &mut dyn ChunkBiomes) {
+                assert_eq!(chunk.level(), "test:pocket");
+                chunk.fill_biomes_from_noise(&mut |[qx, _, _]| {
+                    if qx & 1 == 0 {
+                        Cow::Borrowed("minecraft:desert")
+                    } else {
+                        Cow::Borrowed("minecraft:plains")
+                    }
+                });
             }
         }
         struct Writes;
@@ -385,13 +588,14 @@ mod tests {
                 r.register_chunk_generator("test:marker", Marker(block));
             }
         }
-        struct Written(
-            Vec<([i32; 3], BlockStateId)>,
-            &'static horizon_world::registry::BlockRegistry,
-        );
+        struct Written {
+            blocks: Vec<([i32; 3], BlockStateId)>,
+            block_entities: Vec<Compound>,
+            registry: &'static horizon_world::registry::BlockRegistry,
+        }
         impl EngineChunk for Written {
             fn registry(&self) -> &'static horizon_world::registry::BlockRegistry {
-                self.1
+                self.registry
             }
             fn pos(&self) -> ChunkPos {
                 ChunkPos::new(0, 0)
@@ -409,14 +613,46 @@ mod tests {
                 384
             }
             fn state(&self, name: &str) -> BlockStateId {
-                horizon_world::worldgen::structure::legacy::block_state(self.1, name, &[])
+                horizon_world::worldgen::structure::legacy::block_state(self.registry, name, &[])
             }
             fn state_with(&self, name: &str, properties: &[(&str, &str)]) -> BlockStateId {
-                horizon_world::worldgen::structure::legacy::block_state(self.1, name, properties)
+                horizon_world::worldgen::structure::legacy::block_state(
+                    self.registry,
+                    name,
+                    properties,
+                )
             }
             fn set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool {
-                self.0.push((pos, state));
+                self.blocks.push((pos, state));
                 true
+            }
+            fn set_block_entity_nbt(&mut self, nbt: Compound) {
+                self.block_entities.push(nbt);
+            }
+        }
+        struct WrittenBiomes(Vec<String>);
+        impl EngineChunkBiomes for WrittenBiomes {
+            fn pos(&self) -> ChunkPos {
+                ChunkPos::new(0, 0)
+            }
+            fn level(&self) -> &str {
+                "test:pocket"
+            }
+            fn seed(&self) -> i64 {
+                0
+            }
+            fn min_y(&self) -> i32 {
+                -64
+            }
+            fn height(&self) -> i32 {
+                384
+            }
+            fn fill_biomes_from_noise(
+                &mut self,
+                resolver: &mut dyn FnMut([i32; 3]) -> Cow<'static, str>,
+            ) {
+                self.0.push(resolver([0, 0, 0]).into_owned());
+                self.0.push(resolver([1, 0, 0]).into_owned());
             }
         }
         install_parts(&[ModEntry::new("test", Box::new(Writes))]).unwrap();
@@ -426,15 +662,28 @@ mod tests {
             horizon_world::registry::BlockRegistry::from_facts_json(facts.as_bytes()).unwrap(),
         ));
         crate::game::api_values::resolve_block_definitions(registry).unwrap();
-        let generator = generators["test:marker"].clone();
-        let writes = std::thread::spawn(move || {
-            let mut chunk = Written(Vec::new(), registry);
+        let marker_id = horizon_core::identifier::Identifier::parse("test:marker").unwrap();
+        let generator = generators[&marker_id].clone();
+        let (writes, block_entities, biomes) = std::thread::spawn(move || {
+            let mut chunk = Written {
+                blocks: Vec::new(),
+                block_entities: Vec::new(),
+                registry,
+            };
+            let mut biomes = WrittenBiomes(Vec::new());
+            generator.create_biomes(&mut biomes);
             generator.build_terrain(&mut chunk);
-            chunk.0
+            (chunk.blocks, chunk.block_entities, biomes.0)
         })
         .join()
         .unwrap();
         assert_eq!(writes, [([1, -64, 2], BlockStateId(1))]);
+        assert_eq!(block_entities.len(), 1);
+        assert_eq!(
+            block_entities[0].get(&horizon_core::nbt::JavaString::from("id")),
+            Some(&horizon_core::nbt::Tag::String("minecraft:chest".into()))
+        );
+        assert_eq!(biomes, ["minecraft:desert", "minecraft:plains"]);
     }
 
     /// The vanilla levels are in the `minecraft` namespace, so only a mod with
@@ -508,6 +757,104 @@ mod tests {
                 },
             })
         );
+    }
+    /// A dimension type that holds a time runs on a clock of its own standing at that time:
+    /// ticking and `/time` in it leave it there while the Overworld's clock runs on.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_level_with_a_fixed_time_keeps_it_while_the_overworld_runs() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::world_loading::WorldRequest;
+        use std::sync::Arc;
+        struct FixedPocket;
+        #[mod_api::__subscriptions]
+        impl Hooks for FixedPocket {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_dimension(
+                    "pocket",
+                    mod_api::DimensionSettings {
+                        generator: mod_api::FLAT_GENERATOR.into(),
+                        ..Default::default()
+                    },
+                );
+                r.dimension_fixed_time("pocket", 18_000);
+            }
+        }
+        fn write(path: &std::path::Path, bytes: impl AsRef<[u8]>) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let (major, minor) = horizon_core::version::DATA_PACK_FORMAT;
+        let meta = serde_json::json!({"pack": {
+            "description": "fixed time dimension",
+            "min_format": [major, minor],
+            "max_format": [major, minor],
+        }});
+        let pack = scratch.path().join("datapacks/fixedtime");
+        write(&pack.join("pack.mcmeta"), meta.to_string());
+        write(
+            &scratch.path().join("datapacks.json"),
+            r#"{"enabled":["vanilla","file/fixedtime"],"disabled":[]}"#,
+        );
+        let mods: mod_api::Mods =
+            vec![ModEntry::new("fixed_time_test", Box::new(FixedPocket))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let pocket = installed_dimensions()
+                    .into_iter()
+                    .find(|dimension| dimension.id == "fixed_time_test:pocket")
+                    .expect("the test mod registered its dimension");
+                write(
+                    &pack.join("data/fixed_time_test/dimension/pocket.json"),
+                    pocket.stem,
+                );
+                write(
+                    &pack.join("data/fixed_time_test/dimension_type/pocket.json"),
+                    pocket.dimension_type,
+                );
+                write(
+                    &pack.join("data/fixed_time_test/world_clock/pocket.json"),
+                    "{}",
+                );
+                let mut request = WorldRequest::new(
+                    "fixed_time",
+                    Some("Fixed Time"),
+                    Some(12_345),
+                    true,
+                    None,
+                    Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
+                )
+                .unwrap();
+                request.save_root = scratch.path().to_owned();
+                game.load_world(request).unwrap();
+                game.set_allow_commands(true);
+
+                let overworld = game.level("minecraft:overworld").unwrap();
+                let pocket = crate::game::Dim::from_id("fixed_time_test:pocket");
+                game.enter_level(pocket).unwrap();
+                let level = game.level("fixed_time_test:pocket").unwrap();
+                let facts = level.dimension_type(game).unwrap();
+                assert_eq!(level.fixed_time(game), Some(18_000));
+                assert_eq!(overworld.fixed_time(game), None);
+                assert!(facts.has_fixed_time);
+                assert_eq!(level.clock_time(game), Some(18_000));
+                // the sky's timelines name the Overworld's clock, yet read the held midnight
+                assert_eq!(game.sky_darken_in(&game.world, pocket), 11);
+                let before = overworld.day_time(game).unwrap();
+
+                assert!(game.run_command("time add 1000"));
+                assert_eq!(level.clock_time(game), Some(18_000));
+                for _ in 0..5 {
+                    game.tick_server(false).unwrap();
+                }
+                assert_eq!(level.clock_time(game), Some(18_000));
+                assert!(
+                    overworld.day_time(game).unwrap() > before,
+                    "the Overworld's clock runs on"
+                );
+            });
+        });
     }
     #[test]
     fn dimension_shape_edges_refuse_before_install_with_exact_mod_message() {
@@ -663,6 +1010,25 @@ mod main_dimension_tests {
     }
 
     #[test]
+    fn sky_visibility_settings_reach_the_dimension_type_json() {
+        let settings = DimensionSettings {
+            hide_sun: true,
+            hide_moon: false,
+            hide_sunrise: true,
+            ..Default::default()
+        };
+        let json = dimension_type(&settings);
+        assert_eq!(json["horizon"]["sky"]["hide_sun"], true);
+        assert_eq!(json["horizon"]["sky"]["hide_moon"], false);
+        assert_eq!(json["horizon"]["sky"]["hide_sunrise"], true);
+        assert!(
+            dimension_type(&DimensionSettings::default())
+                .get("horizon")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_field_out_of_range_is_refused_by_name() {
         let refused = |edit: fn(&mut DimensionSettings)| {
             let mut settings = DimensionSettings::default();
@@ -694,6 +1060,8 @@ mod main_dimension_tests {
 #[cfg(test)]
 mod rule_tests {
     use super::*;
+    use crate::game::api_values::install_parts;
+    use mod_api::{Hooks, ModEntry, Registrar};
 
     /// The day cycle names the timelines and the clock, and the game's facts read them back.
     #[test]
@@ -729,6 +1097,63 @@ mod rule_tests {
             ..Default::default()
         };
         assert!(bad.invalid_field().unwrap().contains("day_cycle"));
+    }
+
+    /// A held time gives the level a clock of its own, which the game's facts read back as the
+    /// same time, so every time-of-day read of that level answers it.
+    #[test]
+    fn the_fixed_time_reaches_the_games_facts() {
+        use horizon_world::dimension_type::DimensionFacts;
+        struct Morning;
+        #[mod_api::__subscriptions]
+        impl Hooks for Morning {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_dimension("running", DimensionSettings::default());
+                r.register_dimension("fixed", DimensionSettings::default());
+                r.dimension_fixed_time("test:fixed", 7500);
+            }
+        }
+        install_parts(&[ModEntry::new("test", Box::new(Morning))]).unwrap();
+        let facts = |id: &str| {
+            let made = installed_dimensions().into_iter().find(|d| d.id == id);
+            let json = serde_json::from_str(&made.unwrap().dimension_type).unwrap();
+            DimensionFacts::patched(DimensionFacts::overworld(), id, &json).unwrap()
+        };
+        let fixed = facts("test:fixed");
+        assert_eq!(fixed.fixed_time, Some(7500));
+        assert!(fixed.has_fixed_time);
+        // The level does not share the Overworld's clock, whose time keeps running.
+        assert_eq!(fixed.default_clock.as_deref(), Some("test:fixed"));
+        let running = facts("test:running");
+        assert_eq!((running.fixed_time, running.has_fixed_time), (None, false));
+        assert_eq!(
+            running.default_clock.as_deref(),
+            Some("minecraft:overworld")
+        );
+    }
+
+    #[test]
+    fn a_bad_fixed_time_refuses_registration() {
+        struct Bad;
+        #[mod_api::__subscriptions]
+        impl Hooks for Bad {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.dimension_fixed_time("pocket", 0);
+                r.register_dimension("pocket", DimensionSettings::default());
+                r.dimension_fixed_time("pocket", -1);
+                r.dimension_fixed_time("pocket", 0);
+                r.dimension_fixed_time("pocket", 6000);
+            }
+        }
+        let errors = install_parts(&[ModEntry::new("test", Box::new(Bad))]).unwrap_err();
+        assert_eq!(
+            errors,
+            [
+                "test gave dimension test:pocket the fixed time 0: it has not registered that dimension before",
+                "test gave dimension test:pocket the fixed time -1: the time must be 0 or more",
+                "test gave dimension test:pocket the fixed time 6000: it already has one",
+            ]
+        );
     }
 
     /// The bed rule goes into the dimension type as vanilla's `bed_rule` attribute, and the game's

@@ -1,8 +1,8 @@
 diff --git a/launcher/src/launcher_play.rs b/launcher/src/launcher_play.rs
-index 6810251129..6b8eb57413 100644
+index 370efa84a4..0ff136f799 100644
 --- a/launcher/src/launcher_play.rs
 +++ b/launcher/src/launcher_play.rs
-@@ -36,8 +36,9 @@ impl Launcher {
+@@ -33,8 +33,9 @@ impl Launcher {
  
      /// The launcher's default resolution for screens that need a Horizon build without an instance.
      pub(crate) fn launcher_version(&self) -> Option<&String> {
@@ -13,7 +13,16 @@ index 6810251129..6b8eb57413 100644
              &self.installed,
              self.settings.selected.as_deref(),
          )?;
-@@ -745,6 +746,12 @@ impl Launcher {
+@@ -519,7 +520,7 @@ impl Launcher {
+         self.prepare_error = None;
+         self.prepare_fix = None;
+         self.prepare_log
+-            .push_back("Checking Java and your Minecraft install".into());
++            .push_back("Checking Java and downloading Minecraft files".into());
+         self.prepare_job = Some(backend::prepare_job::Preparation::start(
+             tag,
+             minecraft,
+@@ -1154,6 +1155,12 @@ impl Launcher {
      }
  
      pub(crate) fn begin_sign_in(&mut self, target: Option<account::Account>) {

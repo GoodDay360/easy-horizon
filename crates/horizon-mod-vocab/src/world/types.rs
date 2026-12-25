@@ -164,10 +164,13 @@ impl FluidState {
     }
     /// Match carried vanilla properties locally. Unknown names or noncanonical values
     /// do not match. Validate against `host.fluid_states()` separately for indexed errors.
+    /// `source` is `true` or `false` and `level` is the amount, `1` to `8` (`8` for a source);
+    /// every state but the empty fluid's has both.
     pub fn matches(self, constraints: &[StateConstraint]) -> bool {
         constraints.iter().all(|c| match c.name.as_str() {
             "falling" if !self.is_empty() => c.value == if self.falling { "true" } else { "false" },
-            "level" if !self.is_empty() && !self.source => {
+            "source" if !self.is_empty() => c.value == if self.source { "true" } else { "false" },
+            "level" if !self.is_empty() => {
                 (1..=8).contains(&self.amount) && c.value.as_bytes() == [b'0' + self.amount]
             }
             _ => false,
@@ -561,6 +564,96 @@ impl ChunkTicket {
     pub fn new(kind: String, level: i32) -> Self {
         Self { kind, level }
     }
+}
+
+/// One 16x16x16 section of a chunk as the level holds it, for a mod that serves or stores
+/// columns: its blocks and biomes as palettes of canonical text, and its stored light. Made by
+/// `ChunkRef::sections` for a loaded chunk and by `LevelRef::saved_chunk_take` for a saved one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// exhaustive: the game builds it with a literal; mods only read it
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct SectionData {
+    /// The section's y (block y `y * 16` to `y * 16 + 15`), as `SectionPos` reads it.
+    pub y: i32,
+    /// How many of the 4096 blocks are not air, cave air or void air (`LevelChunkSection.nonEmptyBlockCount`).
+    pub non_empty_blocks: u16,
+    /// How many of the 4096 blocks hold a fluid, a waterlogged block's included.
+    pub fluid_cells: u16,
+    /// The distinct block states of the section as `BlockStateParser.serialize` writes them
+    /// (`minecraft:oak_stairs[facing=north,half=bottom]`), in order of first use.
+    pub block_palette: Vec<String>,
+    /// The 4096 blocks as indexes into `block_palette`, in vanilla's `LevelChunkSection.states` order:
+    /// index `(y << 8) | (z << 4) | x`, each 0 to 15 inside the section.
+    pub blocks: Vec<u16>,
+    /// The distinct biomes of the section (`minecraft:plains`), in order of first use.
+    pub biome_palette: Vec<String>,
+    /// The 64 biome cells (4x4x4 blocks each) as indexes into `biome_palette`, in index order
+    /// `(y << 4) | (z << 2) | x` with each 0 to 3 inside the section.
+    pub biomes: Vec<u8>,
+    /// The block light, 2048 bytes of 4096 nibbles in the blocks' order (even index in the low
+    /// nibble), as `LayerLightSection` stores it. None for a chunk whose light is not computed yet.
+    pub block_light: Option<Vec<u8>>,
+    /// The sky light, laid out as `block_light`. None as `block_light` is, and in a level
+    /// without sky light.
+    pub sky_light: Option<Vec<u8>>,
+}
+
+/// Where a read of a saved chunk (`LevelRef::read_saved_chunk`) stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SavedChunkState {
+    /// Still being read; ask again on a later tick.
+    Pending,
+    /// Read: `saved_chunk_take` hands over its sections once.
+    Ready,
+    /// The save holds no finished chunk with light there (never generated, or only partly).
+    Missing,
+}
+
+/// A request to have a chunk loaded without sending it to anyone, made by
+/// [`LevelRef::request_chunk`]. The mod polls [`ChunkRequestTicket::state`] and gives the chunk back
+/// with [`ChunkRequestTicket::release`]; a request nobody releases ends with its level. Never saved.
+#[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct ChunkRequestTicket {
+    pub(crate) level: LevelRef,
+    pub(crate) id: u64,
+}
+
+impl ChunkRequestTicket {
+    /// Construct a handle at the game boundary.
+    // hidden: a game-side constructor; mods receive tickets from `request_chunk`
+    #[doc(hidden)]
+    pub fn new(level: LevelRef, id: u64) -> Self {
+        Self { level, id }
+    }
+    /// The level the requested chunk belongs to.
+    pub fn level(self) -> LevelRef {
+        self.level
+    }
+    /// The session-only identity used by the game.
+    // hidden: a game-side helper; mods use the handle's methods
+    #[doc(hidden)]
+    pub fn id(self) -> u64 {
+        self.id
+    }
+}
+
+/// Where a chunk request ([`LevelRef::request_chunk`]) stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ChunkTicketState {
+    /// Held, and the chunk is not loaded yet; ask again on a later tick.
+    Pending,
+    /// The chunk is loaded and held: `ChunkRef`, `chunk_sections` and the heightmap read it.
+    Ready,
+    /// A request that did not ask for generation, for a chunk the save does not hold as a
+    /// finished chunk. Nothing is held; release it anyway.
+    Absent,
 }
 
 /// A chunk's ticket level (`ChunkLevel`), as the server holds it: how much of
@@ -965,6 +1058,57 @@ pub enum SpawnReason {
     DimensionTravel,
 }
 
+/// How [`LevelRef::spawn_entity`](crate::LevelRef) makes a new entity: what it starts with and
+/// which family of entity it is. Start from [`EntitySpawn::new`] and set the fields wanted.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct EntitySpawn {
+    /// `Entity.setDeltaMovement` before it moves: blocks per tick. Zero by default.
+    pub velocity: [f64; 3],
+    /// Yaw and pitch in degrees (`setYRot`, `setXRot`); `None` keeps the rotation the entity
+    /// type gives a new entity of its own (a mob's random yaw, a general entity's 0 and 0).
+    pub rotation: Option<[f32; 2]>,
+    /// The entity it belongs to, for the families that keep one. No family Horizon spawns
+    /// this way keeps one yet, so a spawn that names an owner answers `None`.
+    pub owner: Option<EntityRef>,
+    /// The family of entity, with what only that family needs.
+    pub body: SpawnBody,
+}
+
+impl EntitySpawn {
+    /// A spawn of `body` at rest: no velocity, the type's own rotation, no owner.
+    pub fn new(body: SpawnBody) -> Self {
+        Self {
+            velocity: [0.0; 3],
+            rotation: None,
+            owner: None,
+            body,
+        }
+    }
+}
+
+/// The family of entity an [`EntitySpawn`] makes. A kind of another family answers `None`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SpawnBody {
+    /// A thrown item projectile (a snowball, an egg) carrying `item`. Horizon does not make
+    /// these through `spawn_entity` yet: such a spawn answers `None` with nothing spawned.
+    Thrown {
+        /// The item it carries and shows.
+        item: ItemStack,
+    },
+    /// A mob, made as `EntityType.spawn` makes one with `reason` (`LevelRef::spawn_mob`).
+    Living {
+        /// Why it spawns: what `finalize_spawn` is told.
+        reason: SpawnReason,
+    },
+    /// A general entity type a mod declared (`Registrar::declare_general_entity`). It starts
+    /// with no payload bytes; its own state goes into attachments on the returned handle.
+    General,
+}
+
 /// The local difficulty at a spawn (`DifficultyInstance`): what `finalize_spawn` reads and
 /// may change before the mob is finalized.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1023,6 +1167,26 @@ pub enum Spawner {
     Trial {
         /// Where the block is.
         pos: BlockPos,
+    },
+}
+
+/// The monster spawner whose activity `spawner_active` asks about (`BaseSpawner.isNearPlayer`):
+/// `Block` for a monster spawner block, `Minecart` for a spawner minecart. Its own type, not
+/// [`Spawner`]: `Spawner` is what the spawn checks are told, and a variant added there would
+/// change its wire layout for every mod built before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ActiveSpawner {
+    /// A monster spawner block (`SpawnerBlockEntity`).
+    Block {
+        /// Where the block is.
+        pos: BlockPos,
+    },
+    /// A spawner minecart (`MinecartSpawner`).
+    Minecart {
+        /// The minecart entity.
+        entity: EntityRef,
     },
 }
 
@@ -1121,7 +1285,7 @@ pub enum Despawn {
     Deny,
 }
 
-/// Block shape used by an empty-context level ray.
+/// Block shape used by a level ray.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 pub enum ClipBlock {
@@ -1129,14 +1293,29 @@ pub enum ClipBlock {
     Collider,
     /// Outline.
     Outline,
+    /// Visual.
+    #[wire(since = 3)]
+    Visual,
 }
 
-/// Fluid mode for a level ray. Only the listed modes are supported.
+/// Fluid mode for a level ray (`ClipContext.Fluid`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 pub enum ClipFluid {
-    /// None.
+    /// Ignore all fluids (`ClipContext.Fluid.NONE`).
     None,
+    /// Match only source fluids (`FluidState.isSource`, `ClipContext.Fluid.SOURCE_ONLY`),
+    /// including waterlogged blocks.
+    #[wire(since = 3)]
+    SourceOnly,
+    /// Match any non-empty fluid (`!FluidState.isEmpty`, `ClipContext.Fluid.ANY`),
+    /// including waterlogged blocks.
+    #[wire(since = 3)]
+    Any,
+    /// Match fluids in the `minecraft:water` fluid tag (`FluidState.is(FluidTags.WATER)`,
+    /// `ClipContext.Fluid.WATER`), including tagged mod fluids and waterlogged blocks.
+    #[wire(since = 3)]
+    Water,
 }
 
 /// Result of a block ray, including the vanilla miss result.
@@ -1190,7 +1369,9 @@ pub struct MapState {
     pub tracking: bool,
     /// Whether it shows them however far away they are.
     pub unlimited: bool,
-    /// 128 by 128 map colour ids, row by row (`x + z * 128`).
+    /// 128 by 128 packed map pixels, row by row (`x + z * 128`): bits 2..7 index the
+    /// 62-entry base palette and bits 0..1 are the shade (0 to 3). Packed pixel 0 is
+    /// transparent; `BlockStates::map_color_rgba` decodes a pixel to shaded RGBA bytes.
     pub colors: Vec<u8>,
 }
 
@@ -1413,133 +1594,7 @@ impl TriState {
     }
 }
 
-/// Read-only level services, like vanilla's `LevelReader`.
-///
-/// A level host cannot be used as a game host:
-/// ```compile_fail
-/// use mod_api::{Host, LevelHost};
-/// fn game(_: &dyn Host) {}
-/// fn level(host: &dyn LevelHost) { game(host); }
-/// ```
-/// ```compile_fail
-/// use mod_api::{ClientHost, LevelHost, ServerHost};
-/// fn server(_: &mut dyn ServerHost) {}
-/// fn client(_: &dyn ClientHost) {}
-/// fn level(host: &mut dyn LevelHost) { server(host); client(host); }
-/// ```
-/// A client-side level cannot write:
-/// ```compile_fail
-/// use mod_api::LevelSide;
-/// fn write(side: LevelSide<'_>) {
-///     if let LevelSide::Client(level) = side { level.set_block_property([0, 0, 0], "a", "b", 0); }
-/// }
-/// ```
-pub trait LevelHost {
-    /// Read a block entity's saved data without identity metadata from this level.
-    /// Stale generations and handles from another level or world return None.
-    fn block_entity_data(&self, _entity: crate::BlockEntityRef) -> Option<crate::Compound> {
-        None
-    }
-
-    /// Read an owned block state through the level's engine read.
-    /// Out-of-height or unloaded engine reads retain vanilla's air as `Some(air)`.
-    /// Returns `None` when the owning state index is unavailable or refuses the state;
-    /// this never substitutes an air state for a failed conversion.
-    fn block_state(&self, _pos: [i32; 3]) -> Option<BlockState> {
-        None
-    }
-    /// The block `state` is a state of (`BlockState.getBlock()`): `mymod:shaft`. None for an
-    /// unknown state.
-    fn state_block(&self, _state: BlockState) -> Option<&str> {
-        unimplemented!("LevelHost::state_block")
-    }
-    /// Property `key` of block state `state` (a machine's `facing`), if it has one. A registry
-    /// lookup, no access to the world: cheap even from a hook that only gets a `LevelHost`
-    /// (`block_signal`, `is_signal_source`). None for an unknown state or a property it doesn't
-    /// have.
-    fn state_property(&self, _state: BlockState, _key: &str) -> Option<&str> {
-        unimplemented!("LevelHost::state_property")
-    }
-    /// Parse a block name and properties as `BlockStateParser.parseForBlock`; None for invalid input or unavailable context.
-    fn block_state_id(&self, _name: &str) -> Option<BlockState> {
-        unimplemented!("LevelHost::block_state_id")
-    }
-    /// The block's default state (`Block.defaultBlockState`), or None for an unknown block.
-    fn block_state_default(&self, _block: BlockKey) -> Option<BlockState> {
-        unimplemented!("LevelHost::block_state_default")
-    }
-    /// The full block state name and properties, as `BlockStateParser.serialize`; None for an unknown id.
-    fn state_string(&self, _state: BlockState) -> Option<String> {
-        unimplemented!("LevelHost::state_string")
-    }
-    /// Lowest build Y (`LevelHeightAccessor.getMinY`).
-    fn min_y(&self) -> i32 {
-        unimplemented!("LevelHost::min_y")
-    }
-    /// Build height (`LevelHeightAccessor.getHeight`).
-    fn height(&self) -> i32 {
-        unimplemented!("LevelHost::height")
-    }
-    /// `BlockState.is(TagKey)`: numeric membership of the resolved block in the merged block tag.
-    /// Unknown tags return false; unavailable authoritative tags or block mappings return None.
-    fn block_in_tag(&self, _block: BlockKey, _tag: &str) -> Option<bool> {
-        unimplemented!("LevelHost::block_in_tag")
-    }
-    /// The merged-tag service for this level's owning-thread context.
-    /// Not on wasm: a frame resource; its methods are the imports.
-    fn tags(&self) -> &dyn Tags {
-        unimplemented!("LevelHost::tags")
-    }
-    /// `BlockGetter.getFluidState`: the fluid at `pos`, the empty fluid where there is none.
-    /// None where the position is not loaded or outside the build height; it never loads a chunk.
-    fn fluid_state(&self, _pos: [i32; 3]) -> Option<FluidState> {
-        unimplemented!("LevelHost::fluid_state")
-    }
-    /// `BlockState.getFluidState`: the fluid a state holds (water for a waterlogged one). None
-    /// for an id no state has.
-    fn state_fluid_state(&self, _state: BlockState) -> Option<FluidState> {
-        unimplemented!("LevelHost::state_fluid_state")
-    }
-    /// `FluidState.is(TagKey)`: whether the fluid registry name is in the merged fluid tag, as `block_in_tag` reads.
-    fn fluid_in_tag(&self, _fluid: &str, _tag: &str) -> Option<bool> {
-        unimplemented!("LevelHost::fluid_in_tag")
-    }
-    /// `BlockState.setValue`, through `native_state_with_property`; None if invalid.
-    fn state_with_property(
-        &self,
-        _state: BlockState,
-        _key: &str,
-        _value: &str,
-    ) -> Option<BlockState> {
-        unimplemented!("LevelHost::state_with_property")
-    }
-    /// The stored light of one layer at `pos` (`BlockAndLightGetter.getBrightness`), 0 to 15.
-    /// It reads the game's own light query: above the build height the sky is 15 and below it 0,
-    /// and a chunk that isn't loaded reads as full sky and no block light. It never loads a chunk.
-    fn brightness(&self, _layer: LightLayer, _pos: [i32; 3]) -> i32 {
-        unimplemented!("LevelHost::brightness")
-    }
-    /// `BlockAndLightGetter.getRawBrightness(pos, darkening)`: the brighter of the block light
-    /// and the sky light less `sky_darken`. `CropBlock.randomTick` asks it with 0.
-    fn raw_brightness(&self, _pos: [i32; 3], _sky_darken: i32) -> i32 {
-        unimplemented!("LevelHost::raw_brightness")
-    }
-    /// `Level.isLoaded`: `pos` is inside the build height and its chunk is loaded. Asking never
-    /// loads the chunk.
-    fn is_loaded(&self, _pos: [i32; 3]) -> bool {
-        unimplemented!("LevelHost::is_loaded")
-    }
-    /// `Level.isRainingAt`: it rains in this level and `pos` is open to the sky (full sky light,
-    /// nothing motion-blocking or fluid above it) in a biome whose precipitation there is rain,
-    /// not snow or none. False where `pos` is not loaded, the chunk is never loaded for it.
-    fn is_raining_at(&self, _pos: [i32; 3]) -> bool {
-        unimplemented!("LevelHost::is_raining_at")
-    }
-    /// `LevelReader.enabledFeatures`: the feature flags the world enables.
-    fn enabled_features(&self) -> FeatureFlags {
-        unimplemented!("LevelHost::enabled_features")
-    }
-}
+pub use super::level_host::LevelHost;
 
 /// An entity's read-only motion and posture during a block's `entity_inside` callback.
 /// These are the entity's own values, not the endpoints of a block-intersection segment.
@@ -1587,33 +1642,372 @@ impl SweptEntity {
     }
 }
 
+/// An entity's read-only state during `living_incoming_damage`: the hurt entity, as it stood when
+/// the hit reached the hook. A snapshot like [`SweptEntity`], because the entity is in
+/// the middle of its own tick and its reads cannot be reached through a handle.
+#[derive(Clone, Copy, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct HitEntity {
+    /// Its entity id (the id the event carries).
+    pub id: i32,
+    /// Current world position in blocks (`Entity.position`).
+    pub position: [f64; 3],
+    /// Health (`LivingEntity.getHealth`).
+    pub health: f32,
+    /// Maximum health (`LivingEntity.getMaxHealth`).
+    pub max_health: f32,
+    /// Absorption hearts (`LivingEntity.getAbsorptionAmount`), which take a hit before
+    /// health does.
+    pub absorption: f32,
+    /// Alive (`LivingEntity.isAlive`): false for a dying entity mid death animation.
+    pub alive: bool,
+}
+
+impl HitEntity {
+    // hidden: the engine builds this snapshot from the entity its hit is about.
+    #[doc(hidden)]
+    pub fn new(
+        id: i32,
+        position: horizon_core::geometry::Vec3,
+        health: f32,
+        max_health: f32,
+        absorption: f32,
+        alive: bool,
+    ) -> Self {
+        Self {
+            id,
+            position: [position.x, position.y, position.z],
+            health,
+            max_health,
+            absorption,
+            alive,
+        }
+    }
+}
+
 /// Access vanilla's `Level.random`, so draws come in vanilla's order.
 pub trait LevelRandomHost: LevelHost {
+    // hidden: native dispatch bridge for damage callbacks; mods use `level.hit()`.
+    #[doc(hidden)]
+    fn hit_host(&self) -> Option<&dyn HitHost> {
+        None
+    }
+    // hidden: native dispatch bridge for damage callbacks; mods use `level.hit_mut()`.
+    #[doc(hidden)]
+    fn hit_host_mut(&mut self) -> Option<&mut dyn HitHost> {
+        None
+    }
+    /// Whether this is a client's prediction level. Each side has its own
+    /// random stream; only a server owns attachments and exposes the level
+    /// random stream.
+    fn is_client_side(&self) -> bool {
+        unimplemented!("LevelRandomHost::is_client_side")
+    }
     /// The exact entity named by the current `entity_inside` callback. Returns
     /// `None` on a level host outside that callback. This read does not change
     /// the entity or add any writes to the effect collector.
     fn swept_entity(&self) -> Option<SweptEntity> {
         None
     }
-
+    /// The hurt entity of the running `living_incoming_damage`, as a read-only snapshot of
+    /// [`HitEntity`]: its id, position, health and maximum health, absorption and whether it is
+    /// alive, as they were when the hit reached the hook. The entity is in the middle of its own
+    /// tick, so the hook cannot hand out a handle to it. Read it to decide the hit from the
+    /// victim's own state, for example to scale damage by its health fraction. `None` in every
+    /// other hook, the other damage hooks (`living_damage_pre`, `living_damage_post`,
+    /// `living_knockback` and the rest) included.
+    fn hit_entity(&self) -> Option<HitEntity> {
+        None
+    }
     /// The holders' server-owned attachments; `TYPE.get(host, holder)` reads one through it.
     fn attachments(&mut self) -> &mut dyn AttachmentStore {
         unimplemented!("LevelRandomHost::attachments")
     }
-    /// A copy of the level's random stream through `native_level_random`, or None on a
-    /// non-authoritative level. Draw with `with_random`, which stores it back.
+    /// A copy of this side's level random, if available. Draw with `with_random`,
+    /// which stores it back.
     fn random(&mut self) -> Option<LegacyRandom> {
         unimplemented!("LevelRandomHost::random")
     }
-    /// Replace the level's random stream with `random`, one `random` gave and the mod drew from.
-    /// False on a non-authoritative level.
+    /// Replace this side's level random after drawing from it. False if unavailable.
     fn set_random(&mut self, _random: LegacyRandom) -> bool {
         unimplemented!("LevelRandomHost::set_random")
     }
 }
 
+impl dyn LevelRandomHost + '_ {
+    /// Live hit views during native damage callbacks. Unavailable on guest hosts.
+    pub fn hit(&self) -> Option<&dyn HitHost> {
+        self.hit_host()
+    }
+    /// [`Self::hit`] with its writes, during `living_incoming_damage`, `living_shield_block`,
+    /// `living_damage_pre` and `living_damage_post` on a server. `None` in every other hook and
+    /// on guest hosts.
+    pub fn hit_mut(&mut self) -> Option<&mut dyn HitHost> {
+        self.hit_host_mut()
+    }
+}
+
+/// Which party of a hit a [`LivingView`] reads.
+// hidden: internal selector between `HitHost::victim` and `HitHost::causing`.
+// no wire: native-only internal selector behind LivingView.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: internal hidden two-party selector (victim or causing)
+pub enum LivingParty {
+    Victim,
+    Causing,
+}
+
+/// Read-only live reads behind [`LivingView`], implemented by the hit's level host.
+// hidden: native-only backing trait for `LivingView`; mods call `LivingView` methods directly.
+#[doc(hidden)]
+pub trait LivingReads {
+    fn living_view_entity(&self, party: LivingParty) -> crate::EntityRef;
+    fn living_view_id(&self, party: LivingParty) -> u32;
+    fn living_view_kind(&self, party: LivingParty) -> Option<crate::EntityTypeKey>;
+    fn living_view_holder(&self, party: LivingParty) -> crate::Holder;
+    fn living_view_health(&self, party: LivingParty) -> Option<f32>;
+    fn living_view_absorption(&self, party: LivingParty) -> Option<f32>;
+    fn living_view_max_health(&self, party: LivingParty) -> Option<f32>;
+    fn living_view_effect(
+        &self,
+        party: LivingParty,
+        effect: crate::EffectKey,
+    ) -> Option<crate::ActiveEffect>;
+    fn living_view_effects(&self, party: LivingParty) -> Option<Vec<crate::ActiveEffect>>;
+    fn living_view_potion_affected(&self, party: LivingParty, effect: crate::EffectKey) -> bool;
+    fn living_view_attribute_value(&self, party: LivingParty, id: &str) -> Option<f64>;
+    fn living_view_with_hand_item(
+        &self,
+        party: LivingParty,
+        hand: crate::Hand,
+        read: &mut dyn FnMut(Option<&crate::ItemStack>),
+    );
+    fn living_view_no_ai(&self, party: LivingParty) -> Option<bool>;
+}
+
+/// A read-only view over a live living entity lent by a damage hook ([`HitHost::victim`],
+/// [`HitHost::causing`]). Holds no copy: every read dereferences the entity's live storage, and
+/// `&self` everywhere guarantees nothing mutates it while the view exists.
+// no wire: native-only borrowed live view over a hit's entity storage.
+#[derive(Clone, Copy)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct LivingView<'a> {
+    reads: &'a dyn LivingReads,
+    party: LivingParty,
+}
+
+/// Read-only live view of a living entity, lent to heal and motion hooks
+/// (`living_heal`, `living_jump_power`, `living_speed`, `living_flying_speed`).
+///
+/// Every method reads directly from the entity's live storage without copying
+/// or mutating it. Available to both native and WebAssembly mods.
+///
+/// On the server's replay of a player's movement, health and absorption are those of when the
+/// replay began, so motion listeners should not depend on them.
+pub trait LivingEntityView {
+    /// The entity's network id (`Entity.getId`).
+    fn id(&self) -> u32;
+    /// The entity's type key (`Entity.getType`), when its registry id is known.
+    fn kind(&self) -> Option<crate::EntityTypeKey>;
+    /// The entity's current health (`LivingEntity.getHealth`).
+    fn health(&self) -> Option<f32>;
+    /// The entity's absorption amount (`LivingEntity.getAbsorptionAmount`).
+    fn absorption(&self) -> Option<f32>;
+    /// The entity's maximum health (`LivingEntity.getMaxHealth`).
+    fn max_health(&self) -> Option<f32>;
+    /// The entity's instance of `effect` (`LivingEntity.getEffect`).
+    fn effect(&self, effect: crate::EffectKey) -> Option<crate::ActiveEffect>;
+    /// All active effects on the entity (`LivingEntity.getActiveEffects`).
+    fn effects(&self) -> Option<Vec<crate::ActiveEffect>>;
+    /// Whether the entity currently has `effect` (`LivingEntity.hasEffect`).
+    fn potion_affected(&self, effect: crate::EffectKey) -> bool;
+    /// Effective computed value of attribute `id` (`LivingEntity.getAttributeValue`).
+    fn attribute_value(&self, id: &str) -> Option<f64>;
+    /// Base value of attribute `id` (`LivingEntity.getAttributeBaseValue`).
+    fn attribute_base_value(&self, id: &str) -> Option<f64>;
+    /// Whether a mob's AI is disabled (`Mob.isNoAi`); `None` for non-mobs.
+    fn no_ai(&self) -> Option<bool>;
+}
+
+impl<'a> LivingView<'a> {
+    /// Construct a view for the game's hit host.
+    // hidden: a game-side helper, not part of the mod surface.
+    #[doc(hidden)]
+    pub fn new(reads: &'a dyn LivingReads, party: LivingParty) -> Self {
+        Self { reads, party }
+    }
+    /// The viewed entity's [`EntityRef`], mirroring [`LivingRef::entity`].
+    pub fn entity(&self) -> crate::EntityRef {
+        self.reads.living_view_entity(self.party)
+    }
+    /// The viewed entity's network id, mirroring [`LivingRef::id`] (`Entity.getId`).
+    pub fn id(&self) -> u32 {
+        self.reads.living_view_id(self.party)
+    }
+    /// The viewed entity's type key, mirroring [`EntityRef::kind`] (`Entity.getType`).
+    pub fn kind(&self) -> Option<crate::EntityTypeKey> {
+        self.reads.living_view_kind(self.party)
+    }
+    /// The attachment [`Holder`] for this entity (`Holder::Entity(id)` or `Holder::Player(uuid)`
+    /// for the acting player), readable read-only through the hit's host.
+    pub fn holder(&self) -> crate::Holder {
+        self.reads.living_view_holder(self.party)
+    }
+    /// The entity's current health, mirroring [`LivingRef::health`] (`LivingEntity.getHealth`).
+    pub fn health(&self) -> Option<f32> {
+        self.reads.living_view_health(self.party)
+    }
+    /// The entity's absorption amount, mirroring [`LivingRef::absorption`]
+    /// (`LivingEntity.getAbsorptionAmount`).
+    pub fn absorption(&self) -> Option<f32> {
+        self.reads.living_view_absorption(self.party)
+    }
+    /// The entity's maximum health, mirroring [`LivingRef::max_health`]
+    /// (`LivingEntity.getMaxHealth`).
+    pub fn max_health(&self) -> Option<f32> {
+        self.reads.living_view_max_health(self.party)
+    }
+    /// The entity's instance of `effect`, mirroring [`LivingRef::effect`]
+    /// (`LivingEntity.getEffect`).
+    pub fn effect(&self, effect: crate::EffectKey) -> Option<crate::ActiveEffect> {
+        self.reads.living_view_effect(self.party, effect)
+    }
+    /// The entity's active effects, mirroring [`LivingRef::effects`]
+    /// (`LivingEntity.getActiveEffects`).
+    pub fn effects(&self) -> Option<Vec<crate::ActiveEffect>> {
+        self.reads.living_view_effects(self.party)
+    }
+    /// Whether the entity has `effect`, mirroring [`LivingRef::potion_affected`]
+    /// (`LivingEntity.hasEffect`).
+    pub fn potion_affected(&self, effect: crate::EffectKey) -> bool {
+        self.reads.living_view_potion_affected(self.party, effect)
+    }
+    /// The effective value of attribute `id`, mirroring [`LivingRef::attribute_value`]
+    /// (`LivingEntity.getAttributeValue`).
+    pub fn attribute_value(&self, id: &str) -> Option<f64> {
+        self.reads.living_view_attribute_value(self.party, id)
+    }
+    /// Inspect the stack in `hand` without mutating it, mirroring [`LivingRef::hand_item`]
+    /// (`LivingEntity.getItemInHand`).
+    pub fn with_hand_item<R>(
+        &self,
+        hand: crate::Hand,
+        read: impl FnOnce(Option<&crate::ItemStack>) -> R,
+    ) -> R {
+        let mut read = Some(read);
+        let mut out = None;
+        self.reads
+            .living_view_with_hand_item(self.party, hand, &mut |stack| {
+                if let Some(f) = read.take() {
+                    out = Some(f(stack));
+                }
+            });
+        match out {
+            Some(value) => value,
+            None => (read.expect("living_view_with_hand_item called closure"))(None),
+        }
+    }
+    /// Whether a mob's AI is disabled, mirroring [`MobRef::no_ai`] (`Mob.isNoAi`).
+    /// `None` for non-mobs.
+    pub fn no_ai(&self) -> Option<bool> {
+        self.reads.living_view_no_ai(self.party)
+    }
+}
+
+/// The level a damage hit lands in, lending read-only live views of the victim and causing entity
+/// ([`HitHost::victim`], [`HitHost::causing`]) and read-only access to their attachments. Through
+/// `level.hit_mut()` it also queues writes for the hit ([`HitHost::entity_push`]).
+pub trait HitHost: LevelRandomHost {
+    /// A read-only live view of the entity the hit lands on (`LivingIncomingDamageEvent.getEntity`).
+    ///
+    /// Not on wasm: borrows live entity storage directly for native damage listeners.
+    fn victim(&self) -> Option<LivingView<'_>> {
+        None
+    }
+    /// A read-only live view of the entity that caused the hit (`DamageSource.getEntity`),
+    /// when the source names a causing entity whose live body is lent to the hit.
+    ///
+    /// Not on wasm: borrows live entity storage directly for native damage listeners.
+    fn causing(&self) -> Option<LivingView<'_>> {
+        None
+    }
+    /// Add `delta` to `entity`'s velocity, as `EntityRef::push` does (`Entity.push`).
+    ///
+    /// The bodies are borrowed while the hook runs, so this and the other writes here are
+    /// queued, and they are kept when the hook cancels the hit. The hurt entity's own velocity
+    /// and invulnerable time change when the hook returns, before the hit goes on and pushes it.
+    /// Everything else is done once the hit is over, in call order, with the hit's other
+    /// effects on the game. True means queued: a write to an entity that is gone by then, or that
+    /// the matching handle method refuses, does nothing. False for a stale handle and for a value
+    /// that is not finite.
+    fn entity_push(&mut self, _entity: crate::EntityRef, _delta: [f64; 3]) -> bool {
+        false
+    }
+    /// Replace `entity`'s velocity (`Entity.setDeltaMovement`). A player's client is told, as
+    /// after `ServerPlayer.hurtMarked`. Queued like [`Self::entity_push`].
+    fn entity_set_velocity(&mut self, _entity: crate::EntityRef, _velocity: [f64; 3]) -> bool {
+        false
+    }
+    /// Set `entity`'s invulnerable time, as `EntityRef::set_invulnerable_time` does. Queued like
+    /// [`Self::entity_push`].
+    fn entity_set_invulnerable_time(&mut self, _entity: crate::EntityRef, _ticks: i32) -> bool {
+        false
+    }
+    /// Give `living` an effect, as `LivingRef::add_effect` does (`LivingEntity.addEffect`).
+    /// Queued like [`Self::entity_push`]; false for a duration below -1.
+    fn living_add_effect(
+        &mut self,
+        _living: crate::LivingRef,
+        _effect: &crate::ActiveEffect,
+    ) -> bool {
+        false
+    }
+    /// Take an effect from `living`, as `LivingRef::remove_effect` does
+    /// (`LivingEntity.removeEffect`). Queued like [`Self::entity_push`].
+    fn living_remove_effect(
+        &mut self,
+        _living: crate::LivingRef,
+        _effect: crate::EffectKey,
+    ) -> bool {
+        false
+    }
+    /// Play a sound in the hit's level, as `LevelRef::play_sound` does. Queued like
+    /// [`Self::entity_push`]; false for a name, a volume or a pitch the network cannot carry.
+    fn level_play_sound(
+        &mut self,
+        _sound: &str,
+        _at: [f64; 3],
+        _source: crate::SoundSource,
+        _volume: f32,
+        _pitch: f32,
+    ) -> bool {
+        false
+    }
+    /// Send particles in the hit's level, as `LevelRef::send_particles` does. Queued like
+    /// [`Self::entity_push`]; false for options that do not resolve.
+    fn level_send_particles(
+        &mut self,
+        _options: &crate::ParticleOptions,
+        _state: Option<crate::BlockState>,
+        _at: [f64; 3],
+        _spread: [f64; 3],
+        _speed: f64,
+        _count: i32,
+    ) -> bool {
+        false
+    }
+}
+
 /// A `LevelReader` with vanilla's `ScheduledTickAccess`. Shape updates cannot write blocks.
 pub trait LevelTicksHost: LevelHost {
+    /// The current game tick of the level, as in `Level.getGameTime`.
+    /// Available during native callbacks that receive a tick-capable host,
+    /// including scheduled block ticks. Returns `None` if the host has no clock.
+    fn game_time(&self) -> Option<i64> {
+        None
+    }
+
     /// Schedule a block tick through `native_schedule_block_tick`.
     fn schedule_block_tick(&mut self, _pos: [i32; 3], _block: BlockKey, _delay: i32) -> bool {
         unimplemented!("LevelTicksHost::schedule_block_tick")
@@ -1706,6 +2100,48 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     fn level_event(&mut self, _id: i32, _pos: [i32; 3], _data: i32) -> bool {
         unimplemented!("LevelWriteHost::level_event")
     }
+    /// Sets off a blast as `LevelRef::explode` does, for a hook that holds only this host
+    /// (a block behaviour inside a level write): the blast cannot run inside the write, so
+    /// it is queued like a level event and goes off as `Level.explode(source, ...)` when the
+    /// write is done and its queued level events play, in the order queued. `source` is the
+    /// exploding entity, or none; the causing entity comes from it, as for
+    /// `LevelRef::explode`. True means queued, not exploded: a blast whose source or
+    /// settings are refused when it runs explodes nothing and tells no hook. False, with
+    /// nothing queued, off an authoritative server, for a centre or radius that is not
+    /// finite or is over 64, or a centre in a chunk that is not loaded.
+    fn explode(
+        &mut self,
+        _source: Option<EntityRef>,
+        _center: [f64; 3],
+        _radius: f32,
+        _fire: bool,
+        _interaction: ExplosionInteraction,
+        _settings: ExplosionSettings,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::explode")
+    }
+    /// Tell the neighbours of `pos` that a block changed there, as `LevelRef::update_neighbors`
+    /// does from a server hook: `Neighbours` (`Level.updateNeighborsAt`),
+    /// `NeighboursExcept(direction)` (`updateNeighborsAtExceptFromFacing`: a diode's front) or
+    /// `OutputSignal` (`updateNeighbourForOutputSignal`). `source` is the state whose block
+    /// vanilla passes as the one that changed. The updates run inside this write, in order with
+    /// its own, so a part's `tick_block` can do what `DiodeBlock.updateNeighborsInFront` does.
+    /// False, with nothing done, off an authoritative server, for a position that is not loaded,
+    /// or for an invalid `source`.
+    fn update_neighbors(
+        &mut self,
+        _pos: [i32; 3],
+        _source: BlockState,
+        _update: crate::NeighbourUpdate,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::update_neighbors")
+    }
+    /// Tell the block at `pos` that `source`'s block beside it changed (`Level.neighborChanged`),
+    /// as `LevelRef::neighbor_changed` does: a diode tells the block in front of it this before
+    /// updating that block's neighbours. False as for `update_neighbors`.
+    fn neighbor_changed(&mut self, _pos: [i32; 3], _source: BlockState) -> bool {
+        unimplemented!("LevelWriteHost::neighbor_changed")
+    }
 }
 
 /// Search parameters for `LevelRef::find_nearest_structure`.
@@ -1776,6 +2212,32 @@ impl StructureAt {
             structure,
             in_box,
             in_piece,
+        }
+    }
+}
+
+/// A structure start a chunk refers to, from `LevelRef::structure_starts`: the structure, the
+/// chunk that owns the start, and its pieces as a save writes them (`id`, `BB`, a template
+/// piece's `Template`, `TPX`, `TPY`, `TPZ` and `Rot`).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct StructureStartAt {
+    /// Registry id of the structure.
+    pub structure: String,
+    /// The chunk that owns the start.
+    pub chunk: [i32; 2],
+    /// Its pieces (`StructurePiece.createTag`); a piece Horizon cannot save is left out.
+    pub pieces: Vec<Compound>,
+}
+
+impl StructureStartAt {
+    /// A start of `structure` owned by `chunk`.
+    pub fn new(structure: String, chunk: [i32; 2], pieces: Vec<Compound>) -> Self {
+        Self {
+            structure,
+            chunk,
+            pieces,
         }
     }
 }

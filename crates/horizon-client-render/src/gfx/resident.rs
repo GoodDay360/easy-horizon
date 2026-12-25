@@ -2,13 +2,14 @@
 //! per-frame culling walk: a column whose box misses the frustum or lies past
 //! the render distance rejects all of its sections with one test, and the
 //! sections that remain are reached by index rather than by hashing keys.
-#[cfg(test)]
-use super::Frustum;
-use super::{Cull, SectionKey};
+use super::{AabbBatch, Cull, Frustum, SectionKey};
 use crate::fast_hash::{FxHashMap, FxHashSet};
-#[cfg(test)]
 use crate::streaming::in_view_distance;
 use glam::{DVec3, Vec3};
+use horizon_simd::prefetch::prefetch_read;
+
+/// How many visits ahead the frame's loops ask for a section (`Resident::prefetch`).
+pub(super) const PREFETCH_AHEAD: usize = 8;
 
 /// Hot column culling metadata, packed 4 per 64-byte cache line so `walk` rejects
 /// out-of-range and out-of-frustum columns without touching per-column section lists.
@@ -69,6 +70,9 @@ pub struct Resident<T> {
     /// Calls that removed sections so far: a user that keeps its own per-section state
     /// (the ray scene) sees from it whether any went.
     removals: u64,
+    flight: Flight,
+    /// Sections added or replaced so far: the same for a new mesh in a resident slot.
+    insertions: u64,
 }
 
 impl<T> Default for Resident<T> {
@@ -84,6 +88,8 @@ impl<T> Default for Resident<T> {
             columns: Vec::new(),
             column_index: FxHashMap::default(),
             removals: 0,
+            flight: Flight::default(),
+            insertions: 0,
         }
     }
 }
@@ -92,12 +98,17 @@ impl<T> Resident<T> {
     pub fn len(&self) -> usize {
         self.items.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
     /// Heap bytes of its own lists and maps, not counting what a `T` points
     /// to (`horizon-ctl memory`). A hash map entry costs its pair and a
     /// control byte.
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        self.items.capacity() * size_of::<(SectionKey, T)>()
+        self.flight.candidates.capacity() * size_of::<Visible>()
+            + self.flight.edges.capacity() * size_of::<u32>()
+            + self.items.capacity() * size_of::<(SectionKey, T)>()
             + self.bounds.capacity() * size_of::<Option<[Vec3; 2]>>()
             + self.marked.capacity() * size_of::<bool>()
             + self.slots.capacity() * (size_of::<(SectionKey, u32)>() + 1)
@@ -149,6 +160,18 @@ impl<T> Resident<T> {
         let slot = *self.slots.get(&key)?;
         Some(self.get_mut(slot))
     }
+    /// Asks the CPU to start loading the section in `slot` and its bounds. The frame's loops
+    /// visit sections in distance order, which is random in storage: asking a few visits
+    /// ahead overlaps the cache misses instead of taking them one after another.
+    #[inline]
+    pub fn prefetch(&self, slot: u32) {
+        if let Some(item) = self.items.get(slot as usize) {
+            prefetch_read(item);
+        }
+        if let Some(bounds) = self.bounds.get(slot as usize) {
+            prefetch_read(bounds);
+        }
+    }
     /// The section in `slot` (`Visible::slot`).
     pub fn get(&self, slot: u32) -> &T {
         &self.items[slot as usize].1
@@ -162,6 +185,7 @@ impl<T> Resident<T> {
     }
     /// Sections from now on count from `min_y` (a level of another column).
     pub fn set_min_y(&mut self, min_y: i32) {
+        self.flight.key = None;
         self.min_y = min_y;
     }
     /// The minimum Y of section index 0.
@@ -172,7 +196,12 @@ impl<T> Resident<T> {
     pub fn removals(&self) -> u64 {
         self.removals
     }
+    /// Changes whenever a section was added or replaced (`insert_marked`).
+    pub fn insertions(&self) -> u64 {
+        self.insertions
+    }
     pub fn clear(&mut self) {
+        self.flight.key = None;
         self.removals += 1;
         self.items.clear();
         self.bounds.clear();
@@ -182,6 +211,26 @@ impl<T> Resident<T> {
         self.column_marked_bits.clear();
         self.columns.clear();
         self.column_index.clear();
+    }
+    /// Gives back the capacity the lists and maps grew to but no longer use
+    /// (`clear_sections`): a world close or section reload leaves the store
+    /// holding the peak view's room otherwise, counted by `heap_bytes`.
+    pub fn shrink_to_fit(&mut self) {
+        self.flight = Flight::default();
+        self.items.shrink_to_fit();
+        self.bounds.shrink_to_fit();
+        self.marked.shrink_to_fit();
+        self.slots.shrink_to_fit();
+        self.column_headers.shrink_to_fit();
+        self.column_marked_bits.shrink_to_fit();
+        self.columns.shrink_to_fit();
+        for column in &mut self.columns {
+            column.sections.shrink_to_fit();
+            column.section_bounds.shrink_to_fit();
+            column.marked.shrink_to_fit();
+            column.marked_bounds.shrink_to_fit();
+        }
+        self.column_index.shrink_to_fit();
     }
     #[inline(always)]
     fn column_has_marked(&self, ci: usize) -> bool {
@@ -217,6 +266,8 @@ impl<T> Resident<T> {
         bounds: Option<[Vec3; 2]>,
         marked: bool,
     ) {
+        self.flight.key = None;
+        self.insertions += 1;
         let resolved = resolve_bounds(bounds);
         if let Some(&slot) = self.slots.get(&key) {
             self.items[slot as usize].1 = value;
@@ -321,6 +372,7 @@ impl<T> Resident<T> {
     /// marks: one pass over the store, where `remove` moves a slot and looks its column
     /// up for each.
     pub fn remove_columns(&mut self, gone: &FxHashSet<(i32, i32)>) -> Vec<T> {
+        self.flight.key = None;
         self.removals += 1;
         // Every column (a far teleport): emptied, without a lookup per section.
         if self
@@ -360,6 +412,7 @@ impl<T> Resident<T> {
     }
     pub fn remove(&mut self, key: SectionKey) -> Option<T> {
         let slot = self.slots.remove(&key)?;
+        self.flight.key = None;
         self.removals += 1;
         self.mark_slot(slot, false);
         let c = self.column_index[&(key.0, key.2)] as usize;
@@ -416,6 +469,230 @@ impl<T> Resident<T> {
         }
         Some(value)
     }
+}
+
+/// For a moving camera with unchanged viewing direction, classify the sections once
+/// for a small volume of camera positions. Retest the fringe exactly, not an expanded
+/// frustum: drawing even one extra section can change the translucency schedule.
+#[derive(Default)]
+struct Flight {
+    key: Option<FlightKey>,
+    region: Option<[DVec3; 2]>,
+    candidates: Vec<Visible>,
+    /// For each candidate slot: the column to retest, or ALWAYS for the interior.
+    edges: Vec<u32>,
+}
+
+const ALWAYS: u32 = u32::MAX;
+
+#[derive(PartialEq)]
+struct FlightKey {
+    planes: [glam::Vec4; 6],
+    from: (i32, i32),
+    radius: i32,
+    graph: Option<u64>,
+}
+
+impl<T> Resident<T> {
+    /// Ordinary, unwarped camera only. The key tracks the graph whose `contains`
+    /// is `reachable`; changes to slots, columns, bounds and min_y forget the key.
+    /// Marks need no invalidation: this walk is never the marked-only one.
+    pub(super) fn walk_camera(
+        &mut self,
+        camera: DVec3,
+        radius: i32,
+        view: &Frustum,
+        graph: Option<u64>,
+        reachable: impl Fn(SectionKey) -> bool,
+        out: &mut Vec<Visible>,
+    ) {
+        debug_assert!(view.warp.is_none() && out.is_empty());
+        let key = FlightKey {
+            planes: view.planes(),
+            from: camera_column(camera),
+            radius,
+            graph,
+        };
+        // With the camera turning or the world changing every frame, use the ordinary
+        // walk. Only build candidates once two consecutive frames share the same key.
+        if self.flight.key.as_ref() != Some(&key) || !camera.is_finite() {
+            self.flight.key = Some(key);
+            self.flight.region = None;
+            return self.visible(camera, radius, view, reachable, |_, _| false, out);
+        }
+        let flight = &mut self.flight;
+        let fresh = !flight
+            .region
+            .is_some_and(|[lo, hi]| camera.cmpge(lo).all() && camera.cmple(hi).all());
+        let min_y = self.min_y;
+        if fresh {
+            // For any camera in [lo, hi], origins lie between those evaluated at
+            // hi and lo respectively, including the exact f64 -> f32 rounding.
+            let lo = camera - DVec3::splat(2.0);
+            let hi = camera + DVec3::splat(2.0);
+            flight.region = Some([lo, hi]);
+            flight.candidates.clear();
+            flight.edges.resize(self.items.len(), ALWAYS);
+
+            const COL_BATCH: usize = 128;
+            let end = Vec3::splat(16.0);
+            let mut c_ci = [0usize; COL_BATCH];
+            let mut b_min_x = [0.0f32; COL_BATCH];
+            let mut b_min_y = [0.0f32; COL_BATCH];
+            let mut b_min_z = [0.0f32; COL_BATCH];
+            let mut b_max_x = [0.0f32; COL_BATCH];
+            let mut b_max_y = [0.0f32; COL_BATCH];
+            let mut b_max_z = [0.0f32; COL_BATCH];
+            let mut count = 0usize;
+
+            let total_cols = self.column_headers.len();
+            for (ci, h) in self.column_headers.iter().enumerate() {
+                if in_view_distance(key.from, radius, h.x, h.z) {
+                    let bottom = (h.x, h.low, h.z);
+                    let top = (h.x, h.high, h.z);
+                    let outer_min = origin(bottom, min_y, hi).as_vec3();
+                    let outer_max = origin(top, min_y, lo).as_vec3() + end;
+                    c_ci[count] = ci;
+                    b_min_x[count] = outer_min.x;
+                    b_min_y[count] = outer_min.y;
+                    b_min_z[count] = outer_min.z;
+                    b_max_x[count] = outer_max.x;
+                    b_max_y[count] = outer_max.y;
+                    b_max_z[count] = outer_max.z;
+                    count += 1;
+                }
+                if count == COL_BATCH || (ci + 1 == total_cols && count > 0) {
+                    let batch = AabbBatch {
+                        min_x: &b_min_x[..count],
+                        min_y: &b_min_y[..count],
+                        min_z: &b_min_z[..count],
+                        max_x: &b_max_x[..count],
+                        max_y: &b_max_y[..count],
+                        max_z: &b_max_z[..count],
+                    };
+                    let mut masks = [0u64; COL_BATCH / 64];
+                    view.intersects_batch_soa_masks(&batch, &mut masks);
+                    for (w_idx, &word) in masks[..count.div_ceil(64)].iter().enumerate() {
+                        let mut m = word;
+                        while m != 0 {
+                            let bit = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let idx = w_idx * 64 + bit;
+                            let ci = c_ci[idx];
+                            let h = self.column_headers[ci];
+                            let outer_min = Vec3::new(b_min_x[idx], b_min_y[idx], b_min_z[idx]);
+                            let outer_max = Vec3::new(b_max_x[idx], b_max_y[idx], b_max_z[idx]);
+                            let full = view.contains(outer_min, outer_max);
+                            // Column intersection for *every* camera, and containment for
+                            // *some* camera (conservative), by the common inner box.
+                            let bottom = (h.x, h.low, h.z);
+                            let top = (h.x, h.high, h.z);
+                            let inner_min = origin(bottom, min_y, lo).as_vec3();
+                            let inner_max = origin(top, min_y, hi).as_vec3() + end;
+                            let overlap = full || view.intersects(inner_min, inner_max);
+                            let can_contain = full || view.contains(inner_min, inner_max);
+                            let col = &self.columns[ci];
+                            for (&(y, slot), &[bmin, bmax]) in
+                                col.sections.iter().zip(&col.section_bounds)
+                            {
+                                let k = (h.x, y, h.z);
+                                if !reachable(k) {
+                                    continue;
+                                }
+                                let mut edge = ALWAYS;
+                                if !full {
+                                    let low = origin(k, min_y, hi).as_vec3();
+                                    let high = origin(k, min_y, lo).as_vec3();
+                                    // A contained column bypasses individual bounds in walk_unsorted,
+                                    // so don't reject a section when this could still happen.
+                                    if !can_contain && !view.intersects(low + bmin, high + bmax) {
+                                        continue;
+                                    }
+                                    let common_min = high + bmin;
+                                    let common_max = low + bmax;
+                                    if !(overlap
+                                        && common_min.cmple(common_max).all()
+                                        && view.intersects(common_min, common_max))
+                                    {
+                                        edge = ci as u32;
+                                    }
+                                }
+                                flight.edges[slot as usize] = edge;
+                                flight.candidates.push(Visible {
+                                    key: k,
+                                    slot,
+                                    distance: 0,
+                                    origin: [0.0; 3],
+                                });
+                            }
+                        }
+                    }
+                    count = 0;
+                }
+            }
+        }
+        for v in &mut flight.candidates {
+            let p = origin(v.key, min_y, camera);
+            v.origin = p.as_vec3().to_array();
+            let d = p + DVec3::splat(8.0);
+            // Same addition order as walk_unsorted (XZ first), including ties.
+            v.distance = ((d.x * d.x + d.z * d.z) + d.y * d.y).to_bits();
+        }
+        let list = &mut flight.candidates;
+        if fresh || !reorder_nearby(list) {
+            sort_visible(list);
+        }
+        out.reserve(list.len());
+        for (i, &v) in list.iter().enumerate() {
+            if let Some(next) = list.get(i + PREFETCH_AHEAD)
+                && flight.edges[next.slot as usize] != ALWAYS
+            {
+                prefetch_read(&self.bounds[next.slot as usize]);
+            }
+            let edge = flight.edges[v.slot as usize];
+            if edge != ALWAYS {
+                let h = self.column_headers[edge as usize];
+                let min = origin((h.x, h.low, h.z), min_y, camera).as_vec3();
+                let max = origin((h.x, h.high, h.z), min_y, camera).as_vec3() + Vec3::splat(16.0);
+                if !view.intersects(min, max) {
+                    continue;
+                }
+                let [bmin, bmax] = resolve_bounds(self.bounds[v.slot as usize]);
+                let p = Vec3::from(v.origin);
+                if !view.contains(min, max) && !view.intersects(p + bmin, p + bmax) {
+                    continue;
+                }
+            }
+            out.push(v);
+        }
+    }
+}
+
+/// An almost-sorted list costs one linear pass. Bound the number of shifts
+/// before falling back to the full sort for a large step or a very dense scene.
+fn reorder_nearby(list: &mut [Visible]) -> bool {
+    let mut budget = list.len();
+    for i in 1..list.len() {
+        let v = list[i];
+        let mut j = i;
+        while j > 0 {
+            let prev = list[j - 1];
+            if prev.distance < v.distance || (prev.distance == v.distance && prev.key <= v.key) {
+                break;
+            }
+            if budget == 0 {
+                list[j] = v;
+                return false;
+            }
+            budget -= 1;
+            list[j] = prev;
+            j -= 1;
+        }
+        if i != j {
+            list[j] = v;
+        }
+    }
+    true
 }
 
 /// A section in view.
@@ -490,37 +767,52 @@ fn section_oy(
     }
 }
 
-/// In-place 512-bucket American Flag Sort on `Visible::distance` followed by
+/// In-place 2048-bucket American Flag Sort on a squared distance's bits followed by
 /// L1-resident comparison sorts per bucket, preserving exact `(distance, key)` order.
 ///
-/// `256.0_f64.to_bits() >> 47 == 32_992` (16 blocks = 1 chunk); 512 bins span
+/// `256.0_f64.to_bits() >> 45 == 131_968` (16 blocks = 1 chunk); 2048 bins span
 /// 16 powers of two in squared distance (`[16, 4096]` blocks = RD 1..256), with
-/// 64 bins across the outer half of any render distance.
-const SORT_BUCKETS: usize = 512;
-const BUCKET_BASE: u64 = 32_992;
+/// 256 bins across the outer half of any render distance so each bucket stays tiny.
+const SORT_BUCKETS: usize = 2048;
+const BUCKET_BASE: u64 = 131_968;
 
 #[inline(always)]
 fn distance_bucket(bits: u64) -> usize {
-    (bits >> 47)
+    (bits >> 45)
         .saturating_sub(BUCKET_BASE)
         .min((SORT_BUCKETS - 1) as u64) as usize
 }
 
 #[inline]
 fn sort_visible(out: &mut [Visible]) {
+    sort_by_distance(out, |v| v.distance, |v| v.key);
+}
+
+/// Sorts `out` by `(distance, key)`: a section list's order, and far terrain's.
+#[inline]
+pub(super) fn sort_by_distance<T, K: Ord>(
+    out: &mut [T],
+    distance: impl Fn(&T) -> u64,
+    key: impl Fn(&T) -> K,
+) {
+    let order = |a: &T, b: &T| {
+        distance(a)
+            .cmp(&distance(b))
+            .then_with(|| key(a).cmp(&key(b)))
+    };
     if out.len() <= 1 {
         return;
     }
-    if out.len() < 256 {
-        out.sort_unstable_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key)));
+    if out.len() < 256 || out.len() > u32::MAX as usize {
+        out.sort_unstable_by(order);
         return;
     }
-    let mut ends = [0usize; SORT_BUCKETS];
+    let mut ends = [0u32; SORT_BUCKETS];
     for v in &*out {
-        ends[distance_bucket(v.distance)] += 1;
+        ends[distance_bucket(distance(v))] += 1;
     }
-    let mut offsets = [0usize; SORT_BUCKETS];
-    let mut sum = 0usize;
+    let mut offsets = [0u32; SORT_BUCKETS];
+    let mut sum = 0u32;
     for (offset, end) in offsets.iter_mut().zip(&mut ends) {
         let c = *end;
         *offset = sum;
@@ -528,24 +820,24 @@ fn sort_visible(out: &mut [Visible]) {
         *end = sum;
     }
     for b in 0..SORT_BUCKETS {
-        while offsets[b] < ends[b] {
-            let cur = offsets[b];
-            let target = distance_bucket(out[cur].distance);
+        let end = ends[b];
+        while offsets[b] < end {
+            let cur = offsets[b] as usize;
+            let target = distance_bucket(distance(&out[cur]));
             if target == b {
-                offsets[b] = cur + 1;
+                offsets[b] = (cur + 1) as u32;
             } else {
-                let dst = offsets[target];
-                offsets[target] = dst + 1;
+                let dst = offsets[target] as usize;
+                offsets[target] = (dst + 1) as u32;
                 out.swap(cur, dst);
             }
         }
     }
     let mut start = 0usize;
     for &end in &ends {
+        let end = end as usize;
         if end - start > 1 {
-            out[start..end].sort_unstable_by(|a, b| {
-                a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key))
-            });
+            out[start..end].sort_unstable_by(order);
         }
         start = end;
     }
@@ -689,704 +981,393 @@ impl<T> Resident<T> {
             *dy8_slot = dy8 * dy8;
         }
 
+        let total_cols = self.column_headers.len();
+        if total_cols < 4 {
+            let sixteen = Vec3::splat(16.0);
+            for (ci, h) in self.column_headers.iter().enumerate() {
+                let dx = i64::from(((h.x - from.0).abs() - 1).max(0));
+                let dz = i64::from(((h.z - from.1).abs() - 1).max(0));
+                let near = dx * dx + dz * dz < radius_sq;
+                if near {
+                    if marked_only_near && !self.column_has_marked(ci) {
+                        continue;
+                    }
+                } else if !beyond(h.x, h.z) {
+                    continue;
+                }
+                let ox = f64::from(h.x * 16) - cam_x;
+                let oz = f64::from(h.z * 16) - cam_z;
+                let min_x = ox as f32;
+                let min_z = oz as f32;
+                let low_oy = column_oy_f32(h.low, min_y, cam_y, &y_oy_f32);
+                let high_oy = if h.high == h.low {
+                    low_oy
+                } else {
+                    column_oy_f32(h.high, min_y, cam_y, &y_oy_f32)
+                };
+                let col_min = Vec3::new(min_x, low_oy, min_z);
+                let col_max = Vec3::new(min_x + 16.0, high_oy + 16.0, min_z + 16.0);
+                if !frustum.intersects(col_min, col_max) {
+                    continue;
+                }
+                let inside = frustum.contains(col_min, col_max);
+                let dx8 = ox + 8.0;
+                let dz8 = oz + 8.0;
+                let xz_sq = dx8 * dx8 + dz8 * dz8;
+                let column = &self.columns[ci];
+                let (list, bounds_list) = if marked_only_near && near {
+                    (&column.marked, &column.marked_bounds)
+                } else {
+                    (&column.sections, &column.section_bounds)
+                };
+                if inside {
+                    for &(y, slot) in list {
+                        let key = (h.x, y, h.z);
+                        if near && !reachable(key) {
+                            continue;
+                        }
+                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
+                        out.push(Visible {
+                            distance: (xz_sq + dy8_sq).to_bits(),
+                            key,
+                            slot,
+                            origin: [min_x, oy_f32, min_z],
+                        });
+                    }
+                } else if tight {
+                    for (&(y, slot), &[bmin_off, bmax_off]) in list.iter().zip(bounds_list) {
+                        let key = (h.x, y, h.z);
+                        if near && !reachable(key) {
+                            continue;
+                        }
+                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
+                        let min = Vec3::new(min_x, oy_f32, min_z);
+                        if !frustum.intersects(min + bmin_off, min + bmax_off) {
+                            continue;
+                        }
+                        out.push(Visible {
+                            distance: (xz_sq + dy8_sq).to_bits(),
+                            key,
+                            slot,
+                            origin: [min_x, oy_f32, min_z],
+                        });
+                    }
+                } else {
+                    for &(y, slot) in list {
+                        let key = (h.x, y, h.z);
+                        if near && !reachable(key) {
+                            continue;
+                        }
+                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
+                        let min = Vec3::new(min_x, oy_f32, min_z);
+                        if !frustum.intersects(min, min + sixteen) {
+                            continue;
+                        }
+                        out.push(Visible {
+                            distance: (xz_sq + dy8_sq).to_bits(),
+                            key,
+                            slot,
+                            origin: [min_x, oy_f32, min_z],
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        // Batch column frustum tests in L1-resident SoA tiles of 128 columns so ~75-80% of
+        // out-of-frustum columns are rejected in outer-dispatched SIMD before touching
+        // per-column section lists. Partially-inside sections coalesce across surviving columns
+        // into one shared 128-section batch so we never zero-fill or dispatch per column.
+        const COL_BATCH: usize = 128;
+        let mut c_ci = [0usize; COL_BATCH];
+        let mut c_near = [false; COL_BATCH];
+        let mut c_ox = [0.0f64; COL_BATCH];
+        let mut c_oz = [0.0f64; COL_BATCH];
+        let mut b_min_x = [0.0f32; COL_BATCH];
+        let mut b_min_y = [0.0f32; COL_BATCH];
+        let mut b_min_z = [0.0f32; COL_BATCH];
+        let mut b_max_x = [0.0f32; COL_BATCH];
+        let mut b_max_y = [0.0f32; COL_BATCH];
+        let mut b_max_z = [0.0f32; COL_BATCH];
+        let mut count = 0usize;
+
+        let mut sec_batch = PendingSectionBatch::new();
+
         for (ci, h) in self.column_headers.iter().enumerate() {
             let dx = i64::from(((h.x - from.0).abs() - 1).max(0));
             let dz = i64::from(((h.z - from.1).abs() - 1).max(0));
             let near = dx * dx + dz * dz < radius_sq;
-            if near {
-                if marked_only_near && !self.column_has_marked(ci) {
-                    continue;
-                }
-            } else if !beyond(h.x, h.z) {
-                continue;
-            }
-            let ox = f64::from(h.x * 16) - cam_x;
-            let oz = f64::from(h.z * 16) - cam_z;
-            let min_x = ox as f32;
-            let min_z = oz as f32;
-            let low_oy = column_oy_f32(h.low, min_y, cam_y, &y_oy_f32);
-            let high_oy = if h.high == h.low {
-                low_oy
+            let keep = if near {
+                !marked_only_near || self.column_has_marked(ci)
             } else {
-                column_oy_f32(h.high, min_y, cam_y, &y_oy_f32)
+                beyond(h.x, h.z)
             };
-            let col_min = Vec3::new(min_x, low_oy, min_z);
-            let col_max = Vec3::new(min_x + 16.0, high_oy + 16.0, min_z + 16.0);
-            // Reject out-of-frustum columns (~75-80%) before testing `contains`
-            // or touching per-column section lists.
-            if !frustum.intersects(col_min, col_max) {
-                continue;
+            if keep {
+                let ox = f64::from(h.x * 16) - cam_x;
+                let oz = f64::from(h.z * 16) - cam_z;
+                let min_x = ox as f32;
+                let min_z = oz as f32;
+                let low_oy = column_oy_f32(h.low, min_y, cam_y, &y_oy_f32);
+                let high_oy = if h.high == h.low {
+                    low_oy
+                } else {
+                    column_oy_f32(h.high, min_y, cam_y, &y_oy_f32)
+                };
+                c_ci[count] = ci;
+                c_near[count] = near;
+                c_ox[count] = ox;
+                c_oz[count] = oz;
+                b_min_x[count] = min_x;
+                b_min_y[count] = low_oy;
+                b_min_z[count] = min_z;
+                b_max_x[count] = min_x + 16.0;
+                b_max_y[count] = high_oy + 16.0;
+                b_max_z[count] = min_z + 16.0;
+                count += 1;
             }
-            let inside = frustum.contains(col_min, col_max);
-            let dx8 = ox + 8.0;
-            let dz8 = oz + 8.0;
-            let xz_sq = dx8 * dx8 + dz8 * dz8;
 
-            let column = &self.columns[ci];
-            let (list, bounds_list) = if marked_only_near && near {
-                (&column.marked, &column.marked_bounds)
-            } else {
-                (&column.sections, &column.section_bounds)
-            };
+            if count == COL_BATCH || (ci + 1 == total_cols && count > 0) {
+                let col_batch = AabbBatch {
+                    min_x: &b_min_x[..count],
+                    min_y: &b_min_y[..count],
+                    min_z: &b_min_z[..count],
+                    max_x: &b_max_x[..count],
+                    max_y: &b_max_y[..count],
+                    max_z: &b_max_z[..count],
+                };
+                let mut vis_masks = [0u64; COL_BATCH / 64];
+                frustum.intersects_batch_masks(&col_batch, &mut vis_masks);
 
-            if inside {
-                if near {
-                    for &(y, slot) in list {
-                        let key = (h.x, y, h.z);
-                        if !reachable(key) {
-                            continue;
-                        }
-                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
-                        let distance = xz_sq + dy8_sq;
-                        out.push(Visible {
-                            distance: distance.to_bits(),
-                            key,
-                            slot,
-                            origin: [min_x, oy_f32, min_z],
-                        });
-                    }
-                } else {
-                    for &(y, slot) in list {
-                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
-                        let distance = xz_sq + dy8_sq;
-                        out.push(Visible {
-                            distance: distance.to_bits(),
-                            key: (h.x, y, h.z),
-                            slot,
-                            origin: [min_x, oy_f32, min_z],
-                        });
+                // Compact surviving columns in-place (surv <= idx strictly) and batch-test
+                // full containment once for all surviving columns.
+                let mut surv = 0usize;
+                for (w_idx, &word) in vis_masks[..count.div_ceil(64)].iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let idx = w_idx * 64 + bit;
+                        c_ci[surv] = c_ci[idx];
+                        c_near[surv] = c_near[idx];
+                        c_ox[surv] = c_ox[idx];
+                        c_oz[surv] = c_oz[idx];
+                        b_min_x[surv] = b_min_x[idx];
+                        b_min_y[surv] = b_min_y[idx];
+                        b_min_z[surv] = b_min_z[idx];
+                        b_max_x[surv] = b_max_x[idx];
+                        b_max_y[surv] = b_max_y[idx];
+                        b_max_z[surv] = b_max_z[idx];
+                        surv += 1;
                     }
                 }
-            } else if tight {
-                if near {
-                    for (&(y, slot), &[bmin_off, bmax_off]) in list.iter().zip(bounds_list) {
-                        let key = (h.x, y, h.z);
-                        if !reachable(key) {
-                            continue;
+
+                if surv > 0 {
+                    let mut con_masks = [0u64; COL_BATCH / 64];
+                    if surv >= 4 {
+                        let surv_batch = AabbBatch {
+                            min_x: &b_min_x[..surv],
+                            min_y: &b_min_y[..surv],
+                            min_z: &b_min_z[..surv],
+                            max_x: &b_max_x[..surv],
+                            max_y: &b_max_y[..surv],
+                            max_z: &b_max_z[..surv],
+                        };
+                        frustum.contains_batch_masks(&surv_batch, &mut con_masks);
+                    } else {
+                        for j in 0..surv {
+                            let lo = Vec3::new(b_min_x[j], b_min_y[j], b_min_z[j]);
+                            let hi = Vec3::new(b_max_x[j], b_max_y[j], b_max_z[j]);
+                            if frustum.contains(lo, hi) {
+                                con_masks[j >> 6] |= 1u64 << (j & 63);
+                            }
                         }
-                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
-                        let min = Vec3::new(min_x, oy_f32, min_z);
-                        if !frustum.intersects(min + bmin_off, min + bmax_off) {
-                            continue;
-                        }
-                        let distance = xz_sq + dy8_sq;
-                        out.push(Visible {
-                            distance: distance.to_bits(),
-                            key,
-                            slot,
-                            origin: [min_x, oy_f32, min_z],
-                        });
                     }
-                } else {
-                    for (&(y, slot), &[bmin_off, bmax_off]) in list.iter().zip(bounds_list) {
-                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
-                        let min = Vec3::new(min_x, oy_f32, min_z);
-                        if !frustum.intersects(min + bmin_off, min + bmax_off) {
-                            continue;
+
+                    for &ci in &c_ci[..surv] {
+                        prefetch_read(&self.columns[ci]);
+                    }
+                    for j in 0..surv {
+                        if let Some(&next) = c_ci[..surv].get(j + PREFETCH_AHEAD / 2) {
+                            let next = &self.columns[next];
+                            prefetch_read(next.sections.as_slice());
+                            prefetch_read(next.section_bounds.as_slice());
                         }
-                        let distance = xz_sq + dy8_sq;
-                        out.push(Visible {
-                            distance: distance.to_bits(),
-                            key: (h.x, y, h.z),
-                            slot,
-                            origin: [min_x, oy_f32, min_z],
-                        });
+                        let ci = c_ci[j];
+                        let h = &self.column_headers[ci];
+                        let near = c_near[j];
+                        let min_x = b_min_x[j];
+                        let min_z = b_min_z[j];
+                        let dx8 = c_ox[j] + 8.0;
+                        let dz8 = c_oz[j] + 8.0;
+                        let xz_sq = dx8 * dx8 + dz8 * dz8;
+                        let inside = ((con_masks[j >> 6] >> (j & 63)) & 1) != 0;
+
+                        let column = &self.columns[ci];
+                        let (list, bounds_list) = if marked_only_near && near {
+                            (&column.marked, &column.marked_bounds)
+                        } else {
+                            (&column.sections, &column.section_bounds)
+                        };
+
+                        if inside {
+                            for &(y, slot) in list {
+                                let key = (h.x, y, h.z);
+                                if near && !reachable(key) {
+                                    continue;
+                                }
+                                let (oy_f32, dy8_sq) =
+                                    section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
+                                let distance = xz_sq + dy8_sq;
+                                out.push(Visible {
+                                    distance: distance.to_bits(),
+                                    key,
+                                    slot,
+                                    origin: [min_x, oy_f32, min_z],
+                                });
+                            }
+                        } else if tight {
+                            for (&(y, slot), &[bmin_off, bmax_off]) in list.iter().zip(bounds_list)
+                            {
+                                let key = (h.x, y, h.z);
+                                if near && !reachable(key) {
+                                    continue;
+                                }
+                                let (oy_f32, dy8_sq) =
+                                    section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
+                                let origin = Vec3::new(min_x, oy_f32, min_z);
+                                sec_batch.push(
+                                    Visible {
+                                        distance: (xz_sq + dy8_sq).to_bits(),
+                                        key,
+                                        slot,
+                                        origin: [min_x, oy_f32, min_z],
+                                    },
+                                    origin + bmin_off,
+                                    origin + bmax_off,
+                                    frustum,
+                                    out,
+                                );
+                            }
+                        } else {
+                            let sixteen = Vec3::splat(16.0);
+                            for &(y, slot) in list {
+                                let key = (h.x, y, h.z);
+                                if near && !reachable(key) {
+                                    continue;
+                                }
+                                let (oy_f32, dy8_sq) =
+                                    section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
+                                let origin = Vec3::new(min_x, oy_f32, min_z);
+                                sec_batch.push(
+                                    Visible {
+                                        distance: (xz_sq + dy8_sq).to_bits(),
+                                        key,
+                                        slot,
+                                        origin: [min_x, oy_f32, min_z],
+                                    },
+                                    origin,
+                                    origin + sixteen,
+                                    frustum,
+                                    out,
+                                );
+                            }
+                        }
                     }
                 }
-            } else {
-                let sixteen = Vec3::splat(16.0);
-                if near {
-                    for &(y, slot) in list {
-                        let key = (h.x, y, h.z);
-                        if !reachable(key) {
-                            continue;
-                        }
-                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
-                        let min = Vec3::new(min_x, oy_f32, min_z);
-                        if !frustum.intersects(min, min + sixteen) {
-                            continue;
-                        }
-                        let distance = xz_sq + dy8_sq;
-                        out.push(Visible {
-                            distance: distance.to_bits(),
-                            key,
-                            slot,
-                            origin: [min_x, oy_f32, min_z],
-                        });
-                    }
-                } else {
-                    for &(y, slot) in list {
-                        let (oy_f32, dy8_sq) = section_oy(y, min_y, cam_y, &y_oy_f32, &y_dy8_sq);
-                        let min = Vec3::new(min_x, oy_f32, min_z);
-                        if !frustum.intersects(min, min + sixteen) {
-                            continue;
-                        }
-                        let distance = xz_sq + dy8_sq;
-                        out.push(Visible {
-                            distance: distance.to_bits(),
-                            key: (h.x, y, h.z),
-                            slot,
-                            origin: [min_x, oy_f32, min_z],
-                        });
-                    }
-                }
+                count = 0;
             }
         }
+        sec_batch.flush(frustum, out);
+    }
+}
+
+/// Walk-scoped 128-section SoA staging buffer so partially-inside sections across surviving
+/// columns coalesce into full SIMD batches instead of dispatching once per column.
+const PENDING_SEC_BATCH: usize = 128;
+
+struct PendingSectionBatch {
+    len: usize,
+    items: [Visible; PENDING_SEC_BATCH],
+    min_x: [f32; PENDING_SEC_BATCH],
+    min_y: [f32; PENDING_SEC_BATCH],
+    min_z: [f32; PENDING_SEC_BATCH],
+    max_x: [f32; PENDING_SEC_BATCH],
+    max_y: [f32; PENDING_SEC_BATCH],
+    max_z: [f32; PENDING_SEC_BATCH],
+}
+
+impl PendingSectionBatch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            len: 0,
+            items: [Visible {
+                distance: 0,
+                key: (0, 0, 0),
+                slot: 0,
+                origin: [0.0; 3],
+            }; PENDING_SEC_BATCH],
+            min_x: [0.0; PENDING_SEC_BATCH],
+            min_y: [0.0; PENDING_SEC_BATCH],
+            min_z: [0.0; PENDING_SEC_BATCH],
+            max_x: [0.0; PENDING_SEC_BATCH],
+            max_y: [0.0; PENDING_SEC_BATCH],
+            max_z: [0.0; PENDING_SEC_BATCH],
+        }
+    }
+
+    #[inline(always)]
+    fn push(
+        &mut self,
+        vis: Visible,
+        lo: Vec3,
+        hi: Vec3,
+        frustum: &impl Cull,
+        out: &mut Vec<Visible>,
+    ) {
+        let i = self.len;
+        self.items[i] = vis;
+        self.min_x[i] = lo.x;
+        self.min_y[i] = lo.y;
+        self.min_z[i] = lo.z;
+        self.max_x[i] = hi.x;
+        self.max_y[i] = hi.y;
+        self.max_z[i] = hi.z;
+        self.len = i + 1;
+        if self.len == PENDING_SEC_BATCH {
+            self.flush(frustum, out);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, frustum: &impl Cull, out: &mut Vec<Visible>) {
+        let len = self.len;
+        if len == 0 {
+            return;
+        }
+        let batch = AabbBatch {
+            min_x: &self.min_x[..len],
+            min_y: &self.min_y[..len],
+            min_z: &self.min_z[..len],
+            max_x: &self.max_x[..len],
+            max_y: &self.max_y[..len],
+            max_z: &self.max_z[..len],
+        };
+        let mut masks = [0u64; PENDING_SEC_BATCH / 64];
+        frustum.intersects_batch_masks(&batch, &mut masks);
+        for (w_idx, &word) in masks[..len.div_ceil(64)].iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                out.push(self.items[w_idx * 64 + bit]);
+            }
+        }
+        self.len = 0;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::{HashMap, HashSet};
-
-    #[test]
-    fn column_walk_finds_exactly_the_sections_in_view() {
-        let mut r = Resident::default();
-        for x in -12i32..=12 {
-            for z in -12..=12 {
-                for y in 0..24 {
-                    // Leave holes so columns have uneven bounds.
-                    if (x * 7 + y * 3 + z * 5).rem_euclid(4) != 0 {
-                        // Mix of sections with fallback None and randomized tight bounds.
-                        let bounds = if (x + y + z).rem_euclid(2) == 0 {
-                            let y_min = ((x + z).rem_euclid(4)) as f32;
-                            let y_max = y_min + 2.0 + ((y.rem_euclid(5)) as f32);
-                            Some([Vec3::new(0.0, y_min, 0.0), Vec3::new(16.0, y_max, 16.0)])
-                        } else {
-                            None
-                        };
-                        r.insert_with_bounds((x, y, z), (), bounds);
-                    }
-                }
-            }
-        }
-        let reachable = |k: SectionKey| (k.0 + k.1 + k.2).rem_euclid(9) != 0;
-        let cameras = [
-            (DVec3::new(0.5, 70.0, 0.5), 0.0, 0.0),
-            (DVec3::new(-37.25, 130.5, 21.75), 135.0, 35.0),
-            (DVec3::new(100.0, -60.0, -3.0), 270.0, -80.0),
-            (DVec3::new(8.0, 64.0, 8.0), 45.0, 89.0),
-        ];
-        for (camera, yaw, pitch) in cameras {
-            for radius in [2, 6, 10] {
-                let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
-                let view = crate::camera::view_matrix(yaw, pitch);
-                let frustum = Frustum {
-                    planes: super::super::frustum(projection * view),
-                };
-                let mut fast = Vec::new();
-                // Columns past the distance kept for distant terrain.
-                let beyond = |x: i32, z: i32| (x + z).rem_euclid(3) == 0;
-                r.visible(camera, radius, &frustum, reachable, beyond, &mut fast);
-                let mut slow: Vec<(SectionKey, f64, [f32; 3])> = r
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, &(k, _))| {
-                        let near = in_view_distance(camera_column(camera), radius, k.0, k.2);
-                        if near {
-                            in_view_with_bounds(k, camera, radius, &frustum, r.bounds[slot])
-                                .filter(|_| reachable(k))
-                        } else if beyond(k.0, k.2) {
-                            in_frustum(
-                                k,
-                                crate::chunk::MIN_Y,
-                                camera,
-                                &frustum,
-                                false,
-                                r.bounds[slot],
-                            )
-                        } else {
-                            None
-                        }
-                        .map(|(d, o)| (k, d, o.to_array()))
-                    })
-                    .collect();
-                slow.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-                let fast: Vec<_> = fast
-                    .iter()
-                    .map(|v| {
-                        assert_eq!(r.items[v.slot as usize].0, v.key);
-                        (v.key, f64::from_bits(v.distance), v.origin)
-                    })
-                    .collect();
-                assert!(!slow.is_empty());
-                assert_eq!(fast, slow, "{camera} {yaw} {pitch} {radius}");
-            }
-        }
-    }
-
-    #[test]
-    fn columns_entirely_inside_skip_no_section() {
-        // Short columns ahead of the camera: most lie entirely inside.
-        let mut r = Resident::default();
-        for x in -12i32..=12 {
-            for z in 1..=12 {
-                for y in 3..6 {
-                    if (x + y + z).rem_euclid(3) != 0 {
-                        r.insert((x, y, z), ());
-                    }
-                }
-            }
-        }
-        let camera = DVec3::new(0.5, -8.0, 0.5);
-        let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
-        let frustum = Frustum {
-            planes: super::super::frustum(projection * crate::camera::view_matrix(0.0, 5.0)),
-        };
-        let inside = r
-            .column_headers
-            .iter()
-            .filter(|c| {
-                let min = origin((c.x, c.low, c.z), crate::chunk::MIN_Y, camera).as_vec3();
-                let top = origin((c.x, c.high, c.z), crate::chunk::MIN_Y, camera).as_vec3();
-                frustum.contains(min, top + Vec3::splat(16.0))
-            })
-            .count();
-        assert!(inside > 50 && inside < r.columns.len(), "{inside}");
-        let mut fast = Vec::new();
-        r.visible(camera, 12, &frustum, |_| true, |_, _| false, &mut fast);
-        let mut slow: Vec<_> = r
-            .items
-            .iter()
-            .filter_map(|&(k, _)| in_view(k, camera, 12, &frustum).map(|(d, _)| (d, k)))
-            .collect();
-        slow.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let fast: Vec<_> = fast
-            .iter()
-            .map(|v| (f64::from_bits(v.distance), v.key))
-            .collect();
-        assert_eq!(fast, slow);
-    }
-
-    /// Every key reaches its value and mark through its slot and column, every
-    /// column's bounds and sections match the keys, and its marked list holds
-    /// its marked sections.
-    fn check(r: &Resident<u32>, model: &HashMap<SectionKey, (u32, bool)>) {
-        assert_eq!(r.len(), model.len());
-        assert_eq!(r.columns.len(), r.column_headers.len());
-        let mut seen = 0;
-        for (ci, (header, column)) in r.column_headers.iter().zip(&r.columns).enumerate() {
-            assert!(!column.sections.is_empty());
-            assert_eq!(column.sections.len(), column.section_bounds.len());
-            assert_eq!(column.marked.len(), column.marked_bounds.len());
-            assert_eq!(r.column_has_marked(ci), !column.marked.is_empty());
-            let ys: Vec<i32> = column.sections.iter().map(|s| s.0).collect();
-            assert_eq!(header.low, *ys.iter().min().unwrap());
-            assert_eq!(header.high, *ys.iter().max().unwrap());
-            for (&(y, slot), &resolved) in column.sections.iter().zip(&column.section_bounds) {
-                let (key, value) = &r.items[slot as usize];
-                assert_eq!(*key, (header.x, y, header.z));
-                assert_eq!(model[key], (*value, r.marked[slot as usize]));
-                assert_eq!(resolved, resolve_bounds(r.bounds[slot as usize]));
-                seen += 1;
-            }
-            for (&(_, slot), &resolved) in column.marked.iter().zip(&column.marked_bounds) {
-                assert_eq!(resolved, resolve_bounds(r.bounds[slot as usize]));
-            }
-            let mut marked: Vec<(i32, u32)> = column
-                .sections
-                .iter()
-                .copied()
-                .filter(|&(_, slot)| r.marked[slot as usize])
-                .collect();
-            let mut listed = column.marked.clone();
-            marked.sort_unstable();
-            listed.sort_unstable();
-            assert_eq!(listed, marked, "column ({}, {})", header.x, header.z);
-        }
-        assert_eq!(seen, model.len());
-        for (key, &(_, marked)) in model {
-            assert!(r.contains(*key));
-            assert_eq!(r.is_marked(*key), marked, "{key:?}");
-        }
-    }
-
-    #[test]
-    fn every_removal_changes_the_count_and_nothing_else_does() {
-        let mut r = Resident::default();
-        let start = r.removals();
-        r.insert((0, 0, 0), 1u32);
-        r.insert((0, 1, 0), 2);
-        r.insert((1, 0, 0), 3);
-        r.insert((0, 0, 0), 4);
-        r.set_marked((0, 0, 0), true);
-        assert_eq!(r.remove((5, 0, 5)), None);
-        assert_eq!(
-            r.removals(),
-            start,
-            "inserts, replacements, marks and misses"
-        );
-        r.remove((0, 1, 0));
-        let one = r.removals();
-        assert_ne!(one, start);
-        r.remove_columns(&[(1, 0)].into_iter().collect());
-        let two = r.removals();
-        assert_ne!(two, one);
-        r.clear();
-        assert_ne!(r.removals(), two);
-    }
-
-    #[test]
-    fn slots_and_columns_follow_inserts_and_removals() {
-        let mut r = Resident::default();
-        let mut model = HashMap::new();
-        // Bounds that tell values apart.
-        let bounds = |value: u32| {
-            (!value.is_multiple_of(3)).then(|| [Vec3::splat((value % 5) as f32), Vec3::splat(16.0)])
-        };
-        // A deterministic mix of inserts, replacements and removals, marked at
-        // random: a replacement can mark or unmark its section, and so can a
-        // mark set alone (`set_marked`), which leaves a key not resident alone.
-        let mut seed = 0x2545_f491_u32;
-        for step in 0..4000u32 {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            let key = (
-                (seed % 5) as i32 - 2,
-                ((seed >> 4) % 6) as i32 - 1,
-                ((seed >> 8) % 5) as i32 - 2,
-            );
-            if (seed >> 12).is_multiple_of(389) {
-                // Every column at once (a far teleport), and one that holds nothing.
-                let gone: FxHashSet<(i32, i32)> = (-2..=3)
-                    .flat_map(|x| (-2..=2).map(move |z| (x, z)))
-                    .collect();
-                let mut removed = r.remove_columns(&gone);
-                let mut expected: Vec<u32> = model.drain().map(|(_, (value, _))| value).collect();
-                removed.sort_unstable();
-                expected.sort_unstable();
-                assert_eq!(removed, expected);
-                assert!(r.columns.is_empty() && r.column_index.is_empty());
-            } else if (seed >> 12).is_multiple_of(97) {
-                // Whole columns at once: the column of `key` and the next one along x.
-                // The others keep their values, bounds and marks (`check`).
-                let gone: FxHashSet<(i32, i32)> =
-                    [(key.0, key.2), (key.0 + 1, key.2)].into_iter().collect();
-                let mut removed = r.remove_columns(&gone);
-                let mut expected: Vec<u32> = model
-                    .extract_if(|k: &SectionKey, _| gone.contains(&(k.0, k.2)))
-                    .map(|(_, (value, _))| value)
-                    .collect();
-                removed.sort_unstable();
-                expected.sort_unstable();
-                assert_eq!(removed, expected);
-            } else if (seed >> 12).is_multiple_of(3) {
-                assert_eq!(r.remove(key), model.remove(&key).map(|(value, _)| value));
-            } else if (seed >> 12).is_multiple_of(5) {
-                let marked = (seed >> 20).is_multiple_of(2);
-                r.set_marked(key, marked);
-                if let Some(held) = model.get_mut(&key) {
-                    held.1 = marked;
-                }
-            } else {
-                let marked = (seed >> 20).is_multiple_of(2);
-                r.insert_marked(key, step, bounds(step), marked);
-                model.insert(key, (step, marked));
-            }
-            check(&r, &model);
-            // `iter_mut` yields every key once, with its value and bounds.
-            let mut seen = HashSet::new();
-            for (key, value, b) in r.iter_mut() {
-                assert_eq!(*value, model[&key].0, "{key:?}");
-                assert_eq!(b, bounds(*value), "{key:?}");
-                assert!(seen.insert(key), "{key:?} twice");
-            }
-            assert_eq!(seen.len(), model.len());
-        }
-        for (_, value, _) in r.iter_mut() {
-            *value += 1;
-        }
-        for (key, (value, _)) in &model {
-            assert_eq!(r.find(*key), Some(&(value + 1)));
-        }
-        r.clear();
-        assert_eq!(r.len(), 0);
-        assert!(r.columns.is_empty() && r.marked.is_empty());
-    }
-
-    /// GPU frames' walk (`walk` with `marked_only_near`) is `visible` less the
-    /// sections within the render distance that are not marked, in the same
-    /// order: with marks at random, bounds reaching out of their cells, short
-    /// columns entirely inside the frustum, cave reach, and columns past the
-    /// distance kept for far terrain (GPU frames have no water mirror,
-    /// `gpu_frame`).
-    #[test]
-    fn the_marked_walk_is_the_walk_less_unmarked_sections_within_the_distance() {
-        let mut r = Resident::default();
-        let mut seed = 0x9e37_79b9_u32;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        for x in -14i32..=14 {
-            for z in -14i32..=14 {
-                // Short columns ahead of the first camera: most lie entirely inside.
-                let rows = if z > 0 && x.abs() <= 12 { 3..6 } else { 0..24 };
-                for y in rows {
-                    let bits = next();
-                    if bits.is_multiple_of(5) {
-                        continue;
-                    }
-                    let bounds = match (bits >> 4) % 4 {
-                        0 => None,
-                        1 => Some([Vec3::splat(-1.5), Vec3::splat(17.5)]),
-                        2 => Some([Vec3::new(0.0, 18.0, 0.0), Vec3::new(16.0, 20.0, 16.0)]),
-                        _ => Some([Vec3::new(2.0, 0.0, 3.0), Vec3::new(14.0, 5.5, 16.0)]),
-                    };
-                    r.insert_marked((x, y, z), (), bounds, (bits >> 8).is_multiple_of(3));
-                }
-            }
-        }
-        let reachable = |k: SectionKey| (3 * k.0 + k.1 + 5 * k.2).rem_euclid(7) != 0;
-        let beyond = |x: i32, z: i32| (x - z).rem_euclid(3) == 0;
-        let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
-        let (mut kept, mut dropped, mut inside) = (0, 0, 0);
-        for (camera, yaw, pitch) in [
-            (DVec3::new(0.5, -8.0, 0.5), 0.0, 5.0),
-            (DVec3::new(-37.25, 130.5, 21.75), 135.0, 35.0),
-            (DVec3::new(100.0, -60.0, -3.0), 270.0, -80.0),
-            (DVec3::new(8.0, 64.0, 8.0), 45.0, 89.0),
-        ] {
-            let view = Frustum {
-                planes: super::super::frustum(projection * crate::camera::view_matrix(yaw, pitch)),
-            };
-            inside += r
-                .column_headers
-                .iter()
-                .filter(|c| {
-                    let min = origin((c.x, c.low, c.z), r.min_y, camera).as_vec3();
-                    let top = origin((c.x, c.high, c.z), r.min_y, camera).as_vec3();
-                    view.contains(min, top + Vec3::splat(16.0))
-                })
-                .count();
-            for radius in [3, 7, 12] {
-                let (mut all, mut marked) = (Vec::new(), Vec::new());
-                r.visible(camera, radius, &view, reachable, beyond, &mut all);
-                r.walk(camera, radius, &view, reachable, beyond, true, &mut marked);
-                let from = camera_column(camera);
-                let near = |v: &Visible| in_view_distance(from, radius, v.key.0, v.key.2);
-                let expected: Vec<Visible> = all
-                    .iter()
-                    .copied()
-                    .filter(|v| r.is_marked(v.key) || !near(v))
-                    .collect();
-                assert_eq!(marked, expected, "{camera} {yaw} {pitch} {radius}");
-                kept += marked.len();
-                dropped += all.len() - marked.len();
-            }
-        }
-        assert!(
-            kept > 100 && dropped > 100,
-            "{kept} kept, {dropped} dropped"
-        );
-        assert!(inside > 50, "{inside} columns entirely inside");
-    }
-
-    /// The old walk (every key of a hash map, sorted by distance, then two
-    /// lookups per visible section) against `visible` on a render distance
-    /// 32 world. Run with `cargo test --profile fast -p horizon-client --lib
-    /// -- --ignored column_walk_speed --nocapture`.
-    #[test]
-    #[ignore = "timing, not a check"]
-    fn column_walk_speed() {
-        use std::time::{Duration, Instant};
-        let mut r = Resident::default();
-        let mut map = HashMap::new();
-        for x in -33i32..=33 {
-            for z in -33i32..=33 {
-                for y in 0..24 {
-                    if (x * 7 + y * 3 + z * 5).rem_euclid(4) != 0 {
-                        r.insert((x, y, z), [x, y, z]);
-                        map.insert((x, y, z), [x, y, z]);
-                    }
-                }
-            }
-        }
-        let camera = DVec3::new(8.5, 100.0, 8.5);
-        let projection = super::super::world_projection(70.0, 16.0 / 9.0, 1024.0);
-        let frustum = Frustum {
-            planes: super::super::frustum(projection * crate::camera::view_matrix(30.0, 35.0)),
-        };
-        let (mut old, mut new) = (Duration::MAX, Duration::MAX);
-        let (mut list, mut keys) = (Vec::new(), Vec::new());
-        let mut sum = 0i64;
-        for _ in 0..200 {
-            let t = Instant::now();
-            keys.clear();
-            keys.extend(map.keys().filter_map(|&k| {
-                in_view(k, camera, 32, &frustum).map(|(d, o)| (k, d, o.to_array()))
-            }));
-            keys.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-            for (k, _, _) in &keys {
-                sum += i64::from(map[k][1] + map[k][0]);
-            }
-            old = old.min(t.elapsed());
-            let t = Instant::now();
-            list.clear();
-            r.visible(camera, 32, &frustum, |_| true, |_, _| false, &mut list);
-            for v in &list {
-                sum += i64::from(r.get(v.slot)[1] + r.get(v.slot)[0]);
-            }
-            new = new.min(t.elapsed());
-        }
-        assert_eq!(keys.len(), list.len());
-        println!(
-            "{} resident, {} visible: old walk {old:?}, column walk {new:?} (checksum {sum})",
-            r.len(),
-            list.len()
-        );
-    }
-
-    #[test]
-    fn tight_mesh_bounds_culls_section_outside_frustum() {
-        let mut r = Resident::default();
-        let key = (0, 0, 0);
-        // Section geometry only occupies local Y in [0.0, 2.0]
-        let tight = Some([Vec3::new(0.0, 0.0, 0.0), Vec3::new(16.0, 2.0, 16.0)]);
-        r.insert_with_bounds(key, (), tight);
-
-        let camera = DVec3::new(8.0, f64::from(crate::chunk::MIN_Y + 15), -2.0);
-        let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
-        let view = crate::camera::view_matrix(0.0, -60.0);
-        let frustum = Frustum {
-            planes: super::super::frustum(projection * view),
-        };
-
-        // Tight bounds culls the section whose geometry is entirely outside the frustum
-        let mut out = Vec::new();
-        r.visible(camera, 4, &frustum, |_| true, |_, _| false, &mut out);
-        assert!(
-            out.is_empty(),
-            "tight bounds should cull section whose geometry is below frustum"
-        );
-
-        // With fallback 16x16x16 bounds, the section intersects the frustum and is visible
-        r.insert_with_bounds(key, (), None);
-        out.clear();
-        r.visible(camera, 4, &frustum, |_| true, |_, _| false, &mut out);
-        assert_eq!(
-            out.len(),
-            1,
-            "full 16x16x16 bounds intersect frustum and are accepted"
-        );
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn tight_bounds_benchmark() {
-        use std::time::Instant;
-
-        let mut r_fallback = Resident::default();
-        let mut r_tight = Resident::default();
-
-        let radius = 16;
-        for x in -radius..=radius {
-            for z in -radius..=radius {
-                // Section 0..4: underground rock
-                for y in 0..4 {
-                    r_fallback.insert((x, y, z), ());
-                    r_tight.insert_with_bounds((x, y, z), (), None);
-                }
-                // Section 4: surface terrain with grass / hills (e.g. Y in [0, 4] or [0, 6])
-                let height = 2.0 + (((x * 3 + z * 5).rem_euclid(5)) as f32) * 1.5;
-                let surface_bounds =
-                    Some([Vec3::new(0.0, 0.0, 0.0), Vec3::new(16.0, height, 16.0)]);
-                r_fallback.insert((x, 4, z), ());
-                r_tight.insert_with_bounds((x, 4, z), (), surface_bounds);
-            }
-        }
-
-        println!("\n=== Tight Bounds Culling Benchmark ===");
-        println!("Total Resident Sections: {}", r_tight.len());
-
-        let test_views = [
-            ("Looking level across terrain (pitch 0°)", 0.0, 0.0),
-            ("Looking slightly up (pitch -15°)", 45.0, -15.0),
-            ("Looking up towards sky (pitch -35°)", 90.0, -35.0),
-            ("Looking down at ground (pitch 25°)", 180.0, 25.0),
-            ("Diagonal view (yaw 135°, pitch -10°)", 135.0, -10.0),
-        ];
-
-        let camera = DVec3::new(8.0, f64::from(crate::chunk::MIN_Y + 4 * 16 + 10), 8.0);
-        let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
-
-        for (desc, yaw, pitch) in test_views {
-            let view = crate::camera::view_matrix(yaw, pitch);
-            let frustum = Frustum {
-                planes: super::super::frustum(projection * view),
-            };
-
-            let mut out_fallback = Vec::new();
-            let mut out_tight = Vec::new();
-
-            r_fallback.visible(
-                camera,
-                radius,
-                &frustum,
-                |_| true,
-                |_, _| false,
-                &mut out_fallback,
-            );
-            r_tight.visible(
-                camera,
-                radius,
-                &frustum,
-                |_| true,
-                |_, _| false,
-                &mut out_tight,
-            );
-
-            let culled_extra = out_fallback.len().saturating_sub(out_tight.len());
-            let pct_saved = if !out_fallback.is_empty() {
-                (culled_extra as f64 / out_fallback.len() as f64) * 100.0
-            } else {
-                0.0
-            };
-
-            // Timing over 1,000 passes
-            let iters = 1_000;
-            let t0 = Instant::now();
-            for _ in 0..iters {
-                out_fallback.clear();
-                r_fallback.visible(
-                    camera,
-                    radius,
-                    &frustum,
-                    |_| true,
-                    |_, _| false,
-                    &mut out_fallback,
-                );
-            }
-            let dur_fallback = t0.elapsed();
-
-            let t1 = Instant::now();
-            for _ in 0..iters {
-                out_tight.clear();
-                r_tight.visible(
-                    camera,
-                    radius,
-                    &frustum,
-                    |_| true,
-                    |_, _| false,
-                    &mut out_tight,
-                );
-            }
-            let dur_tight = t1.elapsed();
-
-            println!(
-                "{desc}\n  Fallback 16x16: {} sections | {:?}\n  Tight Bounds:   {} sections | {:?}\n  Reduction:      -{} sections ({:.1}% culled)\n",
-                out_fallback.len(),
-                dur_fallback / iters,
-                out_tight.len(),
-                dur_tight / iters,
-                culled_extra,
-                pct_saved
-            );
-        }
-    }
-}
+#[path = "resident_tests.rs"]
+mod tests;

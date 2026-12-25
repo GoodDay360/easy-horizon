@@ -29,9 +29,9 @@ The placement type is `SpawnPlacements.isSpawnPositionOk`'s first check, and the
 
 ## Walking every entity in a level
 
-`host.level_all_entities(level)` returns the authoritative level's available
+`level.all_entities(host)` returns the authoritative level's available
 `EntityRef`s without an AABB filter, including spectator players. Unlike
-`level_entities_in`, it does not append the dragon's parts: vanilla's
+`level.entities_in`, it does not append the dragon's parts: vanilla's
 `ServerLevel.getAllEntities` iterates the entity lookup, not multipart hit boxes.
 A remote client, stale handle or parked level returns `None`, never a partial
 client-side list. Outside a scoped hook query, an unavailable lookup member makes the query return `None`.
@@ -136,7 +136,7 @@ read it, change it, set it or clear it, and finalization reads what is left. Eac
 Chunk generation shares group data inside the generator, outside this hook. A group you set affects
 only this mob's finalization.
 
-See [the `finalize_spawn` contract](https://gitlab.com/horizon-rust/horizon/-/blob/main/crates/horizon-mod-vocab/src/hooks/finalize_spawn.rs) for the spawn sites that fire the hook.
+See [the `finalize_spawn` contract](https://github.com/horizon-rust/horizon/blob/main/crates/horizon-mod-vocab/src/hooks/finalize_spawn.rs) for the spawn sites that fire the hook.
 
 ## Changing how large a spawn group grows
 
@@ -197,18 +197,38 @@ fn custom_spawner_tick(&self, host: &mut dyn mod_api::ServerHost, event: &mut mo
 }
 ```
 
-Every mod is asked about every key, so a mod ignores keys it does not own. See [the custom spawner contracts](https://gitlab.com/horizon-rust/horizon/-/blob/main/crates/horizon-mod-vocab/src/hooks/custom_spawners.rs).
+Every mod is asked about every key, so a mod ignores keys it does not own. See [the custom spawner contracts](https://github.com/horizon-rust/horizon/blob/main/crates/horizon-mod-vocab/src/hooks/custom_spawners.rs).
 
 ## Spawning from a level
 
 `LevelRef::spawn_mob(host, kind, pos, reason)` is `EntityType.spawn`: the mob is made as any of its type is, Parts, attachments and `entity_constructing` included, then `finalize_spawn` and `finalizeSpawn` run with `reason`, and it joins the level (`entity_join_level`; inside a transaction, at its root commit), not persistent. It returns the mob's handle, or `None` with nothing spawned: a kind that isn't a mob, a position that isn't finite, outside `Level.isInSpawnableBounds` or in an unloaded chunk, a level not in place, a client, or a mod that cancelled the spawn or kept the mob out.
 Inside a transaction the join waits for the root commit, so a spawn a mod then keeps out still returns a handle, which reads stale from the commit on. The level's spawn limits, flags and spawn rules don't apply, as they don't to `/summon`. Items, experience and block drops have their own calls (`spawn_item`, `award_experience`, `pop_resource`), and any other entity `summon`. One `award_experience` call awards at most 1,000,000 points (about 400 orbs); a larger amount is cut to that, so give more in several calls.
 
+`LevelRef::spawn_entity(host, kind, pos, &spawn)` spawns an entity from an `EntitySpawn`: start from `EntitySpawn::new(body)` and set `velocity` (blocks per tick, zero by default) and `rotation` (yaw and pitch in degrees; `None` keeps the type's own). The `SpawnBody` names the family, and a kind of another family answers `None`:
+
+- `SpawnBody::General` spawns a general entity type a mod declared with `Registrar::declare_general_entity`, as a Java mod's `new Entity(type, level)`, `setPos` and `Level.addFreshEntity` do: a new random UUID, the spawn's velocity and rotation (yaw and pitch 0 for `None`), and no payload bytes at the type's declared payload version. It is constructed (`entity_constructing`), joins the level (`entity_join_level`, not loaded from disk; inside a transaction, at its root commit) and ticks through its parts' `general_entity_tick` from the level's next entity pass; a `Save` type saves with its chunk. The velocity is stored, not applied: as with a Java `Entity` subclass whose `tick` never calls `move`, the entity stays where it spawned unless its own tick moves it. Its own state goes into attachments on the returned handle, in the same call or transaction: there is no separate call that hands it payload bytes. It works from `server_tick`, a command and an `EntityPart`'s own tick.
+- `SpawnBody::Living { reason }` is `spawn_mob` with that reason, and the velocity and rotation are then set on the mob.
+- `SpawnBody::Thrown { item }` is not backed by Horizon yet: it always answers `None` with nothing spawned.
+
+It returns the entity's handle, or `None` with nothing spawned: a kind not of the body's family (vanilla kinds and mobs are not `General`), an `owner` (no family spawned this way keeps one yet), a velocity or rotation that isn't finite, a position that isn't finite, outside `Level.isInSpawnableBounds` or in an unloaded chunk, a level not in place, a client, a `finalize_spawn` that cancelled a mob, or a mod that kept the entity out.
+
+```rust,ignore
+fn server_tick(&self, host: &mut dyn mod_api::ServerHost, _: &mut mod_api::ServerTickEvent<'_>) {
+    let Some(level) = host.level("minecraft:overworld") else { return };
+    let mut spawn = mod_api::EntitySpawn::new(mod_api::SpawnBody::General);
+    spawn.velocity = [0.0, 0.1, 0.0];
+    if let Some(hull) = level.spawn_entity(host, "mymod:hull", [8.5, 70.0, 8.5], &spawn) {
+        // the hull's block set, kept in the mod's own attachment
+        let _ = HULL_BLOCKS.set(host, mod_api::Holder::Entity(hull.id()), blocks());
+    }
+}
+```
+
 A level's natural spawning (`NaturalSpawner.spawnForChunk`) also has a policy a mod can change:
 
-- `spawn_limits(host)` and `set_spawn_limits(host, limits)`: a `SpawnLimits` with each spawning category's `getMaxInstancesPerChunk`, `SpawnLimits::VANILLA` (70 monsters, 10 creatures, 15 ambient, 5 axolotls, underground water and water creatures each, 20 water ambient) until a mod sets others. A limit caps the category twice, as vanilla's does: over the level, under `limit * spawnable chunks / 289`, and around each player near the chunk, under `limit`. A limit of 0 stops the category.
+- `spawn_limits(host)`, `set_spawn_limits(host, limits)` and `set_spawn_limit(host, category, limit)`: a `SpawnLimits` with each spawning category's `getMaxInstancesPerChunk`, starting from `SpawnLimits::VANILLA` (70 monsters, 10 creatures, 15 ambient, 5 axolotls, underground water and water creatures each, 20 water ambient) or a dedicated server's `[entities.spawn_limits]` in `server.toml` until a mod sets others. Calling `set_spawn_limit` updates one category while keeping the rest; calling `set_spawn_limits` replaces the whole struct (so `..SpawnLimits::VANILLA` overwrites any `server.toml` overrides). A limit caps the category twice, as vanilla's does: over the level, under `limit * spawnable chunks / 289`, and around each player near the chunk, under `limit`. A limit of 0 stops the category.
 - `spawn_flags(host)` and `set_spawn_flags(host, flags)`: a `SpawnFlags` with `monsters` and `friendlies`, both on until a mod turns one off. Off keeps that side out of the level's natural spawning; neither turns monsters on against the `spawn_monsters` rule or anything on with `spawn_mobs` off.
-- `can_spawn_entities_in_chunk(host, [x, z])`: `ServerLevel.canSpawnEntitiesInChunk`, the question natural spawning asks of a spawn position outside the chunk it started in. Horizon's spawner answers it as "the chunk is loaded", and so does this call.
+- `can_spawn_entities_in_chunk(host, [x, z])`: `ServerLevel.canSpawnEntitiesInChunk`, the question natural spawning asks of a spawn position outside the chunk it started in. Horizon's spawner answers it as "the chunk is loaded and wholly inside the level's world border", and so does this call.
 
 ```rust,ignore
 fn level_load(&self, host: &mut dyn mod_api::ServerHost, event: &mut mod_api::LevelLoadEvent<'_>) {

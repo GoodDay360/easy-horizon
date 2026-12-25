@@ -16,10 +16,13 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 impl Game<'_> {
-    /// A proxy's `player-*` request; the reply is one JSON line, `{"ok": true, ...}` or
-    /// `{"error": "..."}`. Each request writes one line to the log with what became of it
+    /// A player control request returns one JSON line, `{"ok": true, ...}` or
+    /// `{"error": "..."}`. Each proxy transfer writes one line to the log with what became of it
     /// (`arrivals::request_log`): a hand-over that failed leaves a trace.
     pub(super) fn player_request(&mut self, verb: &str, args: &str) -> Value {
+        if verb == "view-center" {
+            return self.control_view_center(args);
+        }
         // The name is read before the request runs: a release or a drop takes the player away.
         let name = args
             .split_whitespace()
@@ -40,6 +43,43 @@ impl Game<'_> {
         reply
     }
 
+    /// Controls targeting a player a region holds are sent to that region as a task it runs at
+    /// its next tick, between two of its ticks as here, and answered from there. False when this game answers.
+    pub(super) fn forward_player_request(
+        &mut self,
+        verb: &str,
+        args: &str,
+        reply: &std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        if !matches!(verb, "player-export" | "player-release" | "view-center") {
+            return false;
+        }
+        let Some(uuid) = args
+            .split_whitespace()
+            .next()
+            .and_then(arrivals::parse_uuid)
+        else {
+            return false;
+        };
+        if !self.away_player(uuid) {
+            return false;
+        }
+        let (verb, args) = (verb.to_owned(), args.to_owned());
+        let (reply, gone) = (reply.clone(), reply.clone());
+        self.regions.tasks.entity(
+            uuid,
+            move |owner| {
+                let answer = owner.player_request(&verb, &args);
+                let _ = reply.send(answer.to_string());
+            },
+            Some(Box::new(move |_| {
+                let _ = gone.send(json!({ "error": "the player is not here" }).to_string());
+            })),
+            self.regions.abandoned.as_deref(),
+        );
+        true
+    }
+
     /// Once a stop has begun (`/stop` from the console, a player or the control endpoint, or a stop
     /// signal), the transfers know it before the next request is answered: what would bring a player
     /// in is refused from then on, and the ways out stay open (`arrivals::Transfers::stopping`).
@@ -55,16 +95,43 @@ impl Game<'_> {
     /// (`arrivals::StopWait`), every login refused, the server ticking on. A second `stop` ends the
     /// wait; a second signal ends the process (`horizon_threads::catch_stop_signals`).
     pub(super) fn stop_now(&mut self, state: &super::ServerState) -> bool {
-        let asked = std::mem::take(&mut state.lists.lock().unwrap().stop);
+        // A panic on another thread ends the process once this run has saved
+        // (`dedicated::EmergencyStop`): no transfer wait holds it back.
+        if self.stopped_by_a_crash() {
+            return true;
+        }
+        let mut asked = std::mem::take(&mut state.lists.lock().unwrap().stop);
+        let waiting = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.transfers.as_ref())
+            .is_some_and(|t| t.stop_wait.is_some());
+        if !asked
+            && !waiting
+            && horizon_threads::stop_requests() == 0
+            && let Some(host) = &self.lan
+        {
+            match host.hub.restart_due(Instant::now()) {
+                Ok(true) => {
+                    let reply = super::request_restart(super::supervised(), &mut asked);
+                    self.console_reply(reply);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    super::log("ERROR", &format!("Restart cancelled: {error}"));
+                    host.hub.system_message(horizon_protocol::text::literal(
+                        &horizon_client::lang::get("horizon.commands.restart.cancelled"),
+                    ));
+                }
+            }
+        }
         let stop = asked || horizon_threads::stop_requests() > 0;
         let Some(host) = self.lan.as_mut() else {
             return stop;
         };
-        let waiting = host
-            .hub
-            .transfers
-            .as_ref()
-            .is_some_and(|t| t.stop_wait.is_some());
+        if stop {
+            host.hub.cancel_restart();
+        }
         if !stop && !waiting {
             return false;
         }
@@ -314,15 +381,26 @@ impl Game<'_> {
         let host = self.lan.as_mut().expect("server host is present");
         let i = host.hub.imported_arrival(uuid, id)?;
         let g = host.hub.guests.take_for_save(i);
+        let provenance = host.hub.provenance_on();
         let written =
-            horizon_client::lan::playerdata::save_now(&g, &self.world_root).and_then(|()| {
-                self.write_arrival_records(self.lan.as_ref().expect("server host is present"), &g)
-            });
-        let name = g.name.clone();
+            horizon_client::lan::playerdata::save_now_disk(&g, &self.world_root, provenance)
+                .and_then(|()| {
+                    self.write_arrival_records(
+                        self.lan.as_ref().expect("server host is present"),
+                        &g,
+                    )
+                });
         let host = self.lan.as_mut().expect("server host is present");
-        host.hub.guests.insert(i, g);
-        written?;
-        let announced = host.hub.confirm_arrival(uuid, id)?;
+        let (name, announced) = finish_arrival(&mut host.hub, i, g, id, written)?;
+        if let Some(conn) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
+            .map(|g| g.conn)
+        {
+            self.keep_player_spawn_loaded(conn);
+            self.send_held_initial_tree(conn);
+        }
         let directory = horizon_client::lan::playerdata::directory(&self.world_root);
         self.native_player_save_to_file(uuid, &name, &directory);
         self.arrival_placed(uuid, &name, announced);
@@ -332,7 +410,7 @@ impl Game<'_> {
     /// What the game does once a held player is placed: the log's lines, and the mods' "logged
     /// in" (`native_player_logged_in`), which a held login did not send, so a placed arrival
     /// is heard of as any login and its leaving later is not the mods' first word of it.
-    fn arrival_placed(&mut self, uuid: u128, name: &str, announced: bool) {
+    pub(super) fn arrival_placed(&mut self, uuid: u128, name: &str, announced: bool) {
         super::log("INFO", &arrivals::placed_line(name));
         if announced {
             super::log("INFO", &format!("System chat: {name} joined the game"));
@@ -361,11 +439,12 @@ impl Game<'_> {
         // The menu closes in the player's own level, as when it leaves (`game/network/lan/mod.rs`'s close of
         // every guest): a chest's lid, a villager's trade and a dropped cursor stack belong there.
         let back = self.dim;
-        let level = Dim::from_id(&host.hub.guests[i].dimension);
+        let level = Dim::from_name(host.hub.guests[i].dimension);
         if let Err(e) = self.enter_level(level) {
             return json!({ "error": format!("the player's level could not be opened: {e}") });
         }
-        // Nothing is sent to the client by this: it is for a player who is leaving.
+        // Nothing is sent to the client by this: it is for a player who is leaving. A dead
+        // player's stacks drop where it died instead of going with it (`lan_place_back`).
         self.guest_close_all(conn);
         // The inventory's own 2x2 grid too (`InventoryMenu.removed`): `guest_close_all` empties it
         // only with a real `ContainerClose(0)`, and a frozen client's is dropped. Its items are
@@ -390,7 +469,7 @@ impl Game<'_> {
         } else {
             host.hub.guests[i]
                 .advancements
-                .to_json(&self.adv.tree, horizon_world::DATA_VERSION)
+                .to_json(&self.adv.tree, horizon_world::WORLD_DATA_VERSION)
         };
         let stats = host
             .play
@@ -406,3 +485,22 @@ impl Game<'_> {
         }
     }
 }
+
+/// Restore the held guest even on a failed write so the proxy can retry.
+fn finish_arrival(
+    hub: &mut horizon_client::lan::hub::Hub,
+    index: usize,
+    guest: horizon_client::lan::guest::Guest,
+    id: u128,
+    written: Result<(), String>,
+) -> Result<(String, bool), String> {
+    let uuid = guest.uuid;
+    let name = guest.name.clone();
+    hub.guests.insert(index, guest);
+    written?;
+    let announced = hub.confirm_arrival(uuid, id)?;
+    Ok((name, announced))
+}
+
+#[cfg(test)]
+mod crash_save_tests;

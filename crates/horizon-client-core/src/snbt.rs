@@ -2,9 +2,9 @@
 //! `TextComponentTagVisitor` (the coloured form commands print).
 use crate::text::{self, Style, Text};
 use horizon_core::java_number::{double_to_string, float_to_string};
-use horizon_core::nbt::Tag;
-use horizon_world::snbt_text::string_of;
+use horizon_core::nbt::{JavaString, Tag};
 pub use horizon_world::snbt_text::{quote_and_escape, to_snbt};
+use horizon_world::snbt_text::{quote_java_string, string_of};
 
 // ---- the coloured form -----------------------------------------------------
 
@@ -45,8 +45,9 @@ impl Pretty {
             self.lit(suffix, Some(text::RED));
         }
     }
-    fn quoted(&mut self, input: &str, color: u32) {
-        let q = quote_and_escape(input);
+    /// `TextComponentTagVisitor.visitString` and `handleEscapePretty`.
+    fn quoted(&mut self, input: &JavaString, color: u32) {
+        let q = quote_java_string(input);
         let (open, inner) = (&q[..1], &q[1..q.len() - 1]);
         self.lit(open, None);
         self.lit(inner, Some(color));
@@ -84,6 +85,7 @@ impl Pretty {
         self.depth -= 1;
         self.piston = previous;
     }
+    /// `TextComponentTagVisitor.visit`: the styled form used by commands.
     fn visit(&mut self, tag: &Tag) {
         match tag {
             Tag::End => {}
@@ -93,7 +95,7 @@ impl Pretty {
             Tag::Long(v) => self.number(&v.to_string(), "L"),
             Tag::Float(v) => self.number(&float_to_string(f32::from_bits(*v)), "f"),
             Tag::Double(v) => self.number(&double_to_string(f64::from_bits(*v)), "d"),
-            Tag::String(s) => self.quoted(&string_of(s), text::GREEN),
+            Tag::String(s) => self.quoted(s, text::GREEN),
             Tag::ByteArray(a) => {
                 let v: Vec<i8> = a.iter().map(|b| *b as i8).collect();
                 self.array("B", &v, "b");
@@ -153,6 +155,7 @@ impl Pretty {
             self.lit("]", None);
         }
     }
+    /// `TextComponentTagVisitor.visitCompound`: print fields with styled keys and separators.
     fn compound(&mut self, c: &horizon_core::nbt::Compound) {
         if c.is_empty() {
             self.lit("{", None);
@@ -187,7 +190,7 @@ impl Pretty {
                 {
                     self.lit(&key, Some(text::AQUA));
                 } else {
-                    self.quoted(&key, text::AQUA);
+                    self.quoted(k, text::AQUA);
                 }
                 self.lit(":", None);
                 self.lit(" ", None);
@@ -216,9 +219,9 @@ fn hash_bucket(len: usize, key: &horizon_core::nbt::JavaString) -> usize {
     while len > capacity * 3 / 4 {
         capacity *= 2;
     }
-    let h = string_of(key)
-        .encode_utf16()
-        .fold(0u32, |h, ch| h.wrapping_mul(31).wrapping_add(u32::from(ch)));
+    let h = key.0.iter().fold(0u32, |h, &ch| {
+        h.wrapping_mul(31).wrapping_add(u32::from(ch))
+    });
     ((h ^ (h >> 16)) as usize) & (capacity - 1)
 }
 fn piston_hash_order(
@@ -287,7 +290,7 @@ pub fn java_hash_order(
         "id",
         "count",
         "components",
-        // Entity.saveWithoutId.
+        // Entity.saveWithoutId (before addAdditionalSaveData).
         "Pos",
         "Motion",
         "Rotation",
@@ -297,6 +300,7 @@ pub fn java_hash_order(
         "OnGround",
         "Invulnerable",
         "PortalCooldown",
+        "invulnerable_time",
         "UUID",
         "CustomName",
         "CustomNameVisible",
@@ -307,7 +311,6 @@ pub fn java_hash_order(
         "HasVisualFire",
         "Tags",
         "data",
-        "Passengers",
         // LivingEntity.addAdditionalSaveData.
         "Health",
         "HurtTime",
@@ -326,8 +329,51 @@ pub fn java_hash_order(
         "ticks_since_last_hurt_by_mob",
         "equipment",
         "locator_bar_icon",
-        // ArmorStand.
+        // Mob.addAdditionalSaveData.
+        "CanPickUpLoot",
+        "PersistenceRequired",
+        "drop_chances",
+        "leash",
+        "home_radius",
+        "home_pos",
+        "LeftHanded",
+        "DeathLootTable",
+        "DeathLootTableSeed",
+        "NoAI",
+        // AgeableMob / Animal / TamableAnimal / NeutralMob.
+        "Age",
+        "ForcedAge",
+        "AgeLocked",
+        "InLove",
+        "LoveCause",
+        // ItemEntity (Health and Age above) and EvokerFangs (before Owner).
+        "PickupDelay",
+        "Thrower",
+        "Warmup",
+        // Shared by TamableAnimal, ItemEntity, Projectile and EvokerFangs.
+        "Owner",
+        "Sitting",
+        "anger_end_time",
+        "angry_at",
+        // Projectile / AbstractHurtingProjectile.
+        "LeftOwner",
+        "HasBeenShot",
+        "can_break",
+        "acceleration_power",
+        // Painting / BlockAttachedEntity / ItemFrame (before ArmorStand Invisible).
+        "facing",
+        "block_pos",
+        "variant",
+        "Item",
+        "ItemRotation",
+        "ItemDropChance",
+        "Facing",
+        // LargeFireball / WitherSkull.
+        "ExplosionPower",
+        "dangerous",
+        // ArmorStand (Invisible also in ItemFrame).
         "Invisible",
+        "Fixed",
         "Small",
         "ShowArms",
         "DisabledSlots",
@@ -342,12 +388,81 @@ pub fn java_hash_order(
         "immovable",
         "description",
         "hide_description",
-        // Interaction.addAdditionalSaveData.
+        // Display / Interaction.
+        "transformation",
+        "billboard",
+        "interpolation_duration",
+        "teleport_duration",
+        "view_range",
+        "shadow_radius",
+        "shadow_strength",
         "width",
         "height",
+        "glow_color_override",
+        "brightness",
         "attack",
         "interaction",
         "response",
+        // Zombie / Creeper.
+        "IsBaby",
+        "CanBreakDoors",
+        "InWaterTime",
+        "DrownedConversionTime",
+        "powered",
+        "Fuse",
+        "ExplosionRadius",
+        "ignited",
+        // ExperienceOrb (Health and Age above).
+        "Value",
+        "Count",
+        // PrimedTnt / MinecartTNT.
+        "fuse",
+        "block_state",
+        "explosion_power",
+        "explosion_speed_factor",
+        "owner",
+        // FallingBlockEntity.
+        "BlockState",
+        "Time",
+        "DropItem",
+        "HurtEntities",
+        "FallHurtAmount",
+        "FallHurtMax",
+        "TileEntityData",
+        "CancelDrop",
+        // AbstractArrow / ThrownTrident / OminousItemSpawner.
+        "life",
+        "inBlockState",
+        "shake",
+        "inGround",
+        "pickup",
+        "damage",
+        "crit",
+        "PierceLevel",
+        "SoundEvent",
+        "item",
+        "weapon",
+        "DealtDamage",
+        "spawn_item_after_ticks",
+        // FireworkRocketEntity.
+        "Life",
+        "LifeTime",
+        "FireworksItem",
+        "ShotAtAngle",
+        // ShulkerBullet.
+        "Target",
+        "Dir",
+        "Steps",
+        "TXD",
+        "TYD",
+        "TZD",
+        // AbstractMinecart.
+        "DisplayState",
+        "DisplayOffset",
+        "FlippedRotation",
+        "HasTicked",
+        // Entity.saveWithoutId (written after addAdditionalSaveData).
+        "Passengers",
     ];
     // BlockEntity.saveMetadata writes the position after the entity's data.
     const AFTER: &[&str] = &["x", "y", "z"];
@@ -589,6 +704,19 @@ mod tests {
         assert_eq!(double_to_string(f64::NAN), "NaN");
     }
     #[test]
+    fn command_text_keeps_opaque_keys_distinct_from_replacements_and_literal_escapes() {
+        let tag = parse_snbt(
+            r#"{"\uD800":"\uDC00","\uD801":{n:42s},"\uFFFD":2b,"\\uD800":"\\uDC00","\uD83D\uDE00":3L}"#,
+        )
+        .unwrap()
+        .0;
+        for text in [pretty(&tag).plain(), to_snbt(&tag)] {
+            assert!(text.contains('\u{1f600}'));
+            assert_eq!(parse_snbt(&text).unwrap().0, tag, "{text}");
+        }
+    }
+
+    #[test]
     fn pretty_form_is_coloured_without_changing_text() {
         let tag = parse_snbt("{Pos:[1.5d,2.0d],id:\"minecraft:pig\",n:3b}")
             .unwrap()
@@ -606,6 +734,43 @@ mod tests {
         let long = parse_snbt("{l:[{a:1},{b:2}]}").unwrap().0;
         assert_eq!(pretty(&long).plain(), "{l: [{a: 1}, {b: 2}]}");
     }
+    #[test]
+    fn mob_compound_orders_entity_living_mob_subclass_and_extra_fields() {
+        // At table capacity 32 (13..=24 entries):
+        // - bucket 15: `invulnerable_time` (Entity) before `TicksFrozen` (Entity)
+        // - bucket 26: `attributes` (LivingEntity) before `PersistenceRequired` (Mob)
+        //   before `DeathLootTable` (Mob)
+        // - bucket 12: `PortalCooldown` (Entity) before `AbsorptionAmount` (LivingEntity)
+        //   before `NoAI` (Mob) before `InWaterTime` (Zombie) before retained extra `Extra_v`
+        let tag = parse_snbt(
+            r#"{AbsorptionAmount:0.0f,Air:300s,Brain:{memories:{}},DeathLootTable:"minecraft:entities/zombie",DeathTime:0s,Extra_v:1b,FallFlying:0b,Fire:0s,Health:20.0f,HurtTime:0s,InWaterTime:5,Invulnerable:0b,Motion:[0.0d,0.0d,0.0d],NoAI:1b,OnGround:1b,PersistenceRequired:1b,PortalCooldown:0,Pos:[0.5d,64.0d,0.5d],Rotation:[0.0f,0.0f],TicksFrozen:10,UUID:[I;1,2,3,4],attributes:[],invulnerable_time:4}"#,
+        )
+        .unwrap()
+        .0;
+        let rendered = pretty(&tag).plain();
+        let pos = |needle: &str| {
+            rendered
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in: {rendered}"))
+        };
+        assert!(
+            pos("invulnerable_time:") < pos("TicksFrozen:"),
+            "expected `invulnerable_time` before `TicksFrozen` in bucket 15, got: {rendered}"
+        );
+        assert!(
+            pos("attributes:") < pos("PersistenceRequired:")
+                && pos("PersistenceRequired:") < pos("DeathLootTable:"),
+            "expected `attributes` -> `PersistenceRequired` -> `DeathLootTable` in bucket 26, got: {rendered}"
+        );
+        assert!(
+            pos("PortalCooldown:") < pos("AbsorptionAmount:")
+                && pos("AbsorptionAmount:") < pos("NoAI:")
+                && pos("NoAI:") < pos("InWaterTime:")
+                && pos("InWaterTime:") < pos("Extra_v:"),
+            "expected Entity -> LivingEntity -> Mob -> Zombie -> extra order in bucket 12, got: {rendered}"
+        );
+    }
+
     #[test]
     fn block_entity_metadata_follows_its_fields() {
         // A conduit's `/data get block`, as vanilla 26.3 printed it: `Target`

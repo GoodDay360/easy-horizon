@@ -93,7 +93,7 @@ def settle(server, names, targets):
 
 
 def final_state(server):
-    """What the players ended with: their data and scores, which the digest does not hash."""
+    """What the players ended with: their full NBT data and scores beside the per-tick `players` digest group."""
     lines = []
     for name in PLAYERS:
         for path in STATE_PATHS:
@@ -127,15 +127,18 @@ def by_dimension(digest):
 
 
 def compare(a, b):
-    """The digest compare for each dimension, and the players' final data: exit code 0 only if all are identical."""
+    """Compare stepped ticks by dimension and the players' final data. Require a stepped comparison to pass."""
     status = 0
+    compared_stepped_level = False
     with tempfile.TemporaryDirectory() as tmp:
         left, right = by_dimension(a / 'digest.txt'), by_dimension(b / 'digest.txt')
         for dim in sorted(left.keys() | right.keys()):
             print(f'== {dim}', flush=True)
             paths = []
             for side, parts in (('a', left), ('b', right)):
-                path = Path(tmp) / f'{side}-{dim.replace(":", "_")}.txt'
+                # Dimension identifiers can contain '/', which is not a filename.
+                # Each level is compared synchronously, so reuse two scratch paths.
+                path = Path(tmp) / f'{side}.txt'
                 path.write_text(parts.get(dim, ''))
                 paths.append(path)
             if dim not in left or dim not in right:
@@ -145,7 +148,11 @@ def compare(a, b):
             if ' run=1 ' not in left[dim] and ' run=1 ' not in right[dim]:
                 print('no stepped tick digested in this level (frozen ticks only)')
                 continue
+            compared_stepped_level = True
             status |= subprocess.run([sys.executable, Path(__file__).with_name('state_digest_compare.py'), *paths]).returncode
+    if not compared_stepped_level:
+        print('no stepped ticks were compared')
+        status = 1
     same = (a / 'players.txt').read_text() == (b / 'players.txt').read_text()
     print('== players\n' + ('identical' if same else 'DIFFERENT'))
     return status or (0 if same else 1)

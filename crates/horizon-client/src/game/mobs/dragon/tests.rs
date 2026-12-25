@@ -1,37 +1,82 @@
 use super::*;
+use horizon_client::projectiles::ProjectileKind;
 
-/// Vanilla 26.3's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
+#[test]
+#[ignore = "daily"]
+fn vanished_staff_are_excluded_from_the_arena_ticket() {
+    use horizon_client::lan::guest::SPECTATOR;
+    use mod_api::{PermissionNode, PermissionValueType};
+
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.guests.remove(1);
+        hub.update_guest(12, |g| g.loaded = true).unwrap();
+        let node = PermissionNode::new("staff-tools.vanish.see", PermissionValueType::Boolean);
+        hub.set_node_hidden(12, Some(node));
+        game.update_chunk_tickets();
+        assert!(!game.fight_has_players());
+        assert!(game.fight_players().is_empty());
+        assert!(!game.tickets.levels().entity_ticking(0, 0));
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(12, |g| g.game_mode = SPECTATOR)
+            .unwrap();
+        game.update_chunk_tickets();
+        assert!(!game.fight_has_players());
+        assert!(!game.tickets.levels().entity_ticking(0, 0));
+        let other = PermissionNode::new("other.vanish.see", PermissionValueType::Boolean);
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .set_node_hidden(12, Some(other));
+        game.update_chunk_tickets();
+        assert!(game.fight_has_players());
+        assert!(game.tickets.levels().entity_ticking(0, 0));
+    });
+}
+
+#[test]
+fn strafe_fireball_uses_the_float_dot_at_the_edge_of_its_arc() {
+    // At 9.5 degrees the biased angle rounds to 9.99999F, not 10.
+    assert!(within_strafe_angle(0.0, 0.16734260908141957, -1.0));
+    assert!(!within_strafe_angle(0.0, 0.1673427885018913, -1.0));
+}
+
+/// Vanilla's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
 /// float angle to `Mth.cos`/`Mth.sin`, which index a 65,536-entry table of
 /// f32 sines rather than calling `cosf`. Each pair is the `x`/`z` vanilla
-/// floors out of that table; the comment on a line shows what
-/// `f32::cos`/`f32::sin` gives there instead, one block off along an axis.
+/// floors out of that table (computed on the 26.4 client jar, whose `Mth`
+/// rounds to the nearest table entry).
 #[test]
 fn dragon_path_nodes_match_the_vanilla_sine_table() {
     let expected = [
-        (60, 0),  // cosf: (60, -1)
-        (51, 30), // cosf: (51, 29)
+        (60, 0),
+        (51, 29),
         (29, 51),
         (0, 60),
-        (-31, 51), // cosf: (-30, 51)
-        (-52, 29), // cosf: (-52, 30)
+        (-30, 51),
+        (-52, 29),
         (-60, 0),
-        (-52, -31),
-        (-30, -52), // cosf: (-31, -52)
-        (0, -60),   // cosf: (-1, -60)
+        (-52, -30),
+        (-30, -52),
+        (0, -60),
         (29, -52),
         (51, -30),
-        (40, 0), // cosf: (40, -1)
+        (40, 0),
         (28, 28),
         (0, 40),
         (-29, 28),
         (-40, 0),
         (-29, -29),
-        (0, -40), // cosf: (-1, -40)
+        (0, -40),
         (28, -29),
-        (20, 0), // cosf: (20, -1)
+        (20, 0),
         (0, 20),
         (-20, 0),
-        (0, -20), // cosf: (-1, -20)
+        (0, -20),
     ];
     let got: Vec<(i32, i32)> = (0..24).map(dragon_node_column).collect();
     assert_eq!(got, expected);
@@ -39,7 +84,7 @@ fn dragon_path_nodes_match_the_vanilla_sine_table() {
 
 #[test]
 #[ignore = "daily"]
-fn a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails() {
+fn spawn_egg_dragons_join_independently_and_canceled_spawn_fails() {
     use mod_api::{EntityJoinLevelEvent, Flow, Hooks, ModEntry, ServerHost};
     use std::sync::{
         Arc, Mutex,
@@ -101,8 +146,8 @@ fn a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails() {
             assert_eq!(joins.lock().unwrap().len(), 1, "a join is told only once");
             let dispenser =
                 SpawnSite::Finalizing(horizon_client::mobs::spawn_rules::Reason::Dispenser);
-            assert!(game.spawn_dragon_spawned(at, dispenser).is_none());
-            assert_eq!(joins.lock().unwrap().len(), 1, "no second dragon joins");
+            assert!(game.spawn_dragon_spawned(at, dispenser).is_some());
+            assert_eq!(joins.lock().unwrap().len(), 2, "both dragons join");
 
             game.dragon.discard();
             cancel.store(true, Ordering::Relaxed);
@@ -110,7 +155,10 @@ fn a_spawn_egg_dragon_joins_once_and_a_canceled_spawn_fails() {
             assert!(game.spawn_dragon_spawned(at, dispenser).is_none());
             assert!(game.dragon.is_none(), "a refused dragon never stays loaded");
             game.native_joins_flush(false, 0);
-            assert_eq!(*joins.lock().unwrap(), vec![(id, false), (id + 9, false)]);
+            assert_eq!(
+                *joins.lock().unwrap(),
+                vec![(id, false), (id + 9, false), (id + 18, false)]
+            );
         });
     });
 }
@@ -611,15 +659,14 @@ fn dragon(phase: Phase) -> Dragon {
 fn a_perched_dragons_damage_survives_the_chunk_save() {
     let mut d = dragon(Phase::Flaming { ticks: 0 });
     d.sitting_damage = 12.5;
-    let tag = d.to_nbt([1, 2, 3, 4], None);
+    let mut tag = d.to_nbt([1, 2, 3, 4], None);
     let back = Dragon::from_nbt(&tag, 0).unwrap();
     assert_eq!(back.sitting_damage, 12.5);
     // No key at all reads as no damage accumulated.
-    let mut bare = tag.clone();
-    if let horizon_core::nbt::Tag::Compound(fields) = &mut bare {
+    if let horizon_core::nbt::Tag::Compound(fields) = &mut tag {
         fields.remove(&"sitting_damage_received".into());
     }
-    assert_eq!(Dragon::from_nbt(&bare, 0).unwrap().sitting_damage, 0.0);
+    assert_eq!(Dragon::from_nbt(&tag, 0).unwrap().sitting_damage, 0.0);
 }
 fn flying() -> Phase {
     Phase::Holding {
@@ -805,46 +852,108 @@ fn a_melee_hit_knocks_a_flying_dragon_and_not_a_perched_one() {
     assert_eq!(flying.velocity, pushed);
 }
 
+/// What a damage hook writes to the dragon's own velocity comes before the hit's knockback, as on
+/// a mob, and stays when the hook cancels the hit. A write to anyone else is left to the game.
+#[test]
+fn a_hooks_push_comes_before_the_dragons_knockback() {
+    use horizon_client::health::{
+        DamageContainer, DamageHooks, DamageLevel, HitWrite, Hurting, Victim,
+    };
+    fn push(level: &DamageLevel<'_>, entity: u32, delta: [f64; 3]) {
+        let entity = mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), entity);
+        level.queue_hit_write(HitWrite::Push { entity, delta });
+    }
+    fn incoming(
+        level: DamageLevel<'_>,
+        hurting: Hurting<'_>,
+        _: Victim,
+        _: &mut DamageContainer,
+    ) -> bool {
+        let Hurting::Dragon(id, _) = hurting else {
+            panic!("only a dragon is hurt here");
+        };
+        push(&level, id as u32, [0.5, 0.25, -0.5]);
+        push(&level, 7, [1.0, 0.0, 0.0]);
+        id == 9101
+    }
+    fn post(level: DamageLevel<'_>, _: Hurting<'_>, _: &DamageContainer) {
+        push(&level, 9100, [0.0, 0.0, 2.0]);
+    }
+    let hooks = DamageHooks {
+        incoming: Some(incoming),
+        post: Some(post),
+        ..DamageHooks::NONE
+    };
+    let mut test_level = horizon_client::health::TestLevel::with_hooks(0, hooks);
+    let level = &mut test_level.level();
+    let from = Vec3::new(3.0, 70.0, 4.0);
+    let power = f64::from(0.4_f32);
+    for (id, full, velocity) in [
+        // The first push is halved with the rest and knocked back; the last one is not.
+        (
+            9100,
+            true,
+            Vec3::new(0.75 - 0.6 * power, 0.75, 0.25 - 0.8 * power + 2.0),
+        ),
+        (9101, false, Vec3::new(1.5, 0.75, 0.5)),
+    ] {
+        let mut d = dragon_as(id);
+        d.velocity = Vec3::new(1.0, 0.5, 1.0);
+        assert_eq!(
+            d.hurt_from(level, 0, 9.0, HIT, false, Some(from), false),
+            Hurt::Landed { full }
+        );
+        assert_eq!(d.velocity, velocity);
+        let left = level.take_hit_writes();
+        assert!(
+            matches!(left[..], [HitWrite::Push { entity, .. }] if entity.id() == 7),
+            "{left:?}"
+        );
+    }
+}
+
 #[test]
 fn a_part_refuses_fire() {
     let mut test_level = horizon_client::health::TestLevel::new(0);
     let level = &mut test_level.level();
     // EnderDragonPart.hurtServer: the dragon is fire immune, so a
     // fireball's hit is refused on the head and on the other parts.
-    let large = ProjectileKind::LargeFireball { power: 1 };
     for part in [0, 2] {
         let mut d = dragon(flying());
-        let hurt = d.hurt_part(level, part, 6.0, HIT, DamageKind::Fireball, Some(&large));
+        let hurt = d.hurt_part(level, part, 6.0, HIT, DamageKind::Fireball);
         assert_eq!(hurt, Hurt::Refused);
         assert_eq!(d.health, MAX_HEALTH);
     }
-    let small = ProjectileKind::SmallFireball;
     let mut d = dragon(flying());
-    let hurt = d.hurt_part(level, 0, 5.0, HIT, DamageKind::Fireball, Some(&small));
+    let hurt = d.hurt_part(level, 0, 5.0, HIT, DamageKind::Fireball);
     assert_eq!(hurt, Hurt::Refused);
     assert_eq!(d.health, MAX_HEALTH);
 }
 
+/// 26.4.1 `AbstractDragonSittingPhase.onHurt` goes by `#cannot_hurt_perching_ender_dragon`: arrows,
+/// tridents, thrown things and every wind charge, whoever shot it. A fist still lands.
 #[test]
-fn a_perched_dragon_shrugs_a_players_wind_charge_off() {
+fn a_perched_dragon_shrugs_off_the_damage_types_of_the_tag() {
     let mut test_level = horizon_client::health::TestLevel::new(0);
     let level = &mut test_level.level();
-    // AbstractDragonSittingPhase.onHurt: a direct WindCharge does
-    // nothing, a breeze's BreezeWindCharge is not one.
-    let charge = ProjectileKind::WindCharge;
+    for kind in [
+        DamageKind::Arrow,
+        DamageKind::Trident,
+        DamageKind::Thrown,
+        DamageKind::WindCharge,
+    ] {
+        let mut d = dragon(Phase::Scanning { time: 0 });
+        assert_eq!(d.hurt_part(level, 0, 1.0, HIT, kind), Hurt::Shrugged);
+        assert_eq!(d.health, MAX_HEALTH, "{kind:?}");
+        // In flight each of them lands.
+        let mut d = dragon(flying());
+        let hurt = d.hurt_part(level, 0, 1.0, HIT, kind);
+        assert_eq!(hurt, Hurt::Landed { full: true });
+        assert_eq!(d.health, MAX_HEALTH - 1.0, "{kind:?}");
+    }
     let mut d = dragon(Phase::Scanning { time: 0 });
-    let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&charge));
-    assert_eq!(hurt, Hurt::Shrugged);
-    assert_eq!(d.health, MAX_HEALTH);
-    let breeze = ProjectileKind::BreezeWindCharge;
-    let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&breeze));
+    let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::PlayerAttack);
     assert_eq!(hurt, Hurt::Landed { full: true });
-    assert_eq!(d.health, MAX_HEALTH - 1.0);
-    // In flight the player's charge lands too.
-    let mut d = dragon(flying());
-    let hurt = d.hurt_part(level, 0, 1.0, HIT, DamageKind::WindCharge, Some(&charge));
-    assert_eq!(hurt, Hurt::Landed { full: true });
-    assert_eq!(d.health, MAX_HEALTH - 1.0);
 }
 
 #[test]
@@ -853,21 +962,20 @@ fn only_a_player_owned_wither_skull_takes_the_dragons_health() {
     let level = &mut test_level.level();
     // WitherSkull.onHitEntity: EnderDragon.hurt takes the wither's skull
     // (not a player, not an explosion) but takes no health, even perched.
-    let skull = ProjectileKind::WitherSkull { dangerous: false };
     let wither = super::super::wither::skull_source(Some(Who::Mob(7)), [0.0; 3]);
     assert_eq!((wither.amount, wither.kind), (8.0, DamageKind::WitherSkull));
     let mut d = dragon(Phase::Scanning { time: 0 });
-    let hurt = d.hurt_part(level, 2, wither.amount, None, wither.kind, Some(&skull));
+    let hurt = d.hurt_part(level, 2, wither.amount, None, wither.kind);
     assert_eq!(hurt, Hurt::Landed { full: false });
     assert_eq!(d.health, MAX_HEALTH);
     // A player's skull: 8 on the head, 8 / 4 + 1 on the body.
     let player = super::super::wither::skull_source(Some(Who::Player), [0.0; 3]);
     let mut d = dragon(Phase::Scanning { time: 0 });
-    let hurt = d.hurt_part(level, 0, player.amount, HIT, player.kind, Some(&skull));
+    let hurt = d.hurt_part(level, 0, player.amount, HIT, player.kind);
     assert_eq!(hurt, Hurt::Landed { full: true });
     assert_eq!(d.health, MAX_HEALTH - 8.0);
     let mut d = dragon(flying());
-    d.hurt_part(level, 2, player.amount, HIT, player.kind, Some(&skull));
+    d.hurt_part(level, 2, player.amount, HIT, player.kind);
     assert_eq!(d.health, MAX_HEALTH - 3.0);
 }
 
@@ -1017,7 +1125,6 @@ fn a_hit_that_would_make_the_dragon_take_off_asks_mods_but_dying_is_never_offere
                     None,
                     DamageKind::Generic,
                     DragonHitOrigin {
-                        direct: None,
                         entity_id: None,
                         from: None,
                         invulnerability_checked: false,
@@ -1099,23 +1206,21 @@ fn carry_dragon_dispatches_only_after_phase_and_source_guards() {
     mod_platform::testing::with_mods(mods, || {
         super::super::native_entity_refs::tests::with_game(|game| {
             game.dragon.replace(dragon(Phase::Scanning { time: 0 }));
-            let arrow = ProjectileKind::Trident;
-            let hit = |game: &mut Game<'_>, counts, direct| {
+            let hit = |game: &mut Game<'_>, counts, kind| {
                 game.hurt_dragon_part_at(
                     0,
                     2.0,
                     counts,
                     None,
-                    DamageKind::Generic,
+                    kind,
                     DragonHitOrigin {
-                        direct,
                         entity_id: None,
                         from: None,
                         invulnerability_checked: false,
                     },
                 )
             };
-            assert_eq!(hit(game, true, Some(&arrow)), Hurt::Shrugged);
+            assert_eq!(hit(game, true, DamageKind::Trident), Hurt::Shrugged);
             assert_eq!(heard.load(Ordering::SeqCst), 0);
             game.dragon.replace(dragon(flying()));
             let id = game.dragon.as_ref().unwrap().id;
@@ -1127,9 +1232,12 @@ fn carry_dragon_dispatches_only_after_phase_and_source_guards() {
                 (None, None, None)
             ));
             assert_eq!(heard.load(Ordering::SeqCst), 0);
-            assert!(matches!(hit(game, false, None), Hurt::Landed { .. }));
+            assert!(matches!(
+                hit(game, false, DamageKind::Generic),
+                Hurt::Landed { .. }
+            ));
             assert_eq!(heard.load(Ordering::SeqCst), 0);
-            hit(game, true, None);
+            hit(game, true, DamageKind::Generic);
             assert_eq!(heard.load(Ordering::SeqCst), 1);
         });
     });
@@ -1183,11 +1291,11 @@ fn dragon_part_respects_a_hook_override_of_fire_immunity() {
     let level = &mut test_level.level();
     let mut d = dragon(flying());
     assert_eq!(
-        d.hurt_part_from(level, 0, 4.0, HIT, DamageKind::OnFire, None, None, false),
+        d.hurt_part_from(level, 0, 4.0, HIT, DamageKind::OnFire, None, false),
         Hurt::Refused
     );
     assert_eq!(
-        d.hurt_part_from(level, 0, 4.0, HIT, DamageKind::OnFire, None, None, true),
+        d.hurt_part_from(level, 0, 4.0, HIT, DamageKind::OnFire, None, true),
         Hurt::Landed { full: true }
     );
     assert_eq!(d.health, MAX_HEALTH - 4.0);
@@ -1258,7 +1366,11 @@ fn a_hit_names_the_player_behind_it() {
     };
     let melee = source(DamageKind::PlayerAttack, Some(12), None);
     assert_eq!(melee, ("minecraft:player_attack", 12, 12));
-    let mut arrow = Projectile::new(ProjectileKind::Trident, Vec3::ZERO, None);
+    let mut arrow = Projectile::new(
+        ProjectileKind::Trident { critical: false },
+        Vec3::ZERO,
+        None,
+    );
     arrow.id = 37;
     let shot = source(DamageKind::Arrow, Some(12), Some(arrow.id as i32));
     assert_eq!(shot, ("minecraft:arrow", 12, 37));
@@ -1271,6 +1383,58 @@ fn a_hit_names_the_player_behind_it() {
     assert_eq!(blast, ("minecraft:player_explosion", 12, 0));
     let blast = source(DamageKind::Explosion, None, None);
     assert_eq!(blast, ("minecraft:explosion", 0, 0));
+}
+
+#[test]
+fn deferred_killing_blow_clamps_health_until_handle_killing_blow() {
+    let mut test_level = horizon_client::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    // Flying dragon: deferred killing blow leaves health at 0 without entering Dying,
+    // then handle_killing_blow starts the dying flight at health 1.
+    let mut d = dragon(flying());
+    d.health = 5.0;
+    assert_eq!(
+        d.hurt_part_with(
+            level,
+            0,
+            10.0,
+            HIT,
+            DamageKind::PlayerAttack,
+            None,
+            true,
+            false
+        ),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(d.health, 0.0);
+    d.settle_phases();
+    assert!(!matches!(d.phase, Phase::Dying { .. }));
+    d.handle_killing_blow();
+    d.settle_phases();
+    assert_eq!(d.health, 1.0);
+    assert!(matches!(d.phase, Phase::Dying { .. }));
+
+    // Sitting dragon: handle_killing_blow keeps health at 0 and does not enter Dying.
+    let mut sitting = dragon(Phase::Flaming { ticks: 0 });
+    sitting.health = 5.0;
+    assert_eq!(
+        sitting.hurt_part_with(
+            level,
+            0,
+            10.0,
+            HIT,
+            DamageKind::PlayerAttack,
+            None,
+            true,
+            false,
+        ),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(sitting.health, 0.0);
+    sitting.handle_killing_blow();
+    sitting.settle_phases();
+    assert_eq!(sitting.health, 0.0);
+    assert!(!matches!(sitting.phase, Phase::Dying { .. }));
 }
 
 #[test]
@@ -1455,7 +1619,7 @@ fn the_tracked_dragon_lists_its_data_defaults() {
         let mut dragon = Dragon::new(Vec3::ZERO, 0.0, 0);
         dragon.id = 15;
         game.dragon.replace(dragon);
-        let state = game.lan_dragon_state().unwrap();
+        let state = game.lan_dragon_states(0).next().unwrap();
         assert_eq!(
             state.defaults,
             vec![
@@ -1651,7 +1815,7 @@ fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
             game.summon_with_nbt("minecraft:ender_dragon", [0.5, 100.0, 0.5], nbt)
                 .unwrap();
             game.assign_dragon_and_crystal_ids();
-            let state = game.lan_dragon_state().unwrap();
+            let state = game.lan_dragon_states(0).next().unwrap();
             assert_eq!(
                 state
                     .meta
@@ -1682,6 +1846,8 @@ fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
 #[ignore = "daily"]
 fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
     super::super::native_entity_refs::tests::with_game(|game| {
+        // Only the End's level has a fight for its crystals to report to.
+        game.dim = super::super::Dim::End;
         game.crystals.clear();
         let portal = [
             Vec3::new(3.5, 65.0, 0.5),
@@ -1702,4 +1868,159 @@ fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
         let left: Vec<_> = game.crystals.iter().map(|c| (c.id, c.beam)).collect();
         assert_eq!(left, vec![(9001, beam), (9002, beam), (9003, beam)]);
     });
+}
+/// #11334: a crystal the player destroys carries them into its blast:
+/// `EndCrystal.hurtServer` builds the explosion source from the hit's
+/// causing entity, so a bystander's hurt reads `player_explosion` from
+/// the player, not a bare explosion.
+#[test]
+#[ignore = "daily"]
+fn a_crystal_destroyed_by_the_player_carries_them_into_its_blast() {
+    use horizon_client::motion::PlayerMotion;
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.options.dedicated = None;
+        game.creative = false;
+        game.ui.difficulty = 2;
+        game.build_registries();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap());
+        game.crystals.clear();
+        game.crystals
+            .push(Crystal::new(9000, Vec3::new(8.5, 64.0, 8.5), false, 0));
+        let own = game.own_entity_id() as u32;
+        game.destroy_crystal(0, Some(FightWho::Host), CrystalDamage::Direct);
+        assert!(game.crystals.is_empty(), "the crystal is destroyed");
+        let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+        game.record_combat(&events);
+        assert_eq!(
+            game.combat
+                .last_blow()
+                .map(|(kind, id)| (kind.to_owned(), id)),
+            Some(("minecraft:player_explosion".to_owned(), own))
+        );
+    });
+}
+
+/// `DragonDeathPhase.doClientTick` on the integrated (single-player) dragon:
+/// `time++ % 10` (old time tested), so an explosion puff on the first dying
+/// tick and every ten after (old times 0, 10, 20), while the health-1 server
+/// tick keeps it flying.
+#[test]
+#[ignore = "daily"]
+fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let _ = game.dragon.extract();
+        let mut dragon = Dragon::new(Vec3::new(100.5, 100.0, 100.5), 0.0, 0);
+        dragon.health = 1.0;
+        dragon.phase = Phase::Dying {
+            target: Some(Vec3::new(0.5, 100.0, 0.5)),
+            time: 0,
+        };
+        game.dragon.replace(dragon);
+        let puffs = |game: &mut Game<'_>| {
+            game.particles
+                .created_requests
+                .take()
+                .unwrap()
+                .iter()
+                .filter(|(o, _, _)| o.ty == ParticleType::ExplosionEmitter)
+                .count()
+        };
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 1, "the first tick puffs (old time 0)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_dragon();
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 1..=9");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 1, "the eleventh tick puffs (old time 10)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_dragon();
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 11..=19");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 1, "puffs again at old time 20");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_dragon();
+        assert_eq!(puffs(game), 0, "the twenty-second tick does not puff");
+        let d = game.dragon.as_ref().expect("dragon");
+        assert_eq!(d.health, 1.0, "still in the dying flight");
+        assert!(matches!(d.phase, Phase::Dying { time: 22, .. }));
+    });
+}
+
+/// `DragonDeathPhase.doClientTick` on a remote (multiplayer) dragon: the
+/// same `time++ % 10` cadence as the integrated dragon — a puff on the
+/// first dying tick and every ten after (old times 0, 10, 20).
+#[test]
+#[ignore = "daily"]
+fn a_dying_remote_dragon_puffs_every_ten_ticks() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let _ = game.dragon.extract();
+        let mut dragon = Dragon::new(Vec3::new(100.5, 100.0, 100.5), 0.0, 0);
+        dragon.health = 1.0;
+        dragon.phase = Phase::Dying {
+            target: Some(Vec3::new(0.5, 100.0, 0.5)),
+            time: 0,
+        };
+        game.dragon.replace(dragon);
+        let puffs = |game: &mut Game<'_>| {
+            game.particles
+                .created_requests
+                .take()
+                .unwrap()
+                .iter()
+                .filter(|(o, _, _)| o.ty == ParticleType::ExplosionEmitter)
+                .count()
+        };
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 1, "the first tick puffs (old time 0)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_remote_dragon(None);
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 1..=9");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 1, "the eleventh tick puffs (old time 10)");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..9 {
+            game.tick_remote_dragon(None);
+        }
+        assert_eq!(puffs(game), 0, "no puff on old times 11..=19");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 1, "puffs again at old time 20");
+        game.particles.created_requests = Some(Vec::new());
+        game.tick_remote_dragon(None);
+        assert_eq!(puffs(game), 0, "the twenty-second tick does not puff");
+        let d = game.dragon.as_ref().expect("dragon");
+        assert!(matches!(d.phase, Phase::Dying { time: 22, .. }));
+    });
+}
+
+/// `EntityHitboxDebugRenderer.showHitboxes` draws each `EnderDragonPart` at
+/// `getPosition(partialTick)`, the lerp from where the part stood last tick
+/// to where it stands now: a quarter of the way from (10, 64, -4) to
+/// (14, 66, -2) puts the 5-by-3 body around (11, 64.5, -3.5), not at its
+/// tick position.
+#[test]
+fn a_dragon_parts_debug_box_follows_the_partial_tick() {
+    let mut d = Dragon::new(Vec3::new(0.0, 64.0, 0.0), 0.0, 0);
+    d.parts[2].1 = Vec3::new(10.0, 64.0, -4.0);
+    d.parts[2].0 = Vec3::new(14.0, 66.0, -2.0);
+    let body = d.part_boxes_at(0.25)[2];
+    assert_eq!(
+        (body.min_position(), body.max_position()),
+        (Vec3::new(8.5, 64.5, -6.0), Vec3::new(13.5, 67.5, -1.0))
+    );
 }

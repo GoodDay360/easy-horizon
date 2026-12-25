@@ -183,6 +183,43 @@ fn a_crash_keeps_what_a_full_inventory_throws_off_the_cursor() {
     });
 }
 
+/// A stop with the inventory still open returns the item in its 2x2 crafting grid to the
+/// inventory before saving the player (#25016). The grid is not in the player file.
+#[test]
+#[ignore = "daily"]
+fn a_stop_saves_a_crafting_grid_item_in_the_inventory() {
+    with_guests(|game| {
+        world(game);
+        game.options.execution_role = ExecutionRole::IntegratedServer;
+        game.save_game().unwrap();
+        assert_eq!(
+            on_disk(game),
+            (0, 0, 0),
+            "the previous save is diamond-free"
+        );
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(GUEST, |guest| {
+                guest.inventory.fill(None);
+                guest.craft_grid[0] = Some(ItemStack::new("minecraft:diamond", 1));
+            })
+            .expect("guest 12 remains connected");
+        assert_eq!(live(game), (0, 0), "the diamond is in the open 2x2 grid");
+        let result = game.run_server_lifecycle(false, |_, began| {
+            *began = true;
+            Ok(())
+        });
+        result.unwrap();
+        assert_eq!(
+            on_disk(game),
+            (1, 0, 0),
+            "the grid item is saved in the inventory"
+        );
+    });
+}
+
 /// The stop panics too, in guest 12's turn as it closes their chest: the players are still
 /// saved before the world, so the stack thrown off the cursor is in the world's save.
 #[test]
@@ -361,6 +398,56 @@ fn a_crash_that_loses_the_hub_keeps_the_players_last_files() {
             (64, 64, 0),
             "the file as last saved, the chest newer"
         );
+    });
+}
+
+/// The integrated server's tick panics outside of any player's turn: the owner and the other
+/// player are saved as they are then, with the world.
+#[test]
+#[ignore = "daily"]
+fn an_integrated_tick_crash_saves_the_players_as_they_are() {
+    with_guests(|game| {
+        world(game);
+        game.options.execution_role = ExecutionRole::IntegratedServer;
+        game.lan.as_mut().unwrap().owner = Some(crate::game::lan::Owner {
+            uuid: u128::from(GUEST),
+            saved: None,
+        });
+        let root = game.world_root.clone();
+        for (conn, points, diamonds) in [(GUEST, 37, 3), (13, 5, 4)] {
+            // Their file from before.
+            let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+            assert!(horizon_client::lan::playerdata::save(guest, &root));
+            assert!(game.run_command(&format!("xp set guest{conn} 0 points")));
+            assert!(game.run_command(&format!("xp add guest{conn} {points} points")));
+            let give = format!("item replace entity guest{conn} hotbar.0 with diamond {diamonds}");
+            assert!(game.run_command(&give));
+        }
+        let saved = |conn: u32| {
+            let file = horizon_client::lan::playerdata::path(&root, u128::from(conn));
+            let tag = horizon_client::save::read_dat(&file).unwrap();
+            let points = match (tag.get("XpLevel"), tag.get("XpP")) {
+                (Some(Tag::Int(level)), Some(Tag::Float(part))) => (*level, f32::from_bits(*part)),
+                other => panic!("no experience in guest {conn}'s file: {other:?}"),
+            };
+            (tag.get("XpTotal").cloned(), points, diamonds_in(&tag))
+        };
+        for conn in [GUEST, 13] {
+            assert_eq!((saved(conn).0, saved(conn).2), (Some(Tag::Int(0)), 0));
+        }
+        let error = crate::game::integrated::tests::run_a_failing_integrated_tick(game);
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "the server thread panicked: integrated tick fixture"
+        );
+        let level = horizon_client::save::Level::read(&root).unwrap();
+        assert_eq!(level.name, "saved after integrated tick panic");
+        // 37 points: levels 0 to 3 take 7, 9, 11 and 13, so level 3 with 10 of 13.
+        let (total, (level, part), diamonds) = saved(GUEST);
+        assert_eq!((total, level, diamonds), (Some(Tag::Int(37)), 3, 3));
+        assert!((part - 10.0 / 13.0).abs() < 1e-4, "{part}");
+        assert_eq!(saved(13).0, Some(Tag::Int(5)));
+        assert_eq!(saved(13).2, 4);
     });
 }
 

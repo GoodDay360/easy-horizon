@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     Game,
     execution_role::ExecutionRole,
-    scheduled_tasks::{ScheduledTasks, run_all},
+    scheduled_tasks::{SharedTasks, TaskPlace, run_all},
 };
 use mod_api::{ScheduleError, TaskId};
 // Their old home, for mixin code that names them here.
@@ -66,19 +66,33 @@ pub(super) struct NativeLifecycle {
     attempt: Option<OpenAttempt>,
     read_scope: bool,
     /// The mods' delayed tasks (`schedule_task`): dropped whenever a world opens or closes.
-    tasks: ScheduledTasks,
+    pub(super) tasks: SharedTasks,
     /// The mods' HTTP requests (`http_get`): dropped whenever a world opens or closes.
-    http: super::native_http::HttpQueue,
+    pub(super) http: super::native_http::SharedHttpQueue,
+    /// The mods' client HTTP requests (`client_http_get`): dropped whenever a world opens or closes.
+    pub(super) client_http: super::native_http::SharedHttpQueue,
+    /// The mods' client WebSockets (`websocket_open`): dropped whenever a world opens or closes.
+    pub(super) websocket: super::native_websocket::SharedWebSocketQueue,
     /// The section `entity_entering_section` files each entity under, for this epoch's world.
     pub(super) entity_sections: super::entity_sections::EntitySections,
     pub(super) section_observer: super::entity_sections::observer_cache::ObserverCache,
     /// Tossed item entities `item_toss` is still asking about, innermost last: a join flush
     /// stops before them, so a cancel never takes back an entity already announced.
     pub(super) held_joins: Vec<u32>,
+    /// Tossed item entities a listener asked to hand back to the thrower if it cancels
+    /// (`item_entity_return_on_cancel`); each toss clears its own id once it is decided.
+    pub(super) return_on_cancel: Vec<u32>,
+    /// The stamp each id-assigning list had when a pass over it last left no entity without an id
+    /// (`Game::assign_pending_join_ids`): an unwritten list is not walked again.
+    pub(super) ids_assigned: [Option<horizon_client::join_seq::ListStamp>; 5],
     /// Item notices waiting for their join decision.
     pub(super) pending_item_spawns: Vec<(u32, String, i32, [f64; 3])>,
     /// The log has named the entity id exhaustion (`entity_ids_exhausted`).
     pub(super) ids_exhausted_told: bool,
+    /// Guest connections whose `entity_tick_pre` canceled their `ServerPlayer.tick` this tick.
+    pub(in crate::game) canceled_player_ticks: Vec<u32>,
+    /// Restrict shared camera and menu passes to the player inside its tick hooks.
+    pub(in crate::game) ticking_player: Option<u32>,
 }
 
 impl NativeLifecycle {
@@ -97,11 +111,27 @@ impl NativeLifecycle {
         self.attempt.map(|a| WorldEpoch::new(a.epoch))
     }
 
+    /// A region game (docs/hosting.md, regions) takes the server game's open world: the same epoch, so the handles
+    /// a mod holds name the same players, entities and levels on every thread, and the same delayed tasks. It
+    /// never opens or closes a world itself, and never counts the server's ticks (the global tick does).
+    pub(super) fn share_world_from(&mut self, from: &NativeLifecycle) {
+        self.attempt = from.attempt.map(|a| OpenAttempt {
+            tick_open: false,
+            ..a
+        });
+        self.tasks = from.tasks.clone();
+        self.http = from.http.clone();
+        self.client_http = from.client_http.clone();
+        self.websocket = from.websocket.clone();
+    }
+
     /// The open starts: a fresh process-wide epoch, never reused.
     pub(super) fn begin_open(&mut self, authority: Authority) {
         let epoch = fresh_epoch().get();
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         self.attempt = Some(OpenAttempt {
             authority,
             epoch,
@@ -131,6 +161,8 @@ impl NativeLifecycle {
         self.attempt = None;
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         context
     }
 
@@ -150,6 +182,8 @@ impl NativeLifecycle {
         self.attempt = None;
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         context
     }
 
@@ -163,6 +197,8 @@ impl NativeLifecycle {
         self.attempt = None;
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         context
     }
 
@@ -178,6 +214,7 @@ impl NativeLifecycle {
         attempt.ticks += 1;
         // "Now" for the mods' delayed tasks moves before any hook of this tick runs.
         self.tasks.begin_tick();
+        self.tasks.drop_unheld();
         attempt.tick_open = true;
         attempt.tick_world_running = world_running;
         Some((
@@ -234,11 +271,24 @@ impl Game<'_> {
         }
         self.attachment_indexes.clear();
         self.passages.retire_world();
+        self.creative_screen.invalidate_catalog();
         self.native_lifecycle
             .begin_open(self.native_lifecycle_authority());
+        self.refresh_prediction_epoch();
+    }
+
+    /// A vanilla server never confirms a matching mod list. Keep its movement rules.
+    pub(super) fn refresh_prediction_epoch(&mut self) {
+        let epoch = self.native_lifecycle.epoch().filter(|_| {
+            self.remote
+                .as_ref()
+                .is_none_or(|r| !r.external_server || r.registries.matching_mods)
+        });
+        std::sync::Arc::make_mut(&mut self.loop_context).prediction_epoch = epoch.map(|e| e.get());
     }
 
     pub(super) fn native_lifecycle_world_ready(&mut self) {
+        self.refresh_creative_catalog();
         if let Some(context) = self.native_lifecycle.world_open_ready() {
             self.native_server_started(context.authority == Authority::DedicatedServer);
         }
@@ -248,11 +298,13 @@ impl Game<'_> {
     pub(super) fn native_lifecycle_world_failed(&mut self, error_text: &str) {
         // The server levels that opened before the failure close first.
         if self.remote.is_none() {
+            horizon_client::logging::set_tap(false);
             self.native_levels_closing();
         }
         if let Some(context) = self.native_lifecycle.world_open_failed() {
             self.native_world_lifecycle(&context, WorldPhase::WorldOpenFailed, error_text);
         }
+        self.refresh_prediction_epoch();
         self.attachment_indexes.clear();
         self.passages.retire_world();
         self.resident_entities.table.get_mut().reset();
@@ -261,11 +313,13 @@ impl Game<'_> {
     /// Report a server-loop or shutdown failure once and retire its epoch.
     pub(super) fn native_lifecycle_close_failed(&mut self, error_text: &str) {
         if self.remote.is_none() {
+            horizon_client::logging::set_tap(false);
             self.native_levels_closing();
         }
         if let Some(context) = self.native_lifecycle.world_close_failed() {
             self.native_world_lifecycle(&context, WorldPhase::WorldCloseFailed, error_text);
         }
+        self.refresh_prediction_epoch();
         self.attachment_indexes.clear();
         self.passages.retire_world();
         self.resident_entities.table.get_mut().reset();
@@ -275,13 +329,16 @@ impl Game<'_> {
     /// without dispatching server lifecycle hooks.
     pub(super) fn native_lifecycle_world_closed(&mut self) {
         self.instance_groups.borrow_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         // Each server level closes after the final save (`LevelEvent.Unload`).
         if self.remote.is_none() {
+            horizon_client::logging::set_tap(false);
             self.native_levels_closing();
         }
         if let Some(context) = self.native_lifecycle.world_close_final() {
             self.native_world_lifecycle(&context, WorldPhase::WorldCloseFinal, "");
         }
+        self.refresh_prediction_epoch();
         self.attachment_indexes.clear();
         self.passages.retire_world();
         self.resident_entities.table.get_mut().reset();
@@ -293,6 +350,7 @@ impl Game<'_> {
     pub(super) fn native_lifecycle_server_tick_start(&mut self, world_running: bool) {
         if let Some((context, phase)) = self.native_lifecycle.server_tick_start(world_running) {
             self.native_console_lines();
+            self.native_ban_changes();
             self.native_lifecycle.read_scope = true;
             self.native_server_tick(&context, phase);
             // Tasks come due after the start phase, still inside the tick's read scope. One that
@@ -319,6 +377,30 @@ impl Game<'_> {
         }
     }
 
+    /// Client HTTP answers and WebSocket events that arrived since the last tick: a bounded batch each, in the
+    /// order they arrived, each to the mod that asked; one hook panicking does not drop the others.
+    pub(super) fn native_client_tick_network(&mut self) {
+        let panic = run_all(
+            self,
+            |game| game.native_lifecycle.client_http.pop_ready(),
+            |game, done| {
+                game.native_client_http_response(done.owner, done.ticket, done.token, &done.outcome)
+            },
+        );
+        let panic = panic.or(run_all(
+            self,
+            |game| game.native_lifecycle.websocket.pop_ready(),
+            |game, event| {
+                game.native_websocket_event(event.owner, event.ticket, event.token, &event.event)
+            },
+        ));
+        self.native_lifecycle.client_http.take_arrived();
+        self.native_lifecycle.websocket.take_arrived();
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     /// `http_get`'s bookkeeping: the admin's table for the calling mod, then the queue.
     pub(super) fn http_start_for(
         &mut self,
@@ -342,6 +424,88 @@ impl Game<'_> {
         self.native_lifecycle
             .tasks
             .schedule(owner, delay_ticks, token)
+    }
+
+    /// `schedule_entity_task`: a delayed call to `scheduled_task` in the game that holds `entity` when it comes due
+    /// (its region, with regions on, wherever the entity went meanwhile). None for an entity this game cannot name:
+    /// gone, stale, or held by another region and not a player.
+    pub(in crate::game) fn schedule_entity_task(
+        &mut self,
+        entity: mod_api::EntityRef,
+        delay_ticks: u32,
+        token: u64,
+    ) -> Result<Option<TaskId>, ScheduleError> {
+        let owner = mod_api::content::crash::current_native_mod();
+        if owner.is_none() {
+            return Err(ScheduleError::NotInMod);
+        }
+        let Some(uuid) = self.native_task_entity_uuid(entity) else {
+            return Ok(None);
+        };
+        self.native_lifecycle
+            .tasks
+            .schedule_at(owner, delay_ticks, token, TaskPlace::Entity(uuid))
+            .map(Some)
+    }
+
+    /// `schedule_chunk_task`: a delayed call to `scheduled_task` in the game that owns `chunk` when it comes due (its
+    /// region with regions on, else the server's game, as the level ticks).
+    pub(in crate::game) fn schedule_chunk_task(
+        &mut self,
+        chunk: mod_api::ChunkRef,
+        delay_ticks: u32,
+        token: u64,
+    ) -> Result<TaskId, ScheduleError> {
+        let owner = mod_api::content::crash::current_native_mod();
+        let [x, z] = chunk.pos();
+        let dim = super::Dim::from_id(chunk.level().dimension_id());
+        self.native_lifecycle.tasks.schedule_at(
+            owner,
+            delay_ticks,
+            token,
+            TaskPlace::Chunk(dim, (x, z)),
+        )
+    }
+
+    /// The UUID of the entity an entity task follows: one of this game's, or a player any game holds.
+    fn native_task_entity_uuid(&mut self, entity: mod_api::EntityRef) -> Option<u128> {
+        if self.native_lifecycle.epoch() != Some(entity.epoch()) {
+            return None;
+        }
+        if let Some(far) = self.far_player_by_entity(entity.id()) {
+            return Some(far.uuid);
+        }
+        self.entity_uuid(entity)
+    }
+
+    /// The entity and chunk tasks due now that this game holds the place of, run in the order they were scheduled:
+    /// at the start of a region's tick, and of each level's part of the server's tick. Nothing while none is due.
+    pub(in crate::game) fn run_native_placed_tasks(&mut self) {
+        if !self.native_lifecycle.tasks.has_placed_due() {
+            return;
+        }
+        let panic = run_all(
+            self,
+            |game| {
+                let tasks = game.native_lifecycle.tasks.clone();
+                tasks.pop_due_where(|place| game.holds_task_place(place))
+            },
+            |game, (id, owner, token)| game.native_scheduled_task(id, owner, token),
+        );
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Whether a task at `place` runs in this game now.
+    fn holds_task_place(&self, place: &TaskPlace) -> bool {
+        match *place {
+            TaskPlace::Global => false,
+            TaskPlace::Entity(uuid) => self.holds_entity(uuid),
+            TaskPlace::Chunk(dim, chunk) => {
+                dim == self.dim && self.owns_chunk_for_tasks(dim, chunk)
+            }
+        }
     }
 
     /// `cancel_task`: withdraws a task the running mod scheduled.

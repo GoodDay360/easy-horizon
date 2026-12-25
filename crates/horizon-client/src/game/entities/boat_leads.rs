@@ -129,6 +129,15 @@ impl Game<'_> {
                     return Held::Gone;
                 };
                 let (lo, hi) = (m.bounds().min_position(), m.bounds().max_position());
+                // `Leashable.getHolderMovement`: a NoAI holder contributes no
+                // movement, and a player-controlled mount its driver's.
+                let velocity = if m.no_ai {
+                    Vec3::ZERO
+                } else if horizon_client::mobs::equine::controlled(m) {
+                    self.controller_movement(id).unwrap_or(m.velocity)
+                } else {
+                    m.velocity
+                };
                 Held::At(
                     HolderState {
                         position: m.position,
@@ -140,14 +149,23 @@ impl Game<'_> {
                         width: hi.x - lo.x,
                         height: hi.y - lo.y,
                         yaw: m.yaw,
-                        velocity: m.velocity,
+                        velocity,
                     },
                     leash::quad_holder_offsets(m).is_some(),
                 )
             }
             Holder::Boat(id) => match self.boats.iter().find(|o| o.id == id) {
-                // supportQuadLeashAsHolder is the ghasts' alone.
-                Some(o) => Held::At(boat_state(o).1, false),
+                // supportQuadLeashAsHolder is the ghasts' alone. A boat a
+                // player drives contributes that player's movement
+                // (`Entity.getKnownMovement` through the controlling
+                // passenger), as a ridden mount holder does.
+                Some(o) => {
+                    let mut state = boat_state(o).1;
+                    if let Some(moved) = self.controller_movement(id) {
+                        state.velocity = moved;
+                    }
+                    Held::At(state, false)
+                }
                 None => Held::Gone,
             },
             Holder::Knot(pos) => {
@@ -168,6 +186,31 @@ impl Game<'_> {
                 }
             }
         }
+    }
+
+    /// `Entity.getKnownMovement` of a vehicle a player drives: the driving
+    /// player's movement — the window player's when it rides, else the first
+    /// guest aboard's (`vehicle_driver`'s order). `None` when no player
+    /// drives it, so the vehicle's own delta movement stands.
+    pub(super) fn controller_movement(&self, vehicle: u32) -> Option<Vec3> {
+        if let Some(p) = self
+            .player_view()
+            .filter(|p| p.riding_vehicle == Some(vehicle))
+        {
+            return Some(p.velocity);
+        }
+        let host = self.lan.as_ref()?;
+        let g = host
+            .hub
+            .guests
+            .iter()
+            .filter(|g| g.vehicle == Some(vehicle))
+            .min_by_key(|g| g.vehicle_order)?;
+        Some(Vec3::new(
+            g.known_movement[0],
+            g.known_movement[1],
+            g.known_movement[2],
+        ))
     }
 
     /// `Leashable.dropLeash` / `removeLeash` on a boat: the lead falls as an
@@ -245,21 +288,24 @@ impl Game<'_> {
             self.release_boat_leash(b, true);
             return;
         }
+        // `Entity.getKnownMovement` of the boat: its driving player's
+        // movement when a player rows it, else its own delta movement.
+        let own_known = self.controller_movement(b.id).unwrap_or(b.velocity);
         if away > leash::ELASTIC - state.width - f64::from(WIDTH)
             && let Some((force, torque)) = leash::elastic_pull(
                 b.position,
                 b.yaw,
                 (f64::from(WIDTH), f64::from(HEIGHT)),
                 &state,
-                b.velocity,
+                own_known,
                 quad,
             )
         {
             b.leash_spin += 10.0 * torque;
             let relative = Vec3::new(
-                state.velocity.x - b.velocity.x,
-                state.velocity.y - b.velocity.y,
-                state.velocity.z - b.velocity.z,
+                state.velocity.x - own_known.x,
+                state.velocity.y - own_known.y,
+                state.velocity.z - own_known.z,
             );
             b.velocity = Vec3::new(
                 b.velocity.x + force[0] * 0.8 + relative.x * 0.11,
@@ -279,7 +325,11 @@ impl Game<'_> {
             let state = self.world.block(x, y, z);
             let own = self.res.facts().get(state).friction;
             self.boat_friction(b, BlockPos::new(x, y, z), state, own) * 0.91
-        } else if b.in_liquid() {
+        } else if b.in_liquid() || self.in_lava(b.bounds()) {
+            // The liquid arm is `Entity.isInLiquid` (in water or in lava);
+            // the boat's water `Status` knows no lava, so lava is read from
+            // the world here. `Boat::in_liquid` keeps the water sense the
+            // sculk swim event reads.
             0.8
         } else {
             0.91
@@ -290,25 +340,13 @@ impl Game<'_> {
     /// real once its entity is found; one that never shows up in 100 ticks
     /// drops the lead.
     fn restore_boat_leash(&mut self, b: &mut Boat, pending: Pending) {
-        let found = match pending {
-            Pending::Knot(p) => Some((Holder::Knot(p), None)),
-            Pending::Uuid(u) => {
-                let guest = self.lan.as_ref().is_some_and(|h| {
-                    h.hub
-                        .guests
-                        .iter()
-                        .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
-                });
-                if guest || (self.level.player_uuid == Some(u) && self.player.is_some()) {
-                    Some((Holder::Player, Some(u)))
-                } else {
-                    self.mob_by_uuid(u)
-                        .map(|id| (Holder::Mob(id), None))
-                        .or_else(|| self.boat_by_uuid(u).map(|id| (Holder::Boat(id), None)))
-                        .or_else(|| self.knot_by_uuid(u).map(|p| (Holder::Knot(p), None)))
-                }
+        let found = self.saved_leash_holder(pending).or_else(|| match pending {
+            // A standalone local player has no integrated server owner.
+            Pending::Uuid(u) if self.level.player_uuid == Some(u) && self.player.is_some() => {
+                Some((Holder::Player, Some(u)))
             }
-        };
+            _ => None,
+        });
         if let Some((holder, player)) = found {
             // The boat is out of the list while it ticks: its own knot is
             // made here, not found by `lead_fences`.
@@ -325,12 +363,37 @@ impl Game<'_> {
         }
     }
 
-    /// The `leash` tag of a boat about to be saved.
+    /// `AbstractBoat.addAdditionalSaveData` for player saves and transfers.
+    /// Passenger links can retain a boat that has no resident index.
+    pub(super) fn boat_object_nbt(&mut self, id: u32) -> Option<Tag> {
+        let uuid = self.uuid_for(id);
+        let b = self.boat_object(id)?;
+        let mut tag = b.to_nbt(uuid, self.persist.raw.get(&id));
+        self.write_boat_leash_data(
+            &mut tag,
+            b.leash,
+            b.leash_pending,
+            self.boat_leash_player(b),
+        );
+        Some(tag)
+    }
+
+    /// The `leash` tag of a resident boat about to be saved.
     pub(super) fn write_boat_leash(&mut self, tag: &mut Tag, index: usize) {
+        let b = &self.boats[index];
+        self.write_boat_leash_data(tag, b.leash, b.leash_pending, self.boat_leash_player(b));
+    }
+
+    /// `Leashable.writeLeashData` stores the current holder or its pending reference.
+    fn write_boat_leash_data(
+        &mut self,
+        tag: &mut Tag,
+        holder: Option<Holder>,
+        pending: Option<Pending>,
+        player: Option<[i32; 4]>,
+    ) {
         let Tag::Compound(map) = tag else { return };
         map.remove(&"leash".into());
-        let b = &self.boats[index];
-        let (holder, pending, player) = (b.leash, b.leash_pending, self.boat_leash_player(b));
         let value = match (holder, pending) {
             (Some(Holder::Mob(id)), _) => {
                 let uuid = self.mob_uuid(id);
@@ -478,7 +541,7 @@ impl Game<'_> {
         }
         // Entity.shearOffAllLeashConnections: its own lead and every one
         // hanging on it.
-        if item.as_deref() == Some("minecraft:shears") {
+        if self.held_shears(super::item_abilities::ability::SHEARS_HARVEST) {
             let held_mobs: Vec<u32> = self
                 .mobs
                 .iter()
@@ -561,6 +624,43 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn legacy_boat_lead_recovers_only_the_integrated_owner() {
+        use horizon_client::lan::playerdata::uuid_ints;
+        use horizon_protocol::crypto::offline_uuid;
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let legacy = uuid_ints(offline_uuid("Player"));
+            game.level.player_uuid = Some(legacy);
+            game.lan.as_mut().unwrap().hub.singleplayer_owner = Some(12);
+            let mut owner = game.lan.as_mut().unwrap().hub.guests.remove(0);
+            let mut boat = Boat::new(1, "oak".into(), Vec3::new(3.0, 64.0, 4.5), 0.0);
+            let absent = Pending::Uuid(uuid_ints(offline_uuid("Absent")));
+            boat.leash_pending = Some(absent);
+            game.tick_boat_leash(&mut boat);
+            assert_eq!(boat.leash_pending, Some(absent));
+            // The configured profile can differ from an imported world's player.
+            let mut canonical = Boat::new(2, "oak".into(), Vec3::new(3.0, 64.0, 5.5), 0.0);
+            let actual = Pending::Uuid(uuid_ints(12));
+            canonical.leash_pending = Some(actual);
+            game.tick_boat_leash(&mut canonical);
+            assert_eq!(canonical.leash_pending, Some(actual));
+            boat.leash_pending = Some(Pending::Uuid(legacy));
+            game.tick_boat_leash(&mut boat);
+            assert_eq!(boat.leash_pending, Some(Pending::Uuid(legacy)));
+            assert!(game.dropped.is_empty());
+            owner.loaded = true;
+            owner.load_timeout = 0;
+            game.lan.as_mut().unwrap().hub.guests.push(owner);
+            for restored in [&mut boat, &mut canonical] {
+                game.tick_boat_leash(restored);
+                assert_eq!(restored.leash, Some(Holder::Player));
+                assert_eq!(restored.leash_player, Some(uuid_ints(12)));
+                assert_eq!(restored.leash_pending, None);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn command_view_uses_live_and_pending_boat_leashes_not_raw_tags() {
         use crate::game::commands::Target;
         super::super::native_entity_refs::tests::with_game(|game| {
@@ -596,6 +696,23 @@ mod tests {
         });
     }
 
+    /// `Leashable.angularFriction`: a boat not on the ground spins down at
+    /// 0.91 in the air but at the liquid rate 0.8 when its box reaches lava,
+    /// though lava is no water `Status` for the boat.
+    #[test]
+    #[ignore = "daily"]
+    fn a_boat_touching_lava_decays_leash_spin_like_liquid() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        let b = Boat::new(1, "oak".into(), Vec3::new(6.5, 100.0, 4.5), 0.0);
+        assert_eq!(game.boat_angular_friction(&b), 0.91);
+        assert!(game.run_command("setblock 6 100 4 lava"));
+        assert!(!b.in_liquid(), "lava is not the boat's water status");
+        assert_eq!(game.boat_angular_friction(&b), 0.8);
+    }
+
     #[test]
     fn a_boat_is_centred_half_its_height_up() {
         let b = Boat::new(1, "oak".into(), Vec3::new(1.0, 64.0, 2.0), 0.0);
@@ -625,7 +742,7 @@ mod tests {
     }
     #[test]
     #[ignore = "daily"]
-    fn non_guest_holder_branches_keep_their_existing_velocity_sources() {
+    fn non_guest_holder_branches_use_their_known_movement_sources() {
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
         game.build_registries();
@@ -643,11 +760,13 @@ mod tests {
         assert!(game.run_command("summon pig 4.5 100 4.5 {UUID:[I;327,2,0,1],NoAI:1b}"));
         let mob = &mut game.mobs[0];
         mob.velocity = Vec3::new(-0.5, 0.25, 0.125);
-        let (id, expected) = (mob.id, mob.velocity);
+        let id = mob.id;
         let Held::At(state, quad) = game.boat_holder(Holder::Mob(id), None) else {
             panic!("actual mob holder must resolve");
         };
-        assert_eq!(state.velocity, expected);
+        // `Leashable.getHolderMovement` zeroes a NoAI mob holder: its delta
+        // movement never enters the boat's relative-velocity term.
+        assert_eq!(state.velocity, Vec3::ZERO);
         assert!(!quad);
         assert!(matches!(
             game.boat_holder(Holder::Player, Some([327, 3, 0, 1])),

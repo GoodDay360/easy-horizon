@@ -367,9 +367,9 @@ fn template_jigsaws<'a>(
         .jigsaws(palette, &|state| resources.jigsaw_horizontal(state))
         .iter()
         .map(|j| {
-            let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
+            let relative = StructureTemplate::transform(j.pos, Mirror::None, rotation, [0; 3]);
             let pos = std::array::from_fn(|i| relative[i] + position[i]);
-            let state = resources.transforms.rotate(j.info.state, rotation);
+            let state = resources.transforms.rotate(j.state, rotation);
             let orientation = resources
                 .registry
                 .state(state)
@@ -522,6 +522,22 @@ impl Limit {
         depth >= self.min_depth && counts.get(&self.key).copied().unwrap_or(0) < self.max
     }
 }
+/// A pool entry's weight, as `StructureTemplatePool.DIRECT_CODEC` reads it:
+/// `Codec.intRange(1, 150).fieldOf("weight")`, a required number taken as
+/// Gson's `Number.intValue`. Each unit of weight is one more copy of the
+/// element in the pool's draw list.
+fn weight(entry: &Value) -> Result<i32, DecodeError> {
+    let raw = serde_json::value::to_raw_value(&entry["weight"])?;
+    let weight = crate::worldgen::integer(&raw).map_err(|_| DecodeError::Field("weight"))?;
+    if (1..=150).contains(&weight) {
+        Ok(weight)
+    } else {
+        Err(DecodeError::Registry(format!(
+            "weight: Value {weight} outside of range [1:150]"
+        )))
+    }
+}
+
 /// Lazily decoded template pools.
 pub struct Pools {
     raw: BTreeMap<String, String>,
@@ -539,6 +555,9 @@ impl Pools {
             decoded: RwLock::new(HashMap::new()),
         }
     }
+    /// The pool `name`, decoded on first use as `StructureTemplatePool.DIRECT_CODEC`
+    /// and its constructor read it, or None for a pool that is missing or does not
+    /// decode.
     pub fn get(
         &self,
         name: &str,
@@ -553,26 +572,26 @@ impl Pools {
             let (mut templates, mut entries, mut raw, mut rules, mut limits) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for entry in value["elements"].as_array()? {
-                let element =
-                    match PoolElement::decode(&entry["element"], resources, bindings, None) {
-                        Ok(element) => Arc::new(element),
-                        Err(error) => {
-                            // Vanilla refuses the data pack; here every structure using the
-                            // pool stops generating, so the reason is the only clue a mod author gets.
-                            // Once per pool: each worker decodes its own copy.
-                            static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-                            if WARNED.lock().unwrap().insert(name.to_owned()) {
-                                log::warn!("Horizon: template pool {name} is left out: {error}");
-                            }
-                            return None;
+                let decoded = PoolElement::decode(&entry["element"], resources, bindings, None)
+                    .and_then(|element| Ok((Arc::new(element), weight(entry)?)));
+                let (element, weight) = match decoded {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        // Vanilla refuses the data pack; here every structure using the
+                        // pool stops generating, so the reason is the only clue a mod author gets.
+                        // Once per pool: each worker decodes its own copy.
+                        static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+                        if WARNED.lock().unwrap().insert(name.to_owned()) {
+                            log::warn!("Horizon: template pool {name} is left out: {error}");
                         }
-                    };
-                let weight = entry["weight"].as_i64().unwrap_or(1);
+                        return None;
+                    }
+                };
                 for _ in 0..weight {
                     templates.push(element.clone());
                     entries.push(raw.len());
                 }
-                raw.push((element, weight as i32));
+                raw.push((element, weight));
                 rules.push(Rules::of(&entry["element"]));
                 limits.push(Limit::of(&entry["element"]));
             }
@@ -726,7 +745,6 @@ impl PoolPiece {
         self.bounding_box = self.bounding_box.moved([0, dy, 0]);
     }
     /// PoolElementStructurePiece.postProcess.
-    #[allow(clippy::too_many_arguments)]
     pub fn place<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
         world: &mut W,
@@ -755,7 +773,6 @@ impl PoolPiece {
 static GRAVITY: OnceLock<Processor> = OnceLock::new();
 static IGNORE_STRUCTURE_BLOCK: OnceLock<Processor> = OnceLock::new();
 static IGNORE_STRUCTURE_AND_AIR: OnceLock<Processor> = OnceLock::new();
-#[allow(clippy::too_many_arguments)]
 fn place_element<W: FeatureWorld + PlacementContext, R: RandomSource>(
     element: &PoolElement,
     world: &mut W,
@@ -1066,7 +1083,6 @@ pub fn assemble(
 }
 
 /// [`assemble`] with the given draws.
-#[allow(clippy::too_many_arguments)]
 pub fn assemble_drawing(
     draws: Draws,
     config: &JigsawConfig<'_>,
@@ -1097,7 +1113,6 @@ pub struct PlacedStart {
 /// The first half of [`assemble_drawing`]: the start piece drawn, rotated, projected to the
 /// heightmap and checked against the height limits. None when the start is invalid. The
 /// draws it makes come first in `random`, as in `assemble_drawing`.
-#[allow(clippy::too_many_arguments)]
 pub fn place_start(
     draws: Draws,
     config: &JigsawConfig<'_>,
@@ -1185,7 +1200,6 @@ pub fn place_start(
 
 /// The second half of [`assemble_drawing`]: the children of a [`place_start`]ed start laid out
 /// to `config.max_depth`, with the same `random`. Returns the start position and every piece.
-#[allow(clippy::too_many_arguments)]
 pub fn lay_out_children(
     draws: Draws,
     start: PlacedStart,
@@ -1227,7 +1241,6 @@ pub fn lay_out_children(
 /// `pieces[0]`, a start piece already placed, to `config.max_depth`,
 /// within `container` (inclusive) less the start's box. A structure with
 /// its own start (Formations' pieced one) reaches the jigsaw layout here.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn add_children(
     config: &JigsawConfig<'_>,
     context: &mut impl JigsawContext,
@@ -1251,7 +1264,6 @@ pub(super) fn add_children(
         container,
     );
 }
-#[allow(clippy::too_many_arguments)]
 fn add_children_drawing(
     draws: Draws,
     counts: HashMap<Arc<str>, i32>,
@@ -1546,12 +1558,10 @@ mod tests {
         }
     }
 
-    /// Saved pieces naming the same pool element share one decoded copy; a different one gets
-    /// its own.
-    #[test]
-    fn saved_pieces_share_their_pool_element() {
+    /// Structure resources over a registry of the three airs, enough for
+    /// empty and single pool elements.
+    fn air_resources() -> (StructureResources, FeatureBlockBindings<'static>) {
         use crate::registry::BlockRegistry;
-        use crate::worldgen::block_feature::FeatureBlockBindings;
         let (mut tag, _) = horizon_core::nbt::parse_snbt(
             r#"{DataVersion:0,states:[{id:"minecraft:air"},{id:"minecraft:cave_air"},
             {id:"minecraft:void_air"}],defaults:{"minecraft:air":0,"minecraft:cave_air":1,
@@ -1568,6 +1578,14 @@ mod tests {
             &BTreeMap::new(),
         );
         let bindings = FeatureBlockBindings::new(registry, BTreeSet::new()).unwrap();
+        (resources, bindings)
+    }
+
+    /// Saved pieces naming the same pool element share one decoded copy; a different one gets
+    /// its own.
+    #[test]
+    fn saved_pieces_share_their_pool_element() {
+        let (resources, bindings) = air_resources();
         let piece = |location: &str, x: i32| {
             let saved = json!({
                 "pool_element": {
@@ -1592,6 +1610,33 @@ mod tests {
         assert!(Arc::ptr_eq(&house.element, &same_house.element));
         assert!(!Arc::ptr_eq(&house.element, &farm.element));
         assert_eq!(same_house.position, [32, 64, 0]);
+    }
+
+    /// `Codec.intRange(1, 150).fieldOf("weight")`: a pool whose entry has no
+    /// weight, or one outside 1 to 150, is left out; 150 is 150 draws.
+    #[test]
+    fn pool_weights_outside_one_to_150_leave_the_pool_out() {
+        let (resources, bindings) = air_resources();
+        let pool = |weight: Value| {
+            let mut entry = json!({"element": {"element_type": "minecraft:empty_pool_element"}});
+            if !weight.is_null() {
+                entry["weight"] = weight;
+            }
+            json!({"fallback": "minecraft:empty", "elements": [entry]}).to_string()
+        };
+        let pools = Pools::new(BTreeMap::from([
+            ("t:missing".to_owned(), pool(Value::Null)),
+            ("t:zero".to_owned(), pool(json!(0))),
+            ("t:most".to_owned(), pool(json!(150))),
+            ("t:huge".to_owned(), pool(json!(2_000_000_000))),
+        ]));
+        let get = |name| pools.get(name, &resources, &bindings);
+        // The cheap cases first: unchecked, the huge weight is two billion copies.
+        assert!(get("t:missing").is_none());
+        assert!(get("t:zero").is_none());
+        let most = get("t:most").unwrap();
+        assert_eq!((most.templates.len(), most.raw[0].1), (150, 150));
+        assert!(get("t:huge").is_none());
     }
 
     /// A pool of empty elements, told apart by identity, with these limits.

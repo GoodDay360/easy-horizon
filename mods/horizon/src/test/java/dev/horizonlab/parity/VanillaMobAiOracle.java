@@ -170,6 +170,10 @@ public final class VanillaMobAiOracle {
         List<String[]> blocks = new ArrayList<>();
         double[] player;
         boolean creative;
+        /** The player's `Entity.isInvulnerableToPiercingWeapon` (permanent flag). */
+        boolean piercingInvulnerable;
+        /** The same from the invulnerability window instead of the flag. */
+        boolean piercingInvulnerableWindow;
         /** The tick from which the player faces turnYaw (head and body), else 0. */
         int turnTick = Integer.MAX_VALUE;
         float turnYaw;
@@ -236,6 +240,8 @@ public final class VanillaMobAiOracle {
                     s.player = new double[] {Double.parseDouble(f[1]), Double.parseDouble(f[2]), Double.parseDouble(f[3])};
                     for (int i = 4; i < f.length; i++) {
                         if (f[i].equals("creative")) s.creative = true;
+                        else if (f[i].equals("invulnerable")) s.piercingInvulnerable = true;
+                        else if (f[i].equals("invulnerabletime")) s.piercingInvulnerableWindow = true;
                         else if (f[i].startsWith("turn=")) {
                             String[] tv = f[i].substring(5).split(",");
                             s.turnTick = Integer.parseInt(tv[0]);
@@ -374,7 +380,7 @@ public final class VanillaMobAiOracle {
 
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, GameRules rules, Services services) {
             super(thread, access, packs, stem, Optional.of(rules), Proxy.NO_PROXY, DataFixers.getDataFixer(), services,
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager(), 0L);
         }
 
         @Override
@@ -527,7 +533,18 @@ public final class VanillaMobAiOracle {
                     CommonListenerCookie cookie = CommonListenerCookie.createInitial(new GameProfile(PLAYER_UUID, "horizon-ai"), false);
                     player = new ServerPlayer(this, level, cookie.gameProfile(), cookie.clientInformation());
                     Connection connection = new Connection(PacketFlow.SERVERBOUND);
-                    new EmbeddedChannel(connection);
+                    // Entity events go to tracking connections, not PlayerList.broadcast.
+                    new EmbeddedChannel(new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                        @Override
+                        public void write(io.netty.channel.ChannelHandlerContext ctx, Object msg,
+                                          io.netty.channel.ChannelPromise promise) throws Exception {
+                            if (msg instanceof net.minecraft.network.protocol.game.ClientboundEntityEventPacket p
+                                    && (byte) get(p, "eventId") == 66) {
+                                SOUNDS.add("entity 66");
+                            }
+                            ctx.write(msg, promise);
+                        }
+                    }, connection);
                     this.getPlayerList().placeNewPlayer(connection, player, cookie);
                     // A client that has finished loading: otherwise the player stays invulnerable
                     // until 60 of the server ticks between scenarios have passed, so whether mobs can
@@ -535,6 +552,7 @@ public final class VanillaMobAiOracle {
                     method(player.connection.getClass(), "markClientLoaded").invoke(player.connection);
                 }
                 player.setGameMode(s.creative ? GameType.CREATIVE : GameType.SURVIVAL);
+                player.setPermanentlyInvulnerable(s.piercingInvulnerable);
                 player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, s.hand == null ? net.minecraft.world.item.ItemStack.EMPTY
                     : new net.minecraft.world.item.ItemStack(BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(s.hand))));
                 player.snapTo(s.player[0], s.player[1], s.player[2], 0.0F, 0.0F);
@@ -594,6 +612,8 @@ public final class VanillaMobAiOracle {
                             new net.minecraft.world.item.ItemStack(BuiltInRegistries.ITEM.getValue(
                                 net.minecraft.resources.Identifier.parse("minecraft:red_harness"))));
                         case "noai" -> mob.setNoAi(true);
+                        case "invulnerable" -> mob.setPermanentlyInvulnerable(true);
+                        case "invulnerabletime" -> mob.setInvulnerableTime(100000);
                         case "agelocked" -> method(AgeableMob.class, "setAgeLocked", boolean.class).invoke(mob, true);
                         case "profession" -> {
                             Villager villager = (Villager) mob;
@@ -666,6 +686,11 @@ public final class VanillaMobAiOracle {
                         case "hand" -> {
                             String[] ic = v.split("\\*");
                             mob.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, new net.minecraft.world.item.ItemStack(
+                                BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(ic[0])), Integer.parseInt(ic[1])));
+                        }
+                        case "offhand" -> {
+                            String[] ic = v.split("\\*");
+                            mob.setItemSlot(net.minecraft.world.entity.EquipmentSlot.OFFHAND, new net.minecraft.world.item.ItemStack(
                                 BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(ic[0])), Integer.parseInt(ic[1])));
                         }
                         case "cooldown" -> {
@@ -774,7 +799,7 @@ public final class VanillaMobAiOracle {
                 tickTime.invoke(level);
                 if (player != null && s.player != null) {
                     player.setHealth(player.getMaxHealth());
-                    player.setInvulnerableTime(0);
+                    player.setInvulnerableTime(s.piercingInvulnerableWindow ? 100000 : 0);
                     // The hurt cooldown (only ServerPlayer.tick counts it down).
                     field(LivingEntity.class, "damageCooldownTime").setInt(player, 0);
                     player.hurtTime = 0;
@@ -833,6 +858,11 @@ public final class VanillaMobAiOracle {
                     level.tickBlockEntities();
                 } else if (!heartPositions.isEmpty()) level.tickBlockEntities();
                 managerTick.invoke(manager);
+                // `ChunkMap.tick`'s `ServerEntity.sendChanges` after the entity
+                // ticks: `updateDataBeforeSync` flips the shared invisibility
+                // flag from the effects only now, so goals next tick read it
+                // as of this sync (the probe's post-tick step, as production).
+                for (Entity e : ENTS) if (!e.isRemoved()) e.updateDataBeforeSync();
                 // Villagers the tick spawned (babies), the iron golems they summoned and a heart's
                 // creakings tick from the next one, in the order they were added, with a seeded
                 // random of their own. Other newcomers (animal babies, dropped items) are left out,
@@ -847,6 +877,14 @@ public final class VanillaMobAiOracle {
                     int made = created.indexOf(e);
                     if (made >= 0) {
                         // A heart's creaking: seeded when it was created.
+                        if (s.name.equals("heart_hurt")) {
+                            // The scripted player never ticks or acknowledges chunk sends.
+                            // Subscribe it directly to the heart's newly tracked protector.
+                            var tracked = (Map<?, ?>) get(level.getChunkSource().chunkMap, "entityMap");
+                            @SuppressWarnings("unchecked")
+                            var viewers = (java.util.Set<Object>) get(tracked.get(e.getId()), "seenBy");
+                            viewers.add(player.connection);
+                        }
                         LABELS.put(e, index);
                         ENTS.add(e);
                         seeds.add(1000L + made);
@@ -885,7 +923,11 @@ public final class VanillaMobAiOracle {
                         .stream().mapToInt(item -> item.getItem().getCount()).sum();
                     out.println(t + " leads " + leads);
                 }
-                for (String sound : SOUNDS) out.println(t + " sound " + sound);
+                for (String event : SOUNDS) {
+                    if (event.startsWith("entity ")) {
+                        if (s.name.equals("heart_hurt")) out.println(t + " " + event);
+                    } else out.println(t + " sound " + event);
+                }
                 for (var w : watched.entrySet()) {
                     BlockState now = level.getBlockState(w.getKey());
                     if (now != w.getValue()) {
@@ -1143,6 +1185,19 @@ public final class VanillaMobAiOracle {
                 // NeutralMob anger left (the angry texture), -1 when calm.
                 long end = wolf.getPersistentAngerEndTime();
                 sb.append("	wolf ").append(end > 0 ? end - wolf.level().getGameTime() : -1);
+            }
+            var mainHand = m.getMainHandItem();
+            var offHand = m.getOffhandItem();
+            if (mainHand.is(net.minecraft.world.item.Items.CROSSBOW)
+                    || offHand.is(net.minecraft.world.item.Items.CROSSBOW)) {
+                // Charged-projectile counts per hand (the `charged_projectiles`
+                // component), so the comparison verifies which crossbow the
+                // goal charged (`getWeaponHoldingHand`).
+                var mainCharged = mainHand.get(net.minecraft.core.component.DataComponents.CHARGED_PROJECTILES);
+                var offCharged = offHand.get(net.minecraft.core.component.DataComponents.CHARGED_PROJECTILES);
+                sb.append("\tcrossbow ")
+                    .append(mainCharged == null ? 0 : mainCharged.size()).append(' ')
+                    .append(offCharged == null ? 0 : offCharged.size());
             }
             if (m instanceof net.minecraft.world.entity.animal.bee.Bee bee) {
                 // Flags (roll 2, stung 4, nectar 8), anger left, ticks without nectar, flower cooldown, flower.

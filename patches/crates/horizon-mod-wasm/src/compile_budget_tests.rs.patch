@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-mod-wasm/src/compile_budget_tests.rs b/crates/horizon-mod-wasm/src/compile_budget_tests.rs
-index af95078f20..aea21509ec 100644
+index 71f01c1074..ae8378d1fa 100644
 --- a/crates/horizon-mod-wasm/src/compile_budget_tests.rs
 +++ b/crates/horizon-mod-wasm/src/compile_budget_tests.rs
 @@ -68,7 +68,7 @@ fn actual_child_timeout_then_same_module_succeeds_and_is_cached() {

@@ -591,6 +591,7 @@ fn each_system_has_its_launcher_folders() {
         "GDLauncher: /home/r/.local/share/gdlauncher_carbon",
         "GDLauncher: /home/r/.config/gdlauncher_next",
         "Dawn Client: /home/r/.dawn",
+        "the CurseForge app: /home/r/Documents/curseforge/minecraft/Install",
     ] {
         assert!(got.iter().any(|g| g == expected), "{expected} in {got:#?}");
     }
@@ -609,6 +610,9 @@ fn each_system_has_its_launcher_folders() {
         got.contains(&"Prism Launcher: /Users/r/Library/Application Support/PrismLauncher".into())
     );
     assert!(got.contains(&"Dawn Client: /Users/r/Library/Application Support/.dawn".into()));
+    assert!(
+        got.contains(&"the CurseForge app: /Users/r/Documents/curseforge/minecraft/Install".into())
+    );
     let windows = Folders {
         home: "C:/Users/r".into(),
         data: "C:/Users/r/AppData/Roaming".into(),
@@ -621,6 +625,7 @@ fn each_system_has_its_launcher_folders() {
     );
     assert!(got.contains(&"ATLauncher: C:/Users/r/AppData/Roaming/ATLauncher".into()));
     assert!(got.contains(&"Dawn Client: C:/Users/r/AppData/Roaming/.dawn".into()));
+    assert!(got.contains(&"the CurseForge app: C:/Users/r/curseforge/minecraft/Install".into()));
 }
 
 /// An official launcher download that stopped after the client jar (a player's 26.3 lacked
@@ -937,65 +942,47 @@ fn a_partial_name_in_use_is_skipped_and_a_failed_rename_cleans_up() {
     assert_eq!(fs::read_dir(&s.0).unwrap().count(), 4);
 }
 
-/// easy-horizon: an open-source library the folder lacks (the Modrinth App's 26.3 lacked
-/// lwjgl-freetype) is downloaded from its version-file URL into the import, checked by sha1, and
-/// the folder is used; one under `com/mojang/` never is, nor a download with the wrong sha1.
 #[test]
-fn a_missing_open_library_is_downloaded_into_the_import() {
-    let library = |path: &str, body: &[u8]| {
-        format!(
-            r#"{{"name": "x:{path}:1", "downloads": {{"artifact": {{"path": "{path}",
-            "sha1": "{}", "size": 3, "url": "https://libraries.example/{path}"}}}}}}"#,
-            sha1_hex(body)
-        )
-    };
-    let manifest_for = |path: &str| {
-        format!(
-            r#"{{"id": "26.3", "libraries": [{}]}}"#,
-            library(path, b"lib")
-        )
-    };
-    let run = |path: &str, served: &[u8]| {
-        let manifest = manifest_for(path);
-        let pins = Pins::read(&serde_json::json!({ "minecraft": {
-            "version": "26.3",
-            "client_sha1": sha1_hex(CLIENT),
-            "manifest_sha1": sha1_hex(manifest.as_bytes()),
-        }}))
-        .unwrap();
-        let s = Scratch::new(&format!("download-{}", path.len()));
-        let folder = s.0.join(".minecraft");
-        s.write(".minecraft/versions/26.3/26.3.jar", CLIENT);
-        s.write(".minecraft/versions/26.3/26.3.json", manifest.as_bytes());
-        let imported = s.0.join("version/.local/minecraft/26.3");
-        let mojang = Mojang::new(served);
-        let resolved = resolve(
-            &folder,
-            &pins,
-            &[],
-            &s.0.join("linked"),
-            Some(&imported),
-            &|u| mojang.fetch(u),
-            &|_| {},
-        )
-        .unwrap();
-        let copy = fs::read(imported.join("libraries/client").join(path)).ok();
-        let urls = mojang.urls.lock().unwrap().clone();
-        (resolved == Resolved::Folder(folder), copy, urls)
-    };
+fn curseforge_root_and_instances_folder_are_resolved() {
+    let s = Scratch::new("curseforge-tree");
+    let jar = "versions/26.3/26.3.jar";
+    let install = s.launcher("curseforge/minecraft", "Install", jar);
+    let instance = install.join("Instances/All the Mods");
+    fs::create_dir_all(&instance).unwrap();
 
-    let lwjgl = "org/lwjgl/lwjgl-freetype/3.4.3/lwjgl-freetype-3.4.3.jar";
-    let (used, copy, urls) = run(lwjgl, b"lib");
-    assert!(used);
-    assert_eq!(copy.as_deref(), Some(&b"lib"[..]));
-    assert_eq!(urls, [format!("https://libraries.example/{lwjgl}")]);
+    for chosen in [install.clone(), instance] {
+        let linked = s.0.join("linked");
+        let got = resolve_with(&chosen, &[], &linked, &Mojang::new(MANIFEST)).unwrap();
+        assert_eq!(got, linked);
+        assert_linked(&linked, &install.join("Install"), jar);
+    }
 
-    let (used, copy, _) = run(lwjgl, b"tampered");
-    assert!(!used);
-    assert_eq!(copy, None);
+    let s_missing = Scratch::new("curseforge-missing");
+    let missing_root = s_missing.0.join("curseforge/minecraft/Instances/EmptyPack");
+    fs::create_dir_all(&missing_root).unwrap();
+    let error = resolve_with(
+        &missing_root,
+        &[],
+        &s_missing.0.join("linked"),
+        &Mojang::new(MANIFEST),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("Launch the 26.3 instance once in the CurseForge app"),
+        "{error}"
+    );
+}
 
-    let (used, copy, urls) = run("com/mojang/brigadier/1/brigadier-1.jar", b"lib");
-    assert!(!used);
-    assert_eq!(copy, None);
-    assert!(urls.is_empty());
+#[test]
+fn atlauncher_local_version_json_is_accepted_without_network() {
+    let s = Scratch::new("atlauncher-manifest");
+    let jar = "libraries/net/minecraft/client/26.3/client-26.3.jar";
+    let dir = s.launcher("ATLauncher", "", jar);
+    s.write("ATLauncher/configs/json/minecraft/26.3.json", MANIFEST);
+    let linked = s.0.join("linked");
+    let mojang = Mojang::new(MANIFEST);
+    let got = resolve_with(&dir, &[], &linked, &mojang).unwrap();
+    assert_eq!(got, linked);
+    assert!(mojang.urls.lock().unwrap().is_empty());
+    assert_linked(&linked, &dir, jar);
 }

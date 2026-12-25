@@ -33,7 +33,7 @@ pub const OPTIONS: &[LaunchOption] = &[
     option(
         "--resources",
         Some("DIR"),
-        "The prepared resources (horizon-prepare's output). Default: `resources` beside the executable, else `.local/horizon-client/26.3`.",
+        "The prepared resources (horizon-prepare's output). Default: `resources` beside the executable, else `.local/horizon-client/<Minecraft version>`.",
     ),
     option(
         "--game-dir",
@@ -84,6 +84,11 @@ pub const OPTIONS: &[LaunchOption] = &[
         "--quickPlayMultiplayer",
         Some("HOST[:PORT]"),
         "Joins this server at start.",
+    ),
+    option(
+        "--gpu-diag",
+        None,
+        "Prints GPU/backend/limit diagnostics as JSON and exits 0.",
     ),
     option(
         "--launch-api",
@@ -438,7 +443,7 @@ mod tests {
             let game = super::super::Options::from_launch(launch).unwrap().unwrap();
             let selected: Vec<_> =
                 content_packages(game.game_dir.as_deref().unwrap(), &enabled, &game.mods.dev)
-                    .map(|p| p.package.manifest.id)
+                    .map(|p| p.package.manifest.id.clone())
                     .collect();
             assert_eq!(selected, case.ids);
         }

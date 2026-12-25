@@ -17,9 +17,9 @@ and worlds. Each entry names its version field, its documentation and its level 
 | Server settings | `server.toml` | its keys | stable | [server-reference.md](server-reference.md) |
 | Control endpoints | the game's socket file (TCP form), `.horizon/api.json` | none | preview | [agent-control.md](agent-control.md), [server-reference.md](server-reference.md) |
 | Release checksums | `SHA256SUMS`, `SHA256SUMS.sig` on releases since signing began (#1011) | the signed text names the tag | stable | [security.md](../security.md) |
-| Worlds | the world folder | vanilla 26.3's (`DataVersion`) | vanilla's | [world-data.md](../world-data.md) |
+| Worlds | the world folder | vanilla 26.4.1's (`DataVersion`) | vanilla's | [world-data.md](../world-data.md) |
 
-Worlds are vanilla's format, so any tool that reads a 26.3 world reads a Horizon world; Horizon adds itself to
+Worlds are vanilla's format, so any tool that reads a 26.4.1 world reads a Horizon world; Horizon adds itself to
 `level.dat`'s `ServerBrands` as vanilla's server does.
 
 ## Rules for every format
@@ -40,4 +40,4 @@ Worlds are vanilla's format, so any tool that reads a 26.3 world reads a Horizon
 
 - Benchmark report version 1; telemetry schema 1, consent version 2.
 - Content mods can declare mob effects in `data/<id>/horizon/mob_effect/<name>.json` (`category`, `color`).
-- Content mods can declare how a fluid looks on the client in `data/<id>/horizon/fluid/<name>.json` (`sprite`, an atlas sprite id, and `tint`, `0xAARRGGBB`, both optional), as NeoForge's `IClientFluidTypeExtensions`; the fluid needs no block.
+- Content mods can declare how a fluid looks in `data/<id>/horizon/fluid/<name>.json` (`sprite`, an atlas sprite id, and `tint`, `0xAARRGGBB`, both optional), its `light_level` (0–15), and its filled `bucket_item` id. Without `world`, or with `world.bucket: false`, the item must already exist. Otherwise the game generates the bucket in the fluid's namespace. `world.flowing` overrides the flowing id in that namespace. Native world declarations replace `world` and keep the file's bucket id unless code supplies one.

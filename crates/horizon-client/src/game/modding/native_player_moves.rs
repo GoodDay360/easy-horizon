@@ -8,6 +8,7 @@ impl Game<'_> {
         hub.mods_loaded = !mod_api::__private::mods().is_empty();
         hub.pong_listened = mod_api::__private::listened(mod_api::HookId::PlayerPong);
         hub.moves_listened = mod_api::__private::listened(mod_api::HookId::PlayerMove);
+        Self::sync_block_change_causes();
         hub.move_packets_listened = mod_api::__private::listened(mod_api::HookId::PlayerMovePacket);
         hub.lan
             .shared
@@ -15,6 +16,19 @@ impl Game<'_> {
             .set_listened(mod_api::__private::enabled_listened(
                 mod_api::HookId::PlayerHandshake,
             ));
+        let (body_all, body_filters) = mod_api::__private::serverbound_packet_body_filters();
+        hub.packets_listened =
+            mod_api::__private::listened(mod_api::HookId::ServerboundPacket) || body_all;
+        hub.body_packet_ids.clear();
+        if !body_all {
+            hub.body_packet_ids.extend(
+                body_filters
+                    .iter()
+                    .filter_map(|filter| super::native_serverbound_packets::play_packet_id(filter)),
+            );
+            hub.body_packet_ids.sort_unstable();
+            hub.body_packet_ids.dedup();
+        }
     }
 
     /// The hub holds guest `conn`'s movement report: the mods hear it with the player's state
@@ -41,6 +55,20 @@ impl Game<'_> {
             );
         });
         if let Some(host) = self.lan.as_mut() {
+            if !cancel
+                && host
+                    .hub
+                    .guest(conn)
+                    .and_then(|g| g.pending_move.as_ref())
+                    .is_some_and(|pending| pending.report.to != report.to)
+            {
+                host.hub.recheck_displaced_report(
+                    conn,
+                    &self.world,
+                    self.collision,
+                    self.border.geometry(),
+                );
+            }
             host.hub.resolve_move(conn, !cancel);
         }
     }

@@ -78,8 +78,14 @@ impl GlobalPos {
     }
 }
 /// The identifier of a dimension as a `'static` string, for loading saves.
+/// A valid identifier keeps its own namespace (a custom level stays custom);
+/// a missing or invalid one is the overworld, as old saves assumed.
 pub fn dimension_id(id: &str) -> &'static str {
-    horizon_core::LevelKey::builtin_or_overworld(id).id()
+    horizon_core::LevelKey::parse(id)
+        .ok()
+        .filter(|key| !key.path().is_empty())
+        .unwrap_or(horizon_core::LevelKey::OVERWORLD)
+        .id()
 }
 /// `Level.dimension` of the level the mob ticks in.
 pub fn dimension(w: &MobWorld) -> &'static str {
@@ -423,7 +429,7 @@ impl Goal for StayClose {
 pub fn listen(
     m: &mut Mob,
     now: i64,
-    event: &'static str,
+    vibration: sculk::VibrationEvent,
     pos: [f64; 3],
     ctx: &Context,
     dimension: &str,
@@ -442,7 +448,8 @@ pub fn listen(
     if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > LISTENER_RADIUS * LISTENER_RADIUS {
         return;
     }
-    if !sculk::valid_vibration(sculk::allay_can_listen(event), event, ctx)
+    let event = vibration.event;
+    if !vibration.valid(ctx)
         || !can_receive_vibration(m, dimension, block(pos).map(|v| v as i32))
         || occluded(pos, eye)
     {

@@ -2,8 +2,6 @@
 #[allow(dead_code)]
 #[path = "fixture/src/block_state_notice.rs"]
 mod fixture;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 #[path = "support/block_state_notice.rs"]
 mod support;
 #[path = "../src/test_stack.rs"]
@@ -53,10 +51,7 @@ fn compiled_guest_reads_predicted_like_native() {
                     block: &|id| {
                         matches!(
                             id,
-                            "minecraft:stone"
-                                | "minecraft:air"
-                                | "minecraft:water_cauldron"
-                                | "wasm_fixture:part_state"
+                            "minecraft:stone" | "minecraft:air" | "minecraft:water_cauldron"
                         )
                     },
                     item: &|id| matches!(id, "minecraft:paper" | "minecraft:snowball"),

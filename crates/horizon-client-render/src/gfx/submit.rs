@@ -16,10 +16,24 @@ use std::time::{Duration, Instant};
 /// macOS's Metal it stalled: offscreen at render distance 12, a tenth to a half of the frame rate
 /// with 20-180 ms p99 frames, against the same binary without it. Windows is not measured yet.
 pub fn wanted() -> bool {
-    match std::env::var("HORIZON_SUBMIT_THREAD").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => cfg!(target_os = "linux"),
+    wanted_for(wgpu::Backend::Vulkan)
+}
+
+/// Whether frames go to the submit thread for `backend`, unless `HORIZON_SUBMIT_THREAD` says
+/// (`0` off, `1` on). Disabled by default on OpenGL because GL contexts are thread-local and
+/// cannot safely submit or present from another thread.
+pub fn wanted_for(backend: wgpu::Backend) -> bool {
+    wanted_for_setting(
+        backend,
+        std::env::var("HORIZON_SUBMIT_THREAD").ok().as_deref(),
+    )
+}
+
+fn wanted_for_setting(backend: wgpu::Backend, setting: Option<&str>) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(target_os = "linux") && backend != wgpu::Backend::Gl,
     }
 }
 
@@ -28,6 +42,8 @@ pub type AfterSubmit = Box<dyn FnOnce() + Send>;
 
 /// A frame for the submit thread: its commands and, in a window, the surface to present.
 pub struct Job {
+    /// Command buffers submitted with the frame, ahead of `encoder`'s.
+    pub head: Vec<wgpu::CommandBuffer>,
     pub encoder: wgpu::CommandEncoder,
     pub surface: Option<wgpu::SurfaceTexture>,
     pub after: Option<AfterSubmit>,
@@ -48,7 +64,7 @@ struct Thread {
 
 /// What the submit thread sent back, once it is taken in by [`Queue::wait`].
 struct Landing {
-    done: mpsc::Receiver<wgpu::SubmissionIndex>,
+    done: mpsc::Receiver<Option<wgpu::SubmissionIndex>>,
     landed: Option<wgpu::SubmissionIndex>,
 }
 
@@ -70,6 +86,12 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// The queue itself, without waiting for a frame on the submit thread: for writes into
+    /// buffers no frame has used, which may land before or after it.
+    pub(crate) fn unordered(&self) -> wgpu::Queue {
+        self.queue.clone()
+    }
+
     /// `threaded`: frames may go to a submit thread (the renderer asks [`wanted`]).
     pub fn new(queue: wgpu::Queue, threaded: bool) -> Self {
         let mut this = Self {
@@ -95,19 +117,26 @@ impl Queue {
                 for Sent { job, first, device } in job_rx {
                     let device = device.as_ref();
                     // What goes ahead of the frame is submitted on its own, so the frame running
-                    // out of video memory does not take it along.
-                    let ((), ahead) = out_of_memory(device, || {
-                        if let Some(first) = first {
+                    // out of video memory does not take it along. Skip the error scope when no
+                    // copies were staged ahead of the frame (steady-state frames).
+                    let ahead = first.and_then(|first| {
+                        out_of_memory(device, || {
                             queue.submit([first]);
-                        }
+                        })
+                        .1
                     });
                     let (commands, lost) = out_of_memory(device, || job.encoder.finish());
                     // Given up where finishing it ran out of video memory (#13624), as its
                     // commands may hold what failed: its readbacks (`after`) still start, as one
                     // never started would hold its slot for good, its image is presented as wgpu
                     // clears an image nothing drew to, and the renderer is told (`take_lost`).
-                    let commands = lost.is_none().then_some(commands);
-                    let (submission, failed) = out_of_memory(device, || queue.submit(commands));
+                    let commands = lost.is_none().then(|| {
+                        let mut all = job.head;
+                        all.push(commands);
+                        all
+                    });
+                    let (submission, failed) =
+                        out_of_memory(device, || queue.submit(commands.into_iter().flatten()));
                     if ahead.is_some() {
                         lost_copies.store(true, Ordering::Release);
                     }
@@ -201,11 +230,16 @@ impl Queue {
         if let Some(l) = landing.as_mut() {
             let started = Instant::now();
             // A thread that died (a wgpu panic on it) panics here, as it would have in place.
-            let submission = l
-                .done
-                .recv()
-                .expect("Horizon renderer: the submit thread stopped");
-            l.landed = Some(submission);
+            // Clear `pending` first, so the `Drop` that follows this panic does not wait
+            // (and panic) a second time.
+            let submission = match l.done.recv() {
+                Ok(submission) => submission,
+                Err(error) => {
+                    self.pending.store(false, Ordering::Release);
+                    panic!("Horizon renderer: the submit thread stopped: {error}");
+                }
+            };
+            l.landed = submission;
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.waited.fetch_add(nanos, Ordering::Relaxed);
         }
@@ -264,9 +298,7 @@ mod tests {
     use super::*;
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     fn buffer(device: &wgpu::Device, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -276,6 +308,17 @@ mod tests {
             usage,
             mapped_at_creation: false,
         })
+    }
+
+    #[test]
+    fn wanted_for_disables_opengl_by_default() {
+        assert!(!wanted_for_setting(wgpu::Backend::Gl, None));
+        assert!(!wanted_for_setting(wgpu::Backend::Gl, Some("0")));
+        assert!(wanted_for_setting(wgpu::Backend::Gl, Some("1")));
+        assert_eq!(
+            wanted_for_setting(wgpu::Backend::Vulkan, None),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -295,6 +338,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&middle, 0, &read, 0, 4);
         let job = Job {
+            head: Vec::new(),
             encoder,
             surface: None,
             after: None,
@@ -327,6 +371,7 @@ mod tests {
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.copy_buffer_to_buffer(&source, 0, &copy, 0, 4);
             let job = Job {
+                head: Vec::new(),
                 encoder,
                 surface: None,
                 after: None,

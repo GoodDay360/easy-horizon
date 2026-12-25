@@ -111,6 +111,7 @@ fn uses_table_changes_and_removal_invalidate_the_installed_build() {
             Profile::Optimized,
             Target::Client,
             None,
+            None,
             &[copied],
         )
         .unwrap();
@@ -119,7 +120,7 @@ fn uses_table_changes_and_removal_invalidate_the_installed_build() {
         (version, digest, verdict)
     };
     let excluded = snapshot("fit-build-key-excluded");
-    assert!(matches!(excluded.2, Verdict::DoesNotFit { .. }));
+    assert!(matches!(&excluded.2, Verdict::Untested { misfits, .. } if !misfits.is_empty()));
     assert_eq!(snapshot("fit-build-key-unchanged"), excluded);
 
     // Same manifest, sources and table length; only a compatibility fingerprint changes.
@@ -128,17 +129,17 @@ fn uses_table_changes_and_removal_invalidate_the_installed_build() {
         .replace("\"h1\"", "\"h2\"");
     std::fs::write(dir.join(uses::USES_FILE), changed).unwrap();
     let included = snapshot("fit-build-key-included");
-    assert!(included.2.usable());
+    assert!(matches!(included.2, Verdict::Fits { .. }));
     assert_ne!(
         included.0, excluded.0,
-        "a usable mod must not reuse the installed build's previous left_out decision"
+        "a mod that fits must not reuse a build that left it out"
     );
     assert_eq!(included.1, excluded.1, "compiler inputs did not change");
     assert_eq!(snapshot("fit-build-key-changed-stable"), included);
 
     std::fs::remove_file(dir.join(uses::USES_FILE)).unwrap();
     let absent = snapshot("fit-build-key-absent");
-    assert!(matches!(absent.2, Verdict::NoList { .. }));
+    assert!(matches!(&absent.2, Verdict::Untested { misfits, .. } if misfits.is_empty()));
     assert_ne!(absent.0, included.0, "table presence decides inclusion");
     assert_ne!(absent.0, excluded.0, "a removed table is a different input");
     assert_eq!(absent.1, included.1);
@@ -167,10 +168,10 @@ fn a_changed_or_removed_item_it_uses_is_named() {
         None,
     );
     let target = surface(&[("fn:give", "h1-changed")]);
-    let Verdict::DoesNotFit {
-        made_for, misfits, ..
-    } = judged(&dir, OTHER_BUILD, &target)
-    else {
+    let verdict = judged(&dir, OTHER_BUILD, &target);
+    // It may still compile, so the build tries it.
+    assert!(verdict.usable());
+    let Verdict::Untested { made_for, misfits } = verdict else {
         panic!("a changed item fits");
     };
     assert_eq!(made_for, pin(&dir));
@@ -186,14 +187,14 @@ fn a_changed_or_removed_item_it_uses_is_named() {
 }
 
 #[test]
-fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
+fn without_a_list_for_its_pin_only_a_mods_compile_can_tell() {
     let none = project_dir("fit-no-list", None, None);
     let target = surface(&[("fn:give", "h1")]);
     assert_eq!(
         judged(&none, OTHER_BUILD, &target),
-        Verdict::NoList {
+        Verdict::Untested {
             made_for: pin(&none),
-            age: Age::Unknown,
+            misfits: Vec::new(),
         }
     );
     // A list made for another build than the mod's pin says nothing about this one.
@@ -204,9 +205,9 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     );
     assert_eq!(
         judged(&stale, OTHER_BUILD, &target),
-        Verdict::NoList {
+        Verdict::Untested {
             made_for: pin(&stale),
-            age: Age::Unknown,
+            misfits: Vec::new(),
         }
     );
     // A list that does not read is no list: never a panic, never "fits".
@@ -217,9 +218,9 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     .unwrap();
     assert_eq!(
         judged(&none, OTHER_BUILD, &target),
-        Verdict::NoList {
+        Verdict::Untested {
             made_for: pin(&none),
-            age: Age::Unknown,
+            misfits: Vec::new(),
         }
     );
     std::fs::remove_dir_all(none).unwrap();
@@ -264,6 +265,47 @@ fn at_most_five_changes_are_named_then_how_many_more() {
     assert_eq!(changes(&misfits[..1]), "the function f0 (removed)");
 }
 
+/// #24312: the card text says what changed without where the mod builds
+/// it; the locations stay in the full `change` text the build log gets.
+#[test]
+fn card_changes_carry_no_build_locations() {
+    let misfits = vec![
+        Misfit {
+            id: "type:com.example.Config".into(),
+            change: Change::NotBuildable {
+                at: "src/core/src/jitter.rs:41".into(),
+            },
+        },
+        Misfit {
+            id: "type:com.example.Widget".into(),
+            change: Change::Fields {
+                gained: vec!["size".into()],
+                at: "src/client.rs:390".into(),
+            },
+        },
+    ];
+    let card = changes(&misfits);
+    assert!(!card.contains("jitter.rs"), "{card}");
+    assert!(!card.contains("client.rs"), "{card}");
+    assert!(!card.contains("builds it"), "{card}");
+    assert!(
+        card.contains("can no longer be built with a literal"),
+        "{card}"
+    );
+    assert!(card.contains("gained size"), "{card}");
+    // The log text keeps the locations.
+    assert!(
+        change(&misfits[0]).contains("jitter.rs:41"),
+        "{}",
+        change(&misfits[0])
+    );
+    assert!(
+        change(&misfits[1]).contains("client.rs:390"),
+        "{}",
+        change(&misfits[1])
+    );
+}
+
 #[test]
 fn every_message_names_the_mod_the_builds_and_the_worlds() {
     let made_for = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
@@ -282,10 +324,10 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
         ],
     };
     let build = "nightly-2026-11-13 (afe471c)";
-    let expected = "Greeter doesn't fit this game.\nIt was made for another Horizon version and this instance runs \
-         nightly-2026-11-13 (afe471c). Since then the game changed 2 things that Greeter uses: the hook \
-         player_logged_in (changed); the method ServerHost::give_item (removed).\nThe game will be \
-         built without Greeter, which stays installed. Ask its author for an update made for this game.";
+    let expected = "Greeter isn't compatible with nightly-2026-11-13 (afe471c).\nMade for another Horizon version; this instance \
+         runs nightly-2026-11-13 (afe471c). Since then the game changed 2 things Greeter uses; details are in the \
+         build log.\nThe game will be built without Greeter, which stays installed. Ask its author for an update \
+         made for this game.";
     for age in [Age::Older, Age::Unknown] {
         assert_eq!(refusal("Greeter", &misfit(age), build), expected);
     }
@@ -308,6 +350,81 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
          for good."
     );
     assert!(worlds_at_stake("Greeter", build, &["Home".into()]).contains("One of your worlds"));
+}
+
+/// #24312: several mods that don't fit read as one grouped refusal, not
+/// one paragraph per mod.
+#[test]
+fn several_unfit_mods_get_one_grouped_refusal() {
+    let mods: Vec<(String, Verdict)> = ["Earshot", "Greeter"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Verdict::DoesNotFit {
+                    made_for: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    age: Age::Older,
+                    misfits: vec![Misfit {
+                        id: "hook:player_logged_in".into(),
+                        change: Change::Changed,
+                    }],
+                },
+            )
+        })
+        .collect();
+    let said = refusal_grouped(&mods, "the Dec 13 update");
+    assert!(
+        said.starts_with("2 mods aren't compatible with the Dec 13 update."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Earshot (another Horizon version) and Greeter (another Horizon version) haven't been updated"),
+        "{said}"
+    );
+    assert!(said.contains("Details are in the build log."), "{said}");
+    assert!(
+        said.contains("built without them; they stay installed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("aren't compatible").count(), 1, "{said}");
+}
+
+/// #24312: mods made for the same newer build get the update direction,
+/// not the ask-the-author remedy.
+#[test]
+fn grouped_newer_mods_get_the_update_direction() {
+    let mods: Vec<(String, Verdict)> = ["Earshot", "Greeter"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Verdict::DoesNotFit {
+                    made_for: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    age: Age::Newer,
+                    misfits: vec![Misfit {
+                        id: "hook:player_logged_in".into(),
+                        change: Change::Changed,
+                    }],
+                },
+            )
+        })
+        .collect();
+    let said = refusal_grouped(&mods, "the Dec 13 update");
+    assert!(
+        said.starts_with("2 mods aren't compatible with the Dec 13 update."),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "were made for another Horizon version, which is newer than the Dec 13 update"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("Update this instance to another Horizon version to use it"),
+        "{said}"
+    );
+    assert!(!said.contains("Ask their authors"), "{said}");
 }
 
 #[test]
@@ -342,7 +459,11 @@ fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
             why: "internals",
             age,
         },
-        Verdict::NoList { made_for, age },
+        Verdict::NoList {
+            made_for,
+            why: None,
+            age,
+        },
     ] {
         let message = refusal("Greeter", &verdict, build);
         assert!(message.ends_with(directions), "{message}");
@@ -354,11 +475,11 @@ fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
 fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
     let build = "nightly-2026-11-20 (9a8b7c6)";
     assert_eq!(
-        update_summary(build, 1, &[]),
+        update_summary(build, 1, &[], &[]),
         "Move to nightly-2026-11-20 (9a8b7c6)? Your native mod fits it."
     );
     assert_eq!(
-        update_summary(build, 4, &[]),
+        update_summary(build, 4, &[], &[]),
         "Move to nightly-2026-11-20 (9a8b7c6)? All 4 of your native mods fit it."
     );
     let misfit = Verdict::DoesNotFit {
@@ -375,9 +496,20 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
         why: update_why(&misfit),
     }];
     assert_eq!(
-        update_summary(build, 4, &off),
+        update_summary(build, 4, &off, &[]),
         "Move to nightly-2026-11-20 (9a8b7c6)? 3 of your 4 native mods fit it.\nGreeter does \
          not: the hook player_logged_in (changed). It will be switched off until its author makes a version that fits."
+    );
+    // One that may not compile there is named, and doesn't count as fitting.
+    let summary = update_summary(build, 4, &off, &["Torches".into()]);
+    assert!(
+        summary
+            .starts_with("Move to nightly-2026-11-20 (9a8b7c6)? 2 of your 4 native mods fit it."),
+        "{summary}"
+    );
+    assert!(
+        summary.lines().any(|line| line.starts_with("Torches")),
+        "{summary}"
     );
     let exact = Verdict::Exact {
         made_for: OTHER_BUILD.into(),
@@ -400,7 +532,7 @@ fn an_update_that_is_still_too_old_directs_the_player_to_the_mods_build() {
         why: update_why(&verdict),
     }];
     assert_eq!(
-        update_summary("the Nov 20 update", 1, &off),
+        update_summary("the Nov 20 update", 1, &off, &[]),
         "Move to the Nov 20 update? 0 of your 1 native mods fit it.\nGreeter does not: it uses the game's internals. It will be switched off. To use it, update this instance to the version it was made for."
     );
 }
@@ -422,7 +554,7 @@ fn update_preview_follows_dependencies_to_the_root_exclusion() {
         version: "1.0".into(),
         why,
     });
-    let summary = update_summary("the Nov 20 update", off.len(), &off);
+    let summary = update_summary("the Nov 20 update", off.len(), &off, &[]);
     for (id, reason) in [
         ("addon", "it needs bridge, which doesn't fit"),
         ("bridge", "it needs core, which doesn't fit"),
@@ -447,6 +579,7 @@ fn update_preview_follows_dependencies_to_the_root_exclusion() {
 fn a_world_stop_keeps_the_instance_update_directions_without_forecasting_the_build() {
     let verdict = Verdict::NoList {
         made_for: OTHER_BUILD.into(),
+        why: None,
         age: Age::Newer,
     };
     let Route::Unfit {
@@ -464,20 +597,20 @@ fn a_world_stop_keeps_the_instance_update_directions_without_forecasting_the_bui
 #[test]
 fn the_worlds_buttons_and_the_stopped_mod_say_what_is_so() {
     assert_eq!(
-        back_up_and_build(1, 1, 0),
-        "Back up this world and build without what doesn't fit"
+        back_up_and_build(1, false),
+        "Back up this world & build without them"
     );
     assert_eq!(
-        back_up_and_build(3, 1, 0),
-        "Back up these worlds and build without what doesn't fit"
+        back_up_and_build(3, false),
+        "Back up these worlds & build without them"
     );
     assert_eq!(
-        back_up_and_build(1, 2, 2),
-        "Back up this world and build without what didn't build"
+        back_up_and_build(1, true),
+        "Back up this world & play without them"
     );
     assert_eq!(
-        back_up_and_build(2, 2, 1),
-        "Back up these worlds and build without those mods"
+        back_up_and_build(2, true),
+        "Back up these worlds & play without them"
     );
     assert_eq!(back_up_and_update(1), "Back up this world and update");
     assert_eq!(back_up_and_update(2), "Back up these worlds and update");
@@ -486,5 +619,316 @@ fn the_worlds_buttons_and_the_stopped_mod_say_what_is_so() {
         "The build is stopped until you choose under Native mod build; Greeter stays on until then."
     );
     assert!(did_not_build_pending("Greeter").contains("stays on until you choose"));
-    assert!(did_not_build_last("Greeter").contains("didn't build the last time"));
+    assert!(did_not_build_last("Greeter").contains("didn't build on this game the last time"));
+}
+
+#[test]
+fn mixins_loops_and_internals_fit_while_declared_game_code_fingerprints_match() {
+    let dir = project_dir(
+        "fit-game-code",
+        Some(&[
+            ("fn:give", "h1"),
+            ("game:fn:game::tick", "fn_h1"),
+            ("game:loop:block_entities.tick", "loop_h1"),
+            ("game:internal:fn:game::helper", "int_h1"),
+        ]),
+        None,
+    );
+    let manifest = dir.join(crate::native_mods::NATIVE_MANIFEST);
+    let text = std::fs::read_to_string(&manifest).unwrap()
+        + "[[native.mixin]]\nid = \"m\"\ntarget = \"game::tick\"\nkind = \"HEAD\"\nhelper = \"src/m.rs\"\n"
+        + "[[native.loop]]\nid = \"l\"\nloop = \"block_entities.tick\"\nhelper = \"src/l.rs\"\nwith = \"MyLoop\"\n"
+        + "[[internals]]\nkind = \"fn\"\npath = \"game::helper\"\nhash = \"int_h1\"\n";
+    std::fs::write(&manifest, text).unwrap();
+    std::fs::write(dir.join("src/m.rs"), "").unwrap();
+    std::fs::write(dir.join("src/l.rs"), "").unwrap();
+
+    let bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+    let project = api::Project::read(&bundle).unwrap();
+    let target = surface(&[("fn:give", "h1")]);
+    let matching = std::collections::BTreeMap::from([
+        ("game:fn:game::tick".to_owned(), "fn_h1".to_owned()),
+        (
+            "game:loop:block_entities.tick".to_owned(),
+            "loop_h1".to_owned(),
+        ),
+        (
+            "game:internal:fn:game::helper".to_owned(),
+            "int_h1".to_owned(),
+        ),
+    ]);
+    assert_eq!(
+        judge_with_game(
+            &project,
+            OTHER_BUILD,
+            &mut || Ok(std::rc::Rc::new(target.clone())),
+            &matching
+        )
+        .unwrap(),
+        Verdict::Fits {
+            made_for: pin(&dir)
+        }
+    );
+
+    // Changing one game-code fingerprint yields DoesNotFit naming the game function.
+    let mut changed = matching.clone();
+    changed.insert("game:fn:game::tick".to_owned(), "fn_h2".to_owned());
+    let verdict = judge_with_game(
+        &project,
+        OTHER_BUILD,
+        &mut || Ok(std::rc::Rc::new(target.clone())),
+        &changed,
+    )
+    .unwrap();
+    assert_eq!(
+        verdict,
+        Verdict::DoesNotFit {
+            made_for: pin(&dir),
+            age: Age::Unknown,
+            misfits: vec![Misfit {
+                id: "game:fn:game::tick".into(),
+                change: Change::Changed,
+            }],
+        }
+    );
+    assert_eq!(item("game:fn:game::tick"), "the game function game::tick");
+    assert_eq!(
+        item("game:internal:fn:game::helper"),
+        "the game internal game::helper"
+    );
+    assert_eq!(
+        item("game:loop:block_entities.tick"),
+        "the game loop block_entities.tick"
+    );
+
+    // A uses.json missing the declared game:* entries yields NoList with why = Some("game-code").
+    let partial = project_dir("fit-game-code-missing", Some(&[("fn:give", "h1")]), None);
+    let pmanifest = partial.join(crate::native_mods::NATIVE_MANIFEST);
+    let ptext = std::fs::read_to_string(&pmanifest).unwrap()
+        + "[[native.mixin]]\nid = \"m\"\ntarget = \"game::tick\"\nkind = \"HEAD\"\nhelper = \"src/m.rs\"\n";
+    std::fs::write(&pmanifest, ptext).unwrap();
+    std::fs::write(partial.join("src/m.rs"), "").unwrap();
+    let pbundle = crate::native_mods::bundle_in(&partial).unwrap().unwrap();
+    let pproject = api::Project::read(&pbundle).unwrap();
+    assert_eq!(
+        judge_with_game(
+            &pproject,
+            OTHER_BUILD,
+            &mut || Ok(std::rc::Rc::new(target.clone())),
+            &matching
+        )
+        .unwrap(),
+        Verdict::NoList {
+            made_for: pin(&partial),
+            why: Some("game-code"),
+            age: Age::Unknown,
+        }
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(partial).unwrap();
+}
+
+#[test]
+fn mixin_with_raw_internals_dependency_is_exact_internals() {
+    let dir = project_dir(
+        "fit-mixin-raw-internals",
+        Some(&[("fn:give", "h1"), ("game:fn:game::tick", "fn_h1")]),
+        None,
+    );
+    let manifest = dir.join(crate::native_mods::NATIVE_MANIFEST);
+    let text = std::fs::read_to_string(&manifest).unwrap()
+        + "[[native.mixin]]\nid = \"m\"\ntarget = \"game::tick\"\nkind = \"HEAD\"\nhelper = \"src/m.rs\"\n";
+    std::fs::write(&manifest, text).unwrap();
+    std::fs::write(dir.join("src/m.rs"), "").unwrap();
+    let cargo = dir.join("Cargo.toml");
+    let cargo_text = std::fs::read_to_string(&cargo).unwrap()
+        + "horizon-internals = { path = \".horizon/sdk/api/crates/horizon-internals\" }\n";
+    std::fs::write(&cargo, cargo_text).unwrap();
+
+    let bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+    let project = api::Project::read(&bundle).unwrap();
+    let target = surface(&[("fn:give", "h1")]);
+    let matching =
+        std::collections::BTreeMap::from([("game:fn:game::tick".to_owned(), "fn_h1".to_owned())]);
+    assert_eq!(
+        judge_with_game(
+            &project,
+            OTHER_BUILD,
+            &mut || Ok(std::rc::Rc::new(target.clone())),
+            &matching,
+        )
+        .unwrap(),
+        Verdict::Exact {
+            made_for: pin(&dir),
+            why: "internals",
+            age: Age::Unknown,
+        }
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn judge_all_loads_build_data_game_fingerprints_for_mixin_mod() {
+    use horizon_platform::mod_package::{build_data, sdk};
+
+    let dir = project_dir(
+        "fit-judge-all-mixin",
+        Some(&[("fn:give", "h1"), ("game:fn:game::tick", "fn_h1")]),
+        None,
+    );
+    let manifest = dir.join(crate::native_mods::NATIVE_MANIFEST);
+    let text = std::fs::read_to_string(&manifest).unwrap()
+        + "[[native.mixin]]\nid = \"m\"\ntarget = \"game::tick\"\nkind = \"HEAD\"\nhelper = \"src/m.rs\"\n";
+    std::fs::write(&manifest, text).unwrap();
+    std::fs::write(dir.join("src/m.rs"), "").unwrap();
+    let bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+    let project = api::Project::read(&bundle).unwrap();
+
+    let make_sdk = |commit: &str, fn_hash: &str| {
+        let root = tempfile::tempdir().unwrap();
+        let base_dir = root.path().join("base");
+        let tag_dir = base_dir.join(format!("sdk-{commit}"));
+        std::fs::create_dir_all(&tag_dir).unwrap();
+
+        let surf_bytes = serde_json::to_vec(&surface(&[("fn:give", "h1")])).unwrap();
+        std::fs::write(tag_dir.join("surface.json"), &surf_bytes).unwrap();
+
+        let fn_json = format!(
+            r#"{{"schema":1,"build":{{"commit":"{commit}"}},"functions":{{"game::tick":{{"sha256":"{fn_hash}"}}}}}}"#
+        );
+        let sdk_dir = root.path().join("sdk").join(commit);
+        let bd_dir = sdk_dir.join("build-data");
+        std::fs::create_dir_all(&bd_dir).unwrap();
+        std::fs::write(bd_dir.join(build_data::FUNCTIONS), &fn_json).unwrap();
+        std::fs::write(sdk_dir.join("surface.json"), &surf_bytes).unwrap();
+        let stamp_json = serde_json::json!({
+            "index": "test-index",
+            "asset": build_data::ARCHIVE,
+            "files": { build_data::FUNCTIONS: fn_json.len() as u64 },
+        });
+        std::fs::write(
+            sdk_dir.join("build-data.stamp"),
+            serde_json::to_vec(&stamp_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut assets = std::collections::BTreeMap::new();
+        assets.insert(
+            "surface.json".to_owned(),
+            sdk::Asset {
+                sha256: horizon_release_sign::sha256_hex(&surf_bytes),
+                size: surf_bytes.len() as u64,
+                kind: sdk::Kind::Surface,
+                codec: sdk::Codec::None,
+                target: None,
+                side: None,
+            },
+        );
+        assets.insert(
+            build_data::ARCHIVE.to_owned(),
+            sdk::Asset {
+                sha256: "0".repeat(64),
+                size: 1,
+                kind: sdk::Kind::BuildData,
+                codec: sdk::Codec::Xz,
+                target: None,
+                side: None,
+            },
+        );
+        let index = sdk::Index {
+            schema: sdk::SCHEMA,
+            build: sdk::Build {
+                commit: commit.to_owned(),
+                game: "26.3".to_owned(),
+                date: "2026-11-24".to_owned(),
+                nightly: None,
+            },
+            package_format: 1,
+            toolchain: sdk::Toolchain {
+                rust: "1.88.0".to_owned(),
+            },
+            content_api: "0.2".to_owned(),
+            surface: sdk::Surface {
+                hash: "h".to_owned(),
+                previous: None,
+                source: None,
+                changes: vec![],
+                notes: vec![],
+            },
+            mixins: sdk::Mixins {
+                rev: "0".repeat(40),
+                patch: "0".repeat(64),
+            },
+            assets,
+            skipped_assets: Default::default(),
+            inputs: sdk::inputs(),
+        };
+        (
+            root,
+            sdk_cache::Sdk::test_sdk(index, sdk_dir),
+            sdk_cache::Base::test_base(base_dir),
+        )
+    };
+
+    let (_r1, matching_sdk, matching_base) = make_sdk(OTHER_BUILD, "fn_h1");
+    let verdicts = super::super::judge_all(&[project], &matching_sdk, &matching_base).unwrap();
+    assert_eq!(
+        verdicts,
+        vec![(
+            "greeter".to_owned(),
+            Verdict::Fits {
+                made_for: pin(&dir)
+            }
+        )]
+    );
+
+    let project = api::Project::read(&bundle).unwrap();
+    let (_r2, changed_sdk, changed_base) = make_sdk(OTHER_BUILD, "fn_h2");
+    let verdicts = super::super::judge_all(&[project], &changed_sdk, &changed_base).unwrap();
+    assert_eq!(
+        verdicts,
+        vec![(
+            "greeter".to_owned(),
+            Verdict::DoesNotFit {
+                made_for: pin(&dir),
+                age: Age::Unknown,
+                misfits: vec![Misfit {
+                    id: "game:fn:game::tick".into(),
+                    change: Change::Changed,
+                }],
+            }
+        )]
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_api_source_with_matching_uses_can_cross_the_game_upgrade() {
+    let dir = project_dir("fit-previous", Some(&[("fn:give", "h1")]), None);
+    let verdict = |game: &str| {
+        let bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+        let project = api::Project::read(&bundle).unwrap();
+        judge_with_game_loader(
+            &project,
+            OTHER_BUILD,
+            game,
+            &mut || Ok(Rc::new(surface(&[("fn:give", "h1")]))),
+            &mut || panic!("cross-game fit must never use game-code fingerprints"),
+        )
+        .unwrap()
+    };
+    assert!(matches!(verdict("26.4.1"), Verdict::Fits { .. }));
+    assert!(matches!(verdict("26.5"), Verdict::Exact { .. }));
+    let path = dir.join("horizon-mod.toml");
+    let base = std::fs::read_to_string(&path).unwrap();
+    for row in [
+        "[[native.mixin]]\nid='m'\ntarget='game::tick'\nkind='HEAD'\nhelper='src/m.rs'\n",
+        "[[internals]]\nkind='fn'\npath='game::helper'\nhash='int_h1'\n",
+    ] {
+        std::fs::write(&path, format!("{base}\n{row}")).unwrap();
+        assert!(matches!(verdict("26.4.1"), Verdict::Exact { .. }));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

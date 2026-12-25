@@ -103,7 +103,7 @@ impl PackInfo {
 pub fn load_icon(png: &[u8]) -> Option<Arc<[u8]>> {
     scale_icon(crate::hud::decode_bytes(png).ok()?)
 }
-/// A project icon Modrinth served (PNG, WebP or JPEG,
+/// A project icon served by the pack browser provider (PNG, WebP or JPEG,
 /// [`crate::hud::decode_image_bytes`]), scaled as [`load_icon`] scales a pack's.
 pub fn load_fetched_icon(bytes: &[u8]) -> Option<Arc<[u8]>> {
     scale_icon(crate::hud::decode_image_bytes(bytes).ok()?)
@@ -373,7 +373,7 @@ pub enum Action {
     Done,
     /// Horizon's own: the options button on the card of this pack, which has Polytone options.
     Options(String),
-    /// Horizon's own: a Modrinth hit the player picked, to download into the
+    /// Horizon's own: a pack browser hit the player picked, to download into the
     /// packs folder. The screen does not know where that is.
     BrowsePick(usize),
 }
@@ -395,9 +395,11 @@ pub struct PackScreen {
     confirm: Option<Confirm>,
     /// The selection changed since the screen opened.
     pub changed: bool,
+    /// `Minecraft.getLastInputType().isMouse()`: a hovered entry is boxed then.
+    pub mouse_input: bool,
     /// The packs' icons by their [`icon_texture`], and the browser's.
     pub icons: HashMap<String, Arc<[u8]>>,
-    /// Horizon's own Add button and its Modrinth list, when the player has
+    /// Horizon's own Add button and its provider list, when the player has
     /// turned `packBrowser` on. Off, the screen stays vanilla's exactly
     /// (tools/test_pack_screen_parity.py).
     pub browser: Option<crate::pack_browser::Browser>,
@@ -563,6 +565,7 @@ impl PackScreen {
             browser_focus: false,
             icon_slots: Default::default(),
             changed: false,
+            mouse_input: false,
         };
         s.reposition(m);
         s.populate(None);
@@ -1152,10 +1155,12 @@ impl PackScreen {
             dy,
             0,
         );
-        self.search.draw(&mut out, m, blink_ms, None);
-        if self.browser.is_none() && self.search.contains(f64::from(mouse.0), f64::from(mouse.1)) {
-            crate::widgets::text_cursor(true, true);
-        }
+        // AbstractWidget.isHovered: only while the mouse was used last.
+        let hovered = self.mouse_input
+            && self.browser.is_none()
+            && self.search.contains(f64::from(mouse.0), f64::from(mouse.1));
+        self.search
+            .draw_hovered(&mut out, m, blink_ms, None, hovered);
         for side in 0..2 {
             self.draw_list(&mut out, m, side, mouse);
         }
@@ -1199,7 +1204,7 @@ impl PackScreen {
                 self.browser_submit();
                 return Some(Action::None);
             }
-            for i in 0..crate::pack_browser::FILTERS.len() as i32 {
+            for i in 0..self.browser.as_ref().map_or(0, |b| b.filters().len()) as i32 {
                 let (fx, fy, fw, fh) = self.filter_box(i);
                 if d::inside(point, fx, fy, fw, fh) {
                     let query = self.browser_search.value.clone();
@@ -1229,9 +1234,12 @@ impl PackScreen {
             // The screen is modal: nothing beneath it takes the click.
             return Some(Action::None);
         }
+        if !crate::pack_browser::available() {
+            return None;
+        }
         let (bx, by) = self.add_button(m);
         if d::inside(point, bx, by, ADD_SIZE, ADD_SIZE) {
-            let mut browser = crate::pack_browser::Browser::new();
+            let mut browser = crate::pack_browser::Browser::open()?;
             // Opens on the text already in the search box, so a player who
             // searched their own packs first keeps the term; it is then the
             // browser's box that carries it.
@@ -1307,6 +1315,9 @@ impl PackScreen {
             return;
         }
         let Some(browser) = &self.browser else {
+            if !crate::pack_browser::available() {
+                return;
+            }
             let (bx, by) = self.add_button(m);
             let hover = d::inside(mouse, bx, by, ADD_SIZE, ADD_SIZE);
             d::button(
@@ -1357,10 +1368,8 @@ impl PackScreen {
         let mut field = self.browser_search.clone();
         field.x = qx;
         field.y = qy;
-        field.draw(out, m, 0, None);
-        if field.contains(f64::from(mouse.0), f64::from(mouse.1)) {
-            crate::widgets::text_cursor(true, true);
-        }
+        let hovered = field.contains(f64::from(mouse.0), f64::from(mouse.1));
+        field.draw_hovered(out, m, 0, None, hovered);
         let (sbx, sby) = self.browser_search_button();
         d::button(
             out,
@@ -1380,7 +1389,7 @@ impl PackScreen {
             ..Style::default()
         });
         d::string_widget(out, m, &heading, 6, TOPBAR_H + 5, 0);
-        for (i, (key, _, _)) in crate::pack_browser::FILTERS.iter().enumerate() {
+        for (i, filter) in browser.filters().iter().enumerate() {
             let i = i as i32;
             let (fx, fy, fw, fh) = self.filter_box(i);
             let on = browser.filters.contains(&(i as usize));
@@ -1393,7 +1402,7 @@ impl PackScreen {
             if on {
                 d::fill(out, fx + 1, fy + 1, fx + 6, fy + 6, 0xFF_6C_C6_4Bu32 as i32);
             }
-            let label = tr(key).with_color(if on { d::WHITE as u32 } else { d::GRAY });
+            let label = tr(filter.label_key).with_color(if on { d::WHITE as u32 } else { d::GRAY });
             d::string_widget(out, m, &label, fx + 11, fy - 1, 0);
         }
         let (px, py, pw, ph) = self.browser_area();
@@ -1691,8 +1700,11 @@ impl PackScreen {
             if e.y + e.height < l.y || e.y > l.bottom() {
                 continue;
             }
-            if l.selected == Some(i) {
-                let color = if l.focused { -1 } else { -8355712 };
+            // AbstractSelectionList.extractItem: the selected entry's box, else the
+            // hovered one's while the mouse was used last.
+            let selected = l.selected == Some(i);
+            if selected || (self.mouse_input && hovered == Some(i)) {
+                let color = if selected && l.focused { -1 } else { -8355712 };
                 d::fill(out, left, e.y, left + w, e.y + e.height, color);
                 d::fill(
                     out,
@@ -1853,16 +1865,20 @@ impl PackScreen {
 }
 
 #[cfg(test)]
+fn test_atlas() -> HudAtlas {
+    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+        "/nonexistent/horizon-test-assets".into(),
+    ))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod icon_tests {
     use super::*;
 
     #[test]
     fn dropped_files_require_yes_and_keep_the_pending_selection() {
-        let atlas =
-            crate::hud::HudAtlas::build(&crate::resource_source::ResourceSource::directory(
-                "/nonexistent/horizon-test-assets".into(),
-            ))
-            .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = PackScreen::new(
             &m,
@@ -1959,12 +1975,7 @@ mod icon_tests {
     /// stays selected when the player commits.
     #[test]
     fn hidden_packs_stay_selected_but_out_of_both_lists() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                "/nonexistent/horizon-test-assets".into(),
-            ),
-        )
-        .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut compat = pack("mod/example:compat", None);
         compat.hidden = true;
@@ -2003,12 +2014,7 @@ mod icon_tests {
     /// that pack's options and nothing else; a pack without options has none.
     #[test]
     fn a_card_with_options_opens_its_own_pack_options() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                "/nonexistent/horizon-test-assets".into(),
-            ),
-        )
-        .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let packs = vec![pack("file/Configurable", None), pack("file/Plain", None)];
         let mut screen = PackScreen::new(&m, tr("resourcePack.title"), 480, 320, false, packs, &[]);
@@ -2050,12 +2056,7 @@ mod icon_tests {
     /// without one keeps `unknown_pack`.
     #[test]
     fn drawn_icons_take_atlas_slots() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-            ),
-        )
-        .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let dirt = load_icon(&png(1, 1, &[134, 96, 67, 255])).unwrap();
         let contrast = load_icon(&png(1, 1, &[0, 0, 0, 255])).unwrap();
@@ -2107,12 +2108,7 @@ mod click_sound_tests {
 
     #[test]
     fn a_cards_parts_do_not_overlap_each_other() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-            ),
-        )
-        .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         // Both a wide window (two columns) and a narrow one (one column).
         for (w, h) in [(480, 320), (260, 320)] {
@@ -2152,12 +2148,33 @@ mod click_sound_tests {
     #[test]
     #[ignore = "daily"]
     fn the_browsers_search_button_submits_what_was_typed() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-            ),
-        )
-        .unwrap();
+        struct Stub;
+        impl crate::pack_browser::Provider for Stub {
+            fn filters(&self) -> &'static [crate::pack_browser::Filter] {
+                &[]
+            }
+            fn search(
+                &self,
+                _query: &str,
+                _chosen: &std::collections::BTreeSet<usize>,
+            ) -> Result<Vec<crate::pack_browser::Hit>, String> {
+                Ok(Vec::new())
+            }
+            fn fetch_icon(&self, _url: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
+                Err("unused".into())
+            }
+            fn download(
+                &self,
+                _id: &str,
+                _game_version: &str,
+                _max_bytes: usize,
+            ) -> Result<crate::pack_browser::DownloadedPack, String> {
+                Err("unused".into())
+            }
+        }
+        static STUB: Stub = Stub;
+        let _ = horizon_hooks::pack_browser::register(&STUB);
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = PackScreen::new(
             &m,
@@ -2193,12 +2210,7 @@ mod click_sound_tests {
 
     #[test]
     fn only_footer_and_confirmation_buttons_request_a_click_sound() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-            ),
-        )
-        .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let title = tr("resourcePack.title");
         let mut screen = PackScreen::new(&m, title, 480, 320, false, Vec::new(), &[]);
@@ -2295,12 +2307,7 @@ mod footer_label_tests {
     /// does not panic and scrolls; the short "Done" keeps its centre.
     #[test]
     fn a_footer_label_wider_than_its_button_scrolls() {
-        let atlas = crate::hud::HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-            ),
-        )
-        .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let wide = Text::literal("Otvori papku s paketami resursov, i jos nesto");
         assert!(m.width(&wide) > 146);
@@ -2335,7 +2342,7 @@ mod footer_label_tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.local/horizon-client/26.3")
+                    .join("../../.local/horizon-client/26.4.1")
             });
         let atlas = crate::hud::HudAtlas::build(
             &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
@@ -2383,13 +2390,6 @@ mod footer_label_tests {
 #[cfg(test)]
 mod icon_slot_tests {
     use super::*;
-
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
 
     /// `count` packs with an icon each, the pixels of icon `i` all `i`.
     fn packs(count: usize) -> Vec<PackInfo> {
@@ -2445,7 +2445,7 @@ mod icon_slot_tests {
     /// pointer asks to resize vertically, at rest it points.
     #[test]
     fn the_pack_scrollbar_asks_for_its_cursor() {
-        let atlas = atlas();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = screen(&m, 30, 200);
         let l = &screen.lists[0];
@@ -2481,7 +2481,7 @@ mod icon_slot_tests {
     /// list, and neither drawing nor dragging the bar panics on crossed bounds.
     #[test]
     fn a_short_pack_list_keeps_a_whole_scroller() {
-        let atlas = atlas();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = screen(&m, 30, 120);
         assert_eq!(screen.lists[0].height, 38);
@@ -2502,7 +2502,7 @@ mod icon_slot_tests {
     /// atlas, which keeps what it is given: an icon is sent when it takes a slot, once.
     #[test]
     fn an_icon_is_sent_once_and_not_every_frame() {
-        let atlas = atlas();
+        let atlas = test_atlas();
         let screen = screen(&Measure(&atlas.font), 5, 400);
         let (drawn, bound, patches) = frame(&screen, &atlas);
         assert_eq!((drawn.len(), bound.len(), patches.len()), (5, 5, 5));
@@ -2517,7 +2517,7 @@ mod icon_slot_tests {
     /// `unknown_pack`, and the next frame does not move them or send anything.
     #[test]
     fn past_the_slots_in_one_frame_the_rest_keep_unknown_pack() {
-        let atlas = atlas();
+        let atlas = test_atlas();
         let screen = screen(&Measure(&atlas.font), PACK_ICON_SLOTS + 6, 4000);
         let (drawn, bound, patches) = frame(&screen, &atlas);
         assert_eq!(
@@ -2537,7 +2537,7 @@ mod icon_slot_tests {
     /// once on the way down, and a frame that draws what the last one drew sends nothing.
     #[test]
     fn scrolling_sends_only_the_icons_that_come_into_view() {
-        let atlas = atlas();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = screen(&m, 70, 330);
         let mut seen = std::collections::HashSet::new();
@@ -2565,7 +2565,7 @@ mod icon_slot_tests {
             .collect();
         let mut slots = IconSlots::default();
         let key = |i: usize| format!("k{i}");
-        slots.begin(&atlas());
+        slots.begin(&test_atlas());
         for i in 0..PACK_ICON_SLOTS {
             assert_eq!(slots.slot_for(&key(i), &icons[i]), Some((i, true)));
         }
@@ -2584,7 +2584,7 @@ mod icon_slot_tests {
     /// of the icons, so all are sent again.
     #[test]
     fn changed_pixels_and_a_new_atlas_send_again() {
-        let atlas = atlas();
+        let atlas = test_atlas();
         let mut screen = screen(&Measure(&atlas.font), 3, 400);
         let (_, bound, patches) = frame(&screen, &atlas);
         assert_eq!(patches.len(), 3);
@@ -2597,7 +2597,7 @@ mod icon_slot_tests {
         assert_eq!(resent.len(), 1);
         assert_eq!((resent[0].x, resent[0].y), (patches[1].x, patches[1].y));
         assert_eq!(resent[0].rgba[0], 200);
-        let other = self::atlas();
+        let other = test_atlas();
         assert_ne!(other.revision, atlas.revision);
         assert_eq!(frame(&screen, &other).2.len(), 3);
     }

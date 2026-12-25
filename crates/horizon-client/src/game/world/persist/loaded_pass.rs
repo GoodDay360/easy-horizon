@@ -1,18 +1,96 @@
 //! Save visibility while authoritative rows are lent out.
 use super::*;
 
+// Mark the saved-entity reconstruction route. Individual NBT decoders use
+// the codec scope; mod callbacks and packet serializers run outside it.
+thread_local! {
+    static DISK_ENTITY_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn restore_disk_entities<R>(active: bool, restore: impl FnOnce() -> R) -> R {
+    if !active && !DISK_ENTITY_LOAD.get() {
+        return restore();
+    }
+    struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    DISK_ENTITY_LOAD.with(|cell| {
+        let _reset = Reset(cell, cell.replace(active));
+        restore()
+    })
+}
+
+pub(super) fn decode_disk_entity<R>(decode: impl FnOnce() -> R) -> R {
+    horizon_client::lan::provenance::maybe_disk_codec(DISK_ENTITY_LOAD.get(), decode)
+}
+
+pub(super) struct VehicleRestore<'a> {
+    pub(super) batch: usize,
+    pub(super) player: u128,
+    pub(super) imported: &'a [horizon_core::provenance::Held],
+}
+
 impl Game<'_> {
     /// Spawn the entities of chunks that finished loading.
     pub(in crate::game) fn spawn_loaded_entities(&mut self) {
+        self.spawn_loaded_entities_with_restore(None);
+    }
+
+    pub(super) fn spawn_loaded_entities_with_restore(
+        &mut self,
+        restore: Option<VehicleRestore<'_>>,
+    ) {
         let _save_lease = horizon_client::join_seq::visibility::PassLease::enter();
         let loaded = std::mem::take(&mut self.world.loaded_entities);
-        for (key, tags) in loaded {
+        let arrivals = self.take_joining_arrivals();
+        let provenance = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on());
+        let restored = restore.as_ref().map(|r| r.batch);
+        let mut from_disk = HashSet::new();
+        for (batch, (key, tags)) in loaded.into_iter().enumerate() {
             let count = tags.len();
+            // What a player's file or the game itself brings is in no record yet.
+            let mut stored = Some(batch) != restored;
             for pending in tags {
                 let (tag, reason) = pending.into_parts();
-                self.spawn_loaded_entity_reason(key, tag, None, reason);
+                stored &= !is_fresh(&tag);
+                self.spawn_loaded_entity_inner(key, tag, None, reason, provenance);
+            }
+            if provenance
+                && let Some(census) = self.collect_entity_provenance(&HashSet::from([key]))
+            {
+                if let Some(restore) = &restore
+                    && restore.batch == batch
+                    && let Some(host) = self.lan.as_ref()
+                    && let Some(ledger) = host.hub.provenance_host()
+                {
+                    let (player, imported) = (restore.player, restore.imported);
+                    for (place, held) in &census {
+                        ledger.census_vehicle_restore(
+                            host.hub.ticks,
+                            *place,
+                            held,
+                            player,
+                            imported,
+                        );
+                    }
+                } else {
+                    self.publish_provenance_census(horizon_core::provenance::Pass::Load, &census);
+                }
             }
             self.native_entities_load(self.dim.id(), [key.0, key.1], count);
+            if stored {
+                from_disk.insert(key);
+            }
+        }
+        self.note_entities_stored(&from_disk);
+        for arrival in arrivals {
+            self.arrival_landed(arrival);
         }
     }
 
@@ -36,9 +114,20 @@ impl Game<'_> {
     pub(in crate::game) fn spawn_loaded_entity_reason(
         &mut self,
         key: ChunkKey,
+        tag: Tag,
+        transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
+        reason: horizon_client::world::EntityLoadReason,
+    ) {
+        self.spawn_loaded_entity_inner(key, tag, transferred, reason, false);
+    }
+
+    fn spawn_loaded_entity_inner(
+        &mut self,
+        key: ChunkKey,
         mut tag: Tag,
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
         reason: horizon_client::world::EntityLoadReason,
+        disk_provenance: bool,
     ) {
         let player_uuid = self.level.player_uuid;
         // A world older builds named by the offline profile names the player that
@@ -97,6 +186,30 @@ impl Game<'_> {
         if transferred.is_none() && uuid.is_some_and(|u| self.restored_vehicle(u).is_some()) {
             return;
         }
+        // A replayed disk record must not become a second resident. At save time
+        // UUID repair would give the extra copy a new identity and keep both.
+        // Live portal transfers carry their own ownership and passenger state.
+        // What rides the copy may not be one: it is looked at on its own, and gets
+        // off, as a rider of a vehicle that is not in the level is never saved. A
+        // mod's record is admitted or refused whole.
+        let whole = super::super::general::quarantined_kind(&kind)
+            || super::super::general::general_type_catalog()
+                .slot(&kind)
+                .is_some();
+        if from_disk
+            && !moved
+            && transferred.is_none()
+            && !whole
+            && self.uuid_admission_refused(uuid)
+        {
+            log::warn!("ignoring a repeated saved {kind} in chunk {key:?} with a live UUID");
+            if let Some(Tag::List(riders)) = self.take_unmodeled_passengers(&mut tag, false) {
+                for rider in riders {
+                    self.spawn_loaded_entity_inner(key, rider, None, reason, disk_provenance);
+                }
+            }
+            return;
+        }
         if (matches!(
             kind.as_str(),
             "minecraft:experience_orb"
@@ -112,6 +225,7 @@ impl Game<'_> {
                 | "minecraft:breeze_wind_charge"
                 | "minecraft:wither_skull"
                 | "minecraft:snowball"
+                | "minecraft:ice_ball"
                 | "minecraft:egg"
                 | "minecraft:ender_pearl"
                 | "minecraft:splash_potion"
@@ -156,8 +270,10 @@ impl Game<'_> {
         } else if let Some(state) = transferred {
             self.load_listed_transferred(&kind, uuid, player_uuid, tag, state)
         } else {
-            self.load_unlisted(key, &kind, uuid, tag)
-                .or_else(|tag| self.load_listed(&kind, uuid, player_uuid, tag))
+            restore_disk_entities(disk_provenance && from_disk, || {
+                self.load_unlisted(key, &kind, uuid, tag)
+                    .or_else(|tag| self.load_listed(&kind, uuid, player_uuid, tag))
+            })
         };
         if let Err(tag) = unloaded {
             if transferring {
@@ -179,7 +295,9 @@ impl Game<'_> {
             ((before + 1)..=self.next_entity).find(|id| self.level_entity(*id as i32).is_some())
             && let Some(passengers) = passengers
         {
-            self.load_passengers(id, passengers);
+            restore_disk_entities(disk_provenance && from_disk, || {
+                self.load_passengers(id, passengers)
+            });
         }
         // PersistentEntitySectionManager.addEntity: every kind that
         // just joined tells the mods; a moved one does not join.

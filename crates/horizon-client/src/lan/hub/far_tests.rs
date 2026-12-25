@@ -138,6 +138,69 @@ fn far_scan_passes_more_than_a_ticks_worth_of_waiting_columns() {
 }
 
 #[test]
+fn completed_far_reads_send_before_the_large_ring_wraps() {
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut queue = Vec::new();
+    requeue_ring(&mut queue, &Default::default(), (0, 0), 8, 24);
+    let first = queue[0];
+    let mut chunk = Chunk::empty(first.0, first.1);
+    chunk.lit = true;
+    let encoder = ChunkEncoder::new(
+        [(Arc::<str>::from("minecraft:air"), false)],
+        &horizon_protocol::registry::Builtin::default(),
+        &[],
+        &[],
+    );
+    let body = encoder.body_alone(&chunk);
+    let (mut hub, rx) = far_hub(move |x, z| ((x, z) == first).then(|| body.clone()));
+    hub.guests.update(0, |g| g.far_queue = queue);
+    send_chunks(&mut hub, &mut world);
+    assert!(received(&rx).is_empty());
+
+    // Let the disk read finish between ticks, without advancing the player's scan.
+    hub.far.as_mut().unwrap().finish_reads();
+    send_chunks(&mut hub, &mut world);
+    let packets = received(&rx);
+    assert_eq!(packets.len(), 1);
+    assert_eq!((packets[0].x, packets[0].z), first);
+}
+
+#[test]
+fn saved_columns_beyond_the_read_limit_fill_the_gap_before_the_scan_wraps() {
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut queue = Vec::new();
+    requeue_ring(&mut queue, &Default::default(), (0, 0), 8, 24);
+    let gap = queue[..64].to_vec();
+    let encoder = ChunkEncoder::new(
+        [(Arc::<str>::from("minecraft:air"), false)],
+        &horizon_protocol::registry::Builtin::default(),
+        &[],
+        &[],
+    );
+    let (mut hub, rx) = far_hub(move |x, z| {
+        let mut chunk = Chunk::empty(x, z);
+        chunk.lit = true;
+        Some(encoder.body_alone(&chunk))
+    });
+    hub.guests.update(0, |g| {
+        g.far_queue = queue;
+        g.chunks_per_tick = 16.0;
+    });
+    let mut delivered = Vec::new();
+    for _ in 0..8 {
+        hub.guests.update(0, |g| {
+            g.unacknowledged = 0;
+            g.sender.pending.store(0, Ordering::Relaxed);
+        });
+        send_chunks(&mut hub, &mut world);
+        delivered.extend(received(&rx).into_iter().map(|p| (p.x, p.z)));
+        hub.far.as_mut().unwrap().finish_reads();
+    }
+    let missing: Vec<_> = gap.iter().filter(|pos| !delivered.contains(pos)).collect();
+    assert!(missing.is_empty(), "skipped saved columns: {missing:?}");
+}
+
+#[test]
 fn missing_far_column_retries_after_a_change_without_player_movement() {
     let available = Arc::new(AtomicBool::new(false));
     let ready = available.clone();
@@ -211,4 +274,138 @@ fn wrapped_far_scan_removes_only_sent_columns_and_keeps_the_near_quota() {
         [(13, 0), (14, 0)]
     );
     assert!(hub.guests[0].far_queue.is_empty());
+}
+
+/// Reading ahead looks past the quota, and the next batch still starts at the closest column.
+#[test]
+fn columns_read_ahead_are_sent_closest_first() {
+    let (mut hub, rx) = far_hub(|_, _| None);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    for x in 12..18 {
+        lit(&mut world, (x, 0));
+    }
+    hub.guests
+        .update(0, |g| g.far_queue = (12..18).map(|x| (x, 0)).collect());
+    for first in [12, 14, 16] {
+        hub.guests.update(0, |g| g.unacknowledged = 0);
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            [first, first + 1]
+        );
+    }
+}
+
+/// Reads still out don't keep a batch with quota from the columns behind them.
+#[test]
+fn waiting_reads_don_t_hold_back_ready_columns() {
+    let (mut hub, rx) = far_hub(|_, _| None);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    for x in 14..16 {
+        lit(&mut world, (x, 0));
+    }
+    hub.guests.update(0, |g| {
+        g.chunks_per_tick = 1.0;
+        g.far_queue = (12..16).map(|x| (x, 0)).collect();
+    });
+    send_chunks(&mut hub, &mut world);
+    assert_eq!(received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(), [14]);
+}
+
+#[test]
+fn wrapped_far_batch_resumes_at_the_next_unsent_column() {
+    let (mut hub, rx) = far_hub(|_, _| None);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    hub.guests.update(0, |g| {
+        g.far_queue = (12..18).map(|x| (x, 0)).collect();
+        g.far_cursor = 3;
+    });
+    for x in [13, 16] {
+        lit(&mut world, (x, 0));
+    }
+    for (ready, expected) in [
+        (&[][..], vec![13, 16]),
+        // The first column it had to wait for, then on from there.
+        (&[12, 14, 15, 17], vec![15, 17]),
+        (&[], vec![12, 14]),
+    ] {
+        for &x in ready {
+            lit(&mut world, (x, 0));
+        }
+        hub.guests.update(0, |g| g.unacknowledged = 0);
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert!(hub.guests[0].far_queue.is_empty());
+}
+
+#[test]
+fn rapid_moves_across_large_views_deliver_each_ready_chunk_once() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.ticks = 3;
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    for x in -4..=4 {
+        lit(&mut world, (x, 0));
+    }
+    // All nine columns stay in range as the nearest end changes each tick.
+    for (center, expected) in [
+        (24, vec![4, 3, 2]),
+        (-24, vec![-4, -3, -2]),
+        (16, vec![1, 0, -1]),
+        (-16, vec![]),
+    ] {
+        hub.guests.update(0, |g| {
+            g.view_distance = 32;
+            g.position[0] = f64::from(center * 16);
+            g.position[2] = 0.0;
+            g.chunks_per_tick = 3.0;
+            g.unacknowledged = 0;
+        });
+        send_chunks(&mut hub, &mut world);
+        assert_eq!(
+            received(&rx).iter().map(|p| p.x).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert_eq!(hub.guests[0].sent_chunks.len(), 9);
+}
+
+#[test]
+fn a_region_hub_sends_its_players_as_far_as_the_servers_max_view_distance() {
+    let (mut server, _rx) = far_hub(|_, _| None);
+    let mut region = server.region_shell();
+    region.copy_region_settings(&server);
+    region.guests.extend(server.lend_guest(1));
+    assert_eq!(region.far.as_ref().map(|far| far.max), Some(24));
+    assert_eq!(region.chunk_radius(), 24);
+    let guest = &region.guests[0];
+    assert_eq!(region.reach(guest), 24);
+}
+
+/// More than vanilla's 64 a tick is for a server with time to spare: without it a client whose rate has
+/// grown past 64 is sent 64 again.
+#[test]
+fn a_busy_server_sends_no_one_more_than_64_columns_a_tick() {
+    let (mut hub, _rx) = far_hub(|_, _| None);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let columns: Vec<_> = (0..150).map(|i| (12 + i % 10, i / 10 - 7)).collect();
+    for &at in &columns {
+        lit(&mut world, at);
+    }
+    hub.guests.update(0, |g| g.brand = "horizon".into());
+    for (spare, sent) in [(true, 100), (false, 64)] {
+        hub.far.as_mut().unwrap().set_spare(spare);
+        hub.guests.update(0, |g| {
+            g.chunks_per_tick = 100.0;
+            g.batch_quota = 0.0;
+            g.unacknowledged = 0;
+            (g.far_cursor, g.far_retry) = (0, None);
+            g.far_queue = columns.clone();
+        });
+        let batch = hub.next_batch(0, &world, None).expect("columns to send");
+        assert_eq!(batch.far.len(), sent, "time to spare: {spare}");
+    }
 }

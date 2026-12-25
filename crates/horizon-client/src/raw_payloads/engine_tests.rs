@@ -9,7 +9,7 @@ use horizon_protocol::{
 /// An installation with no mods: only the engine's declarations.
 fn engine_only() -> Arc<Local> {
     let mut manifest = Manifest::builder();
-    engine::register(&mut manifest).unwrap();
+    engine::register(&mut manifest, false).unwrap();
     Arc::new(Local::new(manifest.finish().unwrap(), None))
 }
 
@@ -44,9 +44,9 @@ fn sync_packet() -> CustomPayload {
 fn engine_only_installation_has_no_mod_declarations_and_needs_no_mod_handler() {
     let local = engine_only();
     assert!(!local.has_mod_declarations());
-    // A client receives the engine channel with no mod callback for it.
+    // A client receives the engine channels with no mod callback for them.
     let entries = accepted(&local, Some(&local.manifest));
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), engine::DECLARATIONS.len());
     assert!(local.freeze(&entries, Side::Client).is_ok());
 }
 
@@ -142,4 +142,89 @@ fn a_send_is_bound_to_the_epoch_it_was_prepared_in() {
         new.peer.can_send(new.phase, &id),
         Err(PayloadSendError::WrongProtocol(id))
     );
+}
+
+#[test]
+fn mod_particle_data_is_negotiated_only_with_a_peer_that_offers_it() {
+    let local = engine_only();
+    let id = horizon_protocol::mod_particle_data::CHANNEL;
+    let horizon = playing(
+        &local,
+        Side::Server,
+        &accepted(&local, Some(&local.manifest)),
+    );
+    assert!(negotiated(&horizon, id));
+    // A vanilla client sends no Offer.
+    let vanilla = playing(&local, Side::Server, &accepted(&local, None));
+    assert!(!negotiated(&vanilla, id));
+    // An older Horizon build offers every engine channel but this one: it is sent the
+    // name-only particle entry it can read.
+    let mut older = Manifest::builder();
+    for declaration in engine::DECLARATIONS.iter().filter(|d| d.id != id) {
+        older
+            .register(
+                RegistrationPhase::Play,
+                declaration.id,
+                declaration.flow,
+                declaration.version,
+                true,
+            )
+            .unwrap();
+    }
+    let older = older.finish().unwrap();
+    let old = playing(&local, Side::Server, &accepted(&local, Some(&older)));
+    assert!(!negotiated(&old, id));
+    assert!(negotiated(&old, attachment_sync::CHANNEL));
+}
+
+fn offers_exhaustion(local: &Local) -> bool {
+    local
+        .manifest
+        .entries()
+        .iter()
+        .any(|entry| entry.id() == horizon_protocol::exhaustion_sync::CHANNEL)
+}
+
+struct QuietMod;
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for QuietMod {
+    fn register(&self, _: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {}
+}
+
+struct AskingMod;
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for AskingMod {
+    fn register(&self, registrar: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        registrar.ask_player_exhaustion();
+    }
+}
+
+fn capture_with(mod_id: &'static str, hooks: Box<dyn mod_api::Hooks>, side: Side) -> Arc<Local> {
+    let mut local = None;
+    mod_platform::testing::with_mods(vec![mod_api::ModEntry::new(mod_id, hooks)].into(), || {
+        mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
+            .unwrap();
+        local = Some(Local::capture(side).unwrap());
+    });
+    local.unwrap()
+}
+
+#[test]
+fn a_client_with_no_asking_mod_does_not_offer_exhaustion_sync() {
+    let none = Local::capture(Side::Client).unwrap();
+    assert!(!offers_exhaustion(&none));
+    let quiet = capture_with("quiet_exhaustion", Box::new(QuietMod), Side::Client);
+    assert!(!offers_exhaustion(&quiet));
+}
+
+#[test]
+fn a_client_with_an_asking_mod_offers_exhaustion_sync() {
+    let asking = capture_with("asking_exhaustion", Box::new(AskingMod), Side::Client);
+    assert!(offers_exhaustion(&asking));
+}
+
+#[test]
+fn a_server_always_offers_exhaustion_sync() {
+    let server = Local::capture(Side::Server).unwrap();
+    assert!(offers_exhaustion(&server));
 }

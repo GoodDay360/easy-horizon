@@ -1,5 +1,5 @@
 diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
-index e9bd43f124..ba1191396b 100644
+index 9421805606..4952b1bf75 100644
 --- a/launcher/src/glass_account.rs
 +++ b/launcher/src/glass_account.rs
 @@ -10,11 +10,37 @@ use horizon_theme::glass::{ink, radius};
@@ -18,7 +18,7 @@ index e9bd43f124..ba1191396b 100644
 +                    .rounded(px(16.))
 +                    .bg(white(0.045))
 +                    .border_1()
-+                    .border_color(white(ui::edge::REST))
++                    .border_color(white(0.06))
 +                    .p(px(8.))
 +                    .child(offline),
 +            )

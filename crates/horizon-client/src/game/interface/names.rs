@@ -6,9 +6,10 @@
 //! objective displayed below names. Other players' names (on a LAN host
 //! or a server) show whenever `LivingEntityRenderer.shouldShowName` allows,
 //! and the player's own in third person with the `ownNameTag` extra.
-use super::{Game, view_vector};
+use super::Game;
 use horizon_client::{
     block_entity_render::vertex_light,
+    fast_hash::{FxHashMap, FxHashSet},
     hud::{HudAtlas, HudBatch, HudVertex},
     mesher::Vertex,
     mobs::{Mob, Who},
@@ -16,6 +17,7 @@ use horizon_client::{
     scoreboard as sb,
     text::Text,
 };
+use std::borrow::Cow;
 
 /// The world size of one text pixel in a name tag: `Matrix4f.scale(0.025F, -0.025F, 0.025F)`.
 pub(super) const NAME_TAG_UNIT: f32 = 0.025;
@@ -28,6 +30,7 @@ pub(super) struct NameTagLayouts {
     epoch: (u64, u64, bool),
     next: usize,
     lines: Vec<Option<NameTagLine>>,
+    batch: Option<HudBatch>,
 }
 
 struct NameTagLine {
@@ -66,10 +69,12 @@ impl NameTagLayouts {
         alpha: u32,
         background: bool,
     ) -> usize {
-        // At most 512 * 512 HUD vertices (~10 MiB), plus short text keys. Longer tags and
+        // At most 2048 * 512 HUD vertices (~40 MiB worst-case ceiling at 40 bytes/vertex; typical
+        // 16-character tags use ~96 vertices / ~3.8 KiB each), covering 1000+ visible players across
+        // both normal and see-through passes without per-frame cache eviction. Longer tags and
         // excess lines still render normally. Animated/random glyphs and live inline skins
         // must go through the font each time, including legacy formatting supplied by hooks.
-        const MAX_LINES: usize = 512;
+        const MAX_LINES: usize = 2048;
         const MAX_VERTICES: usize = 512;
         let slot = self.next;
         self.next += 1;
@@ -175,7 +180,7 @@ impl Game<'_> {
         Some(t)
     }
     /// The other players' models and names: the players a server sends.
-    fn other_players(&self) -> Vec<(&Mob, String)> {
+    fn other_players(&self) -> Vec<(&Mob, &str)> {
         let remote_players = self.remote_player_names();
         if remote_players.is_empty() {
             return Vec::new();
@@ -245,6 +250,11 @@ impl Game<'_> {
         }
         let players = self.other_players();
         let own = self.own_name_tag();
+        let has_below_name = self
+            .score
+            .board
+            .display_objective(sb::SLOT_BELOW_NAME)
+            .is_some();
         let has_mob_candidates = hooks
             || !players.is_empty()
             || own.is_some()
@@ -268,30 +278,32 @@ impl Game<'_> {
                 hooks && mod_api::__private::listened(mod_api::HookId::PlayerNameFormat);
             let viewer = self.player_team();
             let player_ids = named_by_player_list(&players);
-            let named = self.mobs.iter().filter_map(|m| {
+            let named = self.drawn_mobs().filter_map(|m| {
                 // Already named by the player list: a second tag would sit on the
-                // first (`named_by_player_list`). A mob a mod's pre hook canceled has none.
-                if player_ids.contains(&m.id) || self.render_canceled(m.id) {
+                // first (`named_by_player_list`).
+                if player_ids.contains(&m.id) {
                     return None;
                 }
                 // A mannequin with no name still shows its description.
                 let name = match &m.custom_name {
-                    Some(name) => name.as_str(),
-                    None if hooks || m.species() == horizon_client::mobs::Species::Mannequin => "",
+                    Some(name) => Cow::Borrowed(name.as_str()),
+                    None if hooks || m.species() == horizon_client::mobs::Species::Mannequin => {
+                        Cow::Borrowed("")
+                    }
                     None => return None,
                 };
                 // The tag's per-entity distance (vanilla's default is 64) is
-                // measured to the entity: copy the name only for a mob the frame
-                // can show it on.
+                // measured to the entity: check distance before emitting the mob.
                 let at = glam::DVec3::new(m.position.x, m.position.y, m.position.z);
                 let max = m.name_tag_distance();
-                (at.distance_squared(camera) < max * max).then(|| (m, name.to_owned(), false))
+                (at.distance_squared(camera) < max * max).then_some((m, name, false))
             });
             let own_id = own.as_ref().map(|(m, _)| m.id);
             let players = players
                 .into_iter()
                 .filter(|(m, _)| !self.render_canceled(m.id))
-                .chain(own)
+                .map(|(m, name)| (m, Cow::Borrowed(name)))
+                .chain(own.map(|(m, name)| (m, Cow::Owned(name))))
                 .map(|(m, name)| (m, name, true));
             // Who is riding whom: asked once per tag below, and rescanning every entity
             // for each tag made this quadratic in the number of loaded entities.
@@ -303,7 +315,9 @@ impl Game<'_> {
                 local_entity_id,
             );
             for (m, name, player) in named.chain(players) {
-                if !m.alive() {
+                // `LevelRenderer.extractVisibleEntities` leaves out the camera entity while the
+                // view is attached to it, and its name tag with it.
+                if !m.alive() || self.hides_as_camera(m.id) {
                     continue;
                 }
                 // EntityAttachment.NAME_TAG: 0.5 above the box of the current pose.
@@ -330,11 +344,6 @@ impl Game<'_> {
                     None => p,
                 };
                 // A player's scores and team go by name, a mob's by UUID.
-                let holder = if player {
-                    Some(name.clone())
-                } else {
-                    self.persist.uuids.get(&m.id).map(|u| uuid_text(*u))
-                };
                 let team = if player {
                     self.score.board.players_team(&name)
                 } else {
@@ -370,17 +379,20 @@ impl Game<'_> {
                     && (player || m.custom_name.is_some());
                 let mut visible = name_shown;
                 let mut text = None;
+                let mut faded_alpha = None;
+                let mut exact_light = false;
                 if hooks {
-                    self.native_render_name_tag(
+                    let kind = if player {
+                        "minecraft:player"
+                    } else {
+                        &m.kind.id
+                    };
+                    self.native_render_name_tag(m.id, kind, name_shown, &mut visible, &mut text);
+                    self.native_render_name_tag_style(
                         m.id,
-                        if player {
-                            "minecraft:player"
-                        } else {
-                            &m.kind.id
-                        },
-                        name_shown,
-                        &mut visible,
-                        &mut text,
+                        kind,
+                        &mut faded_alpha,
+                        &mut exact_light,
                     );
                 }
                 if !visible {
@@ -396,17 +408,19 @@ impl Game<'_> {
                             light: l,
                             discrete,
                             marks: Marks::default(),
+                            faded_alpha,
+                            exact_light,
                         });
                     }
                     continue;
                 }
                 // getDisplayName: the name in the team's prefix, suffix and colour.
                 let member = if player {
-                    Text::untrusted(&name)
+                    Text::untrusted(&*name)
                 } else {
                     m.custom_name_text
                         .clone()
-                        .unwrap_or_else(|| Text::untrusted(&name))
+                        .unwrap_or_else(|| Text::untrusted(&*name))
                 };
                 // StringDecomposer.iterateFormatted: `§` codes a server leaves
                 // inside the team prefix or the name itself apply at draw time.
@@ -434,11 +448,20 @@ impl Game<'_> {
                         lines.push((text, 0.0));
                         lift = f64::from(9.0f32 * 1.15 * 0.025);
                     }
-                } else if distance_sqr < m.below_name_distance().powi(2)
-                    && let Some(score) = holder.and_then(|h| self.below_name_text(&h))
-                {
-                    lines.push((score.resolve_legacy(), 0.0));
-                    lift = f64::from(9.0f32 * 1.15 * 0.025);
+                } else if has_below_name && distance_sqr < m.below_name_distance().powi(2) {
+                    // A player's scores go by name, a mob's by UUID.
+                    let score = if player {
+                        self.below_name_text(&name)
+                    } else {
+                        self.persist
+                            .uuids
+                            .get(&m.id)
+                            .and_then(|u| self.below_name_text(&uuid_text(*u)))
+                    };
+                    if let Some(score) = score {
+                        lines.push((score.resolve_legacy(), 0.0));
+                        lift = f64::from(9.0f32 * 1.15 * 0.025);
+                    }
                 }
                 lines.push((shown, lift));
                 let l = self.world.light(
@@ -452,6 +475,8 @@ impl Game<'_> {
                     light: l,
                     discrete,
                     marks,
+                    faded_alpha,
+                    exact_light,
                 });
             }
             drop(player_ids);
@@ -460,6 +485,11 @@ impl Game<'_> {
         // is a hologram (its model is skipped, its name tag is not).
         if has_stand_candidates {
             for a in &self.armor_stands {
+                // The camera entity draws nothing, its name included, until the view detaches
+                // (F5): a server that films from an armor stand names it with what to show then.
+                if self.hides_as_camera(a.id) {
+                    continue;
+                }
                 if !hooks {
                     let Some(_) = &a.custom_name else {
                         continue;
@@ -496,6 +526,8 @@ impl Game<'_> {
                 let name_shown = a.custom_name.is_some() && a.name_visible;
                 let mut visible = name_shown;
                 let mut text = None;
+                let mut faded_alpha = None;
+                let mut exact_light = false;
                 if hooks {
                     self.native_render_name_tag(
                         a.id,
@@ -503,6 +535,12 @@ impl Game<'_> {
                         name_shown,
                         &mut visible,
                         &mut text,
+                    );
+                    self.native_render_name_tag_style(
+                        a.id,
+                        "minecraft:armor_stand",
+                        &mut faded_alpha,
+                        &mut exact_light,
                     );
                 }
                 if !visible {
@@ -540,6 +578,8 @@ impl Game<'_> {
                     light: l,
                     discrete: false,
                     marks: Marks::default(),
+                    faded_alpha,
+                    exact_light,
                 });
             }
         }
@@ -561,6 +601,9 @@ impl Game<'_> {
             };
             for index in frames {
                 let frame = &self.item_frames[index];
+                if self.hides_as_camera(frame.id) || self.render_canceled(frame.id) {
+                    continue;
+                }
                 let name = frame.item.as_ref().and_then(|item| item.custom_name());
                 if !hooks && name.is_none() {
                     continue;
@@ -573,6 +616,8 @@ impl Game<'_> {
                         !self.ui.hide_gui && targeted_frame == Some(index) && name.is_some();
                     let mut visible = name_shown;
                     let mut text = None;
+                    let mut faded_alpha = None;
+                    let mut exact_light = false;
                     if hooks {
                         self.native_render_name_tag(
                             frame.id,
@@ -580,6 +625,12 @@ impl Game<'_> {
                             name_shown,
                             &mut visible,
                             &mut text,
+                        );
+                        self.native_render_name_tag_style(
+                            frame.id,
+                            frame.kind(),
+                            &mut faded_alpha,
+                            &mut exact_light,
                         );
                     }
                     if !visible {
@@ -607,6 +658,8 @@ impl Game<'_> {
                         ),
                         discrete: false,
                         marks: Marks::default(),
+                        faded_alpha,
+                        exact_light,
                     });
                 }
             }
@@ -623,9 +676,6 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
         see_through: &mut Vec<Vertex>,
     ) {
-        // The text alpha that goes with getBackgroundOpacity(0.25):
-        // max((0.25 + 0.75) / 2, 0.5), as ARGB.color (the floor of 255 times it).
-        const FADED: u32 = 0x7F;
         let tags = self.collect_name_tags(
             camera,
             alpha,
@@ -642,17 +692,27 @@ impl Game<'_> {
         let mut patches = Vec::new();
         let mut layouts = std::mem::take(&mut self.name_tag_layouts);
         layouts.begin_frame(&self.gui.atlas);
+        let mut batch = layouts.batch.take().unwrap_or_else(|| {
+            HudBatch::new(
+                [1, 1],
+                horizon_client::hud::GuiScale {
+                    requested: 1,
+                    unicode: false,
+                },
+            )
+        });
         for tag in tags {
             let o = tag.at - camera;
+            let faded = faded_name_tag_alpha(tag.faded_alpha);
             // `gbuffers_entities` draws name tag text (2.3); a sneaking player's faded tag, on its
             // background, blends.
             if tag.discrete {
                 self.mark_translucent_entity(out.len(), "minecraft:name_tag");
                 let light = vertex_light(tag.light);
-                patches.extend(self.styled_name_tag_quads(
+                self.styled_name_tag_quads_into(
                     o,
                     &tag.lines,
-                    FADED,
+                    faded,
                     true,
                     0,
                     light,
@@ -660,14 +720,15 @@ impl Game<'_> {
                     out,
                     tag.marks,
                     Some(&mut layouts),
-                ));
+                    &mut batch,
+                    &mut patches,
+                );
                 continue;
             }
-            // LightCoordsUtil.lightCoordsWithEmission(lightCoords, 2).
-            let lit = (tag.light >> 4).max(2) << 4 | (tag.light & 15).max(2);
+            let lit = see_through_name_tag_light(tag.light, tag.exact_light);
             self.mark_entity(out.len(), "minecraft:name_tag");
             let light = vertex_light(lit);
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 o,
                 &tag.lines,
                 0xFF,
@@ -678,12 +739,14 @@ impl Game<'_> {
                 out,
                 tag.marks,
                 Some(&mut layouts),
-            ));
+                &mut batch,
+                &mut patches,
+            );
             // RenderPipelines.TEXT_SEE_THROUGH: no depth test, no lightmap.
-            patches.extend(self.styled_name_tag_quads(
+            self.styled_name_tag_quads_into(
                 o,
                 &tag.lines,
-                FADED,
+                faded,
                 true,
                 2,
                 0,
@@ -691,8 +754,14 @@ impl Game<'_> {
                 see_through,
                 tag.marks,
                 Some(&mut layouts),
-            ));
+                &mut batch,
+                &mut patches,
+            );
         }
+        batch.vertices.clear();
+        batch.patches.clear();
+        batch.blends.clear();
+        layouts.batch = Some(batch);
         layouts.end_frame();
         self.name_tag_layouts = layouts;
         self.map_patches.extend(patches);
@@ -701,7 +770,6 @@ impl Game<'_> {
     /// `text_alpha` in its layer, on the translucent black background
     /// (in `text_layer` like the glyphs, a hair behind) when `background`.
     /// Returns the glyph pixels the atlas still needs.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn name_tag_quads(
         &self,
         o: glam::DVec3,
@@ -713,7 +781,15 @@ impl Game<'_> {
         unit: f32,
         out: &mut Vec<Vertex>,
     ) -> Vec<horizon_client::font::Patch> {
-        self.styled_name_tag_quads(
+        let mut batch = HudBatch::new(
+            [1, 1],
+            horizon_client::hud::GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        let mut patches = Vec::new();
+        self.styled_name_tag_quads_into(
             o,
             lines,
             text_alpha,
@@ -724,33 +800,15 @@ impl Game<'_> {
             out,
             Marks::default(),
             None,
-        )
+            &mut batch,
+            &mut patches,
+        );
+        patches
     }
 
-    /// [`Self::name_tag_quads`], with Horizon's marks on the last line (the name): the Horizon
-    /// player's mark before the text, a name tag style's badge after it and its line under the
-    /// background.
-    #[allow(clippy::too_many_arguments)]
-    fn styled_name_tag_quads(
-        &self,
-        o: glam::DVec3,
-        lines: &[(Text, f64)],
-        text_alpha: u32,
-        background: bool,
-        text_layer: u32,
-        light: u32,
-        unit: f32,
-        out: &mut Vec<Vertex>,
-        marks: Marks,
-        mut layouts: Option<&mut NameTagLayouts>,
-    ) -> Vec<horizon_client::font::Patch> {
-        let text_layer = if text_layer == 0 && self.gui.atlas.text_shaders.has_normal() {
-            horizon_client::gfx::WORLD_TEXT_OVERLAY
-        } else {
-            text_layer
-        };
-        // Options.getBackgroundOpacity(0.25) black, as ARGB.color.
-        const BACKGROUND: u32 = 0x3F00_0000;
+    /// Camera basis `(right, up, away)` for camera-facing world text billboards, honoring
+    /// posed rotation, third-person front view, and camera roll.
+    fn name_tag_camera_basis(&self) -> (glam::DVec3, glam::DVec3, glam::Vec3) {
         // The camera's facing (Camera.rotation()), turned round in third-person
         // front view, so the text reads the right way from where it is seen.
         let (view_yaw, view_pitch) = match self.posed_rotation {
@@ -761,7 +819,17 @@ impl Game<'_> {
             }
             None => (self.yaw, self.pitch),
         };
-        let forward = glam::DVec3::from_array(view_vector(view_yaw, view_pitch));
+        // Not `view_vector`: its sine table has an exact zero cosine at pitch ±90,
+        // which would collapse these axes. Vanilla turns text by the camera's quaternion.
+        let (yaw, pitch) = (
+            f64::from(view_yaw).to_radians(),
+            f64::from(view_pitch).to_radians(),
+        );
+        let forward = glam::DVec3::new(
+            -yaw.sin() * pitch.cos(),
+            -pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        );
         let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
         // A mod's roll (`native_camera_roll`) turns the camera's right and up about its forward,
@@ -775,20 +843,83 @@ impl Game<'_> {
             (right * cos - up * sin, right * sin + up * cos)
         };
         let away = forward.as_vec3() * 0.002;
-        let mut batch = HudBatch::new(
-            [1, 1],
-            horizon_client::hud::GuiScale {
-                requested: 1,
-                unicode: false,
-            },
-        );
+        (right, up, away)
+    }
+
+    /// Project pre-laid-out 2D name-tag HUD vertices (6 per quad) into camera-facing 3D world
+    /// quads, using the same basis and text shader layer as [`Self::name_tag_quads`].
+    pub(super) fn project_name_tag_quads(
+        &self,
+        o: glam::DVec3,
+        lift: f64,
+        unit: f32,
+        vertices: &[HudVertex],
+        behind: usize,
+        out: &mut Vec<Vertex>,
+    ) {
+        let text_layer = if self.gui.atlas.text_shaders.has_normal() {
+            horizon_client::gfx::WORLD_TEXT_OVERLAY
+        } else {
+            0
+        };
+        let (right, up, away) = self.name_tag_camera_basis();
+        let origin = (o + glam::DVec3::new(0.0, lift, 0.0)).as_vec3();
+        let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
+        // Text space: x right, y down (scale 0.025, -0.025).
+        let at = |x: f32, y: f32| origin + r * x - u * y;
+        let quads = vertices.as_chunks::<6>().0;
+        out.reserve(quads.len() * 4);
+        for (i, quad) in quads.iter().enumerate() {
+            let shift = if i * 6 < behind {
+                away
+            } else {
+                glam::Vec3::ZERO
+            };
+            // The corners from the bottom left, as the world draws quads.
+            for v in [quad[5], quad[2], quad[1], quad[0]] {
+                out.push(v.world_text_vertex(
+                    (at(v.pos[0], v.pos[1]) + shift).to_array(),
+                    text_layer,
+                    0,
+                ));
+            }
+        }
+    }
+
+    /// [`Self::name_tag_quads`], with Horizon's marks on the last line (the name): the Horizon
+    /// player's mark before the text, a name tag style's badge after it and its line under the
+    /// background.
+    fn styled_name_tag_quads_into(
+        &self,
+        o: glam::DVec3,
+        lines: &[(Text, f64)],
+        text_alpha: u32,
+        background: bool,
+        text_layer: u32,
+        light: u32,
+        unit: f32,
+        out: &mut Vec<Vertex>,
+        marks: Marks,
+        mut layouts: Option<&mut NameTagLayouts>,
+        batch: &mut HudBatch,
+        patches: &mut Vec<horizon_client::font::Patch>,
+    ) {
+        let text_layer = if text_layer == 0 && self.gui.atlas.text_shaders.has_normal() {
+            horizon_client::gfx::WORLD_TEXT_OVERLAY
+        } else {
+            text_layer
+        };
+        // Options.getBackgroundOpacity(0.25) black, as ARGB.color.
+        const BACKGROUND: u32 = 0x3F00_0000;
+        let (right, up, away) = self.name_tag_camera_basis();
+        batch.patches.clear();
         let last = lines.len().saturating_sub(1);
         for (n, (text, lift)) in lines.iter().enumerate() {
             let o = (o + glam::DVec3::new(0.0, *lift, 0.0)).as_vec3();
             let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
             // Text space: x right, y down (scale 0.025, -0.025).
             let at = |x: f32, y: f32| o + r * x - u * y;
-            let y0 = if text.plain() == "deadmau5" {
+            let y0 = if text.eq_plain("deadmau5") {
                 -10.0
             } else {
                 0.0
@@ -797,14 +928,9 @@ impl Game<'_> {
             // Font.prepareText, as any text: bold, italic, fonts and each
             // glyph's own box (accented.png's are 12 pixels tall).
             let behind = match layouts.as_deref_mut() {
-                Some(layouts) => layouts.name_tag(
-                    &mut batch,
-                    &self.gui.atlas,
-                    text,
-                    y0,
-                    text_alpha,
-                    background,
-                ),
+                Some(layouts) => {
+                    layouts.name_tag(batch, &self.gui.atlas, text, y0, text_alpha, background)
+                }
                 None => batch.name_tag(
                     &self.gui.atlas,
                     text,
@@ -863,7 +989,7 @@ impl Game<'_> {
             }
         }
         // Glyphs rasterized on first use (Unifont's) upload with the frame.
-        batch.patches
+        patches.append(&mut batch.patches);
     }
 }
 
@@ -879,8 +1005,8 @@ fn name_tag_in_view(
         && frustum.is_none_or(|view| view.intersects(min, max))
 }
 
-fn first_mob_indices(mobs: &[Mob]) -> std::collections::HashMap<u32, usize> {
-    let mut indices = std::collections::HashMap::with_capacity(mobs.len());
+fn first_mob_indices(mobs: &[Mob]) -> FxHashMap<u32, usize> {
+    let mut indices = FxHashMap::with_capacity_and_hasher(mobs.len(), Default::default());
     for (index, mob) in mobs.iter().enumerate() {
         // Match iter().find even if a transient snapshot contains duplicate IDs.
         indices.entry(mob.id).or_insert(index);
@@ -906,8 +1032,8 @@ fn collect_vehicle_ids(
     passenger_vehicles: impl IntoIterator<Item = u32>,
     local_riding: Option<u32>,
     local_entity_id: Option<u32>,
-) -> std::collections::HashSet<u32> {
-    let mut ridden: std::collections::HashSet<u32> = mobs
+) -> FxHashSet<u32> {
+    let mut ridden: FxHashSet<u32> = mobs
         .iter()
         .filter_map(|o| o.extra.mount)
         .chain(mobs.iter().filter_map(|m| m.extra.rider.map(|_| m.id)))
@@ -936,10 +1062,8 @@ fn collect_vehicle_ids(
 ///
 /// Built whether or not native mods are loaded. It was briefly built only with
 /// them, as a fast path, and without them both tags were drawn on top of each
-/// other on every server that names its players this way. The set is small --
-/// the players in view -- and `other_players` has already allocated a name
-/// string for each, so skipping it saved very little.
-fn named_by_player_list(players: &[(&Mob, String)]) -> std::collections::HashSet<u32> {
+/// other on every server that names its players this way.
+fn named_by_player_list(players: &[(&Mob, &str)]) -> FxHashSet<u32> {
     players.iter().map(|(player, _)| player.id).collect()
 }
 /// `EntityAttachment.NAME_TAG` of the entity's current pose
@@ -970,14 +1094,34 @@ pub(super) fn cosmetic_lift(top: f32, scale: f32) -> f64 {
     (item + unit - bottom).max(0.0)
 }
 
+/// The alpha byte used for faded name tag text: a mod's override, or vanilla's `0x7F`
+/// (`max((0.25 + 0.75) / 2, 0.5)` from `getBackgroundOpacity(0.25)`, as `ARGB.color`).
+fn faded_name_tag_alpha(faded_alpha: Option<u8>) -> u32 {
+    const FADED: u32 = 0x7F;
+    faded_alpha.map_or(FADED, u32::from)
+}
+
+/// The packed light used for the opaque pass of a see-through (non-discrete) name tag:
+/// exact light coordinates when `exact_light` is `true`, otherwise vanilla's floor of 2 on both
+/// sky and block light (`LightCoordsUtil.lightCoordsWithEmission(lightCoords, 2)`).
+fn see_through_name_tag_light(light: u8, exact_light: bool) -> u8 {
+    if exact_light {
+        light
+    } else {
+        (light >> 4).max(2) << 4 | (light & 15).max(2)
+    }
+}
+
 /// A name tag: where it hangs, its lines (text, lift), the packed light at
-/// the entity and whether it is discrete.
+/// the entity, whether it is discrete, and optional mod-supplied overrides.
 struct NameTag {
     at: glam::DVec3,
     lines: Vec<(Text, f64)>,
     light: u8,
     discrete: bool,
     marks: Marks,
+    faded_alpha: Option<u8>,
+    exact_light: bool,
 }
 
 /// What a hook draws by a player's name (`horizon_hooks::players::NameDecoration`): a mark
@@ -1014,395 +1158,5 @@ pub(super) fn name_component(m: &Mob, name: &str) -> horizon_core::nbt::Tag {
 mod name_tag_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_client::mobs::{Anim, Brain, MobType, Part, Species};
-    use horizon_client::pose::Pose;
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
-
-    #[test]
-    fn a_mobs_name_is_sent_with_its_style() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        let Ok(types) = horizon_client::mobs::MobTypes::load(&root) else {
-            return;
-        };
-        let cow = Arc::new(types.types["minecraft:cow"].clone());
-        let mut m = Mob::new(1, cow, Vec3::new(0.0, 64.0, 0.0), 0.0);
-        m.custom_name = Some("RED NAME".into());
-        let plain = horizon_protocol::text::literal("RED NAME");
-        assert_eq!(name_component(&m, "RED NAME"), plain);
-        let styled = horizon_core::nbt::Tag::compound([
-            ("text", horizon_core::nbt::Tag::String("RED NAME".into())),
-            ("color", horizon_core::nbt::Tag::String("red".into())),
-        ]);
-        m.custom_name_text = Some(horizon_client::entity_nbt::name_text(&styled));
-        let sent = horizon_client::entity_nbt::name_text(&name_component(&m, "RED NAME"));
-        assert_eq!(sent, horizon_client::entity_nbt::name_text(&styled));
-        assert_ne!(sent, horizon_client::entity_nbt::name_text(&plain));
-    }
-
-    fn tag_font() -> HudAtlas {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "horizon-tag-cache-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let textures = root.join("assets/minecraft/textures/font");
-        std::fs::create_dir_all(root.join("assets/minecraft/font")).unwrap();
-        std::fs::create_dir_all(&textures).unwrap();
-        std::fs::write(root.join("assets/minecraft/font/default.json"),
-            r#"{"providers":[{"type":"bitmap","file":"minecraft:font/cache.png","ascent":7,"chars":["ab"]}]}"#).unwrap();
-        let file = std::fs::File::create(textures.join("cache.png")).unwrap();
-        let mut encoder = png::Encoder::new(file, 16, 8);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        let pixels: Vec<u8> = (0..128)
-            .flat_map(|i| [255, 255, 255, if i % 8 < 4 { 255 } else { 0 }])
-            .collect();
-        writer.write_image_data(&pixels).unwrap();
-        drop(writer);
-        let mut atlas = HudAtlas::boot();
-        atlas.font = horizon_client::font::Font::load(
-            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
-            &Default::default(),
-            &[],
-            (1024, 1024),
-            (512, 512),
-            atlas.sprites["horizon/white"],
-        );
-        std::fs::remove_dir_all(root).unwrap();
-        atlas
-    }
-
-    fn tag_bytes(
-        cache: &mut NameTagLayouts,
-        atlas: &HudAtlas,
-        text: &Text,
-        alpha: u32,
-        background: bool,
-    ) -> Vec<u8> {
-        cache.begin_frame(atlas);
-        let mut batch = HudBatch::scratch([1, 1]);
-        let behind = cache.name_tag(&mut batch, atlas, text, 0.0, alpha, background);
-        cache.end_frame();
-        let mut fresh = HudBatch::scratch([1, 1]);
-        assert_eq!(
-            behind,
-            fresh.name_tag(
-                atlas,
-                text,
-                0.0,
-                alpha << 24 | 0xFF_FFFF,
-                if background { 0x3F00_0000 } else { 0 }
-            )
-        );
-        let bytes: &[u8] = bytemuck::cast_slice(&batch.vertices);
-        assert_eq!(bytes, bytemuck::cast_slice::<_, u8>(&fresh.vertices));
-        bytes.to_vec()
-    }
-
-    #[test]
-    fn cached_tag_quads_follow_text_style_pass_and_font_changes() {
-        let mut atlas = tag_font();
-        let mut cache = NameTagLayouts::default();
-        let a = Text::literal("a");
-        let first = tag_bytes(&mut cache, &atlas, &a, 255, false);
-        assert!(!first.is_empty());
-        assert_eq!(tag_bytes(&mut cache, &atlas, &a, 255, false), first);
-        for text in [
-            Text::literal("b"),
-            a.clone().bold(),
-            Text::colored("a", 0x12AB34),
-        ] {
-            assert_ne!(tag_bytes(&mut cache, &atlas, &text, 255, false), first);
-            tag_bytes(&mut cache, &atlas, &text, 255, false);
-        }
-        assert_ne!(tag_bytes(&mut cache, &atlas, &a, 127, true), first);
-        tag_bytes(&mut cache, &atlas, &a, 127, true);
-        tag_bytes(&mut cache, &atlas, &a, 255, false);
-        // Reset and occupy the first glyph slot with b: a's old UV is now wrong.
-        atlas.font.reset_cache();
-        atlas.font.glyph('b');
-        assert_ne!(tag_bytes(&mut cache, &atlas, &a, 255, false), first);
-        // Font options may change without replacing the atlas.
-        atlas.font.uniform = true;
-        tag_bytes(&mut cache, &atlas, &a, 255, false);
-    }
-
-    #[test]
-    fn obfuscated_tag_glyphs_keep_animating_after_cache_warmup() {
-        let atlas = tag_font();
-        let mut cache = NameTagLayouts::default();
-        let text = Text::legacy("§kaaaaaaaaaaaaaaaa");
-        let mut images = std::collections::HashSet::new();
-        for seed in 0..8 {
-            cache.begin_frame(&atlas);
-            atlas.font.reseed(seed);
-            let mut batch = HudBatch::scratch([1, 1]);
-            cache.name_tag(&mut batch, &atlas, &text, 0.0, 255, false);
-            cache.end_frame();
-            let bytes = bytemuck::cast_slice::<_, u8>(&batch.vertices).to_vec();
-            atlas.font.reseed(seed);
-            let mut fresh = HudBatch::scratch([1, 1]);
-            fresh.name_tag(&atlas, &text, 0.0, u32::MAX, 0);
-            assert_eq!(bytes, bytemuck::cast_slice::<_, u8>(&fresh.vertices));
-            images.insert(bytes);
-        }
-        assert!(images.len() > 1, "the fixture must actually animate");
-    }
-
-    #[test]
-    fn inline_tag_objects_follow_live_sprite_updates() {
-        let mut atlas = HudAtlas::boot();
-        let mut sprite = atlas.sprites["horizon/white"];
-        atlas.sprites.insert("item/probe".into(), sprite);
-        let text = horizon_client::component::to_text(
-            &serde_json::json!({"object":"atlas", "sprite":"minecraft:item/probe"}),
-            &mut |_| Text::empty(),
-        );
-        let mut cache = NameTagLayouts::default();
-        let first = tag_bytes(&mut cache, &atlas, &text, 255, false);
-        assert!(!first.is_empty());
-        sprite.u0 += 0.1;
-        atlas.sprites.insert("item/probe".into(), sprite);
-        assert_ne!(tag_bytes(&mut cache, &atlas, &text, 255, false), first);
-    }
-
-    #[test]
-    fn name_tag_culling_keeps_intersecting_entity_boxes_within_distance() {
-        // A 90-degree camera looking down -Z, with near/far at 1/100.
-        struct View;
-        impl horizon_client::gfx::Cull for View {
-            fn intersects(&self, lo: glam::Vec3, hi: glam::Vec3) -> bool {
-                lo.z <= -1.0
-                    && hi.z >= -100.0
-                    && lo.x + lo.z <= 0.0
-                    && hi.x - lo.z >= 0.0
-                    && lo.y + lo.z <= 0.0
-                    && hi.y - lo.z >= 0.0
-            }
-            fn contains(&self, lo: glam::Vec3, hi: glam::Vec3) -> bool {
-                self.intersects(lo, hi)
-            }
-        }
-        // The head/anchor at y=12 is outside the top plane, but the
-        // entity's feet are inside: vanilla still submits its name.
-        assert!(name_tag_in_view(
-            Some(&View),
-            181.0,
-            glam::Vec3::new(-0.8, 8.5, -10.8),
-            glam::Vec3::new(0.8, 11.3, -9.2),
-            64.0
-        ));
-        for (offset, distance, expected) in [
-            ([0.0, 0.0, -10.0], 100.0, true),
-            ([0.0, 0.0, 10.0], 100.0, false),
-            ([12.0, 0.0, -10.0], 244.0, false),
-            ([0.0, 12.0, -10.0], 244.0, false),
-            ([0.0, 0.0, -65.0], 4225.0, false),
-            ([0.0, 0.0, -64.0], 4096.0, false),
-            ([0.0, 0.0, -63.0], 3969.0, true),
-        ] {
-            assert_eq!(
-                name_tag_in_view(
-                    Some(&View),
-                    distance,
-                    glam::Vec3::from_array(offset) - glam::Vec3::splat(0.5),
-                    glam::Vec3::from_array(offset) + glam::Vec3::splat(0.5),
-                    64.0
-                ),
-                expected
-            );
-        }
-        // A server-synced `minecraft:name_tag_distance` of 5 hides a tag
-        // six blocks away even though the vanilla default reaches 64.
-        assert!(!name_tag_in_view(
-            Some(&View),
-            36.0,
-            glam::Vec3::splat(-0.5),
-            glam::Vec3::splat(0.5),
-            5.0
-        ));
-    }
-
-    #[test]
-    fn name_tag_id_lookup_matches_scan_on_randomized_duplicate_lists() {
-        let mut seed = 4664_u32;
-        for len in [0, 1, 10, 150, 300] {
-            let mut mobs = Vec::new();
-            for _ in 0..len {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let mut mob = player_mob();
-                mob.id = seed % 80;
-                mobs.push(mob);
-            }
-            let indices = first_mob_indices(&mobs);
-            for id in 0..100 {
-                assert_eq!(
-                    indices.get(&id).copied(),
-                    mobs.iter().position(|m| m.id == id)
-                );
-            }
-        }
-    }
-
-    /// The player model `perspective::player_type` builds from the prepared
-    /// resources, without them: its box only needs the id and the pointer.
-    fn player_mob() -> Mob {
-        let part = Part {
-            name: "root".into(),
-            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            polygons: Vec::new(),
-            children: Vec::new(),
-        };
-        let kind = MobType {
-            shadow: None,
-            id: "minecraft:player".into(),
-            species: Species::Zombie,
-            width: 0.6,
-            height: 1.8,
-            eye_height: 1.62,
-            category: "misc".into(),
-            max_health: 20.0,
-            speed: 0.1,
-            flying_speed: 0.02,
-            attack_damage: 1.0,
-            attack_knockback: 0.0,
-            follow_range: 0.0,
-            step_height: 0.6,
-            armor: 0.0,
-            armor_toughness: 0.0,
-            knockback_resistance: 0.0,
-            jump_strength: 0.42,
-            attributes: Default::default(),
-            item_stack_limits: Default::default(),
-            attribute_bounds: Default::default(),
-            gravity: 0.08,
-            safe_fall_distance: 3.0,
-            fall_damage_multiplier: 1.0,
-            water_efficiency: 0.0,
-            water_slowdown: 0.8,
-            air_speed: 0.02,
-            baby_scale: 0.5,
-            head_rot_speed: 10.0,
-            max_head_x_rot: 40.0,
-            max_head_y_rot: 75.0,
-            ambient_interval: 80,
-            flags: Default::default(),
-            model: Arc::new(part),
-            layers: Default::default(),
-            texture: String::new(),
-            brain: Brain::Passive,
-            anim: Anim::Humanoid { zombie_arms: false },
-            sounds: [
-                "entity.player.hurt",
-                "entity.player.hurt",
-                "entity.player.death",
-            ],
-            sound_overrides: Default::default(),
-            food: Default::default(),
-            tempt: Default::default(),
-            passenger_attachments: Vec::new(),
-        };
-        Mob::new(0, Arc::new(kind), Vec3::ZERO, 0.0)
-    }
-
-    /// A server that names its players -- a rank prefix, a nickname -- sets a
-    /// custom name on the player entity. The player list already names that
-    /// player, so the custom-name pass has to skip it or the two tags are drawn
-    /// on top of each other. The set of already-named players was briefly built
-    /// only when native mods were loaded, so without mods every such server
-    /// showed the pair overlapping.
-    ///
-    /// An entity the player list does not name keeps its own tag: that is how a
-    /// shopkeeper NPC spawned as a player entity is named at all.
-    #[test]
-    fn a_listed_player_is_named_once_whatever_custom_name_a_server_sets() {
-        let mut listed = player_mob();
-        listed.id = 7;
-        listed.custom_name = Some("[MVP+] Steve".to_owned());
-        let mut unlisted = player_mob();
-        unlisted.id = 9;
-        unlisted.custom_name = Some("Shopkeeper".to_owned());
-        // The player list names 7 and knows nothing of 9.
-        let players = vec![(&listed, "Steve".to_owned())];
-        let named = named_by_player_list(&players);
-        assert!(
-            named.contains(&listed.id),
-            "the player list names 7, so its custom name must not add a second tag"
-        );
-        assert!(
-            !named.contains(&unlisted.id),
-            "9 is named by nothing else, so its custom name is its only tag"
-        );
-    }
-
-    /// #4129: the tag hangs from the box of the pose (0.6 swimming, 1.5
-    /// crouching, 1.8 standing) and never from the sneak flag, which a
-    /// sprint-swimming or gliding player still has set. Today's
-    /// `if player && m.extra.crouching { 1.5 }` gives 2.0 for the first.
-    #[test]
-    fn a_name_tag_hangs_from_the_pose_box_not_the_sneak_flag() {
-        let mut m = player_mob();
-        let at_y = |m: &Mob| name_tag_at(m, 1.0).y;
-        m.extra.crouching = true;
-        m.extra.avatar_pose = Pose::Swimming;
-        assert!((at_y(&m) - 1.1).abs() < 1e-6, "0.6 + 0.5, not 2.0");
-        // A crouching player's tag keeps the height it had: 1.5 + 0.5.
-        m.extra.avatar_pose = Pose::Crouching;
-        assert!((at_y(&m) - 2.0).abs() < 1e-6, "1.5 + 0.5, as before");
-        m.extra.avatar_pose = Pose::Standing;
-        m.extra.crouching = false;
-        assert!((at_y(&m) - 2.3).abs() < 1e-6, "1.8 + 0.5");
-    }
-
-    /// #9477: When server plugins attach a TextDisplay or ArmorStand to a player
-    /// (e.g. rank prefixes on multiplayer lobbies), vanilla's `LivingEntityRenderer.shouldShowName`
-    /// hides the default nametag because `entity.isVehicle()` is true.
-    ///
-    /// For the local player with `ownNameTag: true`, `player_model` has ID 0 while
-    /// the server sends passengers for `local_entity_id`. `collect_vehicle_ids`
-    /// maps `local_entity_id -> 0` so that `ownNameTag` is not drawn twice over the
-    /// server's rider nametag.
-    #[test]
-    fn vehicle_with_text_display_or_armor_stand_passenger_is_marked_ridden() {
-        let mut remote_player = player_mob();
-        remote_player.id = 42;
-        let mobs = vec![remote_player];
-
-        // 1. TextDisplay riding remote player 42
-        let ridden = collect_vehicle_ids(&mobs, vec![42], None, Some(100));
-        assert!(
-            ridden.contains(&42),
-            "remote player 42 is ridden by text display"
-        );
-        assert!(!ridden.contains(&100), "local player 100 has no passenger");
-        assert!(!ridden.contains(&0), "local model 0 has no passenger");
-
-        // 2. ArmorStand riding local player 100 -> model 0 must be in ridden
-        let ridden_local = collect_vehicle_ids(&mobs, vec![100], None, Some(100));
-        assert!(
-            ridden_local.contains(&100),
-            "local player 100 is ridden by armor stand"
-        );
-        assert!(
-            ridden_local.contains(&0),
-            "local player model (id 0) must be mapped to vehicle so ownNameTag is suppressed (#9477)"
-        );
-
-        // 3. Name tag is suppressed for vehicles when team is None
-        let view_vehicle = sb::NameView {
-            is_vehicle: true,
-            ..Default::default()
-        };
-        assert!(
-            !sb::name_shown(None, None, view_vehicle),
-            "vanilla shouldShowName hides tag for vehicles with no team"
-        );
-    }
-}
+#[path = "names/tests.rs"]
+mod tests;

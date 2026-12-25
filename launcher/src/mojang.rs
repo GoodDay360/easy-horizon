@@ -20,7 +20,7 @@ const OBJECTS: &str = "https://resources.download.minecraft.net";
 /// The index of Mojang's Java runtimes, the one the official launcher reads.
 const JAVA_RUNTIMES: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
-/// Set to stop the download under way (the window's Cancel); cleared when a preparation starts.
+/// Java Edition downloads. Horizon preparations have their own cancellation flags.
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 /// The download under way: files done, of how many (0 when none runs).
 static DONE: AtomicUsize = AtomicUsize::new(0);
@@ -477,11 +477,16 @@ fn fetch_each(
             .map(|_| {
                 scope.spawn(|| {
                     while let Some(file) = files.get(next.fetch_add(1, Relaxed)) {
-                        if stop_on_error && failed.lock().unwrap().is_some() {
+                        if stop_on_error
+                            && failed.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        {
                             break;
                         }
                         if cancel.load(Relaxed) {
-                            failed.lock().unwrap().get_or_insert(CANCELLED.to_string());
+                            failed
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(CANCELLED.to_string());
                             break;
                         }
                         if sha1_file(&file.path).as_ref() != Some(&file.sha1) {
@@ -490,7 +495,10 @@ fn fetch_each(
                                 .and_then(|body| write_file(&file.path, &body));
                             if let Err(e) = got {
                                 errors.fetch_add(1, Relaxed);
-                                failed.lock().unwrap().get_or_insert(e);
+                                failed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(e);
                             }
                         }
                         DONE.store(done.fetch_add(1, Relaxed) + 1, Relaxed);
@@ -508,7 +516,7 @@ fn fetch_each(
         }
     });
     TOTAL.store(0, Relaxed);
-    match failed.into_inner().unwrap() {
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some(e) if !stop_on_error && e != CANCELLED => Err(format!(
             "{} of {} files failed, the first: {e}",
             errors.load(Relaxed),

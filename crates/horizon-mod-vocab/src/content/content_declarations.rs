@@ -1,12 +1,13 @@
 //! Load-time content declarations. These are drafts: the game admits a namespace atomically
 //! using the same checks as content JSON files. Registry-dependent validity is not promised
 //! by these records; no engine state is written by constructing or editing them.
-use crate::ArmPose;
+use crate::{ArmPose, NoteInstrument};
 use std::collections::BTreeMap;
 
 /// BlockProperties in a load-time content declaration.
 #[derive(Clone, Debug, PartialEq, Default)]
-// exhaustive: declaration drafts mirror the closed content schema and support record construction.
+// exhaustive: mods build it with a literal, so a new field breaks those that list them all: put it
+// in `Block`, as `redstone_conductor` is
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct BlockProperties {
     /// Destroy time in seconds of hand mining (-1: unbreakable).
@@ -39,6 +40,22 @@ pub struct BlockProperties {
     /// block broken by use; unset or `true`, it is drawn. Only the overlay: the break and the
     /// destroy-progress packets are vanilla's.
     pub destroy_overlay: Option<bool>,
+    /// Vanilla's `NoteBlockInstrument`, or the template's when unset. Ordinary instruments are
+    /// read from below a note block; head instruments are read from above.
+    #[wire(since = 3, absent = None)]
+    pub instrument: Option<NoteInstrument>,
+    /// Whether lava can ignite this block (`BlockBehaviour.Properties.ignitedByLava`); unset
+    /// inherits the template. The per-position `ignited_by_lava` hook still answers first.
+    #[wire(since = 3, absent = None)]
+    pub ignited_by_lava: Option<bool>,
+    /// Whether this block can be replaced by placement and worldgen features
+    /// (`BlockBehaviour.Properties.replaceable`); unset inherits the template.
+    #[wire(since = 3, absent = None)]
+    pub replaceable: Option<bool>,
+    /// `true`: hide faces against another state of the same block (`same_block`); `false`:
+    /// disable same-block face skipping (`never`); unset inherits the template's render rule.
+    #[wire(since = 3, absent = None)]
+    pub skip_same_block_faces: Option<bool>,
 }
 
 /// PushReaction in a load-time content declaration.
@@ -186,11 +203,35 @@ pub enum BlockStateProperty {
     },
 }
 
+/// One effect entry in a block's `suspicious_stew_effects` (`SuspiciousStewEffects.Entry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+// exhaustive: declaration drafts mirror the closed content schema and support record construction.
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct SuspiciousStewEffect {
+    /// Mob effect identifier (e.g. `minecraft:night_vision` or `<mod>:<effect>`).
+    pub id: String,
+    /// Positive duration in ticks (`SuspiciousStewEffect::DEFAULT_DURATION` is `160`).
+    pub duration: i32,
+}
+
+impl SuspiciousStewEffect {
+    /// Vanilla's default suspicious stew effect duration in ticks (`SuspiciousStewEffects.DEFAULT_DURATION`).
+    pub const DEFAULT_DURATION: i32 = 160;
+
+    /// Construct a suspicious stew effect entry with an explicit duration in ticks.
+    pub fn new(id: impl Into<String>, duration: i32) -> Self {
+        Self {
+            id: id.into(),
+            duration,
+        }
+    }
+}
+
 /// An unvalidated draft; `Content::declare` validates it at load.
 /// Refused drafts are reported by the content admission path as
 /// `native blocks and items of <namespace>: <reason>`, without admitting part of that namespace.
 /// `Default` and [`Block::new`] leave out what a content file leaves out: every field is empty
-/// except `item`, true, as in a file.
+/// except `item` and `use_block_description_prefix`, true, as in a file.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -220,6 +261,12 @@ pub struct Block {
     pub default_state: BTreeMap<String, String>,
     /// Also add a block item with the same id; true unless set false, as in a file.
     pub item: bool,
+    /// Name the block's item by the block's translation key (`block.<namespace>.<path>`),
+    /// true unless set false, as in a file (`Item.Properties.useBlockDescriptionPrefix`).
+    /// When false, the item uses its own key (`item.<namespace>.<path>`). Needs `item` true;
+    /// a `minecraft:item_name` in `components` wins either way.
+    #[wire(since = 3, absent = true)]
+    pub use_block_description_prefix: bool,
     /// The sound event a fence gate plays opening, instead of its wood's
     /// (`WoodType.fenceGateOpen`); needs a `*_fence_gate` template.
     pub open_sound: Option<String>,
@@ -255,6 +302,7 @@ pub struct Block {
     pub wall_block: Option<String>,
     /// Direction from the primary block to its support: `"down"` for a floor (default),
     /// `"up"` for a ceiling. Requires `wall_block`; signs use their template's direction.
+    #[wire(since = 1, absent = None)]
     pub attachment_direction: Option<String>,
     /// A sign's new text colour (`SignBlockEntity.createDefaultSignText`): a `DyeColor` name,
     /// black when unset. Applies to a sign when it is placed, front and back.
@@ -266,7 +314,22 @@ pub struct Block {
     pub base_block: Option<String>,
     /// Whether this block uses scaffolding-style collision (stand on top when above and not
     /// descending; climb up and descend through like vanilla scaffolding).
+    #[wire(since = 2, absent = false)]
     pub scaffolding_collision: bool,
+    /// Whether its block entity publishes its outline and collision ([`crate::BlockEntityShapes`],
+    /// `BlockEntityRef::set_shapes`); the declared shapes stand until it does. A block entity type
+    /// must own the block, or the mod is refused at load.
+    #[wire(since = 3, absent = false)]
+    pub shapes_from_block_entity: bool,
+    /// Suspicious stew effects supplied by this block (`SuspiciousEffectHolder`), in list order.
+    /// Used by brown mooshroom feeding, client interaction prediction, and creative inventory
+    /// suspicious stew variants.
+    #[wire(since = 3, absent = Vec::new())]
+    pub suspicious_stew_effects: Vec<SuspiciousStewEffect>,
+    /// Whether this block conducts redstone power (`BlockBehaviour.Properties.isRedstoneConductor`);
+    /// unset inherits the template. A content file has it in `properties`.
+    #[wire(since = 4, absent = None)]
+    pub redstone_conductor: Option<bool>,
 }
 
 /// Rarity in a load-time content declaration.
@@ -327,6 +390,7 @@ impl Default for Block {
             state_properties: BTreeMap::new(),
             default_state: BTreeMap::new(),
             item: true,
+            use_block_description_prefix: true,
             open_sound: None,
             close_sound: None,
             block_item: None,
@@ -341,6 +405,9 @@ impl Default for Block {
             sign_text_glow: None,
             base_block: None,
             scaffolding_collision: false,
+            shapes_from_block_entity: false,
+            suspicious_stew_effects: Vec::new(),
+            redstone_conductor: None,
         }
     }
 }

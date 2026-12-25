@@ -275,14 +275,15 @@ impl CyclingSlot {
         }
     }
     /// What `CyclingSlotBackground.extractRenderState` draws for an empty slot: the icon before
-    /// this one fading out while this one fades in, with their alphas.
-    fn shown(&self, partial: f32) -> Vec<(&'static str, f32)> {
+    /// this one fading out while this one fades in, with their alphas. `delta_ticks` is
+    /// vanilla's `a` (`getIconTransitionTransparency`: `tick % 30 + a`).
+    fn shown(&self, delta_ticks: f32) -> Vec<(&'static str, f32)> {
         if self.icons.is_empty() {
             return Vec::new();
         }
         let fading = self.icons.len() > 1 && self.tick >= Self::CHANGE_TICKS;
         let alpha = if fading {
-            (((self.tick % Self::CHANGE_TICKS) as f32 + partial).min(Self::FADE_TICKS))
+            (((self.tick % Self::CHANGE_TICKS) as f32 + delta_ticks).min(Self::FADE_TICKS))
                 / Self::FADE_TICKS
         } else {
             1.0
@@ -317,6 +318,8 @@ pub(super) struct Station {
     /// Stonecutter: the menu's recipe list (horizon_client::menu), its
     /// `selectedRecipeIndex` and the screen's first shown index.
     pub(super) stone: horizon_client::menu::Stonecutter,
+    /// `SmithingMenu.hasRecipeError`, from the server's data slot 0.
+    pub(super) smithing_error: bool,
     pub(super) selected: Option<usize>,
     start: usize,
     /// Stonecutter: the screen's `scrollOffs` (0 to 1) and `scrolling`, the
@@ -357,6 +360,7 @@ impl Station {
             name: String::new(),
             rename: anvil::rename_box(),
             stone: Default::default(),
+            smithing_error: false,
             selected: None,
             start: 0,
             scroll: 0.0,
@@ -520,7 +524,7 @@ fn rgb_of(rgba: u32) -> u32 {
 /// `openMenu`: `AbstractFurnaceBlock.openContainer` and
 /// `BrewingStandBlock.useWithoutItem` award it even when `createMenu` refused
 /// a lock, so the refused open calls this too.
-pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
+pub(super) fn station_open_stat(name: &str, is_anvil: bool) -> Option<&'static str> {
     Some(match name {
         "minecraft:crafting_table" => "interact_with_crafting_table",
         "minecraft:furnace" => "interact_with_furnace",
@@ -533,7 +537,7 @@ pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
         "minecraft:stonecutter" => "interact_with_stonecutter",
         "minecraft:loom" => "interact_with_loom",
         "minecraft:cartography_table" => "interact_with_cartography_table",
-        n if n.ends_with("anvil") => "interact_with_anvil",
+        _ if is_anvil => "interact_with_anvil",
         _ => return None,
     })
 }
@@ -555,18 +559,24 @@ impl Game<'_> {
         matches!(self.container_kind(), Some(BlockEntity::Brewing(_)))
     }
     /// Opens a workstation menu for the block; false when it is not one.
-    pub(super) fn open_station(&mut self, pos: [i32; 3], name: &str) -> bool {
+    /// `award_stat` is false for a spectator's open, whose `useWithoutItem`
+    /// never ran (see `spectator_open_menu`).
+    pub(super) fn open_station(&mut self, pos: [i32; 3], name: &str, award_stat: bool) -> bool {
         let Some(kind) = Kind::from_block(name) else {
             return false;
         };
-        if self.level.xp_seed == 0 {
-            self.level.xp_seed = random_source::entity().next_int();
-        }
         self.station = Some(Station::new(kind, pos));
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        if let Some(stat) = station_open_stat(name) {
+        if award_stat
+            && let Some(stat) = station_open_stat(
+                name,
+                self.res
+                    .behaviours()
+                    .is_anvil(self.world.block(pos[0], pos[1], pos[2])),
+            )
+        {
             self.award_custom_stat(stat, 1);
         }
         true
@@ -663,8 +673,7 @@ impl Game<'_> {
     pub(super) fn anvil_item_name(&self, s: &Station) -> String {
         match &s.inputs[0] {
             Some(input)
-                if input.custom_name().is_none()
-                    && s.name == self.pack.names.display_item(&input.item) =>
+                if input.custom_name().is_none() && s.name == self.stack_hover_name(input) =>
             {
                 String::new()
             }
@@ -698,6 +707,18 @@ impl Game<'_> {
                 s.anvil_answer = Some((s.inputs.clone(), name, s.anvil.clone()));
             }
         }
+    }
+    /// `prepare_smithing` for the player's own smithing table (singleplayer, the LAN host): the
+    /// mods change the result the recipes made, as they do for a LAN guest's
+    /// (`lan_stations`).
+    fn prepare_smithing_answer(&mut self, s: &mut Station) {
+        let (player, name) = (self.own_uuid(), self.own_profile_name());
+        let mut result = s.result.clone();
+        self.native_prepare_smithing(player, &name, s.pos, &mut result);
+        if let Some(player) = self.player_handle_of(player, self.own_entity_id() as u32) {
+            self.native_prepare_smithing_result(player, &name, s.pos, &s.inputs, &mut result);
+        }
+        s.result = result;
     }
     /// `slotsChanged` / `createResult` for the open station.
     pub(super) fn station_changed(&mut self) {
@@ -735,7 +756,7 @@ impl Game<'_> {
                 let name = self.anvil_item_name(&s);
                 let hover = s.inputs[0]
                     .as_ref()
-                    .map(|i| stations::hover_name(&self.pack.names, i))
+                    .map(|i| self.stack_hover_name(i))
                     .unwrap_or_default();
                 s.anvil = stations::anvil_result(
                     &enchantments,
@@ -766,6 +787,9 @@ impl Game<'_> {
                     s.inputs[1].as_ref(),
                 );
             }
+            // A server's result slot survives the refresh after each menu
+            // event. The client menu itself clears it when an input changes.
+            Kind::Smithing if self.remote.is_some() => {}
             Kind::Smithing => {
                 s.result = data.recipes.smithing_result(
                     &self.loop_context,
@@ -781,6 +805,10 @@ impl Game<'_> {
             // The menu engine keeps the cartography table's, the loom's and
             // the stonecutter's state (Game::menu_session).
             Kind::Cartography | Kind::Loom | Kind::Stonecutter => {}
+        }
+        if s.kind == Kind::Smithing && self.remote.is_none() {
+            self.prepare_smithing_answer(&mut s);
+            s.smithing_error = s.inputs.iter().all(Option::is_some) && s.result.is_none();
         }
         self.station = Some(s);
     }
@@ -815,8 +843,142 @@ impl Game<'_> {
         }
         (s.kind != Kind::Loom, 64)
     }
+    /// `tryItemClickBehaviourOverride` on a filtered (mount) slot: the
+    /// carried stack's `BundleItem.overrideStackedOnOther`, then the
+    /// clicked one's `overrideOtherStackedOnMe`, as the menu engine's
+    /// PICKUP does. True when a bundle took the click. Every stack here
+    /// is worked on as an owned copy first, so the `Items` borrow of the
+    /// contents ops never crosses a `&mut self` write-back.
+    fn bundle_click_filtered(&mut self, slot: usize, right: bool) -> bool {
+        use horizon_client::bundle::{Contents, INSERT, INSERT_FAIL, REMOVE_ONE};
+        use horizon_client::menu::container_items::{
+            can_be_in_bundle, fits_inside_container_items,
+        };
+        let other = self.slot_mut(slot).clone();
+        let carried = self.carried.clone();
+        let items = self.items();
+        // `BundleItem.overrideStackedOnOther`: the carried bundle.
+        if let Some(mut bundle) = carried.clone()
+            && let Some(mut contents) = Contents::of(items, &bundle)
+            && other.is_some() != right
+        {
+            let sound = match &other {
+                // tryTransfer: what fits, taken from the slot.
+                Some(other) => {
+                    let mut moved = 0;
+                    let mut slot_after = Some(other.clone());
+                    if can_be_in_bundle(&self.loop_context, items, other) {
+                        let take = other.count.min(contents.room_for(items, other));
+                        if take > 0 {
+                            let mut taken = other.clone();
+                            taken.count = take;
+                            moved = contents.try_insert(items, &mut taken, true);
+                            let left = other.count - take + taken.count;
+                            slot_after = (left > 0).then(|| ItemStack {
+                                count: left,
+                                ..other.clone()
+                            });
+                        }
+                    }
+                    contents.store(&mut bundle);
+                    *self.slot_mut(slot) = slot_after;
+                    self.carried = Some(bundle);
+                    if moved > 0 { INSERT } else { INSERT_FAIL }
+                }
+                // removeOne into the empty slot; the rest goes back inside.
+                None => {
+                    let mut slot_after = None;
+                    let mut sound = None;
+                    let mut restore = false;
+                    if let Some(mut stack) = contents.remove_one(items) {
+                        let (ok, cap) = self.slot_rules(slot, &stack);
+                        if ok {
+                            let amount = stack.count.min(cap.min(self.max_stack(&stack)));
+                            slot_after = Some(ItemStack {
+                                count: amount,
+                                ..stack.clone()
+                            });
+                            stack.count -= amount;
+                        }
+                        if stack.count > 0 {
+                            let fits =
+                                fits_inside_container_items(&self.loop_context, items, &stack);
+                            contents.try_insert(items, &mut stack, fits);
+                            if stack.count > 0 {
+                                // The rest refused to go back inside (a mod
+                                // part now refuses this kind inside container
+                                // items): keep the bundle as it was, and the
+                                // slot empty, instead of losing the rest.
+                                restore = true;
+                                slot_after = None;
+                            }
+                        } else {
+                            sound = Some(REMOVE_ONE);
+                        }
+                    }
+                    if !restore {
+                        contents.store(&mut bundle);
+                    }
+                    *self.slot_mut(slot) = slot_after;
+                    self.carried = Some(bundle);
+                    sound.unwrap_or("")
+                }
+            };
+            if !sound.is_empty() {
+                self.player_menu_sound(sound);
+            }
+            return true;
+        }
+        // `BundleItem.overrideOtherStackedOnMe`: a click on a bundle in
+        // the slot. `allowModification` is the slot's rules for a mount
+        // slot (`mayPlace`); `mayPickup` always holds here.
+        let Some(mut bundle) = other.clone() else {
+            return false;
+        };
+        let Some(mut contents) = Contents::of(items, &bundle) else {
+            return false;
+        };
+        let allowed = self.slot_rules(slot, &bundle).0;
+        match (carried, right) {
+            (Some(mut held), false) => {
+                let moved = if allowed {
+                    let fits = fits_inside_container_items(&self.loop_context, items, &held);
+                    contents.try_insert(items, &mut held, fits)
+                } else {
+                    0
+                };
+                let sound = if moved > 0 { INSERT } else { INSERT_FAIL };
+                contents.store(&mut bundle);
+                *self.slot_mut(slot) = Some(bundle);
+                self.carried = (held.count > 0).then_some(held);
+                self.player_menu_sound(sound);
+                true
+            }
+            (None, true) => {
+                let removed = allowed.then(|| contents.remove_one(items)).flatten();
+                contents.store(&mut bundle);
+                *self.slot_mut(slot) = Some(bundle);
+                if let Some(removed) = removed {
+                    self.carried = Some(removed);
+                    self.player_menu_sound(REMOVE_ONE);
+                }
+                true
+            }
+            (held, _) => {
+                // toggleSelectedItem(-1), then the click goes on.
+                horizon_client::bundle::toggle_selected(&mut bundle, -1);
+                *self.slot_mut(slot) = Some(bundle);
+                self.carried = held;
+                false
+            }
+        }
+    }
+
     /// `AbstractContainerMenu.doClick` PICKUP on a filtered slot.
     pub(super) fn click_filtered(&mut self, slot: usize, right: bool) {
+        if self.bundle_click_filtered(slot, right) {
+            return;
+        }
         let carried = self.carried.take();
         let current = self.slot_mut(slot).take();
         let (new_slot, new_carried) = match (carried, current) {
@@ -1108,7 +1270,7 @@ impl Game<'_> {
         let pos = s.pos;
         let enchanted_item = enchanted.clone();
         self.enchantment_performed(lapis_needed as i32);
-        self.level.xp_seed = random_source::entity().next_int();
+        self.level.xp_seed = self.next_enchantment_seed();
         if let Some(s) = self.station.as_mut() {
             s.inputs[0] = Some(enchanted);
             if !self.creative
@@ -1160,6 +1322,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn station_click(&mut self, right: bool) -> bool {
+        let cursor = self.cursor.input();
         // A server's brewing stand: its slots are the server's.
         if self.station.is_none() && (!self.brewing_open() || self.remote.is_some()) {
             return false;
@@ -1173,23 +1336,27 @@ impl Game<'_> {
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (ox, oy) = self.inventory_origin(&batch);
-        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let local = (cursor.0 - ox, cursor.1 - oy);
         let shift = self.has_shift_down();
+        // A slot a mod moved (`set_screen_slot`) is clicked where it is drawn, even
+        // over a station button; with no moved slot hit, buttons keep their order.
+        let slot = self.slot_at(&batch, cursor.0, cursor.1);
+        let moved_hit = slot.is_some_and(|slot| self.moved_slot(slot).is_some());
         if let Some(kind) = self.station.as_ref().map(|s| s.kind) {
-            if kind == Kind::Merchant && !right && self.merchant_click(local) {
+            if kind == Kind::Merchant && !right && !moved_hit && self.merchant_click(local) {
                 return true;
             }
             if kind == Kind::Merchant && self.remote.is_some() {
                 // A server's trading window: its slots are the server's.
                 return false;
             }
-            if kind == Kind::Loom && !right && self.loom_click(local) {
+            if kind == Kind::Loom && !right && !moved_hit && self.loom_click(local) {
                 return true;
             }
-            if kind == Kind::Beacon && !right && self.beacon_click(local) {
+            if kind == Kind::Beacon && !right && !moved_hit && self.beacon_click(local) {
                 return true;
             }
-            if kind == Kind::Enchanting && !right {
+            if kind == Kind::Enchanting && !right && !moved_hit {
                 for i in 0..3 {
                     let (x, y, w, h) = enchant_button(i);
                     if inside(local, x, y, w, h) {
@@ -1198,14 +1365,14 @@ impl Game<'_> {
                     }
                 }
             }
-            if kind == Kind::Stonecutter && self.stonecutter_click(local) {
+            if kind == Kind::Stonecutter && !moved_hit && self.stonecutter_click(local) {
                 return true;
             }
-            if kind == Kind::Anvil && !right && self.anvil_name_click(ox, oy) {
+            if kind == Kind::Anvil && !right && !moved_hit && self.anvil_name_click(ox, oy) {
                 return true;
             }
         }
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = slot else {
             return true;
         };
         // Every station's clicks (and the brewing stand's) run on the
@@ -1220,17 +1387,26 @@ impl Game<'_> {
     }
     /// Recompute after slot changes; the anvil box follows its input item.
     fn station_after_input(&mut self) {
-        let Some(s) = self.station.as_mut() else {
-            return;
-        };
-        if s.kind == Kind::Anvil && s.inputs[0] != s.anvil_last {
+        let anvil_input = self
+            .station
+            .as_ref()
+            .filter(|s| s.kind == Kind::Anvil && s.inputs[0] != s.anvil_last)
+            .map(|s| s.inputs[0].clone());
+        if let Some(input) = anvil_input {
             // AnvilScreen.slotChanged: the box follows its input item.
-            s.anvil_last = s.inputs[0].clone();
-            let name = s.inputs[0]
+            let name = input
                 .as_ref()
-                .map(|i| stations::hover_name(&self.pack.names, i))
+                .map(|i| self.stack_hover_name(i))
                 .unwrap_or_default();
-            anvil::input_changed(s, name);
+            if let Some(s) = self.station.as_mut() {
+                s.anvil_last = input;
+                anvil::input_changed(s, name);
+            }
+            if let Some(search) = self.recipe_ui.search.as_mut() {
+                // `setFocused(name)`: the Screen gives the focus to the rename
+                // box alone, taking it from the recipe book's search box.
+                search.focused = false;
+            }
         }
         self.station_changed();
     }
@@ -1287,7 +1463,7 @@ impl Game<'_> {
             return false;
         };
         let (ox, oy) = self.inventory_origin(&batch);
-        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let local = (self.cursor.input().0 - ox, self.cursor.input().1 - oy);
         if !off_visible_rows(&self.station_targets(), local, up) {
             return false;
         }
@@ -1327,7 +1503,7 @@ impl Game<'_> {
             return;
         };
         let (_, oy) = self.inventory_origin(&HudBatch::new(size, self.settings.gui_scale_inputs()));
-        let y = self.cursor.1 - oy;
+        let y = self.cursor.input().1 - oy;
         // `StonecutterScreen.mouseDragged`.
         if let Some(s) = self.station.as_mut()
             && s.kind == Kind::Stonecutter
@@ -1375,7 +1551,9 @@ impl Game<'_> {
     }
     /// `AnvilScreen.keyPressed`: the rename box handles the key.
     pub(super) fn station_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
-        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+        // `EditBox.keyPressed` (the anvil's rename box): the word modifier
+        // is `hasControlDownWithQuirk`.
+        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
         let Some(s) = self.station.as_mut() else {
             return false;
         };
@@ -1410,7 +1588,7 @@ impl Game<'_> {
             return false;
         }
         let (x, y, w, h) = (ox + 62.0, oy + 24.0, 103.0, 12.0);
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         if mx < x || my < y || mx >= x + w || my >= y + h {
             return false;
         }
@@ -1438,7 +1616,8 @@ impl Game<'_> {
         edit.focused = true;
         edit.text_color = u32::MAX;
         edit.max_length = anvil::NAME_CHARS;
-        edit.draw(batch, &self.gui.atlas, None);
+        let hovered = edit.hovered_at(self.cursor.pixel());
+        edit.draw_hovered(batch, &self.gui.atlas, None, hovered);
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1516,7 +1695,12 @@ impl Game<'_> {
     ) {
         self.galactic(batch, text, x, y, max, color);
     }
+    /// Where the station screen draws slot `i`, None for one it doesn't show
+    /// or a mod hid (`set_screen_slot`).
     fn slot_position_any(&self, i: usize) -> Option<(f32, f32)> {
+        if let Some(moved) = self.moved_slot(i) {
+            return moved;
+        }
         self.station_slot_position(i)
             .or_else(|| (i < 36).then(|| self.slot_position(i)))
     }
@@ -1545,33 +1729,58 @@ impl Game<'_> {
             _ => u32::MAX,
         }
     }
-    /// `ItemStack.getHoverName`: the custom name, a potion's or tipped
-    /// arrow's contents, a written book's title, the item name component,
-    /// else the item's name.
-    fn stack_hover_name(&self, stack: &ItemStack) -> String {
-        if let Some(n) = stack.custom_name() {
-            n.to_owned()
-        } else if let Some(key) = brewing::contents_name_key(stack) {
-            self.pack
-                .names
-                .display_get(&key)
-                .unwrap_or_else(|| self.pack.names.display_item(&stack.item))
-        } else if let Some(title) = stack
-            .data()
-            .and_then(|d| d.written.as_ref())
-            .map(|w| w.title.as_str())
-            .filter(|t| !horizon_core::java_character::is_blank(t))
-        {
-            title.to_owned()
-        } else if let Some(n) = stack.item_name() {
-            n
-        } else if stack.data().is_some_and(|d| d.ominous_banner) {
-            self.translate_with_fallback("block.minecraft.ominous_banner", "Ominous Banner")
-        } else if let Some(head) = horizon_client::item_tooltip::player_head_name(stack) {
-            head.title(&|key| self.pack.names.display_get(key))
-        } else {
-            self.pack.names.display_item(&stack.item)
+}
+
+impl horizon_client::menu::ItemNames for Game<'_> {
+    fn hover_name(&self, stack: &ItemStack) -> String {
+        self.stack_hover_name(stack)
+    }
+}
+
+impl Game<'_> {
+    /// `ItemPart::item_name` (`Item.getName(ItemStack)`): a part-supplied name
+    /// for `stack`, or `None` to keep the default (`minecraft:item_name`, else
+    /// the item's own name). Costs one lookup when no part listens for the item.
+    pub(in crate::game) fn part_item_name(
+        &self,
+        stack: &ItemStack,
+    ) -> Option<horizon_client::text::Text> {
+        if !mod_api::__private::item_listens(mod_api::HookId::ItemName, &stack.item) {
+            return None;
         }
+        let mut name = None;
+        self.native_item_name(stack, &mut name);
+        name
+    }
+    /// `ItemStack.getHoverName` as plain text: the custom name, a part's
+    /// `item_name`, else vanilla's hover name (see `stations::hover_name`).
+    pub(in crate::game) fn stack_hover_name(&self, stack: &ItemStack) -> String {
+        if let Some(n) = stack.custom_name() {
+            return n;
+        }
+        if let Some(name) = self.part_item_name(stack) {
+            return name.plain();
+        }
+        stations::hover_name(&self.pack.names, stack)
+    }
+    /// `ItemStack.getStyledHoverName`: the custom name in italics, a part's
+    /// `item_name` with its own style, else vanilla's styled hover name.
+    pub(in crate::game) fn styled_stack_name(
+        &self,
+        stack: &ItemStack,
+    ) -> horizon_client::text::Text {
+        if let Some(component) = stack.data().and_then(|d| d.custom_name.as_ref()) {
+            return horizon_client::entity_nbt::name_text(component).with_style(
+                &horizon_client::text::Style {
+                    italic: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(name) = self.part_item_name(stack) {
+            return name;
+        }
+        horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack))
     }
     /// `ItemStack.getTooltipLines`. A `nested` stack is a crossbow's
     /// projectile: `ChargedProjectiles.addProjectileTooltip` takes its details
@@ -1592,7 +1801,6 @@ impl Game<'_> {
         )
     }
 
-    #[allow(clippy::needless_question_mark)] // TODO(arismoko/horizon#2273)
     pub(in crate::game) fn item_resource_tooltip(
         &self,
         stack: &ItemStack,
@@ -1601,16 +1809,14 @@ impl Game<'_> {
     ) -> Option<Vec<mod_api::TooltipElement>> {
         self.items().get(&stack.item)?;
         let mod_callbacks = IN_TOOLTIP_CALLBACK.with(|depth| depth.get() == 0);
-        Some(
-            self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
-                .into_iter()
-                .map(|(text, color)| {
-                    text.try_into_api()
-                        .map(|text| mod_api::TooltipElement::Text(text, color))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?,
-        )
+        self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
+            .into_iter()
+            .map(|(text, color)| {
+                text.try_into_api()
+                    .map(|text| mod_api::TooltipElement::Text(text, color))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
     }
 
     fn build_stack_tooltip_lines(
@@ -1636,8 +1842,7 @@ impl Game<'_> {
         }
         let shown = !nested;
         if shown {
-            let name =
-                horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack));
+            let name = self.styled_stack_name(stack);
             lines.push((name, color));
         }
         let translate = |k: &str| self.pack.names.display_get(k);
@@ -1662,7 +1867,7 @@ impl Game<'_> {
         // author and size, or in a creative tab "Random variant".
         if &*stack.item == "minecraft:painting" && display.shows("minecraft:painting/variant") {
             use horizon_client::text::Text;
-            if let Some(v) = self.painting_variants.of_stack(stack) {
+            if let Some(v) = self.painting_variants().of_stack(stack) {
                 for part in [&v.title, &v.author].into_iter().flatten() {
                     let text = horizon_client::component::to_text(part, &mut |_| Text::empty());
                     lines.push((text, u32::MAX));
@@ -1710,7 +1915,7 @@ impl Game<'_> {
         let map = stack
             .data()
             .and_then(|d| d.map_id)
-            .and_then(|id| self.maps.data.get(&id))
+            .and_then(|id| self.maps.data.get(id))
             .map(|m| (m.locked, m.scale));
         for text in
             horizon_client::item_tooltip::map_id_lines(stack, &display, advanced, map, &translate)
@@ -1721,6 +1926,13 @@ impl Game<'_> {
         // Bees.addToTooltip.
         if let Some(text) = horizon_client::item_tooltip::bees_line(stack, &display, &translate) {
             push(&mut lines, text, gray);
+        }
+        details.start("minecraft:container_loot", lines.len());
+        // SeededContainerLoot.addToTooltip.
+        if let Some(text) = horizon_client::item_tooltip::container_loot_line(
+            stack, item_info, &display, &translate,
+        ) {
+            push(&mut lines, text, u32::MAX);
         }
         details.start("minecraft:container", lines.len());
         // ItemContainerContents.addToTooltip.
@@ -1740,7 +1952,7 @@ impl Game<'_> {
         // BannerPatternLayers.addToTooltip: up to six layer names.
         if display.shows("minecraft:banner_patterns") {
             for layer in horizon_client::banner::tooltip_layers(stack).iter().take(6) {
-                let key = self.stations().banners.layer_key(layer);
+                let key = self.active_banners().layer_key(layer);
                 push(
                     &mut lines,
                     self.translate_with_fallback(&key, &key),
@@ -1926,9 +2138,15 @@ impl Game<'_> {
             lines.push((text, u32::MAX));
         }
         details.start("minecraft:attribute_modifiers", lines.len());
-        let shown = display.shows("minecraft:attribute_modifiers");
-        let (modifier_lines, added) =
-            self.stack_attribute_tooltip(stack, shown, nested, advanced, creative, mod_callbacks);
+        let modifiers_shown = display.shows("minecraft:attribute_modifiers");
+        let (modifier_lines, added) = self.stack_attribute_tooltip(
+            stack,
+            modifiers_shown,
+            nested,
+            advanced,
+            creative,
+            mod_callbacks,
+        );
         for (text, c) in modifier_lines {
             push(&mut lines, text, c);
         }
@@ -1978,16 +2196,13 @@ impl Game<'_> {
             push(&mut lines, text, gray);
         }
         details.start("minecraft:entity_data", lines.len());
-        // TypedEntityData.addToTooltip: a spawn egg of a monster in Peaceful.
+        // TypedEntityData.addToTooltip: a spawn egg of a type disallowed in Peaceful.
         if let Some(text) = horizon_client::item_tooltip::spawn_egg_peaceful_line(
             stack,
+            world_items!(self).get(&stack.item),
             self.ui.difficulty == 0,
             &display,
-            &|id| {
-                self.res.mob_types().get(id).is_none_or(|t| {
-                    horizon_client::mobs::spawn_rules::allowed_in_peaceful(t.species)
-                })
-            },
+            &|id| self.entity_allowed_in_peaceful(id),
             &translate,
         ) {
             push(&mut lines, text, rgba(255, 85, 85, 255));
@@ -2001,7 +2216,16 @@ impl Game<'_> {
             )
         {
             let gray = rgba(170, 170, 170, 255);
-            match block_entity_item::spawner_entity(stack) {
+            // `EntityType.CODEC` against the registry: the prepared entity
+            // types (loaded on the first block-entity tick), a content
+            // type in the mob registry, and — until the registry loads —
+            // any well-formed id, as vanilla's always-present registry
+            // would answer for the types it knows.
+            match block_entity_item::spawner_entity(stack, |id| {
+                !self.entity_types_loaded()
+                    || self.entity_type_exists(id)
+                    || self.res.mob_types().get(id).is_some()
+            }) {
                 Some(id) => {
                     let key = format!("entity.{}", id.replacen(':', ".", 1));
                     push(&mut lines, self.translate_with_fallback(&key, &id), gray);
@@ -2071,8 +2295,19 @@ impl Game<'_> {
                 );
             }
         }
-        // A nested projectile has no player, so no op warning.
+        // ItemStack.DISABLED_ITEM_TOOLTIP: after the advanced lines, before
+        // the op warning. A nested projectile has no player, so neither
+        // line shows for it, as in vanilla.
         if !nested {
+            let enabled_features = self
+                .remote
+                .as_ref()
+                .map_or(&self.level.enabled_features, |remote| &remote.features);
+            if let Some(text) =
+                horizon_client::item_tooltip::disabled_line(enabled_features, &translate)
+            {
+                push(&mut lines, text, rgba(255, 85, 85, 255));
+            }
             self.push_op_warning(stack, &mut lines);
         }
         // RegisterTooltipAppendersEvent: each registered appender's lines, where its placement puts them.
@@ -2156,7 +2391,10 @@ impl Game<'_> {
                 .get(&stack.item)
                 .is_some_and(|i| i.block.is_some())
                 && block_entity_item::op_warning(stack)
-                || block_entity_item::spawn_egg_op_warning(stack))
+                || block_entity_item::spawn_egg_op_warning_with(
+                    stack,
+                    self.items().get(&stack.item),
+                ))
         {
             for (i, (key, fallback)) in [
                 ("item.op_warning.line1", "Warning:"),
@@ -2285,45 +2523,14 @@ impl Game<'_> {
             &mut border_top,
             &mut border_bottom,
         );
-        // `AbstractContainerScreen`: without a mod's style, the stack's own
-        // `minecraft:tooltip_style` component names it.
-        let component_style = stack
-            .and_then(|stack| stack.tooltip_style())
-            .and_then(|style| Identifier::parse(&style).ok());
-        if let Some(style) = texture.as_ref().or(component_style.as_ref()) {
-            let [background, frame] =
-                horizon_client::ui::tooltip_style_sprites(style.namespace(), style.path());
-            let sprites = [background.as_str(), frame.as_str()];
-            if horizon_client::ui::tooltip_sprites(batch, &self.gui.atlas, sprites, [x, y, w, h]) {
-                return;
-            }
-        }
-        let convert = |color: u32| {
-            let [a, r, g, b] = color.to_be_bytes();
-            rgba(r, g, b, a)
-        };
-        let (background, border_top, border_bottom) = (
-            convert(background),
-            convert(border_top),
-            convert(border_bottom),
-        );
-        let atlas = &self.gui.atlas;
-        batch.fill(atlas, x - 3.0, y - 4.0, w + 6.0, 1.0, background);
-        batch.fill(atlas, x - 3.0, y + h + 3.0, w + 6.0, 1.0, background);
-        batch.fill(atlas, x - 4.0, y - 3.0, w + 8.0, h + 6.0, background);
-        batch.fill(atlas, x - 3.0, y - 3.0, w + 6.0, 1.0, border_top);
-        batch.fill(atlas, x - 3.0, y + h + 2.0, w + 6.0, 1.0, border_bottom);
-        batch.fill_gradient(
-            atlas,
-            (x - 3.0, y - 2.0, 1.0, h + 4.0),
-            border_top,
-            border_bottom,
-        );
-        batch.fill_gradient(
-            atlas,
-            (x + w + 2.0, y - 2.0, 1.0, h + 4.0),
-            border_top,
-            border_bottom,
+        tooltip::draw_tooltip_box(
+            batch,
+            &self.gui.atlas,
+            self.items(),
+            stack,
+            texture.as_ref(),
+            [background, border_top, border_bottom],
+            [x, y, w, h],
         );
     }
     pub(super) fn tooltip_text(
@@ -2354,8 +2561,7 @@ impl Game<'_> {
         let Some((_, stack)) = layout.selected.and_then(|i| layout.slots.get(i)) else {
             return;
         };
-        let name =
-            horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack));
+        let name = self.styled_stack_name(stack);
         let lines = Self::resolved(&[(name, self.rarity_color(stack))]);
         let atlas = &self.gui.atlas;
         let tw = atlas.font.width_text(&lines[0].0);
@@ -2486,12 +2692,13 @@ impl Game<'_> {
     }
     /// Hovered-slot tooltip on the plain inventory, crafting and container screens.
     pub(super) fn draw_slot_tooltip(&mut self, batch: &mut HudBatch) {
-        let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) else {
+        let cursor = self.cursor.pixel();
+        let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) else {
             return;
         };
         // The recipe book's tooltip is drawn after the slot's own, so a ghost wins.
         if let Some(ghost) = self.ghost_stack(slot) {
-            self.draw_stack_tooltip(batch, &ghost, self.cursor.0, self.cursor.1);
+            self.draw_stack_tooltip(batch, &ghost, cursor.0, cursor.1);
             return;
         }
         let stack = self.slot_view(slot);
@@ -2499,13 +2706,13 @@ impl Game<'_> {
             return;
         }
         if let Some(stack) = stack {
-            self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
+            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
         } else if let Some(text) = self.crafter_tooltip(slot) {
             self.draw_tooltip_lines(
                 batch,
                 &[(horizon_client::text::Text::literal(text), u32::MAX)],
-                self.cursor.0,
-                self.cursor.1,
+                cursor.0,
+                cursor.1,
             );
         }
     }
@@ -2518,6 +2725,11 @@ impl Game<'_> {
         &mut self,
         pos: (i32, i32, i32),
     ) -> horizon_client::Result<()> {
+        if matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Brewing(b))
+            if b.items.iter().flatten().any(|stack| self.quarantine_holds(stack)))
+        {
+            return Ok(());
+        }
         let fuel = self.brewing_fuel_remainder(pos);
         let Some(BlockEntity::Brewing(b)) = self.world.block_entities.get_mut(&pos) else {
             return Ok(());
@@ -2529,7 +2741,7 @@ impl Game<'_> {
         let (mut out, due) = b.tick_to_brew(
             &world_stations!(self).brewing,
             world_items!(self),
-            self.res.providers(),
+            world_providers!(self),
             &|s| fuel.resolve(world_items!(self), s),
         );
         let started = was_idle && b.brew_time > 0;
@@ -2553,7 +2765,7 @@ impl Game<'_> {
             };
             let brewing = &world_stations!(self).brewing;
             b.brew_after_pre(asked, brewing, &|_| rest.clone(), &mut out);
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
             post = hooked && (out.brewed || cancelled);
         }
         if out.fuel_taken
@@ -2592,7 +2804,7 @@ impl Game<'_> {
         };
         b.sync_bottles(&mut out);
         if out != brewing::BrewTick::default() {
-            self.world.modified.insert((x >> 4, z >> 4));
+            self.world.mark_dirty((x >> 4, z >> 4));
             if let Some(bottles) = out.bottles {
                 let state = self.world.block(x, y, z);
                 if let Some(mut s) = self.pack.assets.registry.state(state).cloned()
@@ -2670,6 +2882,233 @@ mod tests {
                 assert_eq!(station.anvil.cost, -7);
                 assert_eq!(calls.load(Ordering::Relaxed), 2);
                 assert!(mod_api::__private::listened(HookId::AnvilUpdate));
+            });
+        });
+    }
+
+    /// `AnvilScreen.slotChanged` calls `setFocused(name)`: when the input
+    /// slot changes, the rename box takes the focus and the recipe book's
+    /// search box loses it, so typed keys go to the rename box.
+    #[test]
+    #[ignore = "daily"]
+    fn a_changed_anvil_input_takes_focus_from_the_recipe_search() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let mut station = super::Station::new(super::Kind::Anvil, [0; 3]);
+            station.rename.focused = false;
+            station.inputs[0] = Some(super::ItemStack::new("minecraft:diamond_sword", 1));
+            game.station = Some(station);
+            let mut search = horizon_client::ui::EditBox::new(0.0, 0.0, 81.0, 14.0);
+            search.focused = true;
+            game.recipe_ui.search = Some(search);
+            game.station_after_input();
+            let station = game.station.as_ref().unwrap();
+            assert!(station.rename.focused);
+            assert!(!game.recipe_ui.search.as_ref().unwrap().focused);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_anvil_menu_runs_the_anvil_update_listeners() {
+        use mod_api::{
+            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, ModEntry,
+            PlayerRef,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let api_stack = |id: &str, count: u32| -> ItemStack {
+            crate::game::api_values::test_snapshot(&super::ItemStack::new(id, count))
+        };
+
+        struct FirstListener {
+            target: Arc<Mutex<Option<PlayerRef>>>,
+            cancel: Arc<AtomicBool>,
+            seen: Arc<Mutex<Vec<(u128, i32, [i32; 3], Option<PlayerRef>)>>>,
+            reentrant_returned_none: Arc<AtomicBool>,
+            replacement: Arc<Mutex<Option<ItemStack>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for FirstListener {
+            fn anvil_update(
+                &self,
+                mut host: HostSide<'_>,
+                event: &mut AnvilUpdateEvent<'_>,
+            ) -> Flow {
+                let acting = match &host {
+                    HostSide::Server(server) => server.players().acting_player(),
+                    HostSide::Client(_) => None,
+                };
+                self.seen.lock().unwrap().push((
+                    event.player,
+                    event.player_entity_id,
+                    event.pos,
+                    acting,
+                ));
+                // Re-entrant call from inside an anvil_update listener must return None.
+                if let Some(player) = *self.target.lock().unwrap() {
+                    let reentrant = AnvilUpdateInputs {
+                        left: event.update.left.clone(),
+                        right: event.update.right.clone(),
+                        name: event.update.name.clone(),
+                        output: event.update.output.clone(),
+                        xp_cost: event.update.xp_cost,
+                        material_cost: event.update.material_cost,
+                    };
+                    let inner = player.anvil_update(host.reborrow(), event.pos, &reentrant);
+                    self.reentrant_returned_none
+                        .store(inner.is_none(), Ordering::Relaxed);
+                }
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Flow::Cancel;
+                }
+                event.update.xp_cost *= 2;
+                event.update.material_cost = 0;
+                event.update.output = self.replacement.lock().unwrap().clone();
+                Flow::Continue
+            }
+        }
+
+        struct SecondListener {
+            ran_after_first: Arc<AtomicBool>,
+            expected: Arc<Mutex<Option<ItemStack>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for SecondListener {
+            fn anvil_update(&self, _: HostSide<'_>, event: &mut AnvilUpdateEvent<'_>) -> Flow {
+                assert_eq!(event.update.xp_cost, 6);
+                assert_eq!(event.update.material_cost, 0);
+                assert_eq!(event.update.output, *self.expected.lock().unwrap());
+                event.update.xp_cost += 2;
+                self.ran_after_first.store(true, Ordering::Relaxed);
+                Flow::Continue
+            }
+        }
+
+        let target = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reentrant_returned_none = Arc::new(AtomicBool::new(false));
+        let ran_after_first = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(Mutex::new(None));
+
+        let mods = vec![
+            ModEntry::new(
+                "first",
+                Box::new(FirstListener {
+                    target: target.clone(),
+                    cancel: cancel.clone(),
+                    seen: seen.clone(),
+                    reentrant_returned_none: reentrant_returned_none.clone(),
+                    replacement: replacement.clone(),
+                }),
+            ),
+            ModEntry::new(
+                "second",
+                Box::new(SecondListener {
+                    ran_after_first: ran_after_first.clone(),
+                    expected: replacement.clone(),
+                }),
+            ),
+        ]
+        .into();
+
+        let pos = [4, 65, -2];
+
+        // Server side: fake player runs listeners in order in its turn, returns edits or None on cancel/stale.
+        mod_platform::testing::with_mods(Arc::clone(&mods), || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let diamond_sword = api_stack("minecraft:diamond_sword", 1);
+                *replacement.lock().unwrap() = Some(diamond_sword.clone());
+                let inputs = AnvilUpdateInputs {
+                    left: api_stack("minecraft:iron_sword", 1),
+                    right: Some(api_stack("minecraft:iron_ingot", 2)),
+                    name: Some("Blade".into()),
+                    output: Some(api_stack("minecraft:iron_sword", 1)),
+                    xp_cost: 3,
+                    material_cost: 1,
+                };
+                let level = game.level(game.dim.id()).unwrap();
+                let fake = game.fake_player(level, 0xA11CE, "anvil_bot").unwrap();
+                *target.lock().unwrap() = Some(fake);
+
+                let edited = fake
+                    .anvil_update(HostSide::Server(game), pos, &inputs)
+                    .expect("uncancelled listeners return edits");
+                assert_eq!(edited.xp_cost, 8);
+                assert_eq!(edited.material_cost, 0);
+                assert_eq!(edited.output.as_ref(), Some(&diamond_sword));
+                assert!(reentrant_returned_none.load(Ordering::Relaxed));
+                assert!(ran_after_first.load(Ordering::Relaxed));
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    vec![(fake.uuid(), fake.entity().id() as i32, pos, Some(fake))]
+                );
+
+                // Cancel returns None and stops later listeners.
+                ran_after_first.store(false, Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
+                assert!(
+                    fake.anvil_update(HostSide::Server(game), pos, &inputs)
+                        .is_none()
+                );
+                assert!(!ran_after_first.load(Ordering::Relaxed));
+
+                // Stale player handle returns None without calling listeners.
+                cancel.store(false, Ordering::Relaxed);
+                assert!(game.player_remove_fake(fake));
+                assert!(
+                    fake.anvil_update(HostSide::Server(game), pos, &inputs)
+                        .is_none()
+                );
+            });
+        });
+
+        // Client side: local player runs listeners in order on HostSide::Client.
+        cancel.store(false, Ordering::Relaxed);
+        ran_after_first.store(false, Ordering::Relaxed);
+        reentrant_returned_none.store(false, Ordering::Relaxed);
+        seen.lock().unwrap().clear();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let diamond_sword = api_stack("minecraft:diamond_sword", 1);
+                *replacement.lock().unwrap() = Some(diamond_sword.clone());
+                let inputs = AnvilUpdateInputs {
+                    left: api_stack("minecraft:iron_sword", 1),
+                    right: Some(api_stack("minecraft:iron_ingot", 2)),
+                    name: Some("Blade".into()),
+                    output: Some(api_stack("minecraft:iron_sword", 1)),
+                    xp_cost: 3,
+                    material_cost: 1,
+                };
+                let _server = crate::game::native_client_session::tests::logged_client(game);
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                    )
+                    .unwrap(),
+                );
+                let local = game.local_player().unwrap();
+                *target.lock().unwrap() = Some(local);
+
+                let edited = local
+                    .anvil_update(HostSide::Client(game), pos, &inputs)
+                    .expect("client local player runs anvil_update listeners");
+                assert_eq!(edited.xp_cost, 8);
+                assert_eq!(edited.material_cost, 0);
+                assert_eq!(edited.output.as_ref(), Some(&diamond_sword));
+                assert!(reentrant_returned_none.load(Ordering::Relaxed));
+                assert!(ran_after_first.load(Ordering::Relaxed));
+
+                cancel.store(true, Ordering::Relaxed);
+                assert!(
+                    local
+                        .anvil_update(HostSide::Client(game), pos, &inputs)
+                        .is_none()
+                );
             });
         });
     }
@@ -3320,6 +3759,7 @@ mod tests {
             limited_crafting: false,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
         let input = ItemStack::new("minecraft:stone", 99);
@@ -3353,6 +3793,8 @@ mod cycling_tests {
         // one before fades out.
         slot.advance(130, &icons);
         assert_eq!(slot.shown(0.0), vec![("helmet", 1.0), ("sword", 0.0)]);
+        // A fractional frame delta advances the fade (`tick % 30 + a`).
+        assert_eq!(slot.shown(0.5), vec![("helmet", 0.875), ("sword", 0.125)]);
         assert_eq!(slot.shown(2.0), vec![("helmet", 0.5), ("sword", 0.5)]);
         assert_eq!(slot.shown(4.0), vec![("sword", 1.0)]);
         // A new list starts again from its first icon, keeping the tick count.
@@ -3479,3 +3921,40 @@ mod brewing_tick_tests;
 #[cfg(test)]
 #[path = "stations/stonecutter_scroll_tests.rs"]
 mod stonecutter_scroll_tests;
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::{Game, Kind, Station};
+    use std::sync::Arc;
+    use winit::keyboard::KeyCode;
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// `EditBox.keyPressed` on the anvil's rename box word-steps on
+    /// `hasControlDownWithQuirk`, so a physically held edit modifier (no
+    /// modifiers word bit) deletes the word, where plain Ctrl would delete
+    /// one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_the_anvil_name() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        let mut station = Station::new(Kind::Anvil, [0; 3]);
+        station.inputs[0] = Some(super::ItemStack::new("minecraft:iron_sword", 1));
+        station.rename.editable = true;
+        station.rename.set_value("hello world");
+        game.station = Some(station);
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        assert!(game.station_key(KeyCode::Backspace));
+        assert_eq!(game.station.as_ref().unwrap().rename.value, "hello ");
+    }
+}

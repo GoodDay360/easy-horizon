@@ -1,13 +1,16 @@
 //! A guest's commands that carry chat: the unsigned and signed command
 //! packets (ServerGamePacketListenerImpl.handleChatCommand and
 //! handleSignedChatCommand), and the message commands whose text they sign
-//! (SayCommand, EmoteCommands, MsgCommand), relayed by the hub as chat.
-use super::Game;
+//! (SayCommand, EmoteCommands, MsgCommand, TeamMsgCommand), relayed by the hub as chat.
+use super::{Game, commands::Target};
 use horizon_client::{
     command::{Arg, ParseResults},
     lan::{
         data::component_nbt,
-        hub::{HostEvent, chat::ChatMessage},
+        hub::{
+            HostEvent,
+            chat::{ChatMessage, PendingChat},
+        },
     },
     text::{self, Text},
 };
@@ -107,9 +110,7 @@ impl Game<'_> {
             self.detect_rate_spam(conn, true);
             return;
         }
-        if self.chat_filter_command(i, command) {
-            self.guest_command(conn, command, None);
-        }
+        self.guest_command(conn, command, None);
         self.detect_rate_spam(conn, true);
     }
 
@@ -145,9 +146,7 @@ impl Game<'_> {
         for event in events {
             self.lan_log_event(event);
         }
-        if let Some(signed) = signed
-            && self.chat_filter_command(i, &p.command)
-        {
+        if let Some(signed) = signed {
             self.guest_command(conn, &p.command, Some(signed));
         }
         // The lambda counts the command even when its arguments failed to decode.
@@ -178,17 +177,27 @@ impl Game<'_> {
         Some(())
     }
 
-    /// SayCommand, EmoteCommands and MsgCommand for a guest: chat to the
-    /// players, signed when the guest signed it (a disguised chat after an
-    /// unsigned command packet). False when the command is another one, or
-    /// one this can't run (selectors other than `@s` and `@a`), for the
-    /// game's dispatcher to handle.
+    /// SayCommand, EmoteCommands, MsgCommand and TeamMsgCommand for a guest: the
+    /// chat to send, signed when the guest signed it (a disguised chat after an
+    /// unsigned command packet). A say, me or msg is left on the guest for
+    /// `send_guest_chats` once the hub is back in `self.lan`. False when the
+    /// command is another one, or one this can't run (selectors other than `@s`
+    /// and `@a`), for the game's dispatcher to handle. Only the command itself: one `execute`
+    /// runs (`execute if ... run say`) is the dispatcher's, with the source
+    /// and the conditions `execute` set up.
     pub(super) fn guest_message_command(
         &mut self,
         conn: u32,
         command: &str,
         signed: Option<&Signed>,
     ) -> bool {
+        // `tell` and `w` are MsgCommand's redirects; `tm` is TeamMsgCommand's.
+        if !matches!(
+            command.split(' ').next(),
+            Some("say" | "me" | "msg" | "tell" | "w" | "teammsg" | "tm")
+        ) {
+            return false;
+        }
         let Some(host) = self.lan.as_ref() else {
             return false;
         };
@@ -201,9 +210,10 @@ impl Game<'_> {
             return false;
         };
         let argument = if id == "me" { "action" } else { "message" };
-        let (Some(Arg::Str(text)), true) =
-            (context.get(argument), matches!(id, "say" | "me" | "msg"))
-        else {
+        let (Some(Arg::Str(text)), true) = (
+            context.get(argument),
+            matches!(id, "say" | "me" | "msg" | "teammsg"),
+        ) else {
             return false;
         };
         let message = signed.and_then(|s| {
@@ -211,7 +221,22 @@ impl Game<'_> {
                 .find(|(n, _)| n == argument)
                 .map(|(_, m)| m.clone())
         });
-        let mut events = Vec::new();
+        if id == "teammsg" {
+            // Only a direct command carries a signed message argument. Leave
+            // redirects through `execute` (source changes, stored result) and
+            // command errors to the dispatcher.
+            let Some(message) = message else {
+                return false;
+            };
+            return self
+                .as_guest(conn, |game| {
+                    let level = std::mem::replace(&mut game.ui.registries.permission, permission);
+                    let result = game.send_team_message(Target::Player, context, Some(message));
+                    game.ui.registries.permission = level;
+                    result.is_ok()
+                })
+                .unwrap_or(false);
+        }
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
@@ -256,7 +281,29 @@ impl Game<'_> {
                     .collect(),
                 _ => return false,
             };
-            if targets.is_empty() {
+            // Players another hub holds (a region): a name, a UUID or `@a` reaches them too.
+            let remote: Vec<_> = match (raw, &selector.player_name, selector.uuid) {
+                (Some("@a"), ..) => host.hub.roster_others_list(),
+                (_, Some(name), _) if targets.is_empty() => host
+                    .hub
+                    .roster_others_list()
+                    .into_iter()
+                    .filter(|e| {
+                        e.info
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    })
+                    .collect(),
+                (_, None, Some(uuid)) if targets.is_empty() => host
+                    .hub
+                    .roster_others_list()
+                    .into_iter()
+                    .filter(|e| e.uuid == uuid)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if targets.is_empty() && remote.is_empty() {
                 let failure = Text::empty()
                     .append(Text::translate("argument.entity.notfound.player", &[]))
                     .with_color(text::RED);
@@ -266,24 +313,104 @@ impl Game<'_> {
                 }));
                 return true;
             }
-            host.hub.whisper(i, &targets, message, text);
+            host.hub.guests.update(i, |g| {
+                g.chat = Some(PendingChat {
+                    chat_type: None,
+                    text: text.clone(),
+                    targets,
+                    remote,
+                    message,
+                });
+            });
         } else {
             let chat_type = if id == "say" {
                 "say_command"
             } else {
                 "emote_command"
             };
-            let (sender, name) = (host.hub.guests[i].uuid, host.hub.guests[i].name.clone());
-            let hidden = self.chat_hidden_from(sender, &name, text);
-            let Some(host) = self.lan.as_mut() else {
-                return false;
-            };
-            host.hub
-                .broadcast_command_chat(i, chat_type, message, text, &hidden, &mut events);
-        }
-        for event in events {
-            self.lan_log_event(event);
+            host.hub.guests.update(i, |g| {
+                g.chat = Some(PendingChat {
+                    chat_type: Some(chat_type),
+                    text: text.clone(),
+                    targets: Vec::new(),
+                    remote: Vec::new(),
+                    message,
+                });
+            });
         }
         true
     }
+
+    /// The message commands a guest's packet left on it (`PendingChat`): their
+    /// text resolved as the sender, which needs the hub back in `self.lan` for
+    /// the selectors to reach every player (MessageArgument.resolveComponent),
+    /// then the hub sends them.
+    pub(super) fn send_guest_chats(&mut self) {
+        while let Some((conn, chat)) = self.pending_chat() {
+            let PendingChat {
+                chat_type,
+                text,
+                targets,
+                remote,
+                message,
+            } = chat;
+            let events = self.for_player(Target::Guest(conn), |g| {
+                let (resolved, parts) = super::commands::message::expand_selectors(g, &text);
+                let mut events = Vec::new();
+                let Some(host) = g.lan.as_ref() else {
+                    return events;
+                };
+                let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn) else {
+                    return events;
+                };
+                let hidden = if chat_type.is_some() {
+                    let (sender, name) = (host.hub.guests[i].uuid, host.hub.guests[i].name.clone());
+                    let shown = resolved.plain();
+                    g.chat_hidden_from(sender, &name, &shown)
+                } else {
+                    Vec::new()
+                };
+                let Some(host) = g.lan.as_mut() else {
+                    return events;
+                };
+                match chat_type {
+                    Some(chat_type) => host.hub.broadcast_command_chat(
+                        i,
+                        chat_type,
+                        message,
+                        &resolved,
+                        parts,
+                        &hidden,
+                        &mut events,
+                    ),
+                    None => {
+                        host.hub.whisper(i, &targets, message, &resolved, parts);
+                        host.hub.whisper_roster(i, &remote, &resolved, parts);
+                    }
+                }
+                events
+            });
+            for event in events.unwrap_or_default() {
+                self.lan_log_event(event);
+            }
+        }
+    }
+
+    /// The next guest waiting to say its message command.
+    fn pending_chat(&mut self) -> Option<(u32, PendingChat)> {
+        let host = self.lan.as_mut()?;
+        let (i, conn) = host
+            .hub
+            .guests
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.chat.is_some())
+            .map(|(i, g)| (i, g.conn))?;
+        let chat = host.hub.guests.update(i, |g| g.chat.take())?;
+        Some((conn, chat))
+    }
 }
+
+#[cfg(test)]
+#[path = "lan_chat/lan_chat_tests.rs"]
+mod chat_command_tests;

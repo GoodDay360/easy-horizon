@@ -52,16 +52,28 @@ struct SpreadContext {
     origin: BlockPos,
     states: [Option<BlockStateId>; SPREAD_CELLS],
     holes: [Option<bool>; SPREAD_CELLS],
+    visited: [u8; SPREAD_CELLS],
+    memoize: bool,
 }
 const SPREAD_REACH: i32 = 5;
 const SPREAD_SIDE: i32 = 2 * SPREAD_REACH + 1;
 const SPREAD_CELLS: usize = (SPREAD_SIDE * SPREAD_SIDE) as usize;
 impl SpreadContext {
-    fn new(origin: BlockPos) -> Self {
+    fn new(origin: BlockPos, memoize: bool) -> Self {
         Self {
             origin,
             states: [None; SPREAD_CELLS],
             holes: [None; SPREAD_CELLS],
+            visited: [u8::MAX; SPREAD_CELLS],
+            memoize,
+        }
+    }
+    fn reset_visited(&mut self, start: BlockPos) {
+        if self.memoize {
+            self.visited.fill(u8::MAX);
+            if let Some(idx) = self.index(start) {
+                self.visited[idx] = 0;
+            }
         }
     }
     fn index(&self, pos: BlockPos) -> Option<usize> {
@@ -592,8 +604,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         from: Direction,
         state: BlockStateId,
         context: &mut SpreadContext,
+        limit: i32,
     ) -> i32 {
-        let mut lowest = 1000;
+        let mut lowest = limit;
+        if pass >= lowest {
+            return lowest;
+        }
         for direction in HORIZONTAL {
             if direction == from {
                 continue;
@@ -605,7 +621,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if self.context_is_hole(kind, context, test_pos) {
                     return pass;
                 }
-                if pass < self.slope_find_distance(kind, test_pos) {
+                if pass + 1 < lowest && pass < self.slope_find_distance(kind, test_pos) {
+                    if context.memoize
+                        && let Some(idx) = context.index(test_pos)
+                    {
+                        let depth = pass as u8;
+                        if context.visited[idx] <= depth {
+                            continue;
+                        }
+                        context.visited[idx] = depth;
+                    }
                     let distance = self.slope_distance(
                         kind,
                         test_pos,
@@ -613,6 +638,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         direction.opposite(),
                         test_state,
                         context,
+                        lowest,
                     );
                     lowest = lowest.min(distance);
                 }
@@ -626,10 +652,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         kind: FluidKind,
         pos: BlockPos,
         state: BlockStateId,
-    ) -> Vec<(Direction, FluidState)> {
+    ) -> ([Option<(Direction, FluidState)>; 4], usize) {
         let mut lowest = 1000;
-        let mut result: Vec<(Direction, FluidState)> = Vec::new();
+        let mut result: [Option<(Direction, FluidState)>; 4] = [None; 4];
+        let mut len = 0usize;
         let mut context: Option<SpreadContext> = None;
+        let memoize = kind.mod_fluid().is_none();
         for direction in HORIZONTAL {
             let test_pos = rel(pos, direction);
             let test_state = self.state(test_pos);
@@ -641,24 +669,37 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             if !self.can_hold_specific_fluid(test_state, new_fluid.kind()) {
                 continue;
             }
-            let context = context.get_or_insert_with(|| SpreadContext::new(pos));
+            let context = context.get_or_insert_with(|| SpreadContext::new(pos, memoize));
             let distance = if self.context_is_hole(kind, context, test_pos) {
                 0
+            } else if lowest == 0 {
+                1
             } else {
-                self.slope_distance(kind, test_pos, 1, direction.opposite(), test_state, context)
+                let limit = (lowest + 1).min(1000);
+                context.reset_visited(test_pos);
+                self.slope_distance(
+                    kind,
+                    test_pos,
+                    1,
+                    direction.opposite(),
+                    test_state,
+                    context,
+                    limit,
+                )
             };
             if distance < lowest {
-                result.clear();
+                len = 0;
             }
             if distance <= lowest {
                 if self.can_be_replaced_with(test_fluid, test_pos, new_fluid.kind(), direction) {
-                    result.push((direction, new_fluid));
+                    result[len] = Some((direction, new_fluid));
+                    len += 1;
                 }
                 lowest = distance;
             }
         }
-        result.sort_by_key(|(direction, _)| *direction as u8);
-        result
+        result[..len].sort_by_key(|entry| entry.unwrap().0 as u8);
+        (result, len)
     }
     fn source_neighbour_count(&self, kind: FluidKind, pos: BlockPos) -> i32 {
         HORIZONTAL
@@ -696,12 +737,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.place_liquid(pos, state, target, false);
         } else {
             if !b.is_air(state) {
-                // Only `LavaFluid.beforeDestroyingBlock` hisses instead of dropping.
+                // `FlowingFluid.spreadTo`: `beforeDestroyingBlock` (lava hisses),
+                // then `Level.destroyBlock(pos, true)` — destroy particles, drops
+                // and the block_destroy game event — before the legacy block.
                 if lava {
                     self.level_event(1501, pos, 0);
-                } else {
-                    self.drop_resources(state, pos);
                 }
+                self.destroy_block(pos, true, 512);
             }
             let legacy = b.legacy_block(target);
             self.set_block_and_update(pos, legacy);
@@ -719,7 +761,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             neighbour = 7;
         }
         if neighbour > 0 {
-            for (direction, new_fluid) in self.spread_targets(kind, pos, state) {
+            let (targets, count) = self.spread_targets(kind, pos, state);
+            for &(direction, new_fluid) in targets[..count].iter().flatten() {
                 let neighbour_pos = rel(pos, direction);
                 let neighbour_state = self.state(neighbour_pos);
                 self.spread_to(kind, neighbour_pos, neighbour_state, direction, new_fluid);
@@ -750,8 +793,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.spread_to_sides(kind, pos, fluid, state);
         }
     }
-    /// `FlowingFluid.tick` for the fluid at `pos`.
-    pub(crate) fn fluid_tick(&mut self, pos: BlockPos) {
+    /// `FlowingFluid.tick` for the fluid at `pos`. Returns `true` when the tick was
+    /// suppressed by an off mod and should be deferred.
+    pub(crate) fn fluid_tick(&mut self, pos: BlockPos) -> bool {
         let mut state = self.state(pos);
         // Asked before the fluid tick hook as well as after it, as in `tick_due_block`: the hook
         // is dispatched and may cancel either way.
@@ -762,13 +806,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             FluidKind::Water | FluidKind::FlowingWater => "water",
             FluidKind::Lava | FluidKind::FlowingLava => "lava",
             FluidKind::Mod(_) | FluidKind::ModFlowing(_) => kind.name(),
-            FluidKind::Empty => return,
+            FluidKind::Empty => return false,
         };
-        if !self.level.allow_fluid_tick(pos, name)
-            || suppressed
-            || self.level.template_suppressed(state)
-        {
-            return;
+        if !self.level.allow_fluid_tick(pos, name) {
+            return false;
+        }
+        if suppressed || self.level.template_suppressed(state) {
+            return true;
         }
         if !fluid.is_source() {
             let new_fluid = self.new_liquid(kind, pos, state);
@@ -781,7 +825,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     i32::from(new_fluid.amount()),
                 )
             {
-                return;
+                return false;
             }
             if new_fluid.kind() == FluidKind::Empty {
                 fluid = new_fluid;
@@ -795,6 +839,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
         }
         self.spread(kind, pos, state, fluid);
+        false
     }
     fn spread_delay(
         &mut self,
@@ -826,6 +871,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `LiquidBlock.shouldSpreadLiquid`, including lava's conversions.
     pub(crate) fn should_spread_liquid(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
         let b = self.b;
+        if b.is_water_fluid(b.fluid(state).kind()) {
+            return self.water_beside_blue_ice(pos);
+        }
         if !b.is_lava_fluid(b.fluid(state).kind()) {
             return true;
         }
@@ -852,6 +900,24 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     self.set_block_and_update(pos, state);
                 }
                 self.level_event(1501, pos, 0);
+                return false;
+            }
+        }
+        true
+    }
+    /// The water half of `LiquidBlock.shouldSpreadLiquid` (26.4): water with
+    /// blue ice on a horizontal side turns into brittle ice.
+    fn water_beside_blue_ice(&mut self, pos: BlockPos) -> bool {
+        let b = self.b;
+        for direction in Direction::ALL
+            .into_iter()
+            .filter(|d| !matches!(d, Direction::Up | Direction::Down))
+        {
+            if b.is_block(self.state(rel(pos, direction)), b.named.blue_ice) {
+                let ice = b.default_of(b.named.brittle_ice);
+                if let Some(state) = self.level.fluid_place_block(pos, pos, ice) {
+                    self.set_block_and_update(pos, state);
+                }
                 return false;
             }
         }

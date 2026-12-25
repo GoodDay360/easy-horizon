@@ -8,9 +8,9 @@ The pause-change pre hook sees the old state; the post hook sees the new state.
 or `None` without a window (a server, a headless run). Vanilla's `Window.calculateScale` resolves
 it from the GUI Scale option and the window size: the option is a maximum, where 0 means automatic,
 so a large window still resolves below it, and with the Unicode font forced an odd result is raised
-by one. `ClientHost::gui_options().gui_scale` is only that option. The framebuffer size stays
-`native_physical_window_size()`; divide it by this scale, rounding up, for the GUI-scaled width and
-height (`Window.getGuiScaledWidth/Height`).
+by one. `ClientHost::gui_options().gui_scale` is only that option. `ClientHost::window_size()`
+reads the framebuffer size in physical pixels (`Window.getWidth` / `getHeight`); divide it by this
+scale, rounding up, for the GUI-scaled width and height (`Window.getGuiScaledWidth/Height`).
 
 `ClientHost::playing()` is true while the player is in the world with nothing over it: no screen, title, sign
 editor or book, so keys and zoom apply. `ClientHost::mapping(name)` reads a vanilla key mapping (`key.forward`,
@@ -167,6 +167,46 @@ when the client level is replaced or the client disconnects; a same-level respaw
 keeps its epoch. Unlike `view_hit` and `raycast`, this does not find blocks
 in distant terrain or return a block behind a targeted entity.
 
+`ClientHost::crosshair_living()` is the vanilla attack-indicator target check: it is
+`true` for an alive living target inside the current main-hand attack reach,
+and `false` otherwise or without a logged-in local client player.
+
+`ClientHost::client_living_snapshot(entity)` reads a tracked living entity
+as this client holds it, for a Jade or WAILA style tooltip over the
+crosshair target: kind, health, maximum health, absorption, alive, baby,
+tamed, sitting, the eight equipment slots in `EquipmentSlot` order, and
+the active effects the client holds. It answers for the local player and
+for entities the server tracks to this window, on any server, from state
+already sent for rendering; it asks the server for nothing. `None` means
+a stale handle, an untracked or non-living entity, or no client world. A
+`None` field inside the snapshot means unknown here, never zero, empty or
+false: a kind that cannot be tamed reads `tamed: None`, everything about an
+entity reads `None` until the server's data for it arrived (the local
+player's health until its first health packet, its equipment until its
+inventory), and a tracked mob's effects read `None` until the server
+sends effect state (it does so for its riders), while the local player's
+empty effect list is `Some` because the client knows it. The snapshot is
+a plain read-only value with no conversion into `LivingRef`;
+`Host::living` on a client still resolves only the local player, because
+that handle carries writes.
+
+`ClientHost::client_display_text(entity)` reads the text of a text display the server shows this
+client, such as a hologram label or timer, as the display draws it from the entity data the
+server sent (a string's legacy `§` codes are applied as colours, not kept as characters, unlike
+vanilla's `TextDisplay.getText`). It is empty
+when the server sent none (the default), and `None` for a stale handle, an entity this client is
+not shown, or another kind of entity.
+
+`ClientHost::client_item_entity_stack(entity)` reads the stack of a dropped item entity the server
+shows this client (`ItemEntity.getItem`), as this client holds it. It is `None` for a stale handle, an
+entity this client is not shown, another kind of entity, or an empty or unreadable stack.
+
+`ClientHost::client_entity_flags(entity)` reads whether an entity the server shows this client is
+`invisible` and `glowing`, as the server synced them (`Entity.DATA_SHARED_FLAGS_ID`): use it to tell
+an invisible armor stand that carries a label from a visible entity. An invisibility effect the
+server does not send to this client reads as visible. `None` for a stale handle, an entity this
+client is not shown (the local player included) or no client world.
+
 A client `EntityRef` supports `bounding_box(host)`, `eye_height(host)` and
 `eye_position(host)`. For the local player these use the current predicted body and pose;
 for a tracked target they use the client's displayed body. Stale handles and entities the
@@ -180,12 +220,22 @@ client query, and the result sends nothing and authorizes no action on the serve
 
 ## Local player reads
 
-These read the local player as the client sees it. They take no mod-controlled numbers and send nothing.
+These read the local player as the client sees it. None of them sends packets.
 
 - `ClientHost::client_session().client_latency()` is the player's latency in milliseconds as the
   tab list draws it (`PlayerInfo.getLatency`): the server's smoothed keep-alive average, refreshed by
   the server's own broadcast. It reads 0 before the server's first measurement, as vanilla does, and
   `None` outside a world.
+- `ClientHost::client_session().client_server_brand()` is the connected server's brand as it sent
+  it on `minecraft:brand` (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so
+  on, the integrated server's in single player. `None` outside a world or before the server sends
+  one.
+- `ClientHost::client_session().client_sidebar()` is the scoreboard sidebar as the HUD draws it:
+  `ClientSidebar { title, lines }`, each `ClientSidebarLine` with the drawn `name` (display name or
+  holder, with its team's prefix, suffix and colour), the `score` text after its number format
+  (empty for a blank one) and the `value`. Lines come highest value first, then by holder name
+  ignoring case (not the drawn `name`), without `#` holders and at most the 15 drawn. It is `None` with no objective in the sidebar
+  or outside a world.
 - `ClientHost::client_session().client_tab_list()` is the player list as the Tab overlay draws it:
   `ClientTabList { entries, header, footer }`. Each `ClientTabListEntry` has the profile `name`,
   `uuid`, `game_mode`, `latency` and the `display` text as drawn (`getNameForDisplay`: the display
@@ -208,13 +258,51 @@ These read the local player as the client sees it. They take no mod-controlled n
   order the server added them: `Vec<ClientBossBarEntry>` with each bar's `name` and `progress`
   (0 to 1, as drawn). It is `None` outside a world.
 - `ClientHost::client_session().client_fishing_hook()` is the local player's fishing hook:
-  `ClientFishingHook { position, biting }`. `position` is the bobber's position as the client
-  tracks it; `biting` is true while a fish is biting. It is `None` outside a world or when
-  no hook is out.
+  `ClientFishingHook { position, biting, open_water }`. `position` is the bobber's position as
+  the client tracks it; `biting` is true while a fish is biting; `open_water` is the
+  `FishingHook.calculateOpenWater` condition vanilla's loot predicate tests, computed
+  live at the bobber's block on each read, so it answers during the lure wait too.
+  Before the bobber has floated on water it only reflects the surroundings at its
+  block, so a cast still in flight over land or high above water reads false. It is
+  `None` outside a world or when no hook is out.
+- `ClientHost::client_session().client_player_skins()` is the listed players' skins as the Tab
+  overlay draws them: `ClientPlayerSkins { entries }`. Each `ClientPlayerSkin` has the player's
+  `uuid`, the skin texture path `skin` (`skins/<hash>` for a downloaded skin, or a default like
+  `entity/player/wide/steve`), `slim` for the Alex model, and `show_hat` for whether the overlay
+  draws the hat layer. Draw the face with a `GuiDraw::Blit` of uv [8, 8], src [8, 8] over
+  tex [64, 64], then the hat at uv [40, 8] when `show_hat` is true, the same blits the tab list
+  uses. Entries come in no order; join on `uuid`. It is what this client has been sent and
+  changes as skins download; `None` outside a world.
+- `ClientHost::client_session().client_lectern(pos)` is the lectern block entity this client
+  tracks at `pos`: `ClientLectern { pos, book, page }`, the book stack on it (or none) and its
+  zero-based current page, read without opening the lectern screen. It is `None` outside a
+  world or when no lectern is tracked there.
 - `ClientHost::local_item_use()` is the item in use: `ItemUse { hand, ticks_used, ticks_remaining }`
   (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`, `getUseItemRemainingTicks`).
   `ticks_used + ticks_remaining` is the use duration. It is `None` when no item is in use or no world
   is open.
+- `ClientHost::local_attack_strength_scale(partial)` is the predicted melee recharge in
+  `0.0..=1.0`, using the same ticker as the HUD. `local_attack_strength_delay()` gives the
+  current full recharge in ticks, including attribute modifiers. A nonfinite `partial` or no
+  local player gives `None` for the scale.
+- `ClientHost::jump_riding_scale()` is the local player's mount jump charge in `0.0..=1.0`,
+  matching the built-in jump bar (`LocalPlayer.getJumpRidingScale`). It returns `0.0` when not
+  controlling a jumpable mount or outside a client world.
+- `ClientHost::local_sleep_timer()` gives the timer that drives the bed overlay: awake is
+  zero, sleep rises to 100, and the wake fade uses 100–109 before going back to zero.
+  For current mining, use `host.local_player()?.block_breaking(host)`: it reads predicted
+  local progress, not another player's visible crack overlay.
+- `ClientHost::local_held_stack(hand)` gives the main- or offhand stack, with `None` for an
+  empty hand. Use `ItemResource::of(&stack).value(host, &component)` for the effective value
+  of a component such as `minecraft:container`, `minecraft:bundle_contents`,
+  `minecraft:charged_projectiles`, or `minecraft:food`, including the item's defaults,
+  stack changes and explicit removals.
+- `ClientHost::local_held_cooldown_percent(hand)` reads the held stack's cooldown group:
+  `0.0` means the hand is empty or the group is ready. `local_held_item_translation_key(hand)`
+  reads the item's description ID, independent of custom names, pack display names and
+  the client's language. `local_item_in_use()` gives the stack in the slot currently being
+  used (including the offhand), alongside the timing from `local_item_use()`.
+  These reads return `None` without a logged-in local player.
 - `ClientHost::hover_name(&stack)` is `ItemStack.getHoverName()` as plain text: the custom name, else
   a written book's non-blank title, else the item's name in the client's language, without rarity
   colour or italics. An invalid stack reads an empty string.
@@ -235,8 +323,8 @@ used and disappears from reads after its level is replaced.
 
 Reach remains attribute-backed: use the server player's living handle and
 `set_attribute_base(host, "minecraft:block_interaction_range", value)` or
-`"minecraft:entity_interaction_range"`. The client's cached reach follows the server's
-attribute updates. Client targeting controls do not grant extra server reach.
+`"minecraft:entity_interaction_range"`. The client reads reach directly from the
+synced attributes. Client targeting controls do not grant extra server reach.
 
 `client_attack_target` receives a mutable `targets` list before an ordinary melee click
 (spear jabs use their existing path). It starts with the crosshair entity. Replace it

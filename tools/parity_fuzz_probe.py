@@ -15,12 +15,16 @@ import json
 import os
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+try:
+    from . import process_tree
+except ImportError:
+    import process_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 # tools/parity.py stops a harness after `--timeout` (2400 s hosted), the game's build included; what the fuzzer
@@ -152,19 +156,20 @@ def slices(args):
                    '--binary', str(args.binary), '--work-dir', str(work)] + (['--ordinary'] if args.ordinary else [])
         log = (work / 'output.txt').open('w', encoding='utf-8')
         # A session of its own: a slice stopped at the limit takes its harness, game and oracle with it.
-        process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                   env={**{name: value for name, value in os.environ.items() if name not in STEP_FILES},
-                                        'HORIZON_HOME': str(work / 'home')})
+        process = process_tree.popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                     env={**{name: value for name, value in os.environ.items() if name not in STEP_FILES},
+                                          'HORIZON_HOME': str(work / 'home')})
         running.append((first, work, log, process))
     deadline, lost, ended = time.monotonic() + args.limit, [], {}
     for first, work, log, process in running:
         try:
-            process.wait(max(1.0, deadline - time.monotonic()))
-            ended[first] = f'exited {process.returncode}'
+            code = process_tree.wait(process, max(1.0, deadline - time.monotonic()))
+            ended[first] = f'exited {code}'
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            process_tree.kill(process)
+            process_tree.wait(process)
             ended[first] = f'stopped after {args.limit} s'  # what it found by then is in found.json, written before it shrinks
+        process_tree.ended(process)
         log.close()
     emptied(args.out)
     args.out.mkdir(parents=True)  # new: nothing a slice could have put there
@@ -218,7 +223,8 @@ def cluster(signature, where):
         elif (isinstance(vanilla, str) and isinstance(horizon, str) and number.fullmatch(vanilla)
               and number.fullmatch(horizon) and number.fullmatch(vanilla)[1] == number.fullmatch(horizon)[1]):
             kind = 'tag type'
-    return f'{family}|{subject}|{re.sub(r"[\[(]\d+[\])]", "[]", str(field))}|{kind}'
+    field = re.sub(r'[\[(]\d+[\])]', '[]', str(field))
+    return f'{family}|{subject}|{field}|{kind}'
 
 
 def smoke_passed(text):
@@ -227,28 +233,34 @@ def smoke_passed(text):
 
 
 def merge(paths):
-    """The shards' groups as one: per signature its seeds and one seed's first difference. A log without found.json
-    is a shard that compared nothing (it hung or crashed): lost, not clean."""
+    """The shards' groups as one: per signature its seeds and one seed's first difference. A shard without a
+    complete report or a successful smoke run is lost."""
     groups, clusters, totals, lost, counted = {}, {}, {'scenarios': 0, 'invalid': 0, 'refused': 0}, [], 0
     # The artifact holds a shard that failed twice as `NAME.first-run.log` and the retry's `NAME.log`. One counts:
-    # the retry when it has a result (the first run may have stopped before its own), else the first run. A smoke
-    # slice that passed is a result too.
+    # the retry when it has a complete result, else the first run. A smoke slice that passed is a result too.
     shards = {}
     for path in sorted(paths, key=lambda p: str(p).endswith('.first-run.log')):
         own = Path(path).name == 'found.json'  # a slice's file itself (parity-fuzz.yml), named by its folder
         shards.setdefault(str(Path(path).parent) if own else re.sub(r'(\.first-run)?\.log$', '', Path(path).name),
                           []).append(path)
     for logs in shards.values():
-        texts = [Path(path).read_text(encoding='utf-8', errors='replace') for path in logs]
-        texts = ['=== found.json ===\n' + text if Path(path).name == 'found.json' else text
-                 for path, text in zip(logs, texts)]
-        path, text = next(((p, t) for p, t in zip(logs, texts)
-                           if section(t, 'found.json') is not None or smoke_passed(t)),
-                          (logs[-1], texts[-1]))
-        found = section(text, 'found.json')
-        if not complete(found):  # none, or one that lacks what is counted below
-            if not smoke_passed(text):
-                lost.append(Path(path).name)
+        incomplete = None
+        for path in map(Path, logs):
+            text = path.read_text(encoding='utf-8', errors='replace')
+            if path.name == 'found.json':
+                text = '=== found.json ===\n' + text
+            found = section(text, 'found.json')
+            if complete(found):
+                break
+            if smoke_passed(text):
+                found = None
+                break
+            if found is not None and incomplete is None:
+                incomplete = path
+        else:
+            lost.append((incomplete or Path(logs[-1])).name)
+            continue
+        if found is None:  # Smoke runs have no scenarios to add to the report.
             continue
         counted += 1
         for key in totals:
@@ -270,7 +282,7 @@ def main():
     merging.add_argument('--expect', type=int, help='exit 3, after the table, unless this many shards had a whole result')
     run_slices = commands.add_parser('slices')
     run_slices.add_argument('--family', required=True,
-                            choices=['blockdata', 'commands', 'items', 'persist', 'retype', 'shulker', 'spawn'])
+                            choices=['blockdata', 'commands', 'items', 'persist', 'player', 'retype', 'shulker', 'spawn'])
     run_slices.add_argument('--seed', type=int, default=1, help='the first seed of the first slice')
     run_slices.add_argument('--count', type=int, default=50, help='seeds per slice')
     run_slices.add_argument('--seeds', type=lambda text: [int(seed) for seed in text.split(',')],

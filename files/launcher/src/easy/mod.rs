@@ -6,11 +6,13 @@
 //! - [`text`]: the words that differ from upstream's (the app's name, the offline-only labels).
 //! - [`launcher_asset_name`]: this launcher's release files, `easy-horizon-*`.
 //! - [`updates`]: this launcher updates from this repository's releases, signed with its key.
+//! - [`tunnel`]: the Cloudflare Tunnel local bridge and its background helper.
 //!
 //! Game builds, mod tools and the mod registry come from upstream's signed lists, as in upstream's
 //! launcher: upstream's root keys vouch for its release keys, so a new release key needs no new
 //! launcher.
 pub mod offline;
+pub mod tunnel;
 pub mod updates;
 
 /// The app's name.

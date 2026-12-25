@@ -241,11 +241,12 @@ fn a_broadcast_target_replaces_only_a_farther_one() {
         "pacified"
     );
     m.extra.ints[0] = 0;
-    // A nearer current target stays.
+    // A nearer current target stays: the selection is the current target
+    // itself (`setAttackTarget` on it still erases `BREED_TARGET`).
     m.ai.target = Some(Who::Mob(near));
     assert_eq!(
         receive_attack_target(m, Who::Mob(far), position),
-        None,
+        Some(Who::Mob(near)),
         "nearer current"
     );
     // A nearer incoming target replaces a farther current one.
@@ -372,11 +373,17 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
                     player: None,
                 }]
             };
+            game.mobs[0].extra.piglin.breed_target = Some(9002);
             game.handle_mob_events(broadcast()).unwrap();
             assert_eq!(state.lock().unwrap().0, 1);
             assert_eq!(
                 game.mobs[0].ai.target, None,
                 "cancellation preserves target"
+            );
+            assert_eq!(
+                game.mobs[0].extra.piglin.breed_target,
+                Some(9002),
+                "cancellation preserves the breed walk"
             );
 
             let epoch = game.native_lifecycle.epoch().unwrap();
@@ -393,8 +400,15 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
 
             // A nearer current target and a pacified receiver reject the proposal
             // before listener dispatch, preserving vanilla's broadcast selection.
+            // The nearer current still runs `setAttackTarget` on itself in
+            // vanilla, which erases `BREED_TARGET` though the target stays.
+            game.mobs[0].extra.piglin.breed_target = Some(9002);
             game.handle_mob_events(broadcast()).unwrap();
             assert_eq!(state.lock().unwrap().0, 2);
+            assert_eq!(
+                game.mobs[0].extra.piglin.breed_target, None,
+                "a farther broadcast still erases the breed target"
+            );
             game.mobs[0].ai.target = None;
             game.mobs[0].extra.ints[0] = 200;
             game.handle_mob_events(broadcast()).unwrap();
@@ -467,6 +481,104 @@ fn hoglin_broadcast_obeys_target_cancellation_and_redirection() {
             game.handle_mob_events(broadcast_nearer_player()).unwrap();
             assert_eq!(state.lock().unwrap().0, before + 3);
             assert_eq!(game.lan.as_ref().unwrap().mob_players[&9001], 13);
+            // A farther broadcast from a different player loses to the
+            // nearer current player (guest 13 at two blocks, guest 12 at
+            // four): no target event fires, the binding stays, and only
+            // `BREED_TARGET` is erased. The shared `Who::Player` tag of
+            // the returned current target must not be read as the loser.
+            game.mobs[0].extra.piglin.breed_target = Some(9002);
+            let before_losing = state.lock().unwrap().0;
+            game.handle_mob_events(broadcast_player()).unwrap();
+            assert_eq!(state.lock().unwrap().0, before_losing);
+            assert_eq!(game.mobs[0].ai.target, Some(Who::Player));
+            assert_eq!(game.lan.as_ref().unwrap().mob_players[&9001], 13);
+            assert_eq!(game.mobs[0].extra.piglin.breed_target, None);
+            // Same for a farther mob broadcast against the current player:
+            // the guest binding is not cleared by the losing proposal.
+            game.mobs[0].extra.piglin.breed_target = Some(9002);
+            game.handle_mob_events(broadcast()).unwrap();
+            assert_eq!(state.lock().unwrap().0, before_losing);
+            assert_eq!(game.mobs[0].ai.target, Some(Who::Player));
+            assert_eq!(game.lan.as_ref().unwrap().mob_players[&9001], 13);
+            assert_eq!(game.mobs[0].extra.piglin.breed_target, None);
+        });
+    });
+}
+
+/// `StartHuntingHoglin`'s `broadcastAngerTarget`: the joined piglin's anger
+/// follows the target the hunt event accepted. A listener that redirects
+/// the hunted hoglin to another mob makes the piglin angry at that mob, and
+/// one that cancels leaves it with no target and no anger.
+#[test]
+#[ignore = "daily"]
+fn hunt_hoglin_anger_follows_the_accepted_target() {
+    use crate::game::native_entity_refs::tests::with_game;
+    use horizon_client::mobs::{Mob, MobEvent, Who};
+    use horizon_core::geometry::Vec3;
+
+    let state = Arc::new(std::sync::Mutex::new((0, None, None)));
+    let mods = vec![mod_api::ModEntry::new(
+        "hoglin_target_listener",
+        Box::new(BroadcastTargetListener {
+            state: state.clone(),
+        }),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let piglin = game
+                .res
+                .mob_types()
+                .get("minecraft:piglin")
+                .unwrap()
+                .clone();
+            let hoglin = game
+                .res
+                .mob_types()
+                .get("minecraft:hoglin")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(9001, piglin, Vec3::new(0.0, 64.0, 0.0), 0.0));
+            for (id, x) in [(9002, 4.0), (9003, 8.0)] {
+                game.mobs
+                    .push(Mob::new(id, hoglin.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
+            }
+            let hunt = || {
+                vec![
+                    MobEvent::HuntHoglin {
+                        mob: 9001,
+                        target: 9002,
+                    },
+                    MobEvent::PiglinHuntWait { mob: 9001 },
+                ]
+            };
+            use horizon_core::random::RandomSource;
+            let mut control = game.world.random.clone();
+            game.handle_mob_events(hunt()).unwrap();
+            assert_eq!(game.mobs[0].ai.target, None, "cancellation clears");
+            let wait = 600 + control.next_int_bound(1801).unwrap();
+            assert_eq!(game.mobs[0].extra.piglin.hunt_wait, Some(i64::from(wait)));
+            assert_eq!(
+                game.mobs[0].extra.piglin.angry_at, None,
+                "a cancelled hunt leaves no anger"
+            );
+            let epoch = game.native_lifecycle.epoch().unwrap();
+            state.lock().unwrap().1 = Some(mod_api::LivingRef::new(mod_api::EntityRef::new(
+                epoch, 9003,
+            )));
+            game.handle_mob_events(hunt()).unwrap();
+            assert_eq!(game.mobs[0].ai.target, Some(Who::Mob(9003)));
+            assert_eq!(
+                game.mobs[0].extra.piglin.angry_at,
+                Some(Who::Mob(9003)),
+                "the anger follows the accepted target, not the hunted hoglin"
+            );
+            let _ = control.next_int_bound(1801).unwrap(); // anger at the redirected hoglin
+            let wait = 600 + control.next_int_bound(1801).unwrap();
+            assert_eq!(game.mobs[0].extra.piglin.hunt_wait, Some(i64::from(wait)));
+            assert_eq!(game.world.random.next_int(), control.next_int());
         });
     });
 }

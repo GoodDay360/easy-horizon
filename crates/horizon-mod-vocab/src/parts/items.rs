@@ -119,7 +119,7 @@ impl dyn Registrar + '_ {
             key.name,
             item,
             false,
-            ItemProviderOf::of(Arc::new(provider)),
+            ItemProviderOf::of(Arc::new(provider)).crossing(key.crossing.as_ref()),
         );
     }
     /// `item_capability`, asked ahead of the game's own provider.
@@ -129,12 +129,22 @@ impl dyn Registrar + '_ {
         item: &str,
         provider: impl Fn(&mut dyn ServerHost, &ItemPlace) -> Option<Box<T>> + Send + Sync + 'static,
     ) {
-        self.provide_item_capability(key.name, item, true, ItemProviderOf::of(Arc::new(provider)));
+        self.provide_item_capability(
+            key.name,
+            item,
+            true,
+            ItemProviderOf::of(Arc::new(provider)).crossing(key.crossing.as_ref()),
+        );
     }
 }
 
 /// Whether this item's resolved Parts subscribe to `hook`, before stack conversion.
 pub fn item_listens(hook: HookId, id: &str) -> bool {
+    // A mixin on the hook's native function runs with no part attached to
+    // this item (or at all): the per-key check below must not skip it.
+    if crate::runtime::patched(hook) {
+        return true;
+    }
     if !has_part_hook(hook) {
         return false;
     }

@@ -49,7 +49,7 @@ impl Game<'_> {
         // No attacker named: the mob the player was last hurt by.
         let credited;
         let attack = if attack.attacker == 0
-            && let Some((Who::Mob(id), _)) = self.player_hurt_by()
+            && let Some((horizon_client::mobs::HurtWho::Mob(id), _)) = self.player_hurt_by()
         {
             credited = self.attack_of(id as i32);
             &credited
@@ -58,7 +58,7 @@ impl Game<'_> {
         };
         let legacy = self.legacy_rules();
         if let Some(p) = self.player.as_mut() {
-            let level = crate::game::entity::damage_level_of!(self, attack);
+            let level = crate::game::entity::damage_level_of!(self, attack, on player);
             let mut push = |level: &mut horizon_client::health::DamageLevel<'_>| {
                 apply_player_knockback(p, level, power, (xd, zd), source, legacy);
             };

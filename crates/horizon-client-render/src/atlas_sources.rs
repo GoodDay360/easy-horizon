@@ -10,9 +10,9 @@ use horizon_core::nbt::Tag;
 use mod_api::{Identifier, SpriteSourceOutput};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// One region of an `unstitch` source, in units of the divisors.
@@ -129,6 +129,13 @@ impl std::error::Error for DefinitionError {}
 /// the first one, and its type when no source has it.
 pub fn decode(text: &str) -> Result<Vec<SpriteSource>, DefinitionError> {
     let json: Value = serde_json::from_str(text).map_err(DefinitionError::Json)?;
+    decode_file(json.as_object().ok_or(DefinitionError::NoSources)?)
+}
+/// [`decode`] on one parsed file: what `SpriteSourceList.load` does to each
+/// pack's file before it appends the file's sources to the atlas.
+pub fn decode_file(
+    json: &serde_json::Map<String, Value>,
+) -> Result<Vec<SpriteSource>, DefinitionError> {
     let sources = json
         .get("sources")
         .and_then(Value::as_array)
@@ -272,10 +279,18 @@ pub fn texture_resource(texture: &str, directory: &str) -> String {
 /// object and the sprites listed before it ([`crate::mod_sprite_sources::ask`]).
 pub type Ask<'a> = dyn FnMut(&str, &Tag, &[Identifier]) -> Vec<SpriteSourceOutput> + 'a;
 
-/// The `ask` of an atlas Horizon doesn't stitch from its definition (its block, item and GUI
-/// atlases): a mod's source there adds nothing, so what is listed matches what is stitched.
+/// The `ask` of an atlas Horizon doesn't run mod sprite sources for (or a default-size pass):
+/// a mod's source there adds nothing, so what is listed matches what is stitched.
 pub fn unasked(_: &str, _: &Tag, _: &[Identifier]) -> Vec<SpriteSourceOutput> {
     Vec::new()
+}
+
+/// The outcome of running an atlas definition's `sources` list: every sprite id and its origin,
+/// plus the ids a `filter` or `SpriteSourceOutput::Remove` took out (and no later source put back).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub sprites: BTreeMap<String, SpriteOrigin>,
+    pub removed: BTreeSet<String>,
 }
 
 /// `SpriteSourceList.list`: every sprite id of the atlas and its origin.
@@ -286,7 +301,17 @@ pub fn list(
     textures: &[String],
     ask: &mut Ask<'_>,
 ) -> BTreeMap<String, SpriteOrigin> {
+    list_with_removed(sources, textures, ask).sprites
+}
+
+/// [`list`], also recording which sprite ids a `filter` or `SpriteSourceOutput::Remove` dropped.
+pub fn list_with_removed(
+    sources: &[SpriteSource],
+    textures: &[String],
+    ask: &mut Ask<'_>,
+) -> Listed {
     let mut out = BTreeMap::new();
+    let mut removed = BTreeSet::new();
     let exists = |t: &str| textures.binary_search_by(|x| x.as_str().cmp(t)).is_ok();
     for source in sources {
         match source {
@@ -296,26 +321,28 @@ pub fn list(
                 for t in textures {
                     let (namespace, path) = t.split_once(':').unwrap_or(("minecraft", t));
                     if let Some(rest) = path.strip_prefix(&dir) {
-                        out.insert(
-                            format!("{namespace}:{prefix}{rest}"),
-                            SpriteOrigin::File(t.clone()),
-                        );
+                        let id = format!("{namespace}:{prefix}{rest}");
+                        removed.remove(&id);
+                        out.insert(id, SpriteOrigin::File(t.clone()));
                     }
                 }
             }
             SpriteSource::Single { resource, sprite } => {
                 if exists(resource) {
-                    out.insert(
-                        sprite.clone().unwrap_or_else(|| resource.clone()),
-                        SpriteOrigin::File(resource.clone()),
-                    );
+                    let id = sprite.clone().unwrap_or_else(|| resource.clone());
+                    removed.remove(&id);
+                    out.insert(id, SpriteOrigin::File(resource.clone()));
                 }
             }
             SpriteSource::Filter { namespace, path } => {
                 out.retain(|id: &String, _| {
                     let (ns, p) = id.split_once(':').unwrap_or(("minecraft", id));
-                    !(namespace.as_ref().is_none_or(|m| m.is_match(ns))
-                        && path.as_ref().is_none_or(|m| m.is_match(p)))
+                    let matched = namespace.as_ref().is_none_or(|m| m.is_match(ns))
+                        && path.as_ref().is_none_or(|m| m.is_match(p));
+                    if matched {
+                        removed.insert(id.clone());
+                    }
+                    !matched
                 });
             }
             SpriteSource::Unstitch {
@@ -326,6 +353,7 @@ pub fn list(
             } => {
                 if exists(resource) {
                     for region in regions {
+                        removed.remove(&region.sprite);
                         out.insert(
                             region.sprite.clone(),
                             SpriteOrigin::Region {
@@ -349,8 +377,10 @@ pub fn list(
                         continue;
                     }
                     for (suffix, palette) in permutations {
+                        let id = format!("{base}{separator}{suffix}");
+                        removed.remove(&id);
                         out.insert(
-                            format!("{base}{separator}{suffix}"),
+                            id,
                             SpriteOrigin::Paletted {
                                 texture: base.clone(),
                                 palette_key: palette_key.clone(),
@@ -366,12 +396,15 @@ pub fn list(
                     .filter_map(|id| Identifier::parse(id).ok())
                     .collect();
                 for output in ask(kind, config, &listed) {
-                    apply(kind, output, &exists, &mut out);
+                    apply(kind, output, &exists, &mut out, &mut removed);
                 }
             }
         }
     }
-    out
+    Listed {
+        sprites: out,
+        removed,
+    }
 }
 
 /// One step of a mod's source on the listed sprites, as `SpriteSource.Output` takes it. What
@@ -381,12 +414,15 @@ fn apply(
     output: SpriteSourceOutput,
     exists: &dyn Fn(&str) -> bool,
     out: &mut BTreeMap<String, SpriteOrigin>,
+    removed: &mut BTreeSet<String>,
 ) {
     match output {
         SpriteSourceOutput::Texture { sprite, texture } => {
             let texture = texture.to_string();
             if exists(&texture) {
-                out.insert(sprite.to_string(), SpriteOrigin::File(texture));
+                let id = sprite.to_string();
+                removed.remove(&id);
+                out.insert(id, SpriteOrigin::File(texture));
             } else {
                 log::warn!("sprite source {kind}: sprite {sprite}: no texture {texture}; skipped");
             }
@@ -415,20 +451,81 @@ fn apply(
                      {MAX_SPRITE_SIDE}-pixel sprite side; skipped"
                 );
             } else {
-                out.insert(
-                    sprite.to_string(),
-                    SpriteOrigin::Pixels((width, height, rgba)),
-                );
+                let id = sprite.to_string();
+                removed.remove(&id);
+                out.insert(id, SpriteOrigin::Pixels((width, height, rgba)));
             }
         }
         SpriteSourceOutput::Remove { sprite } => {
-            out.remove(&sprite.to_string());
+            let id = sprite.to_string();
+            out.remove(&id);
+            removed.insert(id);
         }
     }
 }
 
 /// An RGBA image.
 pub type Image = (u32, u32, Vec<u8>);
+
+/// The textures generated sprites read, each decoded once by the first sprite that asks and
+/// shared with the rest, from any thread: vanilla's `Unstitcher` loads its texture once for all
+/// its regions. A server pack's 8192x2660 sheet cut into 624 regions was read and decoded for
+/// every one of them, which spent the archive's whole unpack budget, and the sprites loaded after
+/// it drew as the missing texture.
+pub struct SharedTextures<F> {
+    decode: F,
+    decoded: std::sync::Mutex<HashMap<String, Arc<OnceLock<Option<Arc<Image>>>>>>,
+    /// The pixel bytes of the images decoded since `decoded` was last emptied.
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// The decoded pixels kept for later sprites. Past it every image is dropped (and decoded
+/// again if a later sprite asks), so a pack of many large sheets doesn't hold them all at once.
+const SHARED_BYTES: usize = 512 << 20;
+
+impl<F: Fn(&str) -> Option<Image>> SharedTextures<F> {
+    /// Textures `decode` gives by resource path.
+    pub fn new(decode: F) -> Self {
+        Self {
+            decode,
+            decoded: Default::default(),
+            bytes: Default::default(),
+        }
+    }
+
+    /// The texture at `resource`, decoded on the first call only: one that doesn't decode stays
+    /// `None`. A second thread asking while the first decodes waits for its image.
+    pub fn get(&self, resource: &str) -> Option<Arc<Image>> {
+        let cell = self
+            .decoded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(resource.to_owned())
+            .or_default()
+            .clone();
+        let mut added = 0;
+        let image = cell
+            .get_or_init(|| {
+                let image = (self.decode)(resource);
+                added = image.as_ref().map_or(0, |(_, _, pixels)| pixels.len());
+                image.map(Arc::new)
+            })
+            .clone();
+        if self
+            .bytes
+            .fetch_add(added, std::sync::atomic::Ordering::Relaxed)
+            + added
+            > SHARED_BYTES
+        {
+            self.decoded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        image
+    }
+}
 
 /// The largest side of a sprite an `unstitch` region may cut or a mod's source may make, in
 /// pixels. Vanilla's `Unstitcher` and `SpriteSource.Output` have no limit of their own, but its
@@ -447,10 +544,12 @@ fn argb(rgba: &[u8]) -> Vec<u32> {
         .collect()
 }
 /// The pixels of a generated sprite (`Region`, `Paletted` or a mod's `Pixels`);
-/// `None` for a plain file, which loads as itself.
+/// `None` for a plain file, which loads as itself. `load` gives a texture shared by every sprite
+/// cut from it: an `unstitch` source's hundreds of regions read one image, as vanilla's
+/// `Unstitcher` loads its texture once.
 pub fn generate(
     origin: &SpriteOrigin,
-    load: &dyn Fn(&str, &str) -> Option<Image>,
+    load: &dyn Fn(&str, &str) -> Option<std::sync::Arc<Image>>,
 ) -> Option<Image> {
     match origin {
         SpriteOrigin::File(_) => None,
@@ -461,7 +560,8 @@ pub fn generate(
             divisor_x,
             divisor_y,
         } => {
-            let (w, h, pixels) = load(texture, "textures")?;
+            let image = load(texture, "textures")?;
+            let (w, h, pixels) = (image.0, image.1, &image.2);
             let x_scale = f64::from(w) / divisor_x;
             let y_scale = f64::from(h) / divisor_y;
             // A float-to-integer cast saturates (NaN is 0), so every value here is in range.
@@ -495,16 +595,47 @@ pub fn generate(
                 return None;
             };
             out.resize(bytes, 0u8);
-            for row in 0..height {
-                for col in 0..width {
-                    // The offset is the pack's too: saturate, and the bounds check skips it.
-                    let (sx, sy) = (x.saturating_add(col), y.saturating_add(row));
-                    if sx < 0 || sy < 0 || sx >= i64::from(w) || sy >= i64::from(h) {
-                        continue;
-                    }
-                    let s = ((sy * i64::from(w) + sx) * 4) as usize;
-                    let d = ((row * width + col) * 4) as usize;
-                    out[d..d + 4].copy_from_slice(&pixels[s..s + 4]);
+            // Copy whole rows: a row's texels inside the texture are one contiguous run in
+            // both images, and the texels outside it stay zero, as the per-texel bounds
+            // check left them. The region's offsets are the pack's too, so the run is found
+            // in i128, where no offset can overflow.
+            let src_x0 = i128::from(x).clamp(0, i128::from(w));
+            let src_x1 = (i128::from(x) + i128::from(width)).clamp(0, i128::from(w));
+            let src_y0 = i128::from(y).clamp(0, i128::from(h));
+            let src_y1 = (i128::from(y) + i128::from(height)).clamp(0, i128::from(h));
+            let row_bytes = usize::try_from((src_x1 - src_x0) as u64 * 4).unwrap_or(usize::MAX);
+            // A region wholly past an edge has no run to copy (and no non-negative dst offset):
+            // its offset difference is negative, or huge for an extreme negative one, so the
+            // destination offsets are only computed for a nonempty intersection, where they
+            // lie within the region. Otherwise the zero-filled output stands.
+            let nonempty = src_x1 > src_x0 && src_y1 > src_y0;
+            let dst_x = if nonempty {
+                (src_x0 - i128::from(x)) as u64 * 4
+            } else {
+                0
+            };
+            let dst_y = if nonempty {
+                (src_y0 - i128::from(y)) as u64
+            } else {
+                0
+            };
+            let stride = u64::from(w) * 4;
+            let dst_stride = width as u64 * 4;
+            let rows = if src_x1 > src_x0 { src_y1 - src_y0 } else { 0 };
+            for row in 0..rows {
+                let Some(s) = ((src_y0 + row) as u64)
+                    .checked_mul(stride)
+                    .and_then(|b| b.checked_add(src_x0 as u64 * 4))
+                else {
+                    continue;
+                };
+                let d = ((dst_y + row as u64) * dst_stride + dst_x) as usize;
+                if let Some(src) = usize::try_from(s).ok().and_then(|start| {
+                    start
+                        .checked_add(row_bytes)
+                        .and_then(|end| pixels.get(start..end))
+                }) {
+                    out[d..d + row_bytes].copy_from_slice(src);
                 }
             }
             Some((width as u32, height as u32, out))
@@ -514,12 +645,13 @@ pub fn generate(
             palette_key,
             palette,
         } => {
-            let (w, h, pixels) = load(texture, "textures")?;
-            let (_, _, key) = load(palette_key, "textures/palettes")?;
-            let (_, _, target) = load(palette, "textures/palettes")?;
-            let mut mapped = argb(&pixels);
-            let key = argb(&key);
-            let target = argb(&target);
+            let image = load(texture, "textures")?;
+            let (w, h) = (image.0, image.1);
+            let key = load(palette_key, "textures/palettes")?;
+            let target = load(palette, "textures/palettes")?;
+            let mut mapped = argb(&image.2);
+            let key = argb(&key.2);
+            let target = argb(&target.2);
             apply_palette(&mut mapped, &key, &target)?;
             let out: Vec<u8> = mapped
                 .iter()
@@ -648,10 +780,45 @@ mod tests {
             "sources[0]: unknown sprite source type minecraft:horizon"
         );
     }
+    /// Every region of one sheet reads the one image, decoded once however many threads ask.
+    #[test]
+    fn regions_of_one_sheet_decode_it_once() {
+        let decodes = std::sync::atomic::AtomicUsize::new(0);
+        let textures = SharedTextures::new(|resource: &str| {
+            decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (resource != "missing.png").then(|| (4u32, 4u32, vec![7u8; 64]))
+        });
+        let load =
+            |texture: &str, directory: &str| textures.get(&texture_resource(texture, directory));
+        let regions: Vec<SpriteOrigin> = (0..624)
+            .map(|i| SpriteOrigin::Region {
+                texture: "gameui:effect/glow_sprites".into(),
+                region: Region {
+                    sprite: format!("s{i}"),
+                    x: f64::from(i % 4),
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                },
+                divisor_x: 4.0,
+                divisor_y: 4.0,
+            })
+            .collect();
+        let cut = crate::par::par_map(&regions, |origin| generate(origin, &load));
+        assert!(
+            cut.iter()
+                .all(|image| image.as_ref().is_some_and(|(w, h, _)| (*w, *h) == (1, 1)))
+        );
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // A texture that does not decode is asked for once too.
+        assert!(textures.get("missing.png").is_none());
+        assert!(textures.get("missing.png").is_none());
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
     #[test]
     fn unstitch_cuts_by_divisor() {
         let pixels: Vec<u8> = (0..16u8).flat_map(|i| [i, i, i, 255]).collect();
-        let load = |_: &str, _: &str| Some((4u32, 4u32, pixels.clone()));
+        let load = |_: &str, _: &str| Some(std::sync::Arc::new((4u32, 4u32, pixels.clone())));
         let origin = SpriteOrigin::Region {
             texture: "t".into(),
             region: Region {
@@ -674,7 +841,7 @@ mod tests {
     /// An unstitch region over a 4x4 texture with divisors 1: the region's numbers are pixels.
     fn region_of(x: f64, y: f64, width: f64, height: f64) -> Option<Image> {
         let pixels: Vec<u8> = (0..16u8).flat_map(|i| [i, i, i, 255]).collect();
-        let load = |_: &str, _: &str| Some((4u32, 4u32, pixels.clone()));
+        let load = |_: &str, _: &str| Some(std::sync::Arc::new((4u32, 4u32, pixels.clone())));
         let origin = SpriteOrigin::Region {
             texture: "t".into(),
             region: Region {
@@ -712,6 +879,20 @@ mod tests {
         let (w, h, out) = region_of(i64::MAX as f64, -(i64::MAX as f64), 2.0, 2.0).unwrap();
         assert_eq!((w, h), (2, 2));
         assert!(out.iter().all(|&byte| byte == 0));
+        // Wholly past any edge, or at an extreme negative offset: transparent, and no
+        // destination offset is computed from the negative or huge difference.
+        for (x, y) in [
+            (5.0, 0.0),
+            (0.0, 5.0),
+            (-5.0, 0.0),
+            (0.0, -5.0),
+            (-(i64::MAX as f64), 0.0),
+            (0.0, -(i64::MAX as f64)),
+        ] {
+            let (w, h, out) = region_of(x, y, 2.0, 2.0).unwrap();
+            assert_eq!((w, h), (2, 2), "{x},{y}");
+            assert!(out.iter().all(|&byte| byte == 0), "{x},{y}");
+        }
     }
 
     /// On a 32-bit target the largest side's 4 GiB doesn't fit a `usize`: the sprite is skipped
