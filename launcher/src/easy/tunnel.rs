@@ -189,6 +189,36 @@ fn lock_held(status: &Path) -> bool {
     lock_holder(status).is_some_and(process_alive)
 }
 
+/// Serialises config read-modify-write between the launcher and the tunnel helper, so saving
+/// the bound port cannot overwrite a link or unlink the launcher wrote at the same moment.
+fn lock_config(config: &Path) -> Option<DaemonLock> {
+    let lock = config.with_extension("lock");
+    if let Some(parent) = lock.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    for _ in 0..100 {
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                return Some(DaemonLock(lock));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let old = fs::read_to_string(&lock)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                if old != 0 && old != std::process::id() && process_alive(old) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                let _ = fs::remove_file(&lock);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn acquire_lock(status: &Path) -> Result<Option<DaemonLock>, String> {
     let path = lock_path(status);
     if let Some(parent) = path.parent() {
@@ -273,6 +303,7 @@ pub fn load_state() -> State {
 /// is not already running. Returns the normalized host.
 pub fn link(input: &str, requested_port: u16) -> Result<String, String> {
     let host = normalize_host(input)?;
+    let _lock = lock_config(&config_path());
     let mut config = load_config();
     let existing = config
         .hosts
@@ -304,9 +335,12 @@ pub fn link(input: &str, requested_port: u16) -> Result<String, String> {
 
 /// Stops the active tunnel. The helper exits on its next config read.
 pub fn unlink() -> Result<(), String> {
-    let mut config = load_config();
-    config.active = None;
-    save_config(&config)?;
+    {
+        let _lock = lock_config(&config_path());
+        let mut config = load_config();
+        config.active = None;
+        save_config(&config)?;
+    }
     cleanup_stopped_helper();
     Ok(())
 }
@@ -314,17 +348,21 @@ pub fn unlink() -> Result<(), String> {
 /// Removes a saved hostname; if it is the active one the tunnel stops too.
 pub fn remove_host(input: &str) -> Result<(), String> {
     let host = normalize_host(input)?;
-    let mut config = load_config();
-    if config
-        .active
-        .as_ref()
-        .is_some_and(|active| active.host == host)
-    {
-        config.active = None;
-    }
-    config.hosts.retain(|saved| saved.host != host);
-    save_config(&config)?;
-    if config.active.is_none() {
+    let stopped = {
+        let _lock = lock_config(&config_path());
+        let mut config = load_config();
+        if config
+            .active
+            .as_ref()
+            .is_some_and(|active| active.host == host)
+        {
+            config.active = None;
+        }
+        config.hosts.retain(|saved| saved.host != host);
+        save_config(&config)?;
+        config.active.is_none()
+    };
+    if stopped {
         cleanup_stopped_helper();
     }
     Ok(())
@@ -359,6 +397,7 @@ fn remember_running_port(config: &mut Config, status: &RuntimeStatus) {
 
 /// Reads state and keeps the saved port in sync with the running helper.
 pub fn refresh_state() -> State {
+    let _lock = lock_config(&config_path());
     let mut config = load_config();
     let status = read_status();
     if let Some(status) = &status {
@@ -518,7 +557,12 @@ async fn supervise(config_path: PathBuf, status_path: PathBuf) -> Result<(), Str
             }
         }
         let same = match (&current, &desired) {
-            (Some(running), Some(active)) => running.active == *active,
+            (Some(running), Some(active)) => {
+                running.active.host == active.host
+                    && running.active.bind_ip == active.bind_ip
+                    && running.active.token == active.token
+                    && (active.port == 0 || active.port == running.active.port)
+            }
             _ => false,
         };
         if !same {
@@ -526,14 +570,23 @@ async fn supervise(config_path: PathBuf, status_path: PathBuf) -> Result<(), Str
                 running.stop().await;
             }
             match desired {
-                Some(active) => {
+                Some(mut active) => {
+                    if active.port == 0 {
+                        if let Some(saved) = config
+                            .hosts
+                            .iter()
+                            .find(|saved| saved.host == active.host && saved.port != 0)
+                        {
+                            active.port = saved.port;
+                        }
+                    }
                     let retry_due = attempted.as_ref() != Some(&active)
                         || last_attempt
                             .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
                     if retry_due {
                         attempted = Some(active.clone());
                         last_attempt = Some(Instant::now());
-                        match start_bridge(&active, &status_path).await {
+                        match start_bridge(&active, &config_path, &status_path).await {
                             Ok(running) => current = Some(running),
                             Err(error) => {
                                 let _ = write_json(
@@ -560,7 +613,11 @@ async fn supervise(config_path: PathBuf, status_path: PathBuf) -> Result<(), Str
     }
 }
 
-async fn start_bridge(active: &ActiveTunnel, status_path: &Path) -> Result<Running, String> {
+async fn start_bridge(
+    active: &ActiveTunnel,
+    config_path: &Path,
+    status_path: &Path,
+) -> Result<Running, String> {
     let ip: IpAddr = active
         .bind_ip
         .parse()
@@ -576,6 +633,9 @@ async fn start_bridge(active: &ActiveTunnel, status_path: &Path) -> Result<Runni
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("Can't read the local listener address: {e}"))?;
+    let bound_port = local_addr.port();
+    // Save the port the OS chose so every later start listens on the same local address.
+    remember_bound_port(config_path, active, bound_port);
     let status = RuntimeStatus {
         token: active.token.clone(),
         host: active.host.clone(),
@@ -608,10 +668,47 @@ async fn start_bridge(active: &ActiveTunnel, status_path: &Path) -> Result<Runni
         connections.abort_all();
     });
     Ok(Running {
-        active: active.clone(),
+        active: ActiveTunnel {
+            port: bound_port,
+            ..active.clone()
+        },
         stop: Some(stop_tx),
         task,
     })
+}
+
+/// Saves the port the helper actually bound (auto-chosen or the fallback when the preferred
+/// one was busy) into the config, so the next start binds the same port.
+fn remember_bound_port(config_path: &Path, active: &ActiveTunnel, port: u16) {
+    let _lock = lock_config(config_path);
+    let Ok(mut config) = read_config_file(config_path) else {
+        return;
+    };
+    let Some(current) = config.active.as_mut() else {
+        return;
+    };
+    if current.token != active.token {
+        return;
+    }
+    let host = current.host.clone();
+    let mut changed = false;
+    if current.port != port {
+        current.port = port;
+        changed = true;
+    }
+    if let Some(saved) = config
+        .hosts
+        .iter_mut()
+        .find(|saved| saved.host == host)
+    {
+        if saved.port != port {
+            saved.port = port;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_json(config_path, &config);
+    }
 }
 
 async fn proxy_connection(local: tokio::net::TcpStream, host: String) -> Result<(), String> {
@@ -713,6 +810,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let busy_port = busy.local_addr().unwrap().port();
+        let config_path = dir.join("config.json");
         let status_path = dir.join("status.json");
         let active = ActiveTunnel {
             host: "mc.example.invalid".into(),
@@ -720,19 +818,99 @@ mod tests {
             port: busy_port,
             token: "token-bind".into(),
         };
+        write_json(
+            &config_path,
+            &Config {
+                hosts: vec![SavedHost {
+                    host: active.host.clone(),
+                    port: busy_port,
+                }],
+                active: Some(active.clone()),
+            },
+        )
+        .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let running = runtime.block_on(start_bridge(&active, &status_path)).unwrap();
+        let running = runtime
+            .block_on(start_bridge(&active, &config_path, &status_path))
+            .unwrap();
         let status: RuntimeStatus = read_json(&status_path).unwrap();
         assert_eq!(status.token, "token-bind");
         assert!(status.error.is_none());
         let bound = status.local_addr.parse::<std::net::SocketAddr>().unwrap();
         assert_eq!(bound.ip(), DEFAULT_BIND_IP.parse::<IpAddr>().unwrap());
         assert_ne!(bound.port(), busy_port);
+        // The fallback port replaces the busy one in the config, for the next start.
+        let saved: Config = read_json(&config_path).unwrap();
+        assert_eq!(saved.active.as_ref().unwrap().port, bound.port());
+        assert_eq!(saved.hosts[0].port, bound.port());
         runtime.block_on(running.stop());
         drop(busy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_auto_chosen_port_is_saved_and_reused_by_the_next_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "easy-cloudflare-tunnel-auto-{}-{}",
+            std::process::id(),
+            TOKENS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let status_path = dir.join("status.json");
+        let active = ActiveTunnel {
+            host: "mc.example.invalid".into(),
+            bind_ip: DEFAULT_BIND_IP.into(),
+            port: 0,
+            token: "token-auto".into(),
+        };
+        write_json(
+            &config_path,
+            &Config {
+                hosts: vec![SavedHost {
+                    host: active.host.clone(),
+                    port: 0,
+                }],
+                active: Some(active.clone()),
+            },
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let running = runtime
+            .block_on(start_bridge(&active, &config_path, &status_path))
+            .unwrap();
+        let first: RuntimeStatus = read_json(&status_path).unwrap();
+        let first_port = first
+            .local_addr
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .port();
+        let saved: Config = read_json(&config_path).unwrap();
+        assert_eq!(saved.active.as_ref().unwrap().port, first_port);
+        assert_eq!(saved.hosts[0].port, first_port);
+        runtime.block_on(running.stop());
+
+        let next = saved.active.unwrap();
+        let running = runtime
+            .block_on(start_bridge(&next, &config_path, &status_path))
+            .unwrap();
+        let second: RuntimeStatus = read_json(&status_path).unwrap();
+        assert_eq!(
+            second
+                .local_addr
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .port(),
+            first_port
+        );
+        runtime.block_on(running.stop());
         let _ = fs::remove_dir_all(&dir);
     }
 
