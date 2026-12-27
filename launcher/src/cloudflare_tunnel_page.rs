@@ -349,7 +349,7 @@ impl Launcher {
                 text(theme::CAPTION)
                     .text_color(t.muted)
                     .child(tr(
-                        "Use the public hostname of the Cloudflare Tunnel (for example mc.example.com). The local port is optional; leave it blank to choose a free one. No cloudflared installation is needed.",
+                        "Use the public hostname of the Cloudflare Tunnel (for example mc.example.com). The local port is optional; leave it blank to choose a free one, which is saved for later. No cloudflared installation is needed.",
                     )),
             )
             .child(
