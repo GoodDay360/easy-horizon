@@ -44,3 +44,95 @@ the DAB, collision-cap and lobotomize defaults. Folia's region threading is Hori
 `[regions] enabled = true`; like Folia, Horizon still ticks one region's chunks on one thread,
 so the single-chunk/same-area ceiling is reduced here by culling/throttling work rather than by
 splitting one chunk across cores.
+
+## In-progress work (2026-12-27): parallel mob ticking / multicore entities
+
+Goal: make mob ticking use more than one core on low-end multi-core servers (4-core ARMv7),
+keeping players/blocks serial and interacting same-chunk groups ordered. User accepts large code
+changes; references: Paper/Folia, AxalotLDev/Async (parallel entity ticking with a synchronized
+entities list), Horizon's own old mob-island parallel loop.
+
+Current state:
+- Shipped in easy-horizon 1.0.11 (commit 19bcacec84, merge 5965d0d08f): function compiled-command
+  cache; DAB/villager_lobotomize/max_collisions defaults; crowded-chunk culling. All changes are
+  in removable overlay patches under `patches/` (listed above) and documented in this file.
+- Parallel mob-island code exists but is dead/gated behind non-default feature
+  `upstream-parallel-mobs`:
+  - `crates/horizon-client/src/game/creatures/mob_islands.rs`
+  - `crates/horizon-client/src/game/creatures/mob_group.rs`
+  - `crates/horizon-client/src/game/creatures/prep.rs`
+  - feature decl `crates/horizon-client/Cargo.toml` (`upstream-parallel-mobs`), module decls in
+    `crates/horizon-client/src/game/mobs/creatures/mod.rs` around lines 13535-13543.
+- `cargo check -p horizon-client --lib --features upstream-parallel-mobs` fails with 3 errors:
+  - `prep.rs` lines ~106/178: MobWorld destructuring uses `dragon`; current field is `dragons`.
+  - `mob_group.rs` ~342: moving `base.dragons` out of shared ref while using `..*base`.
+- `mob_group.rs` was kept up to date to current APIs (`MobSlot`, `riders::tick_slots`,
+  `apply_brain_events_slots`, `ForeignSeen`, `Group::answering_as`, tests) but has no caller.
+- Current serial loop is `game/mobs/creatures/borrowed_tick.rs` (`tick_borrowed_creatures` called
+  from `tick_creature_entities` in `game/mobs/creatures/mod.rs`). It uses typed residency pauses,
+  mod tick hooks (`TickRound`), cloud doses, section writes, snapshot/Seen/grid, pushes/dead/
+  corpses/gone/targets/bindings/guest_events. New parallel path must integrate there or run
+  before/after it with full state handoff and fall back to serial whenever unsafe (native mods
+  hooking mob turns / mod effects / cloud doses / pauses / <256 ticking / SMT lanes / verify).
+- Old caller for mob_group/mob_islands was removed when the loop moved to typed residency; history:
+  commit 69a156f587 ("Mobs: the mob loop in islands on several threads"), 9d9386f6f1 (tests split),
+  gating commit 06f6fb7726. Inspect those diffs for the original hand-off/state merge pattern.
+- Next: fix the 3 feature compile errors, design a conservative call from the current tick path
+  (prefer running the island planner on lifted/serial-state mobs when no pause/mod hooks apply),
+  merge results into `BorrowedMobTick` state, add tests, keep default opt-in/auto only when
+  parallel_tick on and >1 lane; mirror all edits as removable overlay patches under `patches/`
+  and re-run `graphify update .` after changes.
+- Do not touch C drive for project/build/graph outputs (targets and graphify-out are on D).
+
+### Parallel mob-island audit findings (2026-12-27)
+
+- `mob_islands::Islands::plan_dedicated(dedicated, ...)` is the server-only entry point; pass
+  `Game::is_dedicated_server()`. `plan(...)` remains for existing tests (`dedicated = true`);
+  `Verdict::NotDedicated` labels a serial fallback on integrated/LAN/client.
+- `lanes()` comes from `horizon_client::parallel::lanes()`, which is 1 unless
+  `parallel_tick() > 0`; so without parallel tick the planner always returns `OneLane`. In tests
+  `LANES` overrides it.
+- `MIN_TICKING = 256` (plan first checks total mobs, then `islands_why` checks ticking mobs); one
+  island holding >75% of ticking mobs falls back (`OneIsland`) — a dense same-chunk farm is one
+  island, so it stays serial by design.
+- `mods_hook_turns()` returns true if `HORIZON_MOB_TURN=hooked` at build time OR any installed
+  `mod_api::__private::mods()` entry exists. WASM `.hmod` mods are `ModEntry::wasm` entries in
+  that same list, so `just_another_bosses`/`easy_auth` currently force the serial fallback. Do
+  not bypass this without a deferred-hook route: `prep::hookless` clears `mod_hooks`,
+  `mod_effects`, `goal_host`, `asks_*`, `who_lookup` (replaced with `LoopLookup` for only the
+  host player's UUID), so helper lanes skip mod callbacks; boss/damage hooks could vanish or
+  guests' UUID lookups fail.
+- `Islands::run` spawns scoped `mob-island` OS threads per tick (not the persistent
+  `horizon_client::parallel` pool), so thread creation overhead per tick is a small cost to
+  measure on ARMv7.
+- Cloud doses between turns, mod effects on a mob, non-finite state/locomotion, a plan over the
+  cell-visit budget, or any panic in a turn force/return to serial semantics (panic is resumed
+  on the caller).
+- Original upstream call-site pattern for state hand-off: `git show 69a156f587 -- \
+  crates/horizon-client/src/game/creatures.rs` (pre-typed-residency); current integration must
+  map `BorrowedMobTick`/`Group` fields (`mobs`, `snapshot`, `events`, `pushes`, `dead`,
+  `corpses`, `died`, `ticked`, `bindings`, `guest_events`, `gone`, `targets`, `keep`) and must
+  skip when typed-residency pauses/hooks/section writes/cloud doses are active.
+
+
+### Implementation notes (parallel mobs, 2026-12-27)
+
+- Feature build: `horizon-game` now exposes `upstream-parallel-mobs = ["horizon-client/upstream-parallel-mobs"]`;
+  the easy-release `server-linux-arm32` job builds `horizon-game --no-default-features --features upstream-parallel-mobs`.
+  Desktop/client launcher builds do not enable it, and the runtime path checks `is_dedicated_server()`
+  (plus `Islands::plan_dedicated`) so integrated server / singleplayer / LAN host stay serial.
+- `borrowed_tick::try_parallel_mobs` runs only when dedicated, `parallel_tick()>0`, `!round.is_listening()`,
+  `!round.sections()`, no blocked/lazy passengers, no cloud dose between turns, non-empty mob list; otherwise
+  falls back to the unchanged serial loop. It builds `MobWorld`/`Turns`/`Start`/`Shared`, lifts the JoinList
+  mobs via drain, calls `Islands::run`, restores world random/lent level, merges events/pushes/snapshot/
+  dead/corpses/gone/died/ticked/guests/bindings/guest_events/keep, runs note_leave/off_level like serial,
+  applies pushes, retains kept mobs, extends JoinList back.
+- Planner requires >=256 mobs, >=2 lanes, no cloud dose, no mod effects on mobs, finite reaches, and rejects
+  when one island holds >3/4 of ticking mobs (same-chunk dense groups stay serial). Dense same-chunk farms
+  therefore still rely on DAB/crowd culling.
+- Mods: `mobs_hook_turns` still blocks parallel when any native/WASM mod is loaded (helper lanes clear
+  mod hooks via `prep::hookless`). Explicit opt-in bypass for dedicated servers: set
+  `HORIZON_PARALLEL_MOBS=1` (accepts that mod callbacks inside a mob turn do not run on helper lanes).
+- Removable overlay patches for this work: `patches/crates/horizon-client/src/game/creatures/{prep,mob_group,mob_islands}.rs.patch`,
+  `patches/crates/horizon-client/src/game/mobs/creatures/borrowed_tick.rs.patch`,
+  `patches/crates/horizon-game/Cargo.toml.patch`; `.github/workflows/easy-release.yml` is an own-file.

@@ -351,6 +351,7 @@ impl<M: MobSlot> Group<M> {
             nearest_player,
             player: active_player,
             teams: std::sync::Arc::clone(&base.teams),
+            dragons: base.dragons.clone(),
             section_writer: None,
             ..*base
         };

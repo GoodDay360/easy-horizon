@@ -1276,6 +1276,10 @@ impl Game<'_> {
     }
 
     fn compiled_function_by_id(&mut self, id: &str) -> Option<Arc<CompiledFunction>> {
+        // easy-horizon: dedicated server only; integrated client/SP keeps upstream behavior.
+        if !self.is_dedicated_server() {
+            return None;
+        }
         let level = self.fns.command_level();
         if let Some(cached) = self.fns.compiled.get(id)
             && cached.permission == level

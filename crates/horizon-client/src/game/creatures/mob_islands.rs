@@ -126,6 +126,14 @@ fn lanes() -> usize {
 /// Whether a native mod can run in a mob's turn: the typed hook modules currently have no
 /// deferred-hook replay route, so any loaded native mod keeps the mob loop serial.
 fn mods_hook_turns() -> bool {
+    // easy-horizon: allow an explicit opt-in for dedicated servers that accept mod hooks not
+    // running on the helper lanes (`prep::hookless` clears them there).
+    if matches!(
+        std::env::var("HORIZON_PARALLEL_MOBS").ok().as_deref(),
+        Some("1" | "on" | "true" | "force")
+    ) {
+        return false;
+    }
     option_env!("HORIZON_MOB_TURN") == Some("hooked") || !mod_api::__private::mods().is_empty()
 }
 
@@ -151,8 +159,24 @@ impl Islands<'_> {
         turns: &Turns,
         start: &Start,
     ) -> Option<Plan> {
+        self.plan_dedicated(true, mobs, snapshot, turns, start)
+    }
+
+    /// As [`Self::plan`], but only for dedicated servers: easy-horizon keeps the integrated
+    /// server and clients on the serial loop unchanged. The caller passes
+    /// `self.is_dedicated_server()`; `false` always returns `None`.
+    pub(super) fn plan_dedicated(
+        &self,
+        dedicated: bool,
+        mobs: &[Mob],
+        snapshot: &[Seen],
+        turns: &Turns,
+        start: &Start,
+    ) -> Option<Plan> {
         let lanes = lanes();
-        let early = if lanes < 2 {
+        let early = if !dedicated {
+            Some(Verdict::NotDedicated)
+        } else if lanes < 2 {
             Some(Verdict::OneLane)
         } else if mods_hook_turns() {
             Some(Verdict::ModsHookTurns)
@@ -1031,6 +1055,8 @@ fn islands(reaches: &[Reach], lanes: usize) -> Option<Plan> {
 enum Verdict {
     /// The mobs ran in groups.
     Grouped,
+    /// easy-horizon: not a dedicated server (integrated server/LAN host/client).
+    NotDedicated,
     /// One lane (a machine or `HORIZON_WORKER_THREADS` with fewer than two threads).
     OneLane,
     /// A native mod can run code in a mob's turn (`HORIZON_MOB_TURN`).
@@ -1063,6 +1089,7 @@ impl Verdict {
     fn label(self) -> &'static str {
         match self {
             Verdict::Grouped => "grouped",
+            Verdict::NotDedicated => "not_dedicated",
             Verdict::OneLane => "one_lane",
             Verdict::ModsHookTurns => "mods_hook_turns",
             Verdict::FewMobs => "few_mobs",
