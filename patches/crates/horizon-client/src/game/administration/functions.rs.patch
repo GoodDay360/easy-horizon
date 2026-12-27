@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client/src/game/administration/functions.rs b/crates/horizon-client/src/game/administration/functions.rs
-index f7f10e4fc7..5698371408 100644
+index f7f10e4fc7..35dfa3da94 100644
 --- a/crates/horizon-client/src/game/administration/functions.rs
 +++ b/crates/horizon-client/src/game/administration/functions.rs
 @@ -169,6 +169,31 @@ pub(super) struct FnState {
@@ -69,7 +69,7 @@ index f7f10e4fc7..5698371408 100644
          if let Some(f) = self.fns.store.functions.get(id).cloned() {
              // `ServerFunctionManager.execute` logs a function that failed to
              // instantiate or run; its lines' own failures stay silent.
-@@ -1226,6 +1265,63 @@ impl Game<'_> {
+@@ -1226,6 +1265,67 @@ impl Game<'_> {
          }
      }
  
@@ -84,6 +84,10 @@ index f7f10e4fc7..5698371408 100644
 +    }
 +
 +    fn compiled_function_by_id(&mut self, id: &str) -> Option<Arc<CompiledFunction>> {
++        // easy-horizon: dedicated server only; integrated client/SP keeps upstream behavior.
++        if !self.is_dedicated_server() {
++            return None;
++        }
 +        let level = self.fns.command_level();
 +        if let Some(cached) = self.fns.compiled.get(id)
 +            && cached.permission == level
@@ -133,7 +137,7 @@ index f7f10e4fc7..5698371408 100644
      /// The function branch of advancement rewards: resolve the optional function
      /// and execute it as the rewarded player, with suppressed output and GAMEMASTER permission.
      pub(super) fn run_advancement_reward_function(&mut self, id: &str) {
-@@ -1270,6 +1366,10 @@ impl Game<'_> {
+@@ -1270,6 +1370,10 @@ impl Game<'_> {
          args: Option<&Tag>,
          source: Source,
      ) -> R<Outcome> {
@@ -144,7 +148,7 @@ index f7f10e4fc7..5698371408 100644
          let failure = |key: &str, a: &[String]| {
              let args: Vec<&dyn std::fmt::Display> =
                  a.iter().map(|s| s as &dyn std::fmt::Display).collect();
-@@ -1340,6 +1440,77 @@ impl Game<'_> {
+@@ -1340,6 +1444,77 @@ impl Game<'_> {
              Some(None) => Outcome::Fail,
          })
      }

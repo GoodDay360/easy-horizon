@@ -246,7 +246,7 @@ jobs:
           # One invocation each: the engine's --no-default-features must not merge with another
           # package's features.
           cross build --locked --release --target "$TARGET" -p horizon-server
-          cross build --locked --release --target "$TARGET" -p horizon-game --no-default-features
+          cross build --locked --release --target "$TARGET" -p horizon-game --no-default-features --features upstream-parallel-mobs
       - name: Package
         run: |
           # One archive, so the release lists one server file: a folder with both programs and the
