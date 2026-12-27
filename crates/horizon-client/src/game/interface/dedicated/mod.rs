@@ -1118,7 +1118,8 @@ struct EntitySettings {
 impl Default for EntitySettings {
     fn default() -> Self {
         Self {
-            villager_lobotomize: false,
+            // easy-horizon: on by default (stuck villagers skip their brain); false returns to vanilla.
+            villager_lobotomize: true,
             villager_lobotomize_check_interval:
                 horizon_client::mobs::villager::lobotomy::DEFAULT_INTERVAL,
             spawn_limits: horizon_server_files::mob_spawning::SpawnLimitsConfig::default(),

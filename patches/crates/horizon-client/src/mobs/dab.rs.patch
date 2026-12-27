@@ -1,0 +1,201 @@
+diff --git a/crates/horizon-client/src/mobs/dab.rs b/crates/horizon-client/src/mobs/dab.rs
+index d2f4c31020..3c6aaa66e5 100644
+--- a/crates/horizon-client/src/mobs/dab.rs
++++ b/crates/horizon-client/src/mobs/dab.rs
+@@ -7,7 +7,7 @@
+ //! `customServerAiStep`). Navigation, move, look and jump controls, gravity, fluids, pushes, damage,
+ //! effects, despawn checks, riding and leashes tick as always, and the mob's own random draws of the
+ //! skipped decisions are not made.
+-use super::{Mob, MobEvent, MobWorld, Species};
++use super::{Mob, MobEvent, MobWorld, Seen, Species};
+ use horizon_core::geometry::Vec3;
+ 
+ /// The four settings. `start` is in blocks.
+@@ -16,6 +16,11 @@ pub struct Dab {
+     start_squared: i64,
+     max_tick_freq: i64,
+     dist_mod: u32,
++    // easy-horizon: crowded-farm culling. A mob in a 16x16 chunk holding more
++    // than `crowd_limit` mobs runs its AI at most once every
++    // `crowd_max_freq` ticks, even close to a player. 0 disables.
++    crowd_limit: usize,
++    crowd_max_freq: i64,
+ }
+ 
+ impl Dab {
+@@ -26,6 +31,8 @@ impl Dab {
+             start_squared: (start * start) as i64,
+             max_tick_freq: max_tick_freq.max(1),
+             dist_mod: activation_dist_mod.min(62),
++            crowd_limit: DEFAULT_CROWD_LIMIT,
++            crowd_max_freq: DEFAULT_CROWD_MAX_TICK_FREQ,
+         }
+     }
+ 
+@@ -56,6 +63,11 @@ impl Dab {
+     }
+ }
+ 
++/// easy-horizon: mob-farm culling defaults (overridable with `HORIZON_MOB_CROWD_LIMIT` and
++/// `HORIZON_MOB_CROWD_MAX_TICK_FREQ`, 0 disabling the crowd part).
++const DEFAULT_CROWD_LIMIT: usize = 24;
++const DEFAULT_CROWD_MAX_TICK_FREQ: i64 = 8;
++
+ /// The host's setting: `HORIZON_DAB` on (`1`, `on`, `true`), with `HORIZON_DAB_START_DISTANCE`,
+ /// `HORIZON_DAB_MAX_TICK_FREQ` and `HORIZON_DAB_ACTIVATION_DIST_MOD` over the defaults. Read once.
+ pub fn settings() -> Option<Dab> {
+@@ -71,11 +83,17 @@ pub fn settings() -> Option<Dab> {
+                 .filter(|v| v.is_finite())
+                 .unwrap_or(default)
+         };
+-        Some(Dab::new(
++        let mut dab = Dab::new(
+             num("HORIZON_DAB_START_DISTANCE", 12.0),
+             num("HORIZON_DAB_MAX_TICK_FREQ", 20.0) as i64,
+             num("HORIZON_DAB_ACTIVATION_DIST_MOD", 8.0) as u32,
+-        ))
++        );
++        // easy-horizon: crowded-farm culling (see `crowd_interval`).
++        dab.crowd_limit = num("HORIZON_MOB_CROWD_LIMIT", DEFAULT_CROWD_LIMIT as f64).max(0.0) as usize;
++        dab.crowd_max_freq = (num("HORIZON_MOB_CROWD_MAX_TICK_FREQ", DEFAULT_CROWD_MAX_TICK_FREQ as f64)
++            as i64)
++            .max(1);
++        Some(dab)
+     })
+ }
+ 
+@@ -134,7 +152,8 @@ pub fn runs_ai(m: &Mob, w: &MobWorld) -> bool {
+     let Some(dab) = settings() else {
+         return true;
+     };
+-    runs_ai_with(&dab, m, w.nearest_player)
++    // easy-horizon: include the crowded-farm interval along with the distance one.
++    runs_ai_world(&dab, m, w)
+ }
+ 
+ /// Non-villager farm and lure behaviours whose timers or movement break if throttled:
+@@ -189,7 +208,8 @@ fn step_with(
+     level_random: &mut crate::health::DamageLevel<'_>,
+     events: &mut Vec<MobEvent>,
+ ) {
+-    if dab.is_none_or(|d| runs_ai_with(&d, m, w.nearest_player)) {
++    // easy-horizon: distance and crowded-farm intervals both throttle AI.
++    if dab.is_none_or(|d| runs_ai_world(&d, m, w)) {
+         let step = if dab.is_some() {
+             count_turn(m);
+             std::mem::take(&mut m.ai.dab_skipped).saturating_add(1)
+@@ -279,13 +299,64 @@ fn count_turn(m: &mut Mob) {
+     m.ai.dab_turns = m.ai.dab_turns.checked_add(1).unwrap_or(1);
+ }
+ 
++#[cfg_attr(not(test), allow(dead_code))]
+ fn runs_ai_with(dab: &Dab, m: &Mob, nearest: Option<Vec3>) -> bool {
++    let interval = distance_interval(dab, m, nearest);
++    // The exemptions are looked up only for a mob that would skip.
++    interval == 1 || i64::from(m.age) % interval == 0 || exempt(m)
++}
++
++fn distance_interval(dab: &Dab, m: &Mob, nearest: Option<Vec3>) -> i64 {
+     let distance_squared = nearest.map_or(f64::INFINITY, |p| p.distance_squared(m.position));
+-    let interval = match m.behaviour.activation_range {
++    match m.behaviour.activation_range {
+         Some(start) => dab.interval_within(distance_squared, start),
+         None => dab.interval(distance_squared),
++    }
++}
++
++/// easy-horizon: crowded-farm culling. A mob sharing its 16x16 chunk with more than
++/// `crowd_limit` living mobs runs its AI at most once every `clamp(count / limit, 2,
++/// crowd_max_freq)` ticks, whatever its distance to a player. Navigation, movement, gravity,
++/// damage and despawning still tick every tick through `navigation_and_controls`, and every
++/// `exempt` mob keeps full AI. Sparse chunks (the normal case) add one short scan of `others`
++/// only for a mob that would otherwise run its AI every tick.
++fn crowd_interval(dab: &Dab, m: &Mob, others: &[Seen]) -> i64 {
++    if dab.crowd_limit == 0 || dab.crowd_max_freq <= 1 {
++        return 1;
++    }
++    let chunk = |p: Vec3| {
++        (
++            horizon_core::jmath::floor_i32(p.x) >> 4,
++            horizon_core::jmath::floor_i32(p.z) >> 4,
++        )
+     };
+-    // The exemptions are looked up only for a mob that would skip.
++    let here = chunk(m.position);
++    let cap = dab
++        .crowd_limit
++        .saturating_mul(usize::try_from(dab.crowd_max_freq).unwrap_or(usize::MAX));
++    let mut count = 1usize;
++    for o in others {
++        if o.id == m.id || !o.alive || o.removed {
++            continue;
++        }
++        if chunk(o.position) == here {
++            count += 1;
++            if count >= cap {
++                break;
++            }
++        }
++    }
++    if count <= dab.crowd_limit {
++        return 1;
++    }
++    ((count / dab.crowd_limit) as i64).clamp(2, dab.crowd_max_freq)
++}
++
++fn runs_ai_world(dab: &Dab, m: &Mob, w: &MobWorld) -> bool {
++    let mut interval = distance_interval(dab, m, w.nearest_player);
++    if interval == 1 {
++        interval = crowd_interval(dab, m, w.others);
++    }
+     interval == 1 || i64::from(m.age) % interval == 0 || exempt(m)
+ }
+ 
+@@ -299,6 +370,8 @@ mod tests {
+         start_squared: 144,
+         max_tick_freq: 20,
+         dist_mod: 8,
++        crowd_limit: DEFAULT_CROWD_LIMIT,
++        crowd_max_freq: DEFAULT_CROWD_MAX_TICK_FREQ,
+     };
+ 
+     #[test]
+@@ -331,6 +404,38 @@ mod tests {
+             .count() as i32
+     }
+ 
++    // easy-horizon: crowded-farm culling.
++    #[test]
++    fn a_crowded_chunk_throttles_ai_even_near_a_player() {
++        let mut fx = crate::mobs::villager_brain::test_world::Fixture::new();
++        let mut m = evoker();
++        let seen = |id: u32| {
++            let mut s = m.seen(None, fx.items());
++            s.id = id;
++            s
++        };
++        let sparse = [seen(1)];
++        assert_eq!(crowd_interval(&DEFAULTS, &m, &sparse), 1);
++        let crowd: Vec<Seen> = (0..60).map(|i| seen(i + 2)).collect();
++        // Self (id 2? m.id = 1) + 60 others = 61 mobs: 61 / 24 = 2.
++        assert_eq!(crowd_interval(&DEFAULTS, &m, &crowd), 2);
++        let dense: Vec<Seen> = (0..150).map(|i| seen(i + 2)).collect();
++        assert_eq!(crowd_interval(&DEFAULTS, &m, &dense), 6);
++        let capped: Vec<Seen> = (0..500).map(|i| seen(i + 2)).collect();
++        assert_eq!(crowd_interval(&DEFAULTS, &m, &capped), 8);
++        // A different chunk is not counted.
++        let mut elsewhere: Vec<Seen> = (0..60).map(|i| seen(i + 2)).collect();
++        for s in &mut elsewhere {
++            s.position.x += 32.0;
++        }
++        assert_eq!(crowd_interval(&DEFAULTS, &m, &elsewhere), 1);
++        // Near a player the distance interval stays 1, but the crowd interval still skips odd ages.
++        let nearest = Some(Vec3::new(5.5, 64.0, 0.5));
++        assert_eq!(distance_interval(&DEFAULTS, &m, nearest), 1);
++        m.age = 1;
++        assert_ne!(i64::from(m.age) % crowd_interval(&DEFAULTS, &m, &crowd), 0);
++    }
++
+     #[test]
+     fn a_far_mob_runs_its_ai_one_tick_in_n_and_a_near_one_every_tick() {
+         let mut m = evoker();

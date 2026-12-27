@@ -169,6 +169,31 @@ pub(super) struct FnState {
     /// The `/datapack enable` and `disable` commands asked inside a permission answer, in order:
     /// done against the live selection at the next tick (`run_deferred_reload`).
     pack_changes_waiting: Vec<(String, Context)>,
+    // easy-horizon: compiled-command cache (performance). Delete this field, the
+    // CompiledFunction/CompiledLine types and the methods marked easy-horizon to
+    // return to upstream's parse-per-call functions (see patches/).
+    /// Each function's command lines parsed against the command tree once, as
+    /// vanilla's `ServerFunctionLibrary` compiles them at load: a tick or
+    /// scheduled function would otherwise parse its whole body every call.
+    /// Dropped when the store is replaced or the function permission changes.
+    compiled: HashMap<String, Arc<CompiledFunction>>,
+}
+
+/// easy-horizon: one function line compiled at the function permission level.
+struct CompiledLine {
+    /// The whole parsed chain (`run_parsed_chain`'s root).
+    context: Context,
+    /// Its executable context (`ParseResults::executable`'s context).
+    executable: Context,
+    /// Raw text a native mod command reads (`ExecState::native_command_input`).
+    native_input: Option<String>,
+}
+
+/// easy-horizon: a non-macro function compiled as a whole. A line that did not parse
+/// here is `None` and skipped at its turn, as `execute_line`'s ignored error was.
+struct CompiledFunction {
+    permission: u8,
+    lines: Vec<Option<CompiledLine>>,
 }
 impl FnState {
     /// A region's game takes what the server's game loaded from the world's packs: the functions, their tags, the
@@ -194,6 +219,8 @@ impl FnState {
             .clone_from(&from.store.item_modifiers);
         self.ticking = None;
         self.permission = from.permission;
+        // easy-horizon: the compiled cache belongs to the store replaced above.
+        self.compiled.clear();
         self.loaded = true;
     }
     /// Resident regions do not necessarily return to the server between
@@ -215,6 +242,8 @@ impl FnState {
     fn replace_store(&mut self, store: DataStore) {
         self.store = store;
         self.ticking = None;
+        // easy-horizon: a reload drops the compiled bodies of the old store.
+        self.compiled.clear();
     }
     /// The functions of `#minecraft:tick`, resolved when first asked for after a reload.
     fn ticking(&mut self) -> Arc<[String]> {
@@ -1214,6 +1243,16 @@ impl Game<'_> {
     }
     fn run_function_by_id(&mut self, id: &str, args: Option<&Tag>, source: Source) {
         self.exec.commands = 0;
+        // easy-horizon: run the compiled body when the function is a plain one.
+        if let Some(compiled) = self.compiled_function_by_id(id) {
+            if let Err(e) = self.run_compiled_function(id, &compiled, source) {
+                log::warn!(
+                    "Horizon: failed to run function {id}: {}",
+                    e.message.plain()
+                );
+            }
+            return;
+        }
         if let Some(f) = self.fns.store.functions.get(id).cloned() {
             // `ServerFunctionManager.execute` logs a function that failed to
             // instantiate or run; its lines' own failures stay silent.
@@ -1225,6 +1264,63 @@ impl Game<'_> {
             }
         }
     }
+
+    // easy-horizon: the compiled-command cache starts.
+    /// The compiled body of store function `f`, or None for a macro (its lines
+    /// parse after substitution) or a function not in the loaded store.
+    fn compiled_function(&mut self, f: &Function) -> Option<Arc<CompiledFunction>> {
+        if self.fns.store.functions.get(&f.id) != Some(f) {
+            return None;
+        }
+        self.compiled_function_by_id(&f.id)
+    }
+
+    fn compiled_function_by_id(&mut self, id: &str) -> Option<Arc<CompiledFunction>> {
+        let level = self.fns.command_level();
+        if let Some(cached) = self.fns.compiled.get(id)
+            && cached.permission == level
+        {
+            return Some(Arc::clone(cached));
+        }
+        let f = self.fns.store.functions.get(id)?.clone();
+        if f.is_macro() {
+            return None;
+        }
+        let dispatcher = self.function_dispatcher();
+        let previous = std::mem::replace(&mut self.ui.registries.permission, level);
+        let mut lines = Vec::with_capacity(f.lines.len());
+        for line in &f.lines {
+            let compiled = match line {
+                datapack::FunctionLine::Command(text) => {
+                    let parsed = dispatcher.parse(text, &self.ui.registries);
+                    match parsed.executable() {
+                        Ok(_) => {
+                            let executable = parsed.context.last_child().clone();
+                            let native_input =
+                                (executable.command == Some("native_mod_command"))
+                                    .then(|| parsed.input.clone());
+                            Some(CompiledLine {
+                                context: parsed.context,
+                                executable,
+                                native_input,
+                            })
+                        }
+                        Err(_) => None,
+                    }
+                }
+                datapack::FunctionLine::Macro(_) => None,
+            };
+            lines.push(compiled);
+        }
+        self.ui.registries.permission = previous;
+        let compiled = Arc::new(CompiledFunction {
+            permission: level,
+            lines,
+        });
+        self.fns.compiled.insert(id.to_owned(), Arc::clone(&compiled));
+        Some(compiled)
+    }
+    // easy-horizon: the compiled-command cache ends.
 
     /// The function branch of advancement rewards: resolve the optional function
     /// and execute it as the rewarded player, with suppressed output and GAMEMASTER permission.
@@ -1270,6 +1366,10 @@ impl Game<'_> {
         args: Option<&Tag>,
         source: Source,
     ) -> R<Outcome> {
+        // easy-horizon: a store function runs from the compiled cache.
+        if let Some(compiled) = self.compiled_function(f) {
+            return self.run_compiled_function(&f.id, &compiled, source);
+        }
         let failure = |key: &str, a: &[String]| {
             let args: Vec<&dyn std::fmt::Display> =
                 a.iter().map(|s| s as &dyn std::fmt::Display).collect();
@@ -1340,6 +1440,77 @@ impl Game<'_> {
             Some(None) => Outcome::Fail,
         })
     }
+    // easy-horizon: runs a cached compiled body without re-parsing its lines.
+    /// [`run_function`](Self::run_function) over a compiled non-macro body:
+    /// the same return, store, pins and command-limit handling, without
+    /// re-parsing each line.
+    fn run_compiled_function(
+        &mut self,
+        id: &str,
+        compiled: &CompiledFunction,
+        source: Source,
+    ) -> R<Outcome> {
+        // The stack budget `run_function` documents.
+        const FUNCTION_CALL_STACK_BYTES: usize = 16 * 1024;
+        const MAX_FUNCTION_DEPTH: usize =
+            horizon_guest_stack::GUEST_STACK_BYTES / FUNCTION_CALL_STACK_BYTES;
+        if self.exec.functions.len() >= MAX_FUNCTION_DEPTH {
+            return Ok(Outcome::NoReturn);
+        }
+        self.exec.functions.push(id.to_owned());
+        let outer = self.exec.returned.take();
+        let pins = std::mem::take(&mut self.exec.pins);
+        let held = self.exec.held_stores.take();
+        let elsewhere = std::mem::take(&mut self.exec.stores_elsewhere);
+        let level = std::mem::replace(&mut self.ui.registries.permission, self.fns.command_level());
+        let inner = Source {
+            silent: true,
+            store: None,
+            ..source
+        };
+        for line in &compiled.lines {
+            if let Some(line) = line {
+                let _ = self.execute_compiled_line(line, inner);
+            }
+            if self.exec.returned.is_some() {
+                break;
+            }
+            if self.exec.commands
+                > self
+                    .ui
+                    .rules
+                    .int_at(horizon_client::gamerules::vanilla::MAX_COMMAND_SEQUENCE_LENGTH)
+                    .max(1) as u32
+            {
+                break;
+            }
+        }
+        self.ui.registries.permission = level;
+        let returned = std::mem::replace(&mut self.exec.returned, outer);
+        self.exec.pins = pins;
+        self.exec.held_stores = held;
+        self.exec.stores_elsewhere = elsewhere;
+        self.exec.functions.pop();
+        Ok(match returned {
+            None => Outcome::NoReturn,
+            Some(Some(v)) => Outcome::Value(v),
+            Some(None) => Outcome::Fail,
+        })
+    }
+    /// One line of a compiled function: what
+    /// [`execute_line`](Self::execute_line) does after its parse.
+    fn execute_compiled_line(&mut self, line: &CompiledLine, source: Source) -> R<i32> {
+        let input = line.native_input.clone();
+        let saved = std::mem::replace(&mut self.exec.native_command_input, input);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.with_source(source, |g| {
+                g.run_parsed_chain(&line.context, &line.executable)
+            })
+        }));
+        self.exec.native_command_input = saved;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    // easy-horizon: compiled-body helpers end.
     /// `MacroFunction.MacroEntry.instantiate`: a `$` line is parsed only after
     /// substitution, at the function compilation permission
     /// (`CommandFunction.fromLines`' `compilationContext`), and a line that
