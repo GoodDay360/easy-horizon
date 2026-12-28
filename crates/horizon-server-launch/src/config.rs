@@ -169,6 +169,7 @@ enabled = true               # false pauses it and keeps the webhook
 # (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
 # [regions]
 # enabled = true
+# single_region = false  # easy-horizon: on by default, players all in one area tick on a region thread too
 #
 # A mod may fetch a URL (`http_get`) only when its own manifest asks for it AND its table here lists the host.
 # Nothing is allowed by default. One table per mod id; a host is `name` (port 80 or 443) or `name:port`:
@@ -328,10 +329,15 @@ pub struct Config {
 /// itself: `resident_ticks`, the ticks before it came home, and `deadline_ms`, how long a tick waited for its
 /// regions, are gone, and a file that still has them loads and ignores them. `[engine] parallel_tick` alone never turns it on. The
 /// environment variables `HORIZON_REGIONS=0`, `HORIZON_PARALLEL_TICK=0` and `HORIZON_REGION_THREADS=0` still override it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Regions {
     pub enabled: bool,
+    /// easy-horizon: with `enabled`, a level whose players are all in one area is lent to a region thread as well,
+    /// so the server's thread keeps only its own work (connections, commands, the chunks no region owns). On by
+    /// default. One region is still one thread: it moves the level's tick off the server's thread but does not
+    /// split it. `HORIZON_REGIONS_SINGLE` set by the operator overrides it.
+    pub single_region: bool,
     /// Removed: read so an older `server.toml` still loads, never used or written.
     #[serde(skip_serializing)]
     pub deadline_ms: Option<u32>,
@@ -339,9 +345,21 @@ pub struct Regions {
     #[serde(skip_serializing)]
     pub resident_ticks: Option<u32>,
 }
+// easy-horizon: `single_region` is on by default.
+impl Default for Regions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            single_region: true,
+            deadline_ms: None,
+            resident_ticks: None,
+        }
+    }
+}
 impl Regions {
     fn is_default(&self) -> bool {
         self.enabled == Self::default().enabled
+            && self.single_region == Self::default().single_region
     }
 }
 
@@ -2385,7 +2403,10 @@ words_file = \"../a.txt\"
         assert_eq!(off.entities.max_collisions, 0);
         assert_eq!(Config::parse(&render(&off)).unwrap(), off);
         let default = render(&Config::default());
-        assert!(!default.lines().any(|l| l.trim() == "[entities]"), "{default}");
+        assert!(
+            !default.lines().any(|l| l.trim() == "[entities]"),
+            "{default}"
+        );
         assert!(Config::parse("[entities]\nmax_collisions = -1\n").is_err());
         assert!(Config::parse("[entities]\nmax_collision = 8\n").is_err());
     }

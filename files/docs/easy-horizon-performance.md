@@ -56,6 +56,17 @@ them by deleting the patches named below and running `./sync-main.sh`.
 - Fewer mobs needed for islands on 32-bit: `MIN_TICKING` is 128 ticking mobs on a 32-bit build
   (256 elsewhere). `HORIZON_MOB_ISLANDS_MIN=<count>` overrides it on any build; lower splits more
   often but each split costs planning and merging, so tune it by watching MSPT.
+- One region off the server thread (`regions.rs`, `region_teleport_tests.rs`, `config.rs` and
+  `engine.rs` patches): upstream splits a level only with 2 or more players in 2 or more separate
+  areas, so players all together ticked on the `Server thread`. With `[regions] enabled = true`,
+  `single_region` (on by default) lends a level with one area, even one player, to a `Region worker`
+  as well. The server thread then keeps only its own work (joins, commands, the chunks no region
+  owns) and runs it beside the region instead of inside the same tick. One region is still one
+  thread, so this does not split the players' own work across cores. Note that the status TPS is
+  the server thread's: with every player in a region it stays near 20 even when their region ticks
+  slower; `/tps` shows each region's own rate. `single_region = false` (or
+  `HORIZON_REGIONS_SINGLE=0`) keeps the upstream rule. Unit tests keep the upstream rule unless they
+  set `SINGLE_REGION_FORCED`.
 
 ## How to check a server
 
