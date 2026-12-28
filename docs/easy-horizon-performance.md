@@ -56,6 +56,15 @@ them by deleting the patches named below and running `./sync-main.sh`.
 - Fewer mobs needed for islands on 32-bit: `MIN_TICKING` is 128 ticking mobs on a 32-bit build
   (256 elsewhere). `HORIZON_MOB_ISLANDS_MIN=<count>` overrides it on any build; lower splits more
   often but each split costs planning and merging, so tune it by watching MSPT.
+- Reconnect dupe with regions (`lan/mod.rs`, `lan/conn.rs`, `lan/hub.rs`, `lan/guest.rs`
+  patches). A closed connection frees its login place at once, but its leave (the player's save)
+  is handled by the hub that holds the player at that hub's next tick. On the server thread the
+  leave and a new join come in order on one queue; a region takes the leave from its own inbox, so
+  a quick reconnect could load the player file from before the leave while the region still held
+  the newer player: items put in a chest were then in the chest and back in the inventory. Now the
+  connection marks its leave before freeing the place (`Shared::mark_leaving`), the leave event
+  carries a `LeaveMark` the game drops after `save_guest`, and a login of that profile waits for
+  the mark (`Shared::wait_for_saved_leave`, at most 30 s, then it goes on with a warning).
 
 ## How to check a server
 

@@ -3695,6 +3695,10 @@ impl Hub {
                 if let Some(i) = self.guests.connection_index(conn) {
                     let g = self.remove_guest(i, &reason);
                     events.push(self.leave_event(g));
+                } else {
+                    // easy-horizon: no player of it here (one already gone, or one that never joined): nothing to
+                    // save.
+                    self.lan.shared.leave_saved(conn);
                 }
             }
             NetEvent::Packet(conn, packet, bytes) => {
@@ -4007,6 +4011,8 @@ impl Hub {
         if guest.participates_online() {
             guest.logout_guard = Some(self.hold_player_logout(guest.uuid));
         }
+        // easy-horizon: the leave of the connection ends when the game has saved the player and drops the event.
+        guest.leave_mark = Some(self.lan.shared.leave_mark(guest.conn));
         HostEvent::Left(Box::new(guest))
     }
 

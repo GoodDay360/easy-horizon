@@ -1,0 +1,173 @@
+diff --git a/crates/horizon-client/src/lan/mod.rs b/crates/horizon-client/src/lan/mod.rs
+index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..b783ae1a90d46a7323aedb6c916790e1c5f7b654 100644
+--- a/crates/horizon-client/src/lan/mod.rs
++++ b/crates/horizon-client/src/lan/mod.rs
+@@ -518,6 +518,30 @@ impl SecureChat {
+ }
+ 
+ /// State shared with the connection threads.
++/// easy-horizon: how long a login waits for its profile's last session to be saved ([`Shared::leaving`]).
++const LEAVE_SAVE_WAIT: Duration = Duration::from_secs(30);
++
++/// easy-horizon: the end of a closed connection's leave ([`Shared::leave_mark`]): its last copy dropping ends it.
++#[derive(Clone)]
++pub struct LeaveMark(Arc<LeaveMarkInner>);
++
++impl std::fmt::Debug for LeaveMark {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_tuple("LeaveMark").field(&self.0.conn).finish()
++    }
++}
++
++struct LeaveMarkInner {
++    shared: Arc<Shared>,
++    conn: u32,
++}
++
++impl Drop for LeaveMarkInner {
++    fn drop(&mut self) {
++        self.shared.leave_saved(self.conn);
++    }
++}
++
+ pub struct Shared {
+     payload_local: Arc<crate::raw_payloads::Local>,
+     /// What the next login is sent; `PlayerList.reloadResources` swaps it.
+@@ -586,6 +610,12 @@ pub struct Shared {
+     clock: flood::Clock,
+     /// A stop waits for a proxy to move the players out (`arrivals::StopWait`): no login comes in.
+     shutting_down: AtomicBool,
++    /// easy-horizon: connections in play that closed and whose player is not saved yet, by connection: their uuid.
++    /// The connection frees its place at once (`conn::PlayConn::closed`), but its leave is saved by whichever hub
++    /// holds the player, at that hub's next tick; a region holds its players on its own thread, so a login of the
++    /// same profile reaching the server's thread first would read the file from before the leave. A login waits
++    /// for its profile's entries to go ([`Self::wait_for_saved_leave`]).
++    leaving: Mutex<HashMap<u32, u128>>,
+     /// Whether a mod listens to `server_list_ping`: the game sets it each tick, and a status
+     /// request is then put to the game thread ([`Self::status_for`]).
+     status_hook: AtomicBool,
+@@ -693,6 +723,11 @@ impl Shared {
+         name: &str,
+         counted: Option<&Counted>,
+     ) -> Option<horizon_core::nbt::Tag> {
++        if self.shutting_down.load(Ordering::Relaxed) {
++            return Some(translatable("multiplayer.disconnect.server_shutdown", &[]));
++        }
++        // easy-horizon: an earlier session of this profile that closed is saved before this one reads its file.
++        self.wait_for_saved_leave(uuid);
+         if self.shutting_down.load(Ordering::Relaxed) {
+             return Some(translatable("multiplayer.disconnect.server_shutdown", &[]));
+         }
+@@ -797,6 +832,54 @@ impl Shared {
+     pub fn set_accepts_transfers(&self, accept: bool) {
+         self.accepts_transfers.store(accept, Ordering::Relaxed);
+     }
++    /// easy-horizon: connection `conn` of `uuid` closed in play; its player is saved by the hub that holds them.
++    pub(crate) fn mark_leaving(&self, conn: u32, uuid: u128) {
++        self.leaving_lock().insert(conn, uuid);
++    }
++    /// easy-horizon: the leave of connection `conn` is saved, or there is nothing of it to save.
++    pub(crate) fn leave_saved(&self, conn: u32) {
++        self.leaving_lock().remove(&conn);
++    }
++    /// easy-horizon: a mark that ends the leave of connection `conn` when its last copy drops: carried by the
++    /// player's leave event, which drops it once the player is saved (or the event is dropped unhandled).
++    pub(crate) fn leave_mark(self: &Arc<Self>, conn: u32) -> LeaveMark {
++        LeaveMark(Arc::new(LeaveMarkInner {
++            shared: Arc::clone(self),
++            conn,
++        }))
++    }
++    fn leaving_lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, u128>> {
++        self.leaving
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++    fn leave_pending(&self, uuid: u128) -> bool {
++        self.leaving_lock().values().any(|&u| u == uuid)
++    }
++    /// easy-horizon: waits, on the login's own thread, while an earlier session of `uuid` closed but is not saved
++    /// yet. A leave a hub never ends (a region the watchdog let go, whose players are not saved) stops holding
++    /// logins after [`LEAVE_SAVE_WAIT`].
++    fn wait_for_saved_leave(&self, uuid: u128) {
++        if !self.leave_pending(uuid) {
++            return;
++        }
++        let until = Instant::now() + LEAVE_SAVE_WAIT;
++        while self.leave_pending(uuid) {
++            if self.shutting_down.load(Ordering::Relaxed) {
++                return;
++            }
++            if Instant::now() >= until {
++                log::warn!(
++                    "Horizon: the last session of {} was not saved within {} s; the login goes on",
++                    horizon_protocol::crypto::uuid_string(uuid),
++                    LEAVE_SAVE_WAIT.as_secs()
++                );
++                self.leaving_lock().retain(|_, u| *u != uuid);
++                return;
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++    }
+     pub fn release(&self, uuid: u128) {
+         self.online.lock().unwrap().retain(|(u, _, _)| *u != uuid);
+         self.playing.lock().unwrap().remove(&uuid);
+@@ -1558,6 +1641,7 @@ impl Lan {
+             flood: Mutex::default(),
+             clock: flood::Clock::default(),
+             shutting_down: AtomicBool::new(false),
++            leaving: Mutex::new(HashMap::new()),
+             status_hook: AtomicBool::new(false),
+             status_asks: Mutex::new(std::collections::VecDeque::new()),
+             status_cache: Mutex::new(None),
+@@ -2551,6 +2635,49 @@ mod tests {
+         assert_eq!(shared.online(), 1);
+     }
+ 
++    /// easy-horizon: a session of a profile closed and its place freed, but the hub that holds the player (a
++    /// region's, on its own thread) has not saved its leave yet: a new login of the profile waits until the leave
++    /// is saved, so it reads the file the leave wrote, not the one before it. Another profile does not wait.
++    #[test]
++    fn a_login_waits_for_its_profiles_closed_session_to_be_saved() {
++        let config = NetConfig {
++            announce: false,
++            listen: false,
++            ..NetConfig::loopback(0, "Leave".into(), 8)
++        };
++        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
++        let shared = lan.shared.clone();
++        // Connection 5 of profile 7 closed in play: marked, then its place freed.
++        shared.mark_leaving(5, 7);
++        assert!(shared.try_admit(MEMORY_ADDRESS, 8, "Other").is_none());
++        let (done, finished) = std::sync::mpsc::channel();
++        {
++            let shared = shared.clone();
++            std::thread::spawn(move || done.send(shared.try_admit(MEMORY_ADDRESS, 7, "Back")));
++        }
++        assert!(
++            finished.recv_timeout(Duration::from_millis(200)).is_err(),
++            "the login waits for the leave"
++        );
++        // The hub turned the leave into its event; the game saved the player and dropped it.
++        let mark = shared.leave_mark(5);
++        let copy = mark.clone();
++        drop(mark);
++        std::thread::sleep(Duration::from_millis(50));
++        assert!(
++            finished.try_recv().is_err(),
++            "a copy of the mark still holds it"
++        );
++        drop(copy);
++        assert_eq!(finished.recv_timeout(Duration::from_secs(5)).unwrap(), None);
++        assert_eq!(shared.online(), 2);
++        // A leave a hub found no player for ends at once.
++        shared.release(7);
++        shared.mark_leaving(6, 7);
++        shared.leave_saved(6);
++        assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Again").is_none());
++    }
++
+     /// Logins as one profile at the same moment, with no old session to wait for: one place each.
+     /// Checking for the profile and taking its place under two locks let several in at once.
+     #[test]
