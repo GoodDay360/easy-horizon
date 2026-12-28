@@ -3683,12 +3683,17 @@ impl io_pool::Session for PlayConn {
         if let Some(NetEvent::Packet(_, _, bytes)) = self.deferred.take() {
             self.undrained.taken(bytes);
         }
+        // easy-horizon: marked before the place is freed (`closed`): a login of this profile waits for the hub that
+        // holds the player to save this leave.
+        self.shared.mark_leaving(self.conn, self.uuid);
         if self
             .shared
             .events
             .send_over_budget(NetEvent::Left(self.conn, reason))
             .is_err()
         {
+            // easy-horizon: no hub hears of it, so none ends it.
+            self.shared.leave_saved(self.conn);
             log::warn!(
                 "Horizon: conn {}'s leave was dropped; the hub keeps its guest until a duplicate login replaces it",
                 self.conn

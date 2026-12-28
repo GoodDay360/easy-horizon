@@ -56,17 +56,25 @@ them by deleting the patches named below and running `./sync-main.sh`.
 - Fewer mobs needed for islands on 32-bit: `MIN_TICKING` is 128 ticking mobs on a 32-bit build
   (256 elsewhere). `HORIZON_MOB_ISLANDS_MIN=<count>` overrides it on any build; lower splits more
   often but each split costs planning and merging, so tune it by watching MSPT.
-- One region off the server thread (`regions.rs`, `region_teleport_tests.rs`, `config.rs` and
-  `engine.rs` patches): upstream splits a level only with 2 or more players in 2 or more separate
-  areas, so players all together ticked on the `Server thread`. With `[regions] enabled = true`,
-  `single_region` (on by default) lends a level with one area, even one player, to a `Region worker`
-  as well. The server thread then keeps only its own work (joins, commands, the chunks no region
-  owns) and runs it beside the region instead of inside the same tick. One region is still one
-  thread, so this does not split the players' own work across cores. Note that the status TPS is
-  the server thread's: with every player in a region it stays near 20 even when their region ticks
-  slower; `/tps` shows each region's own rate. `single_region = false` (or
-  `HORIZON_REGIONS_SINGLE=0`) keeps the upstream rule. Unit tests keep the upstream rule unless they
-  set `SINGLE_REGION_FORCED`.
+- Reconnect dupe with regions (`lan/mod.rs`, `lan/conn.rs`, `lan/hub.rs`, `lan/guest.rs`
+  patches). A closed connection frees its login place at once, but its leave (the player's save)
+  is handled by the hub that holds the player at that hub's next tick. On the server thread the
+  leave and a new join come in order on one queue; a region takes the leave from its own inbox, so
+  a quick reconnect could load the player file from before the leave while the region still held
+  the newer player: items put in a chest were then in the chest and back in the inventory. Now the
+  connection marks its leave before freeing the place (`Shared::mark_leaving`), the leave event
+  carries a `LeaveMark` the game drops after `save_guest`, and a login of that profile waits for
+  the mark (`Shared::wait_for_saved_leave`, at most 30 s, then it goes on with a warning).
+  Dedicated servers only: a world opened to LAN (it has a single-player owner) marks no leave.
+- Save crash on 32-bit servers (`guest_stack_constants.rs`, `save/writes.rs`,
+  `save/compression_pool.rs` patches). Every thread that may enter a wasm mod reserved a 136 MiB
+  stack; on a 32-bit server some 20 of them (connections, network and save pools, job workers,
+  region threads) used the ~3 GB address space, and a stop crashed in "Saving worlds" with
+  `spawn region writer: WouldBlock`, its chunks unwritten while its players were saved. A 32-bit
+  build now reserves 16 MiB of guest stack (24 MiB a thread; 64-bit builds keep 128 MiB, and no
+  launcher is built for 32-bit, so only the ARM server changes). The region writer falls back to an
+  8 MiB stack when a guest-sized one is refused, and fails that one write (tried again with the next
+  save) if no thread starts. The save compression pool counts only the workers that started.
 
 ## How to check a server
 

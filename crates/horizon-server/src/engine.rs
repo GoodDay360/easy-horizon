@@ -263,12 +263,6 @@ fn command(
                 command.env(name, value);
             }
         }
-        // easy-horizon: `[regions] single_region` (on by default): a level with its players in one area ticks on a
-        // region thread too. A variable the operator already set wins.
-        if std::env::var_os("HORIZON_REGIONS_SINGLE").is_none() {
-            let single = if regions.single_region { "1" } else { "0" };
-            command.env("HORIZON_REGIONS_SINGLE", single);
-        }
     }
     // `[entities] dab`: the game's switch and its three numbers (mobs/dab.rs). Off leaves the variables alone.
     if entities.dab {
@@ -490,22 +484,8 @@ mod tests {
             env(on.clone(), "HORIZON_PARALLEL_TICK").as_deref(),
             Some("1")
         );
-        assert_eq!(env(on.clone(), "HORIZON_REGIONS").as_deref(), Some("1"));
+        assert_eq!(env(on, "HORIZON_REGIONS").as_deref(), Some("1"));
         assert_eq!(env(Regions::default(), "HORIZON_REGIONS"), None);
-        // easy-horizon: `single_region` is on by default and reaches the game only with regions on.
-        assert_eq!(
-            env(on.clone(), "HORIZON_REGIONS_SINGLE").as_deref(),
-            Some("1")
-        );
-        let single_off = Regions {
-            single_region: false,
-            ..on
-        };
-        assert_eq!(
-            env(single_off, "HORIZON_REGIONS_SINGLE").as_deref(),
-            Some("0")
-        );
-        assert_eq!(env(Regions::default(), "HORIZON_REGIONS_SINGLE"), None);
     }
 
     #[test]
@@ -556,10 +536,7 @@ mod tests {
         };
         assert_eq!(env(vanilla.clone(), "HORIZON_DAB"), None);
         assert_eq!(env(vanilla.clone(), "HORIZON_MAX_ENTITY_COLLISIONS"), None);
-        assert_eq!(
-            env(Entities::default(), "HORIZON_DAB").as_deref(),
-            Some("1")
-        );
+        assert_eq!(env(Entities::default(), "HORIZON_DAB").as_deref(), Some("1"));
         assert_eq!(
             env(Entities::default(), "HORIZON_MAX_ENTITY_COLLISIONS").as_deref(),
             Some("8")

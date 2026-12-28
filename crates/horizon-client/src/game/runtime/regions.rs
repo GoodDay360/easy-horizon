@@ -2104,24 +2104,6 @@ fn region_threads_on() -> bool {
     }) && horizon_client::parallel::parallel_tick() > 0
 }
 
-/// easy-horizon: whether a level whose players are all in one area is lent to a region thread too, so the server's
-/// thread keeps only its own work. On unless `HORIZON_REGIONS_SINGLE=0` (`[regions] single_region = false`); tests
-/// keep the upstream rule of two regions unless they force it.
-fn single_region_on() -> bool {
-    #[cfg(test)]
-    {
-        tests::SINGLE_REGION_FORCED.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("HORIZON_REGIONS_SINGLE")
-                .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
-        })
-    }
-}
-
 impl Game<'_> {
     /// The world phases of this tick by regions, on threads of their own. With players in two or more separate
     /// areas of the level, it is split into regions: each region's chunks, entities and players move into a
@@ -2212,9 +2194,7 @@ impl Game<'_> {
                 )
             })
             .collect();
-        // easy-horizon: with `single_region` (on unless `HORIZON_REGIONS_SINGLE=0`), one player's area is lent too.
-        let fewest = if single_region_on() { 1 } else { 2 };
-        if players.len() < fewest {
+        if players.len() < 2 {
             self.regions.spares.set_initial_demand(0);
             return Ok(());
         }
@@ -2234,7 +2214,7 @@ impl Game<'_> {
         // One chunk wider than a player's view: a player standing still
         // never counts as having left its region.
         let regions = Regions::with_anchors(ticking, &players, view + 1, &anchors);
-        if regions.count < fewest {
+        if regions.count < 2 {
             self.regions.spares.set_initial_demand(0);
             return Ok(());
         }
@@ -5211,9 +5191,6 @@ pub(super) mod tests {
         /// A test that ticks a whole server by regions turns them on for its own thread: the environment
         /// variable is read once for the process.
         pub(in crate::game) static REGIONS_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// easy-horizon: a test that has a lone region lent to its own thread (`single_region_on`) turns it on for
-        /// its thread; the other tests keep the upstream rule of two regions.
-        pub(in crate::game) static SINGLE_REGION_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]

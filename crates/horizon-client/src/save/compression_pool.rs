@@ -91,15 +91,28 @@ impl CompressionPool {
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
+        // easy-horizon: only the workers whose thread started count: work queued for one the OS refused would
+        // wait forever, and with none started `run` does the work itself.
+        let mut started = 0;
         for i in 0..workers {
             let worker_weak = Arc::downgrade(&inner);
             // `Record::tag()` can enter a wasm mod, which needs the guest stack.
-            let _ =
+            let spawned =
                 horizon_guest_stack::spawn(format!("horizon-save-compression-{i}"), move || {
                     worker_loop(worker_weak)
                 });
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => {
+                    log::warn!("Horizon: a save compression thread did not start ({e})");
+                    break;
+                }
+            }
         }
-        Self { inner, workers }
+        Self {
+            inner,
+            workers: started,
+        }
     }
 
     pub fn workers(&self) -> usize {

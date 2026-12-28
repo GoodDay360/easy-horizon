@@ -2235,63 +2235,6 @@ fn two_players_walk_together_until_their_regions_merge_and_apart_until_they_spli
     });
 }
 
-/// easy-horizon: with `single_region`, players all in one area are lent to one region on its own thread too: a
-/// lone player first, a second who joins beside them into the same region, ground changed there and saved, the
-/// region ended once both left, and the level lent again at the next join.
-#[test]
-#[ignore = "daily"]
-fn players_all_in_one_area_tick_in_one_region_off_the_servers_thread() {
-    on_server_stack(|| {
-        let mut resources = None;
-        let (mut game, port) = serve_by_regions(&mut resources, "region-single", 2);
-        crate::game::regions::tests::SINGLE_REGION_FORCED.with(|f| f.set(true));
-        let alpha = join_bot(&mut game, port, "Alpha");
-        until(&mut game, "Alpha's area lent to a region", 240, |g| {
-            regions_of(g, Dim::Overworld) == 1 && region_of_player(g, "Alpha").is_some()
-        });
-        let bravo = join_bot(&mut game, port, "Bravo");
-        until(&mut game, "Bravo in Alpha's region", 240, |g| {
-            regions_of(g, Dim::Overworld) == 1
-                && region_of_player(g, "Bravo").is_some()
-                && region_of_player(g, "Alpha") == region_of_player(g, "Bravo")
-                && bravo.position().is_some()
-        });
-        let y = find(&mut game, "Alpha").unwrap().position[1].floor() as i32;
-        let (bx, bz) = (3, 3);
-        let made = in_region(&mut game, "Alpha", |w| {
-            w.native_run_command_with_output(&format!("setblock {bx} {y} {bz} minecraft:gold_block"))
-        })
-        .expect("Alpha's region");
-        assert!(made.success, "made in the region: {made:?}");
-        game.native_run_command_with_output("save-all flush");
-
-        // Both leave: the region saves them and its ground, and ends with nothing left to tick.
-        alpha.hang_up();
-        bravo.hang_up();
-        until(&mut game, "the empty region ended", 240, |g| {
-            find(g, "Alpha").is_none() && find(g, "Bravo").is_none() && regions_of(g, Dim::Overworld) == 0
-        });
-        // A join lends the level again.
-        let _alpha = join_bot(&mut game, port, "Alpha");
-        until(&mut game, "Alpha's area lent again", 240, |g| {
-            regions_of(g, Dim::Overworld) == 1 && region_of_player(g, "Alpha").is_some()
-        });
-
-        game.stop_dedicated(false).expect("the stop's save");
-        drop(game);
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let home =
-            std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap()).join("region-single");
-        let mut resources = None;
-        let game = open_flat_with(&mut resources, &root, &home, false);
-        let chunk = game.save.raw_chunk(bx >> 4, bz >> 4).expect("the region's chunk is saved");
-        assert!(
-            readable(&format!("{chunk:?}")).contains("minecraft:gold_block"),
-            "the block made in the lone region is in its saved chunk"
-        );
-    });
-}
-
 /// Ground the server's game keeps loaded (`/forceload`) that a region grows over: the entities of its chunk go to
 /// the region once. Its chunk is on disk from an earlier save, so an unload that left them out had the region read
 /// that save beside the ones the server handed over.
