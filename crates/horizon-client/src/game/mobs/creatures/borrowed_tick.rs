@@ -1491,14 +1491,29 @@ impl Game<'_> {
             targets: mobs.iter().map(|m| m.ai.target).collect(),
         };
         let vec_mobs: Vec<Mob> = mobs.drain(..).collect();
-        let group = islands.run(
+        let group = match islands.run(
             plan,
             vec_mobs,
             std::mem::take(snapshot),
             start,
             &mut turns,
             &shared,
-        );
+        ) {
+            Ok(group) => group,
+            // easy-horizon: a lane's thread was refused before any mob moved: the loop's state
+            // goes back as it was taken, and this tick runs the serial loop.
+            Err(back) => {
+                let back = *back;
+                mobs.extend(back.mobs);
+                *snapshot = back.snapshot;
+                *events = back.start.events;
+                *guests = back.start.guests;
+                *bindings = back.start.bindings;
+                *died = back.start.died;
+                *ticked = back.start.ticked;
+                return Err(horizon_client::health::LentLevel::take(&mut self.world));
+            }
+        };
         self.world.random = group.random;
         let events_out = group.events;
         let mut pushes_out = group.pushes;

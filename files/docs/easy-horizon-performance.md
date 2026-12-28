@@ -14,10 +14,15 @@ them by deleting the patches named below and running `./sync-main.sh`.
   when the function permission level changes. Cuts `tick_functions` and the periodic
   `scheduled_functions` spikes.
 - `patches/crates/horizon-client/src/mobs/dab.rs.patch`: keep the existing opt-in DAB (distance
-  AI throttling) and add crowd culling. A mob in a 16x16 chunk holding more than 24 living mobs
-  runs its AI at most once every `clamp(count / 24, 2, 8)` ticks even close to a player (navigation,
-  movement, gravity and damage still tick; `exempt` mobs keep full AI). Tuned by
-  `HORIZON_MOB_CROWD_LIMIT` (0 disables) and `HORIZON_MOB_CROWD_MAX_TICK_FREQ`.
+  AI throttling) and add crowd culling. A mob in a 16x16 chunk holding more than 8 living mobs
+  runs its AI at most once every `clamp(count / 8, 2, 8)` ticks even close to a player (navigation,
+  movement, gravity and damage still tick; bosses, raiders, riders, leashed/tamed mobs, floating
+  mobs and active farm/villager tasks keep full AI). A hit or targeting mob is *not* exempt from
+  crowd culling: a sweep on a stacked xp farm used to switch full AI and pathfinding back on for
+  every victim for 40+ ticks (and cramming damage refreshed `hurt_time` continuously); only the
+  distance DAB is lifted by hurt/target. Crowded mobs are phased by `age + id`, so a stack spawned
+  together spreads its AI/pathfinding across ticks. Tuned by `HORIZON_MOB_CROWD_LIMIT` (0 disables)
+  and `HORIZON_MOB_CROWD_MAX_TICK_FREQ`.
 - `patches/crates/horizon-server-launch/src/config.rs.patch` and
   `patches/crates/horizon-client/src/game/interface/dedicated/mod.rs.patch`: easy-horizon server
   defaults enable the existing Paper/Spigot-style levers without editing `server.toml`:
@@ -27,6 +32,30 @@ them by deleting the patches named below and running `./sync-main.sh`.
   Turn any one back to vanilla in `server.toml`:
   `[entities] dab = false`, `villager_lobotomize = false`, `max_collisions = 0`.
   `patches/crates/horizon-server/src/engine.rs.patch` updates the environment-passing tests.
+- `patches/crates/horizon-client/src/game/runtime/resource_load.rs.patch` and
+  `patches/crates/horizon-client/src/game/runtime/regions.rs.patch`: region ticking on 32-bit
+  (armv7) servers. Every resource-load step thread reserves a guest-sized stack (136 MiB of
+  address space, not RAM), and a `Region game maker` starts ~7 at once, up to 4 makers together:
+  past the ~3 GB a 32-bit process can address, so the OS refused the threads, every maker panicked
+  at `resource_load.rs:129` (~500 times a minute), `/tps` showed `Regions: 0`, and players far
+  apart stayed on one core. Now a refused step runs on the maker's own thread (same result, slower
+  build), the maker has a guest-sized stack for it, a 32-bit build makes one region game at a time,
+  and a failed build is logged once and retried after 60 s.
+- Mob islands (`mob_islands.rs`, `mob_islands/tests.rs`, `borrowed_tick.rs` patches): a lane's
+  thread the OS refuses no longer panics the tick (`expect("a mob island's thread starts")`).
+  Every helper lane's thread starts first and waits at a gate; if one is refused, the started ones
+  return without running, `Islands::run` hands the mobs, snapshot and loop state back untouched
+  (`Refused`), and `try_parallel_mobs` runs that tick's serial loop. Running a refused lane inline
+  instead would deadlock: lanes share one ordered random stream that needs every lane on its own
+  thread (`OrderedDraws`).
+- Mob-island threads kept between ticks (`parallel.rs` patch, `parallel::lane_threads_ready` and
+  `run_on_lane_threads`): each ticking thread (the server thread, each region worker) keeps its own
+  rayon pool of `mob-island-N` threads, one per extra lane, instead of starting an OS thread per
+  lane every tick. Only its owner hands it work and it has a thread for every lane, so all lanes
+  always run at once. If the pool can't start, the gated one-off threads above are the fallback.
+- Fewer mobs needed for islands on 32-bit: `MIN_TICKING` is 128 ticking mobs on a 32-bit build
+  (256 elsewhere). `HORIZON_MOB_ISLANDS_MIN=<count>` overrides it on any build; lower splits more
+  often but each split costs planning and merging, so tune it by watching MSPT.
 
 ## How to check a server
 
