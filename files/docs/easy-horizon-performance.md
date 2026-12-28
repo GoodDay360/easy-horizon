@@ -65,6 +65,16 @@ them by deleting the patches named below and running `./sync-main.sh`.
   connection marks its leave before freeing the place (`Shared::mark_leaving`), the leave event
   carries a `LeaveMark` the game drops after `save_guest`, and a login of that profile waits for
   the mark (`Shared::wait_for_saved_leave`, at most 30 s, then it goes on with a warning).
+  Dedicated servers only: a world opened to LAN (it has a single-player owner) marks no leave.
+- Save crash on 32-bit servers (`guest_stack_constants.rs`, `save/writes.rs`,
+  `save/compression_pool.rs` patches). Every thread that may enter a wasm mod reserved a 136 MiB
+  stack; on a 32-bit server some 20 of them (connections, network and save pools, job workers,
+  region threads) used the ~3 GB address space, and a stop crashed in "Saving worlds" with
+  `spawn region writer: WouldBlock`, its chunks unwritten while its players were saved. A 32-bit
+  build now reserves 16 MiB of guest stack (24 MiB a thread; 64-bit builds keep 128 MiB, and no
+  launcher is built for 32-bit, so only the ARM server changes). The region writer falls back to an
+  8 MiB stack when a guest-sized one is refused, and fails that one write (tried again with the next
+  save) if no thread starts. The save compression pool counts only the workers that started.
 
 ## How to check a server
 

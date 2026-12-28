@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client/src/lan/mod.rs b/crates/horizon-client/src/lan/mod.rs
-index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..b783ae1a90d46a7323aedb6c916790e1c5f7b654 100644
+index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..95d0679bdb3bd396fd5141b068cb2ad47421269b 100644
 --- a/crates/horizon-client/src/lan/mod.rs
 +++ b/crates/horizon-client/src/lan/mod.rs
 @@ -518,6 +518,30 @@ impl SecureChat {
@@ -58,12 +58,16 @@ index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..b783ae1a90d46a7323aedb6c916790e1
          if self.shutting_down.load(Ordering::Relaxed) {
              return Some(translatable("multiplayer.disconnect.server_shutdown", &[]));
          }
-@@ -797,6 +832,54 @@ impl Shared {
+@@ -797,6 +832,58 @@ impl Shared {
      pub fn set_accepts_transfers(&self, accept: bool) {
          self.accepts_transfers.store(accept, Ordering::Relaxed);
      }
 +    /// easy-horizon: connection `conn` of `uuid` closed in play; its player is saved by the hub that holds them.
++    /// Dedicated servers only (no single-player owner): a world opened to LAN keeps upstream's logins.
 +    pub(crate) fn mark_leaving(&self, conn: u32, uuid: u128) {
++        if self.config.singleplayer_profile.is_some() {
++            return;
++        }
 +        self.leaving_lock().insert(conn, uuid);
 +    }
 +    /// easy-horizon: the leave of connection `conn` is saved, or there is nothing of it to save.
@@ -113,7 +117,7 @@ index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..b783ae1a90d46a7323aedb6c916790e1
      pub fn release(&self, uuid: u128) {
          self.online.lock().unwrap().retain(|(u, _, _)| *u != uuid);
          self.playing.lock().unwrap().remove(&uuid);
-@@ -1558,6 +1641,7 @@ impl Lan {
+@@ -1558,6 +1645,7 @@ impl Lan {
              flood: Mutex::default(),
              clock: flood::Clock::default(),
              shutting_down: AtomicBool::new(false),
@@ -121,7 +125,7 @@ index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..b783ae1a90d46a7323aedb6c916790e1
              status_hook: AtomicBool::new(false),
              status_asks: Mutex::new(std::collections::VecDeque::new()),
              status_cache: Mutex::new(None),
-@@ -2551,6 +2635,49 @@ mod tests {
+@@ -2551,6 +2639,63 @@ mod tests {
          assert_eq!(shared.online(), 1);
      }
  
@@ -166,6 +170,20 @@ index 965a641f3394e34ae1752ccee3dfaebe26be2bd7..b783ae1a90d46a7323aedb6c916790e1
 +        shared.mark_leaving(6, 7);
 +        shared.leave_saved(6);
 +        assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Again").is_none());
++    }
++
++    /// easy-horizon: a world opened to LAN (it has a single-player owner) marks no leave, so its logins never wait.
++    #[test]
++    fn a_world_opened_to_lan_marks_no_leave() {
++        let config = NetConfig {
++            announce: false,
++            listen: false,
++            singleplayer_profile: Some(("Owner".into(), 1)),
++            ..NetConfig::loopback(0, "Lan".into(), 8)
++        };
++        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
++        lan.shared.mark_leaving(5, 7);
++        assert!(!lan.shared.leave_pending(7));
 +    }
 +
      /// Logins as one profile at the same moment, with no old session to wait for: one place each.

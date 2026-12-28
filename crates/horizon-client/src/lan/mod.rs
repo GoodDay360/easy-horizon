@@ -833,7 +833,11 @@ impl Shared {
         self.accepts_transfers.store(accept, Ordering::Relaxed);
     }
     /// easy-horizon: connection `conn` of `uuid` closed in play; its player is saved by the hub that holds them.
+    /// Dedicated servers only (no single-player owner): a world opened to LAN keeps upstream's logins.
     pub(crate) fn mark_leaving(&self, conn: u32, uuid: u128) {
+        if self.config.singleplayer_profile.is_some() {
+            return;
+        }
         self.leaving_lock().insert(conn, uuid);
     }
     /// easy-horizon: the leave of connection `conn` is saved, or there is nothing of it to save.
@@ -2676,6 +2680,20 @@ mod tests {
         shared.mark_leaving(6, 7);
         shared.leave_saved(6);
         assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Again").is_none());
+    }
+
+    /// easy-horizon: a world opened to LAN (it has a single-player owner) marks no leave, so its logins never wait.
+    #[test]
+    fn a_world_opened_to_lan_marks_no_leave() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            singleplayer_profile: Some(("Owner".into(), 1)),
+            ..NetConfig::loopback(0, "Lan".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        lan.shared.mark_leaving(5, 7);
+        assert!(!lan.shared.leave_pending(7));
     }
 
     /// Logins as one profile at the same moment, with no old session to wait for: one place each.
