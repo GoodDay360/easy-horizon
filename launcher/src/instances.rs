@@ -179,13 +179,13 @@ fn saved_profile<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
 
-/// Which builds an instance's "latest" follows. easy-horizon: Stable by default (new instances,
-/// and saved ones that name none), the build of the week rather than every day's.
+/// Which builds an instance's "latest" follows. Missing in a saved instance: Nightly, so nobody
+/// is moved to an older build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
-    #[default]
     Stable,
+    #[default]
     Nightly,
 }
 
@@ -199,15 +199,19 @@ fn saved_channel<'de, D: serde::Deserializer<'de>>(
 /// What keeps an instance that follows its channel from moving to a new build its mods weren't
 /// checked with, or that the player said no to (`crate::held_update`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Held {
+    /// This instance's native build and the preceding update to rebuild on if startup fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_native: Option<(String, String)>,
     /// The build it plays meanwhile, while that is installed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
     /// The build the player chose not to move to: not asked about again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stayed: Option<String>,
     /// The mods the player went on without, as `id version`: not asked about again.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<String>,
 }
 
@@ -222,52 +226,47 @@ fn saved_held<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Held,
 
 /// The player's choices about one instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Meta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<Icon>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// The Horizon version this instance plays, kept when newer ones are installed. None follows
     /// its channel's Latest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The builds "latest" means for it; missing is [`Channel::Stable`] (easy-horizon).
+    /// The builds "latest" means for it; missing is [`Channel::Nightly`].
     #[serde(
-        default,
         deserialize_with = "saved_channel",
         skip_serializing_if = "Option::is_none"
     )]
     pub channel: Option<Channel>,
-    #[serde(
-        default,
-        deserialize_with = "saved_held",
-        skip_serializing_if = "holds_nothing"
-    )]
+    #[serde(deserialize_with = "saved_held", skip_serializing_if = "holds_nothing")]
     pub held: Held,
     /// This instance's saved native build choice; missing or unknown starts at Optimized.
     #[serde(
-        default,
         deserialize_with = "saved_profile",
         skip_serializing_if = "Option::is_none"
     )]
     pub native_profile: Option<crate::native_mods::Profile>,
     /// Seconds played in it, every run started by the launcher (the window or `play`) added up.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub played_secs: u64,
     /// When its last run ended, in seconds since 1970.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_played: Option<u64>,
     /// What runs around the game: a pre-launch command, a wrapper, variables (`launch`).
-    #[serde(default, skip_serializing_if = "Launch::is_empty")]
+    #[serde(skip_serializing_if = "Launch::is_empty")]
     pub launch: Launch,
     /// Set for a Minecraft: Java Edition instance: it plays the real game, not Horizon.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<JavaGame>,
     /// A Java instance's own settings while it plays Horizon, back when it plays Java again
     /// ([`switch`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub java_kept: Option<JavaGame>,
 }
 
@@ -322,15 +321,15 @@ fn is_zero(n: &u64) -> bool {
 
 /// `instances.json`: each instance's choices, by id.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Store {
-    #[serde(default)]
     instances: BTreeMap<String, Meta>,
     /// Whether the player removed the default "Horizon" instance from the list.
     /// Ignored when no other instances exist, so the launcher always has at least one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     default_hidden: bool,
     /// Seconds played in instances that are gone, so the total doesn't go down ([`total_played`]).
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_zero")]
     gone_secs: u64,
 }
 
@@ -449,6 +448,19 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Home saves just an ID. For a registry pack that ID names the installer's
+    /// `horizon-packs/<id>` folder, never a copy with the same manifest elsewhere.
+    /// A copy can still be played by its exact folder from Modpacks.
+    pub fn matches_home_id(&self, id: &str) -> bool {
+        self.id == id
+            && match id.strip_prefix("pack:") {
+                Some(key) => {
+                    self.kind == Kind::Pack && self.work.file_name().is_some_and(|name| name == key)
+                }
+                None => self.kind != Kind::Pack,
+            }
+    }
+
     /// Ok when it plays Horizon; for a Java instance, which starts its own game
     /// (`backend::java_game`), that Horizon's options don't apply to it.
     fn horizon(&self) -> Result<(), String> {
@@ -720,8 +732,14 @@ fn list_with_packs(
     ports: Vec<modpacks::Listed>,
     packs: Vec<registry_pack::Installed>,
 ) -> Vec<Instance> {
-    let show_default =
-        !store.default_hidden || (own.is_empty() && ports.is_empty() && packs.is_empty());
+    // A copy can be played by folder but cannot replace Home if the last
+    // selectable instance disappears while the default is hidden.
+    let show_default = !store.default_hidden
+        || (own.is_empty()
+            && ports.is_empty()
+            && !packs
+                .iter()
+                .any(|p| p.work.file_name().is_some_and(|name| name == p.id.as_str())));
     // Once nothing else is left the default is back for good, however the last one went.
     if show_default {
         store.default_hidden = false;
@@ -1103,35 +1121,53 @@ pub fn find(query: &str) -> Result<Instance, String> {
 /// The instance with exactly this id, for what already chose one: once it is gone, its id never
 /// means another instance that has it as a name.
 pub fn find_id(id: &str) -> Result<Instance, String> {
-    let mut all = launch_instances()?;
-    let pos = position_of_id(&all, id)?;
-    Ok(all.swap_remove(pos))
+    launch_instances()?
+        .into_iter()
+        .find(|i| i.matches_home_id(id))
+        .ok_or_else(|| instance_unavailable(id))
 }
 
 /// Read saved metadata before launching. A damaged store cannot select an unpinned default.
 pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
-    let mut all = launch_instances()?;
-    let instance = match query {
+    launch_selection(query).and_then(ready)
+}
+
+/// Read the selected instance without triggering installation recovery or saving settings.
+pub fn for_isolated_launch(query: Option<&str>) -> Result<Instance, String> {
+    let instance = launch_selection(query)?;
+    horizon_platform::no_ai::check(&instance.home).map_err(String::from)?;
+    crate::browser::installed::require_settled(&instance.home)?;
+    Ok(instance)
+}
+
+/// Resolve game tool discovery without starting install recovery or using
+/// an unfinished mod install as a prerequisite for an already running game.
+pub fn for_control_discovery() -> Result<Instance, String> {
+    let instance = launch_selection(None)?;
+    horizon_platform::no_ai::check(&instance.home).map_err(String::from)?;
+    Ok(instance)
+}
+
+fn launch_selection(query: Option<&str>) -> Result<Instance, String> {
+    let all = launch_instances()?;
+    match query {
         Some(query) => take_in(all, query),
         None => {
             let settings = backend::Settings::load_checked()?;
             match settings.instance.as_deref() {
                 Some(id) => all
                     .into_iter()
-                    .find(|i| i.id == id)
+                    .find(|i| i.matches_home_id(id))
                     .ok_or_else(|| instance_unavailable(id)),
-                None => {
-                    let pos = all.iter().position(|i| i.id == DEFAULT).unwrap_or(0);
-                    if pos < all.len() {
-                        Ok(all.swap_remove(pos))
-                    } else {
-                        Err(instance_unavailable(DEFAULT))
-                    }
-                }
+                // The default is first when visible. Otherwise use the same
+                // fallback as Home, skipping any copy that sorts first.
+                None => all
+                    .into_iter()
+                    .find(|i| i.matches_home_id(&i.id))
+                    .ok_or_else(|| instance_unavailable(DEFAULT)),
             }
         }
-    }?;
-    ready(instance)
+    }
 }
 
 fn ready(instance: Instance) -> Result<Instance, String> {
@@ -1419,7 +1455,7 @@ fn delete_in(
     }
     let instance = all.swap_remove(pos);
     if instance.kind == Kind::Default {
-        if remaining_count == 0 {
+        if !all.iter().any(|i| i.matches_home_id(&i.id)) {
             return Err(crate::i18n::trf(
                 "{name} is your only instance: create another instance before removing it.",
                 &[("name", &instance.name)],
@@ -1486,17 +1522,14 @@ pub(crate) fn lock_selected() -> Result<(fs::File, Instance), String> {
 }
 
 pub(crate) fn selected_with(settings: &backend::Settings) -> Instance {
-    let mut all = list();
-    let pos = all
-        .iter()
-        .position(|i| Some(i.id.as_str()) == settings.instance.as_deref())
-        .unwrap_or(0);
-    all.swap_remove(pos)
+    selected_in(&list(), settings).clone()
 }
 
 fn selected_in<'a>(all: &'a [Instance], settings: &backend::Settings) -> &'a Instance {
+    let id = settings.instance.as_deref().unwrap_or(DEFAULT);
     all.iter()
-        .find(|i| Some(i.id.as_str()) == settings.instance.as_deref())
+        .find(|i| i.matches_home_id(id))
+        .or_else(|| all.iter().find(|i| i.matches_home_id(&i.id)))
         .unwrap_or(&all[0])
 }
 
@@ -1736,7 +1769,15 @@ fn absorb_held_selection_in(
 }
 
 pub fn select(query: &str) -> Result<Instance, String> {
-    let instance = find(query)?;
+    let instance = if query.starts_with("pack:") {
+        find_id(query)?
+    } else {
+        find(query)?
+    };
+    // A copy chosen by name cannot be saved by ID without redirecting Home.
+    if !instance.matches_home_id(&instance.id) {
+        return Err(instance_unavailable(query));
+    }
     let mut settings = settings_to_change()?;
     settings.instance = (instance.kind != Kind::Default).then(|| instance.id.clone());
     settings.save()?;

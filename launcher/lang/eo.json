@@ -732,7 +732,7 @@
   "Open the screenshots folder": "Malfermu la dosierujon de ekrankopioj",
   "Open the source": "Malfermu la fonton",
   "Open the web panel": "Malfermu la retan panelon",
-  "Open this link in a private window to pick another account.": "Malfermu ĉi tiun ligilon en privata fenestro por elekti alian konton.",
+  "For another account, open this link in a private window, a different browser or on another device.": "Por elekti alian konton, malfermu ĉi tiun ligilon en privata fenestro, en alia retumilo aŭ sur alia aparato.",
   "Open {link} in your browser and enter this code:": "Malfermu {link} en via retumilo kaj enigu ĉi tiun kodon:",
   "Open {page}": "Malfermi {page}",
   "Opened {path}": "Malfermis {path}",
@@ -1069,7 +1069,7 @@
   "Upload": "Alŝutu",
   "Upload this log to mclo.gs, a paste service for Minecraft logs? Anyone with the link can read it, until it is deleted or unread for 90 days. Your home folder, user name and account names are taken out first.": "Ĉu alŝuti ĉi tiun protokolon al mclo.gs, ĉu alglui servon por Minecraft protokoloj? Ĉiu kun la ligilo povas legi ĝin, ĝis ĝi estas forigita aŭ nelegata dum 90 tagoj. Viaj hejmaj dosierujoj, uzantnomo kaj kontonomoj unue estas elprenitaj.",
   "Use": "Uzu",
-  "Use a different Microsoft account": "Uzi alian Microsoft-konton",
+  "Could not open a private window.": "Ne eblis malfermi privatan fenestron.",
   "Use a number from 1024 to 65535 (25565 is Minecraft's own).": "Uzu nombron de 1024 ĝis 65535 (25565 estas propra de Minecraft).",
   "Use an access token…": "Uzu alirĵetonon...",
   "Use jars from my instance…": "Uzu kruĉojn de mia kazo...",
@@ -1386,5 +1386,10 @@
   "Your router did not open the port: {reason}": "Your router did not open the port: {reason}",
   "Asking your router to open the port…": "Asking your router to open the port…",
   "The port is opened once the server runs.": "The port is opened once the server runs.",
-  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask."
+  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask.",
+  "Finding the mod that stops the build": "Finding the mod that stops the build",
+  "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Cargo bezonas unu version de {crate} por ĉi tiuj modifaĵoj, sed neniu el la fiksitaj versioj plenumas ĉiujn postulojn ({requirements}). La aŭtoroj devas interkonsenti pri versio.",
+  "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: {crate} {version} ne plenumas la postulojn de la modifaĵoj.",
+  "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: Cargo.lock ne deklaras {crate} {version} kiel dependaĵon de {parent}.",
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Neniu instalita modifaĵo provizas la fiksitajn dependaĵojn de {crate} {version}."
 }

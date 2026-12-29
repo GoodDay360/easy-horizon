@@ -732,7 +732,7 @@
   "Open the screenshots folder": "Дэлгэцийн агшны хавтсыг нээх",
   "Open the source": "Эх сурвалжийг нээ",
   "Open the web panel": "Вэб самбарыг нээнэ үү",
-  "Open this link in a private window to pick another account.": "Өөр данс сонгохын тулд энэ холбоосыг хувийн цонхонд нээнэ үү.",
+  "For another account, open this link in a private window, a different browser or on another device.": "Өөр данс сонгохын тулд энэ холбоосыг хувийн цонхонд, өөр хөтөч дээр эсвэл өөр төхөөрөмж дээр нээнэ үү.",
   "Open {link} in your browser and enter this code:": "Хөтөч дээрээ {link}-г нээгээд энэ кодыг оруулна уу:",
   "Open {page}": "{page}-г нээх",
   "Opened {path}": "Нээсэн: {path}",
@@ -1069,7 +1069,7 @@
   "Upload": "Байршуулах",
   "Upload this log to mclo.gs, a paste service for Minecraft logs? Anyone with the link can read it, until it is deleted or unread for 90 days. Your home folder, user name and account names are taken out first.": "Энэ бүртгэлийг Minecraft бүртгэлд зориулсан paste үйлчилгээ болох mclo.gs-д байршуулах уу? Холбоостой хүн бүр үүнийг устгах эсвэл 90 хоногийн турш уншаагүй байх хүртэл унших боломжтой. Таны гэрийн хавтас, хэрэглэгчийн нэр, дансны нэрийг эхлээд хасна.",
   "Use": "Ашиглах",
-  "Use a different Microsoft account": "Өөр Microsoft данс ашиглах",
+  "Could not open a private window.": "Хувийн цонх нээж чадсангүй.",
   "Use a number from 1024 to 65535 (25565 is Minecraft's own).": "1024-ээс 65535 хүртэлх тоог ашиглана уу (25565 бол Minecraft-ынх).",
   "Use an access token…": "Хандалтын токен ашиглах...",
   "Use jars from my instance…": "Миний жишээний савыг ашигла...",
@@ -1386,5 +1386,10 @@
   "Your router did not open the port: {reason}": "Your router did not open the port: {reason}",
   "Asking your router to open the port…": "Asking your router to open the port…",
   "The port is opened once the server runs.": "The port is opened once the server runs.",
-  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask."
+  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask.",
+  "Finding the mod that stops the build": "Finding the mod that stops the build",
+  "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Эдгээр модод Cargo нь {crate} багцын нэг хувилбарыг ашиглах шаардлагатай ч түгжсэн хувилбаруудын аль нь ч бүх шаардлагыг ({requirements}) хангахгүй байна. Зохиогчид нэг хувилбар дээр тохиролцох хэрэгтэй.",
+  "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: {crate} {version} нь модуудын шаардлагыг хангахгүй байна.",
+  "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: Cargo.lock файлд {crate} {version} багцыг {parent} багцын хамаарал гэж заагаагүй байна.",
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Суулгасан модуудын аль нь ч {crate} {version} багцын түгжсэн хамаарлуудыг хангахгүй байна."
 }

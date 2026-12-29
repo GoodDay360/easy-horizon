@@ -266,6 +266,14 @@ def polytone_gate_bypasses(game, nightly_build):
         if "build" not in gate["needs"]:
             problems.append(f"{name} doesn't need build")
         condition = "".join(str(gate.get("if", "")).split())
+        if name == "publish" and "mod-baseline" in gate["needs"]:
+            # The advisory scan can fail, but every release prerequisite must
+            # succeed. Require a plain conjunction so an OR cannot bypass it.
+            required = {"pick", "build", "sdk-index", "sign"}
+            expected = {"!cancelled()", *(f"needs.{job}.result=='success'" for job in required)}
+            if set(gate["needs"]) != required | {"mod-baseline"} or set(condition.split("&&")) != expected:
+                problems.append("publish does not require successful release prerequisites")
+            continue
         problems += [f"{name} runs on {status}" for status in ("always()", "cancelled()", "failure()") if status in condition]
     return problems
 
@@ -408,11 +416,9 @@ class UntrustedBuildTests(unittest.TestCase):
 
     def test_every_build_job_runs_on_a_named_hosted_runner(self):
         # No persistent machine of ours, which keeps what an earlier job left behind (the Mac mini, gone since
-        # 2026-12): each job, and each build leg, names one of GitHub's hosted images or the one Blacksmith Ubuntu
-        # 22.04 image the Linux legs use (ephemeral, no secret, no cache; the exporters and smoke jobs that hold
-        # secrets stay on GitHub), never a label or variable.
-        hosted = {"blacksmith-16vcpu-ubuntu-2204", "ubuntu-24.04", "windows-latest", "windows-11-vs2026-arm",
-                  "macos-15"}
+        # 2026-12): only the named ephemeral images. The data jobs stay on GitHub.
+        hosted = {"blacksmith-16vcpu-ubuntu-2204", "ubuntu-24.04", "blacksmith-16vcpu-windows-2025", "windows-11-vs2026-arm",
+                  "blacksmith-12vcpu-macos-15", "blacksmith-8vcpu-ubuntu-2204"}
 
         def problems(game):
             found = []
@@ -430,11 +436,14 @@ class UntrustedBuildTests(unittest.TestCase):
         self.assertEqual(game["jobs"]["smoke"]["runs-on"], "ubuntu-24.04")
         # Both Mac builds: Apple Silicon, and Intel cross-built on the same runner.
         legs = {entry["name"]: entry for entry in game["jobs"]["build"]["strategy"]["matrix"]["include"]}
-        self.assertEqual((legs["macos"]["os"], legs["macos"].get("target")), ("macos-15", None))
-        self.assertEqual((legs["macos-x64"]["os"], legs["macos-x64"]["target"]), ("macos-15", "x86_64-apple-darwin"))
+        self.assertEqual(legs["windows"]["os"], "blacksmith-16vcpu-windows-2025")
+        self.assertEqual(legs["windows-arm64"]["os"], "windows-11-vs2026-arm")
+        self.assertEqual((legs["macos"]["os"], legs["macos"].get("target")), ("blacksmith-12vcpu-macos-15", None))
+        self.assertEqual((legs["macos-x64"]["os"], legs["macos-x64"]["target"]), ("blacksmith-12vcpu-macos-15", "x86_64-apple-darwin"))
         # The Linux legs on Blacksmith's Ubuntu 22.04 image: glibc 2.35 baseline kept.
-        self.assertEqual((legs["linux"]["os"], legs["linux-musl"]["os"]),
-                         ("blacksmith-16vcpu-ubuntu-2204", "blacksmith-16vcpu-ubuntu-2204"))
+        linux, = game["jobs"]["linux"]["strategy"]["matrix"]["include"]
+        self.assertEqual((linux["os"], legs["linux-musl"]["os"]),
+                         ("blacksmith-16vcpu-ubuntu-2204", "blacksmith-8vcpu-ubuntu-2204"))
         for change in ({"runs-on": ["self-hosted", "macOS", "horizon-nightly"]}, {"runs-on": "${{ vars.MAC_RUNNER }}"}):
             with self.subTest(change=change):
                 mutated = copy.deepcopy(game)
@@ -467,7 +476,16 @@ class UntrustedBuildTests(unittest.TestCase):
         # The callers' publish job refuses a Nightly without a passing smoke-test.json (release_train.py gate).
         game = yaml.safe_load(self.game)
         smoke = game["jobs"]["smoke"]
-        self.assertEqual(smoke["needs"], ["plan", "build"])
+        self.assertEqual(smoke["needs"], ["plan", "linux"])
+        linux = game["jobs"]["linux"]
+        self.assertEqual(linux["needs"], ["exporters", "wasm-std"])
+        self.assertNotIn("continue-on-error", linux)
+        leg, = linux["strategy"]["matrix"]["include"]
+        self.assertEqual((leg["name"], leg["asset"], leg["server_asset"]),
+                         ("linux", "horizon-linux-x86_64.tar.gz", "horizon-server-linux-x86_64.tar.gz"))
+        self.assertNotIn("linux", [entry["name"] for entry in game["jobs"]["build"]["strategy"]["matrix"]["include"]])
+        for key in ("env", "defaults", "steps"):
+            self.assertEqual(linux[key], game["jobs"]["build"][key])
         steps = {step.get("name"): step for step in smoke["steps"]}
         self.assertEqual(steps["The game runs (offscreen, a new world, 1500 frames)"],
                          {"name": "The game runs (offscreen, a new world, 1500 frames)",
@@ -485,7 +503,7 @@ class UntrustedBuildTests(unittest.TestCase):
         game = yaml.safe_load(self.game)
         nightly_build = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())
         job = game["jobs"]["polytone-windows"]
-        self.assertEqual(job["runs-on"], "windows-latest")
+        self.assertEqual(job["runs-on"], "blacksmith-16vcpu-windows-2025")
         self.assertEqual(job["env"]["RUSTFLAGS"], "-C target-feature=+crt-static")
         self.assertEqual(job["steps"][-1]["run"].strip(),
                          "cargo test --release --locked -p horizon-client-render --lib particles::polytone::tests::")
@@ -748,6 +766,46 @@ class ConcurrencyTests(unittest.TestCase):
                          "${{ inputs.base && format(' on {0}', inputs.base) || '' }}"
                          "${{ inputs.off_main && ' (off main)' || '' }}")
 
+    def test_pr_mod_smoke_uses_public_inputs_without_a_release_job(self):
+        build = yaml.safe_load(self.build)
+        worker = yaml.safe_load((WORKFLOWS / "nightly-mod-compat.yml").read_text())
+        self.assertNotIn("pull_request", build[True])
+        self.assertNotIn("mod_compat_smoke", build[True]["workflow_dispatch"]["inputs"])
+        self.assertEqual(set(worker[True]), {"pull_request", "workflow_dispatch", "workflow_call"})
+        self.assertEqual(worker["permissions"], {"contents": "read"})
+        self.assertEqual(set(worker["jobs"]), {"mod-compatibility"})
+        caller = build["jobs"]["mod-compatibility"]
+        self.assertEqual(caller["uses"], "./.github/workflows/nightly-mod-compat.yml")
+        self.assertNotIn("secrets", caller)
+        job = worker["jobs"]["mod-compatibility"]
+        self.assertTrue(caller["with"]["candidate"])
+        self.assertEqual(worker[True]["workflow_call"]["inputs"]["candidate"]["default"], "")
+        self.assertEqual(job["runs-on"], "${{ inputs.candidate && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-24.04' }}")
+        for step in job["steps"]:
+            if "download-artifact@" in step.get("uses", ""):
+                self.assertEqual(step["if"], "inputs.candidate != '' && !inputs.smoke")
+        self.assertIn("inputs.candidate == ''", job["steps"][-1]["env"]["DRY_RUN"])
+        self.assertIn("--require-built", job["steps"][-1]["run"])
+
+    def test_publishing_waits_for_the_baseline_snapshot_without_waiting_for_mod_builds(self):
+        jobs = yaml.safe_load(self.build)["jobs"]
+
+        def prerequisites(name):
+            needs = jobs[name].get("needs", [])
+            if isinstance(needs, str):
+                needs = [needs]
+            return set(needs).union(*(prerequisites(dep) for dep in needs))
+
+        self.assertIn("mod-baseline", prerequisites("publish"))
+        self.assertIn("mod-baseline", prerequisites("mod-compatibility"))
+        self.assertNotIn("mod-compatibility", prerequisites("publish"))
+        self.assertNotIn("mod-list", prerequisites("publish"))
+        self.assertIn("publish", prerequisites("mod-list"))
+        self.assertIn("mod-list", prerequisites("mod-compatibility"))
+        self.assertIn("needs.pick.outputs.dry_run != 'true'", jobs["mod-list"]["if"])
+        self.assertIn("needs.pick.outputs.dry_run == 'true' || needs.mod-list.outputs.ready == 'true'",
+                      jobs["mod-compatibility"]["if"])
+
     def test_dispatch_finds_its_own_run_not_one_whose_base_names_its_request(self):
         runs = [
             {"displayTitle": "nightly build (real) on 2640-1795140000 (request 2640-1795140000)", "url": "u/base"},
@@ -767,6 +825,44 @@ class ConcurrencyTests(unittest.TestCase):
 
 
 class SdkPairTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix" and BASH, "needs a POSIX bash")
+    def test_surface_comparison_uses_only_complete_layouts_for_the_fresh_predecessor(self):
+        steps = yaml.safe_load((WORKFLOWS / "sdk-publish.yml").read_text())["jobs"]["index"]["steps"]
+        compare = next(step["run"] for step in steps if step.get("id") == "previous")
+        # Feed the comparison two distinct pairs. Record the layout bytes that reach surface-diff.
+        commands = r'''
+            git() { return 1; }  # no previous notes
+            python3() {
+              if [[ "$2" == sdk-previous ]]; then
+                echo "$PREVIOUS"
+              else
+                echo "rebuilt $3" > "$4/base-layouts.json"
+                echo "rebuilt head" > "$4/head-layouts.json"
+              fi
+            }
+            cat > "$RUNNER_TEMP/inputs/horizon-stage" <<'EOF'
+#!/usr/bin/env bash
+while [[ $# -gt 0 && "$1" != --layouts ]]; do shift; done
+[[ $# -ge 3 ]] || exit 1
+cat "$2" "$3" > surface-diff.json
+EOF
+        '''
+        old, new = "a" * 40, "b" * 40
+        for previous, complete in [(old, True), (new, True), (old, False)]:
+            with self.subTest(previous=previous, complete=complete), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp) / "inputs" / old
+                work.mkdir(parents=True)
+                (work / "base-layouts.json").write_text("prepared base\n")
+                if complete:
+                    (work / "head-layouts.json").write_text("prepared head\n")
+                env = dict(os.environ, PREVIOUS=previous, COMMIT="c" * 40, RUNNER_TEMP=tmp, TMPDIR=tmp,
+                           GITHUB_OUTPUT=os.devnull, GITHUB_STEP_SUMMARY=os.devnull)
+                subprocess.run([BASH, "-eo", "pipefail", "-c", commands + compare],
+                               cwd=tmp, env=env, check=True, stdout=subprocess.DEVNULL)
+                expected = ("prepared base\nprepared head\n" if previous == old and complete
+                            else f"rebuilt {previous}\nrebuilt head\n")
+                self.assertEqual((Path(tmp) / "surface-diff.json").read_text(), expected)
+
     def test_packing_matrix_matches_the_required_sdk_legs(self):
         workflow = yaml.safe_load((WORKFLOWS / "prebuilt-game-build.yml").read_text())
         legs = [*workflow["jobs"]["build"]["strategy"]["matrix"]["include"],
@@ -827,6 +923,27 @@ class SdkPairTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 nightly.green_base("horizon-rust/horizon", "")
             automatic.assert_not_called()
+
+    def test_explicit_live_base_requires_both_passes_on_the_resolved_commit_before_building(self):
+        sha = "a" * 40
+        for dry, checks, parity, builds in ((False, False, True, False), (False, True, False, False),
+                                            (False, True, True, True), (True, False, False, True)):
+            with self.subTest(dry=dry, checks=checks, parity=parity), \
+                    patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon", "NIGHTLY_BASE": sha[:12],
+                                         "DRY_RUN": str(dry).lower(), "NIGHTLY_PRS": "", "NIGHTLY_ISSUE": ""}), \
+                    mock.patch.object(nightly, "git", return_value=""), \
+                    mock.patch.object(nightly, "green_base", return_value=nightly.Ref("main", sha, T)), \
+                    mock.patch.object(nightly.train, "passed_on",
+                                      side_effect=lambda name, s: checks and name == "checks" and s == sha), \
+                    mock.patch.object(nightly.train.parity_gate(), "passed", side_effect=lambda s: parity and s == sha), \
+                    mock.patch.object(nightly, "build_set") as build:
+                if builds:
+                    nightly.pick(force=True)
+                    self.assertEqual(build.call_args.args[0].sha, sha)
+                else:
+                    with self.assertRaises(SystemExit):
+                        nightly.pick(force=True)
+                    build.assert_not_called()
 
     def test_a_final_source_that_is_not_mains_commit_stops_before_pushing(self):
         with patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
@@ -1189,6 +1306,62 @@ class PrebuiltGameSecretsTests(unittest.TestCase):
         self.assertNotIn("secrets", jobs["build"])
 
 
+class SdkPublicationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix" and BASH, "needs a POSIX bash")
+    def test_an_older_authorized_build_uses_the_workflow_revision_for_its_notes(self):
+        step = yaml.safe_load((WORKFLOWS / "sdk-publish.yml").read_text())["jobs"]["publish"]["steps"][-1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone, shas = repository(root)
+            commit = shas["main"]
+            origin = root / "origin"
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                   "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+            def git(*args, text=""):
+                return subprocess.run(["git", "--git-dir", origin, *args], input=text, text=True, env=env,
+                                      capture_output=True, check=True).stdout.strip()
+
+            # Only the later workflow revision has the formatter. Leave the build checkout at the old SHA.
+            script = git("hash-object", "-w", str(WORKFLOWS.parents[1] / "tools/prebuilt_game.py"))
+            tools = git("mktree", text=f"100644 blob {script}\tprebuilt_game.py\n")
+            tree = git("mktree", text=f"040000 tree {tools}\ttools\n")
+            workflow = git("commit-tree", tree, "-p", commit, "-m", "add release notes")
+            git("update-ref", "refs/heads/main", workflow)
+            (clone / "tools").mkdir()
+            (clone / "tools/prebuilt_game.py").write_text(
+                "import os, subprocess, sys\n"
+                "assert sys.argv[1:] == ['authorize', os.environ['COMMIT']]\n"
+                "assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == sys.argv[2]\n"
+                "open('authorized', 'w').close()\n")
+            (clone / "dist").mkdir()
+            (clone / "dist/sdk.json").write_text(json.dumps({
+                "build": {"commit": commit}, "surface": {"previous": "b" * 40,
+                    "notes": [{"ids": ["hook:x"], "why": "Changed", "migrate": "Use the new form."}]}}))
+            env.update(COMMIT=commit, TAG=f"sdk-{commit}", GH_REPO="local/test", GH_TOKEN="", RUNNER_TEMP=tmp,
+                       WORKFLOW_SHA={"${{ github.workflow_sha }}": workflow}[step["env"]["WORKFLOW_SHA"]])
+            # Replace only the external release service. Read the actual file passed to release creation.
+            service = r'''
+gh() {
+  if [[ "$1" == api ]]; then echo "HTTP 404" >&2; return 1; fi
+  [[ -f authorized && "$1 $2 $3" == "release create $TAG" ]] || return 1
+  while (($#)); do
+    case "$1" in
+      --target) [[ "$2" == "$COMMIT" ]] || return 1; target=yes ;;
+      --notes-file) cat "$2" > published ;;
+    esac
+    shift
+  done
+  [[ "$target" == yes ]]
+}
+'''
+            subprocess.run([BASH, "-euo", "pipefail", "-c", service + step["run"]], env=env, cwd=clone,
+                           check=True)
+            notes = (clone / "published").read_text()
+            self.assertIn(f"signed for sdk-{commit}", notes)
+            self.assertIn("Migrate: Use the new form.", notes)
+
+
 class PrebuiltGameBaseTests(unittest.TestCase):
     """prebuilt-game.yml's commit gets the Nightly's base rule (nightly.py base): on main, or in a dry run with
     `off_main` only, a commit a dry-run/* branch holds. Runs the source job's own `rule` and `source` steps, in order
@@ -1344,15 +1517,16 @@ class PrebuiltGameBaseTests(unittest.TestCase):
 
 class PrebuiltGameCacheTests(unittest.TestCase):
     """Nothing on the prebuilt route saves a cache: a dry run's commit need not be on main, and its build scripts run
-    in jobs whose cache scope is main's when it is dispatched from main. Only these actions, on GitHub's own
-    runners or the Blacksmith Ubuntu 22.04 image (no sticky disks, no machine-wide compiler cache), with no cache
+    in jobs whose cache scope is main's when it is dispatched from main. Only these actions, on GitHub's or
+    Blacksmith's disposable images (no sticky disks, no machine-wide compiler cache), with no cache
     input; no compiler cache wrapper. This reads the workflow files only: a script a step calls
     (tools/prebuilt_game.py, cargo build scripts) could still reach a cache by itself, and nothing here sees that."""
 
     ROUTE = ("prebuilt-game.yml", "prebuilt-game-build.yml", "sdk-publish.yml")
     ACTIONS = {"actions/checkout", "actions/setup-python", "actions/upload-artifact", "actions/download-artifact",
                "dtolnay/rust-toolchain"}
-    HOSTED = {"ubuntu-latest", "windows-latest", "macos-15", "macos-15-intel", "blacksmith-16vcpu-ubuntu-2204"}
+    HOSTED = {"ubuntu-latest", "blacksmith-16vcpu-windows-2025",
+              "blacksmith-12vcpu-macos-15", "blacksmith-16vcpu-ubuntu-2204"}
     WORDS = ("sccache", "RUSTC_WRAPPER", "runner-env.sh", "compiler-cache.sh", "stickydisk", "rust-cache")
 
     def test_intel_mac_sdk_uses_a_matching_compiler_host(self):
@@ -1360,14 +1534,17 @@ class PrebuiltGameCacheTests(unittest.TestCase):
         build, intel = workflow["jobs"]["build"], workflow["jobs"]["intel"]
         legs = build["strategy"]["matrix"]["include"]
         self.assertEqual(len(legs), 4)
+        by_name = {leg["name"]: leg for leg in legs}
+        self.assertEqual(by_name["macos"]["os"], "blacksmith-12vcpu-macos-15")
+        self.assertEqual(by_name["windows"]["os"], "blacksmith-16vcpu-windows-2025")
         server = workflow["jobs"]["windows-server"]
         self.assertEqual(server["strategy"]["matrix"]["include"], [
-            {"name": "windows-server", "os": "windows-latest",
+            {"name": "windows-server", "os": "blacksmith-16vcpu-windows-2025",
              "target": "x86_64-pc-windows-gnu", "server": True}])
         self.assertEqual(server["steps"], build["steps"])
         self.assertEqual(server["if"], build["if"] + " && needs.fresh.outputs.windows_server == 'true'")
         self.assertEqual(intel["strategy"]["matrix"]["include"], [
-            {"name": "macos-x64", "os": "macos-15-intel", "target": "x86_64-apple-darwin"}])
+            {"name": "macos-x64", "os": "blacksmith-12vcpu-macos-15", "target": "x86_64-apple-darwin", "server": False}])
         self.assertEqual(intel["steps"], build["steps"])
         self.assertEqual((build["timeout-minutes"], intel["timeout-minutes"]), (120, 240))
         self.assertEqual(intel["if"], build["if"] + " && needs.fresh.outputs.intel == 'true'")
@@ -1396,7 +1573,19 @@ class PrebuiltGameCacheTests(unittest.TestCase):
                 runs_on = job["runs-on"]
                 if runs_on == "${{ matrix.os }}":
                     runs_on = {entry["os"] for entry in job["strategy"]["matrix"]["include"]}
-                self.assertLessEqual(set([runs_on] if isinstance(runs_on, str) else runs_on), self.HOSTED, where)
+                if name == "prebuilt-game-build.yml" and job_name == "inputs":
+                    self.assertEqual(runs_on, "blacksmith-8vcpu-ubuntu-2404")
+                    self.assertEqual(job["permissions"], {"contents": "read"})
+                    self.assertNotIn("secrets.", str(job))
+                elif name == "sdk-publish.yml":
+                    if job_name == "index":
+                        self.assertEqual(runs_on, "blacksmith-16vcpu-ubuntu-2404")
+                        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "issues": "read"})
+                        self.assertNotIn("secrets.", str(job))
+                    else:
+                        self.assertEqual(runs_on, "ubuntu-latest", where)
+                else:
+                    self.assertLessEqual(set([runs_on] if isinstance(runs_on, str) else runs_on), self.HOSTED, where)
                 self.assertFalse(any(word in str(job.get("env", {})) for word in self.WORDS), where)
                 for step in job["steps"]:
                     if "uses" in step:

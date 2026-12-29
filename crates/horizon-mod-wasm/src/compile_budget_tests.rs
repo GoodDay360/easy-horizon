@@ -68,7 +68,7 @@ fn actual_child_timeout_then_same_module_succeeds_and_is_cached() {
     );
     crate::test_stack::on_guest_stack(|| {
         let mut store = wasmtime::Store::new(&engine, ());
-        store.set_fuel(crate::runtime::LOAD_FUEL_BUDGET).unwrap();
+        store.set_epoch_deadline(u64::MAX / 2);
         let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
         assert_eq!(
             instance
@@ -145,12 +145,11 @@ fn installed_settings_refusal_worker() {
     let (loaded, _) = crate::load_installed(&launch, &player, &[], &[], &[]);
     let expected =
         crate::Refusal::CompileSetting(crate::compile_budget::SettingError::InvalidValue(value));
-    assert!(loaded.mods.is_empty());
     assert_eq!(loaded.refused, [("example".to_owned(), expected.clone())]);
     loaded.report(&[]);
-    loaded.publish();
+    assert!(loaded.publish().is_empty());
     // These are the public registry consumed by the Mods page and startup content exclusion.
-    assert_eq!(crate::refused(), loaded.refused);
+    assert_eq!(crate::refused(), [("example".to_owned(), expected.clone())]);
     assert_eq!(crate::refusal("example"), Some(expected));
     assert_eq!(crate::refusal("unrelated"), None);
 }

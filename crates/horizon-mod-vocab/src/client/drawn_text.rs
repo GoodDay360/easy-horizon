@@ -23,4 +23,17 @@ pub enum DrawnTextKind {
     SidebarScore,
     /// The text of a text display entity, before it is wrapped.
     TextDisplay,
+    /// The action bar, whether the server sent it as action bar text or as a system message
+    /// for the action bar.
+    #[wire(since = 8)]
+    ActionBar,
+    /// The title in the middle of the screen. An empty title still shows its subtitle.
+    #[wire(since = 8)]
+    Title,
+    /// The subtitle under a title. It draws only while a title does.
+    #[wire(since = 8)]
+    Subtitle,
+    /// A boss bar's name, above the bar.
+    #[wire(since = 8)]
+    BossBarName,
 }

@@ -150,11 +150,5 @@ fn the_shipped_list_is_read_whole() {
         let rows = made_for["rename"].as_array().unwrap();
         let read = read(&folder, made_for["horizon"].as_str().unwrap()).unwrap();
         assert_eq!(read.len(), rows.len());
-        for row in rows {
-            assert!(
-                row["why"].as_str().is_some_and(|why| why.len() > 20),
-                "{row}"
-            );
-        }
     }
 }

@@ -151,6 +151,19 @@ unsafe fn load_glow(
     (gl, multi_draw)
 }
 
+/// Horizon patch: desktop GL core versions to ask for, newest first.
+#[cfg(not(webgl))]
+const GL_VERSIONS: [(i32, i32); 8] = [
+    (4, 6),
+    (4, 5),
+    (4, 4),
+    (4, 3),
+    (4, 2),
+    (4, 1),
+    (4, 0),
+    (3, 3),
+];
+
 #[derive(Clone, Debug)]
 pub struct Api;
 
@@ -374,6 +387,7 @@ impl fmt::Debug for AdapterShared {
 #[derive(Debug)]
 pub struct Adapter {
     shared: Arc<AdapterShared>,
+    core_multi_draw: bool,
 }
 
 #[derive(Debug)]
@@ -427,6 +441,8 @@ impl Drop for Queue {
 #[derive(Clone, Debug)]
 pub struct Buffer {
     raw: Option<glow::Buffer>,
+    #[cfg(all(windows, not(webgl), not(windows_angle)))]
+    persistent_upload: Option<wgl::PersistentUpload>,
     target: BindTarget,
     /// Flags to use within calls to [`Device::map_buffer`](crate::Device::map_buffer).
     map_flags: u32,

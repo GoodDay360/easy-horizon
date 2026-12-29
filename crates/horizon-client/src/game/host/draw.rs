@@ -84,6 +84,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_triangles(&mut *self.surface, triangles, translation)
     }
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        let translation = self.translation();
+        self.game
+            .native_sprite_triangles(&mut *self.surface, name, triangles, translation)
+    }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
         self.game
@@ -522,6 +527,13 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     }
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
+    }
+    fn shade_hand(
+        &mut self,
+        pipeline: RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        self.game
+            .native_draw_shade_hand(&mut *self.surface, pipeline)
     }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.game

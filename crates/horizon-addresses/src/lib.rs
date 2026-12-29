@@ -66,6 +66,9 @@ pub const GITLAB_REPO_PREFIX: &str = "https://gitlab.com/horizon-rust/horizon/-/
 /// [`GITLAB_REPO_PREFIX`] links move to.
 pub const GITHUB_REPO_PREFIX: &str = "https://github.com/horizon-rust/horizon/";
 
+/// Raw repository files, followed by the commit and source path.
+pub const GITHUB_RAW_REPO_PREFIX: &str = "https://raw.githubusercontent.com/horizon-rust/horizon/";
+
 /// Modpack file hosts, including GitHub's release redirects and the loader's Maven repository.
 /// The launcher and porting CLI pass this policy to the platform's checked downloader.
 pub const MODPACK_DOWNLOAD_HOSTS: &[&str] = &[
@@ -85,6 +88,11 @@ pub const COSMETICS_API: &str = "https://cosmetics2.playhorizon.dev";
 /// The telemetry ingest server (`crates/horizon-telemetry-server`): opt-in telemetry, the
 /// "I'm playing" ping, benchmark uploads (`HORIZON_TELEMETRY_URL` overrides it).
 pub const TELEMETRY: &str = "https://telemetry.playhorizon.dev";
+
+/// Where the launcher reads "N playing now" (`GET /v1/live`, nothing else is served there). The
+/// telemetry server's count under a name of its own, so showing a number isn't taken for sending
+/// telemetry (`HORIZON_TELEMETRY_URL` overrides it too).
+pub const PLAYER_COUNT: &str = "https://players.playhorizon.dev";
 
 /// The performance viewer page a saved capture opens in (`HORIZON_PERF_VIEWER` overrides it).
 pub const PERF_VIEWER: &str = "https://playhorizon.dev/perf";
@@ -127,14 +135,6 @@ pub const HORIZON_MIXINS_SOURCE: &str =
 /// easy-horizon: the GitHub repository easy-horizon's launcher releases (`launcher@X.Y.Z`, signed
 /// with its own key) come from; this launcher updates itself only from there.
 pub const EASY_REPO: &str = "GoodDay360/easy-horizon";
-
-/// easy-horizon: where upstream serves its builds now, `<base>/<tag>/<file>` (its GitHub
-/// organization is gone). Every file is still checked against upstream's signing keys.
-pub const UPSTREAM_DOWNLOADS: &str = "https://dl.playhorizon.dev";
-
-/// easy-horizon: published computed tables for `horizon-server`'s Java-free game-file setup.
-pub const SERVER_FACTS: &str =
-    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/facts/server-facts.json";
 
 /// Where the fork publishes each game build's mod SDK (`sdk-<build id>`) and the game releases
 /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`

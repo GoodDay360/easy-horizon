@@ -5,7 +5,7 @@
 //! against the prebuilt game and the mods, and the generated `main` installs each copy through
 //! its point's replacement slot. What can't take this route is refused by name; nothing here
 //! falls back to compiling the game.
-use super::{api, prebuilt::Identity, Bundle};
+use super::{api, prebuilt::Identity, Bundle, Step};
 use crate::i18n::trf;
 use crate::rust_toolchain::Toolchain;
 use horizon_platform::mod_build::api_gen;
@@ -162,8 +162,11 @@ pub(super) fn build(
     sdk: &Identity,
     rustc: impl Fn(&str) -> std::process::Command,
     verbose: bool,
-) -> Result<Option<Patch>, String> {
-    let Some(prepared) = prepare(rust, game, out, projects, sdk, verbose)? else {
+    progress: &dyn Fn(Step),
+) -> Result<Option<Patch>, super::Stopped> {
+    let Some(prepared) = prepare(rust, game, out, projects, sdk, verbose, progress)
+        .map_err(super::Stopped::preparing_patch)?
+    else {
         return Ok(None);
     };
     // The patched crates, against the prebuilt game and the mods.
@@ -391,7 +394,10 @@ fn loop_slots(game: &Path, bundles: &[&Bundle]) -> Result<Vec<api_gen::patch::Lo
 /// The game build's function index (`functions.json`), from its SDK at `game`: where each function
 /// a row may target is in the source, and whether it can be copied. With no index for this build
 /// nothing is copied: the source is never walked instead.
-fn function_index(game: &Path, commit: &str) -> Result<api_gen::functions::FunctionIndex, String> {
+pub(super) fn function_index(
+    game: &Path,
+    commit: &str,
+) -> Result<api_gen::functions::FunctionIndex, String> {
     use api_gen::functions::FILE;
     let path = game.join(FILE);
     let text = fs::read_to_string(&path).map_err(|e| {
@@ -469,6 +475,7 @@ pub(super) fn prepare<'a>(
     projects: &[api::Project<'a>],
     sdk: &Identity,
     verbose: bool,
+    progress: &dyn Fn(Step),
 ) -> Result<Option<Prepared<'a>>, String> {
     let bundles: Vec<&Bundle> = projects
         .iter()
@@ -507,9 +514,10 @@ pub(super) fn prepare<'a>(
     let tool = if rows.is_empty() {
         None
     } else {
-        Some(super::mixins_patch::tool(rust, &|_| {}, verbose)?)
+        Some(super::mixins_patch::tool(rust, &progress, verbose)?)
     };
-    let source = super::source_until(sdk.commit(), &super::check_cancelled)?;
+    let source = super::source_until(sdk.commit(), &super::check_cancelled, progress)?;
+    progress(Step::Mixins);
     let started = std::time::Instant::now();
     let index = function_index(game, sdk.commit())?;
     check_overwrite_fingerprints(&bundles, &index)?;
@@ -644,6 +652,8 @@ pub(super) fn prepare<'a>(
         workspace.clone()
     };
     let applied = started.elapsed();
+    // What is left is compiling again.
+    progress(Step::PrebuiltMods(None));
     if loop_count > 0 {
         super::append_log(&trf(
             "Published loops: {loops} filled by {slots} mod slots",

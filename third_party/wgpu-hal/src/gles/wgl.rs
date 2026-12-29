@@ -33,6 +33,19 @@ use windows::{
 
 /// The amount of time to wait while trying to obtain a lock to the adapter context
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 1;
+const CONTEXT_RELEASE_BEHAVIOR_ARB: c_int = 0x2097;
+const CONTEXT_RELEASE_BEHAVIOR_NONE_ARB: c_int = 0;
+
+/// A coherent, persistently mapped upload buffer. The GL allocation owns
+/// the pointer until deletion. Only a HAL map grants access to the bytes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PersistentUpload(pub(super) ptr::NonNull<u8>);
+
+// SAFETY: the address is independent of the thread holding the WGL context.
+// The HAL mapping contract orders CPU writes after the previous submission
+// has completed and forbids concurrent use of the mapped range.
+unsafe impl Send for PersistentUpload {}
+unsafe impl Sync for PersistentUpload {}
 
 /// A wrapper around a `[`glow::Context`]` and the required WGL context that uses locking to
 /// guarantee exclusive access when shared with multiple threads.
@@ -537,18 +550,19 @@ impl crate::Instance for Instance {
             // answer: some drivers (e.g. the Parallels WDDM driver) then return a 2.1 context,
             // which is below the 3.3 we need. Take the newest core version the driver grants,
             // and only fall back to the version-less request if it grants none of them.
-            const VERSIONS: [(c_int, c_int); 8] = [
-                (4, 6),
-                (4, 5),
-                (4, 4),
-                (4, 3),
-                (4, 2),
-                (4, 1),
-                (4, 0),
-                (3, 3),
-            ];
-            let versioned = VERSIONS.iter().find_map(|&(major, minor)| {
-                let attributes = [
+            // Horizon patch: the context is released after every use, and by default each
+            // release flushes. There is one context, so its commands stay in order, and
+            // submit and present flush on their own.
+            let release: &[c_int] = if extensions.contains("WGL_ARB_context_flush_control") {
+                &[
+                    CONTEXT_RELEASE_BEHAVIOR_ARB,
+                    CONTEXT_RELEASE_BEHAVIOR_NONE_ARB,
+                ]
+            } else {
+                &[]
+            };
+            let versioned = super::GL_VERSIONS.iter().find_map(|&(major, minor)| {
+                let mut attributes = vec![
                     CONTEXT_MAJOR_VERSION_ARB as c_int,
                     major,
                     CONTEXT_MINOR_VERSION_ARB as c_int,
@@ -557,21 +571,23 @@ impl crate::Instance for Instance {
                     CONTEXT_CORE_PROFILE_BIT_ARB as c_int,
                     CONTEXT_FLAGS_ARB as c_int,
                     flags,
-                    0, // End of list
                 ];
+                attributes.extend_from_slice(release);
+                attributes.push(0); // End of list
                 let context = unsafe {
                     extra.CreateContextAttribsARB(dc.0, ptr::null(), attributes.as_ptr())
                 };
                 (!context.is_null()).then_some(context)
             });
             let context = versioned.unwrap_or_else(|| {
-                let attributes = [
+                let mut attributes = vec![
                     CONTEXT_PROFILE_MASK_ARB as c_int,
                     CONTEXT_CORE_PROFILE_BIT_ARB as c_int,
                     CONTEXT_FLAGS_ARB as c_int,
                     flags,
-                    0, // End of list
                 ];
+                attributes.extend_from_slice(release);
+                attributes.push(0); // End of list
                 unsafe { extra.CreateContextAttribsARB(dc.0, ptr::null(), attributes.as_ptr()) }
             });
             if context.is_null() {

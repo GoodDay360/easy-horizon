@@ -131,10 +131,10 @@ To draw an entity of any type in a screen, through its renderer, see [entities i
 ## Hiding an entity, or drawing beside it
 
 To leave the game's drawing alone and only hide an entity or add to it, listen to the pair of hooks around it
-instead of registering a renderer. Mobs and players have `render_living_pre` and `render_living_post`.
+instead of registering a renderer. Mobs, players and armour stands have `render_living_pre` and `render_living_post`.
 Everything that isn't living (dropped items, experience orbs, projectiles, boats, minecarts, item frames,
 paintings, displays, falling blocks, lightning bolts, leash knots, a mod's own general entity types and the rest) has
-`render_non_living_pre` and `render_non_living_post`. Armour stands and the ender dragon have neither pair yet. Area
+`render_non_living_pre` and `render_non_living_post`. The ender dragon has neither pair yet. Area
 effect clouds, interactions and markers draw nothing, so they aren't asked about.
 
 ```rust,ignore

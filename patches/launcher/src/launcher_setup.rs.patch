@@ -1,16 +1,16 @@
 diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index 633e7d7e66..acf51f2c1c 100644
+index 9824e9118d..b09e7da6d3 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -270,6 +270,11 @@ impl Launcher {
-                     .map(|err| tr(&err).to_string())
+@@ -275,6 +275,11 @@ impl Launcher {
              }),
              cert_focus: cx.focus_handle(),
+             settings_baseline,
 +            offline_input: line_edit::LineEdit::new(String::new(), 16, 20),
 +            offline_focused: false,
 +            offline_focus: cx.focus_handle(),
 +            offline_error: None,
 +            cloudflare: cloudflare_tunnel_page::CloudflareTunnelUi::new(cx),
              settings,
-             settings_save_error: migration_error,
+             settings_save_error: migration_error.or(consent_error),
              links: backend::Links::default(),

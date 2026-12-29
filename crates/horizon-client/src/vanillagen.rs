@@ -29,6 +29,7 @@ use {
         },
     },
 };
+pub mod ahead;
 mod lod;
 mod structure_mobs;
 use lod::VanillaLodSampler;
@@ -80,9 +81,6 @@ pub struct VanillaTerrain {
     /// Held by an exploration map's search from its skip check to the reference it adds: two regions that make a
     /// map at once never point both at the same start (`getMaxReferences` is one).
     map_search: std::sync::Mutex<()>,
-    /// The world preset the terrain was generated with (`minecraft:normal`
-    /// unless a saved world says otherwise); far decoration uses it too.
-    preset: String,
     dimension: String,
     /// When the last proto chunk was generated, in milliseconds since
     /// `created`: the ring search waits for a pause in generation.
@@ -97,6 +95,8 @@ pub struct VanillaTerrain {
     /// The last generator built for another seed by [`generate_scratch`](Self::generate_scratch),
     /// so a command that asks chunk after chunk builds the pipeline once.
     scratch_generator: std::sync::Mutex<Option<(i64, OverworldGenerator)>>,
+    /// A new world's first chunks, made while the server started.
+    ahead: Option<Arc<ahead::Ahead>>,
 }
 
 /// One 16-high section of a chunk generated on the side by [`VanillaTerrain::generate_scratch`].
@@ -300,13 +300,27 @@ impl VanillaTerrain {
         regions: Option<Arc<RegionLayout>>,
     ) -> crate::Result<Self> {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
+        if let Some(ahead) = ahead::take(
+            &data,
+            seed,
+            preset,
+            dimension,
+            structures,
+            saved_stem,
+            regions.is_some(),
+        ) {
+            let mut terrain =
+                Self::assemble(resources, ahead.generator().clone(), seed, dimension)?;
+            terrain.ahead = Some(ahead);
+            return Ok(terrain);
+        }
         // Its decoration too, the first time a biome source asks for it.
         let generator = crate::spans::startup::time("worldgen.generator", || {
             OverworldGenerator::for_world_with_settings(
                 data, seed, preset, dimension, structures, saved_stem, regions,
             )
         })?;
-        Self::assemble(resources, generator, seed, preset, dimension)
+        Self::assemble(resources, generator, seed, dimension)
     }
     /// A superflat overworld of dimension type `level_type` with the structures its settings allow
     /// (`FlatLevelSource`: its layers, `structure_overrides` and the fixed biome).
@@ -320,13 +334,7 @@ impl VanillaTerrain {
     ) -> crate::Result<Self> {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
         let generator = OverworldGenerator::flat(data, seed, flat, structures, level_type)?;
-        let mut terrain = Self::assemble(
-            resources,
-            generator,
-            seed,
-            "minecraft:normal",
-            "minecraft:overworld",
-        )?;
+        let mut terrain = Self::assemble(resources, generator, seed, "minecraft:overworld")?;
         terrain.flat = true;
         Ok(terrain)
     }
@@ -345,8 +353,7 @@ impl VanillaTerrain {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
         let generator =
             OverworldGenerator::for_mod(data, seed, dimension, stem, generator, structures)?;
-        let mut terrain =
-            Self::assemble(resources, generator, seed, "minecraft:normal", dimension)?;
+        let mut terrain = Self::assemble(resources, generator, seed, dimension)?;
         terrain.mod_terrain = true;
         Ok(terrain)
     }
@@ -481,7 +488,6 @@ impl VanillaTerrain {
         resources: TerrainResources<'_>,
         generator: OverworldGenerator,
         seed: i64,
-        preset: &str,
         dimension: &str,
     ) -> crate::Result<Self> {
         let flat = generator.is_flat();
@@ -569,7 +575,6 @@ impl VanillaTerrain {
             map_search: Default::default(),
             reference_file: Default::default(),
             saved_references: Default::default(),
-            preset: preset.to_owned(),
             dimension: dimension.to_owned(),
             last_proto: std::sync::atomic::AtomicU64::new(0),
             created: std::time::Instant::now(),
@@ -577,6 +582,7 @@ impl VanillaTerrain {
             mod_terrain: false,
             alias: Default::default(),
             scratch_generator: Default::default(),
+            ahead: None,
         })
     }
     /// The column the dimension's chunks hold (its build range's).
@@ -1016,14 +1022,24 @@ impl VanillaTerrain {
     }
     /// NoiseBasedChunkGenerator.getOrigin: where the world spawn search starts.
     pub fn origin(&self) -> crate::Result<ChunkPos> {
+        if let Some(origin) = self.ahead.as_ref().and_then(|ahead| ahead.origin()) {
+            return Ok(origin);
+        }
         Ok(self.generator.origin()?)
     }
     /// Concentric ring positions of a structure set (strongholds), searched
-    /// for now if no chunk needed them yet.
+    /// for now if no chunk needed them yet. The game itself asks for the nearest one only.
     pub fn ring_positions(&self, set: &str) -> Option<Vec<ChunkPos>> {
         let mut worker = self.query.lock().unwrap_or_else(|e| e.into_inner());
         let worker = worker.get_or_insert_with(|| self.generator.worker());
         worker.ring_positions(set)
+    }
+    /// The concentric ring position of a structure set (strongholds) nearest to block `at`
+    /// (x, z), searched for now if it isn't known yet.
+    pub fn nearest_ring_position(&self, set: &str, at: [i32; 2]) -> Option<ChunkPos> {
+        let mut worker = self.query.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = worker.get_or_insert_with(|| self.generator.worker());
+        worker.nearest_ring_position(set, at)
     }
     /// Searches the concentric rings on a thread of their own, as vanilla's
     /// background executor does, once generation pauses for two seconds
@@ -1121,20 +1137,18 @@ pub fn shared_data_from(
     source: &horizon_assets::resource_source::ResourceSource,
 ) -> crate::Result<Arc<GeneratorData>> {
     let mut resolved = overrides.clone();
-    {
-        for name in source.list_under("data", &["structure"]) {
-            if let Some((namespace, path)) = name
-                .strip_prefix("data/")
-                .and_then(|rest| rest.split_once("/structure/"))
-                .and_then(|(ns, path)| Some((ns, path.strip_suffix(".nbt")?)))
-            {
-                let id = format!("{namespace}:{path}");
-                if !resolved.templates().contains_key(&id) {
-                    resolved.set_template(
-                        id,
-                        horizon_assets::resource_source::Resource::file(source.clone(), name),
-                    );
-                }
+    for name in source.list_under("data", &["structure"]) {
+        if let Some((namespace, path)) = name
+            .strip_prefix("data/")
+            .and_then(|rest| rest.strip_suffix(".nbt"))
+            .and_then(|rest| rest.split_once("/structure/"))
+        {
+            let id = format!("{namespace}:{path}");
+            if !resolved.templates().contains_key(&id) {
+                resolved.set_template(
+                    id,
+                    horizon_assets::resource_source::Resource::file(source.clone(), name),
+                );
             }
         }
     }
@@ -1183,6 +1197,11 @@ impl VanillaTerrain {
     /// Give the generator its level's chunk alias: only stored chunks own structure starts, and a
     /// region across an aliased edge decorates with its neighbours at their aliases.
     pub fn set_alias(&self, alias: horizon_core::chunk_alias::LevelAlias) {
+        if alias.is_some()
+            && let Some(ahead) = &self.ahead
+        {
+            ahead.end();
+        }
         *self.alias.write().unwrap_or_else(|e| e.into_inner()) = alias;
     }
     fn alias(&self) -> horizon_core::chunk_alias::LevelAlias {
@@ -1264,13 +1283,23 @@ impl ChunkGenerator for VanillaTerrain {
         worker.release();
     }
     fn all_idle(&self) {
+        if let Some(ahead) = &self.ahead {
+            ahead.all_idle();
+        }
         self.generator.release_caches();
     }
     fn forget_kept_starts(&self) {
+        if let Some(ahead) = &self.ahead {
+            // Nobody came for them.
+            ahead.end();
+        }
         self.generator.forget_structure_starts();
     }
     fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
         self.generator.forget_structure_starts_of(which);
+    }
+    fn forget_samples_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        self.generator.forget_samples_of(which);
     }
     fn lod_surface(
         &self,
@@ -1305,7 +1334,15 @@ impl ChunkGenerator for VanillaTerrain {
             self.elapsed_ms().max(1),
             std::sync::atomic::Ordering::Relaxed,
         );
-        match worker.generate_proto(ChunkPos::new(x, z)) {
+        let ahead = self.ahead.as_ref().and_then(|ahead| {
+            ahead.end_if_old();
+            ahead.take((x, z))
+        });
+        let made = match ahead {
+            Some(chunk) => Ok(*chunk),
+            None => worker.generate_proto(ChunkPos::new(x, z)),
+        };
+        match made {
             Ok(mut chunk) => {
                 // A mod's shape goes on the terrain before anything reads it (far terrain samples
                 // proto chunks) or decorates it; `finish` lays it again over what features wrote.
@@ -1694,12 +1731,23 @@ impl ChunkGenerator for VanillaTerrain {
             chunk.terrain.min_y().max(column.min_y()),
             (chunk.terrain.min_y() + chunk.terrain.height()).min(column.max_y()),
         );
-        for y in lo..hi {
-            for z in 0..16 {
-                for x in 0..16 {
-                    let state = column.block(x, y, z);
-                    if chunk.block(bx + x, y, bz + z) != state {
-                        let _ = chunk.terrain.set_block_raw(bx + x, y, bz + z, state);
+        let mut states = [0u32; 4096];
+        for (section, bottom) in column.sections.iter().zip((column.min_y()..).step_by(16)) {
+            let whole = bottom >= lo && bottom + 16 <= hi;
+            if whole {
+                section.unpack(&mut states);
+                if chunk.terrain.fill_air_section(bottom, &states) {
+                    continue;
+                }
+            }
+            // Over generated terrain, or a section the level only covers in part.
+            for y in bottom.max(lo)..(bottom + 16).min(hi) {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let state = column.block(x, y, z);
+                        if chunk.block(bx + x, y, bz + z) != state {
+                            let _ = chunk.terrain.set_block_raw(bx + x, y, bz + z, state);
+                        }
                     }
                 }
             }
@@ -1847,6 +1895,8 @@ mod default_block_entity_tests {
     }
 }
 
+#[cfg(test)]
+mod ahead_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

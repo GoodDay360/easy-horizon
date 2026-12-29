@@ -23,7 +23,8 @@ deletes it), or with `tools/vanilla_world_check.py` for vanilla's.
 A non-overworld --dimension is read only from its own dimensions/minecraft/<dimension>/region folder;
 if that folder is missing the comparison fails instead of silently falling back to the overworld.
 An empty comparison domain (no chunks/biomes/terrain actually compared) also fails, as does a
-pair of biome sections with different known resolutions.
+pair of biome sections with different known resolutions, or a section of a chunk both saved as full
+that has biomes in only one of the worlds.
 
 Exit status 1 when the spawn, a biome or a structure start differs, or stone, deepslate or water
 overlap under 99%, the requested dimension is missing, or the comparison domain is empty.
@@ -265,11 +266,15 @@ def share(v):
 
 
 def compare_biomes(a, b):
-    chunks = same = cells = wrong = mixed = 0
+    chunks = same = cells = wrong = mixed = missing = 0
     for key in sorted(set(a) & set(b)):
         if chunk_status(a[key]) in NO_BIOMES or chunk_status(b[key]) in NO_BIOMES:
             continue
         ba, bb = biomes(a[key]), biomes(b[key])
+        # A full chunk has biomes in every section; an unfinished one may still hold only noise_biomes.
+        full = chunk_status(a[key]) == 'minecraft:full' == chunk_status(b[key])
+        chunk_missing = len(ba.keys() ^ bb.keys()) if full else 0
+        missing += chunk_missing
         if not ba or not bb:
             continue
         chunks += 1
@@ -291,8 +296,8 @@ def compare_biomes(a, b):
             chunk_wrong += sum(x != z for x, z in zip(left, right))
         wrong += chunk_wrong
         mixed += chunk_mixed
-        same += chunk_wrong == 0 and chunk_mixed == 0
-    return chunks, same, cells, wrong, mixed
+        same += chunk_wrong == 0 and chunk_mixed == 0 and chunk_missing == 0
+    return chunks, same, cells, wrong, mixed, missing
 
 
 def compare_structures(a, b):
@@ -328,6 +333,9 @@ def main():
     if info['A'][2] != info['B'][2]:
         print('MISMATCH: the spawn dimension differs between A and B')
         ok = False
+    if 'C' in info and (info['A'][0] is None or info['A'][0] != info['C'][0]):
+        print('WARNING: ignoring --noise because A and C must have the same known seed')
+        del worlds['C']
     folders = {k: region_folder(w, args.dimension) for k, w in worlds.items()}
     missing = [k for k, folder in folders.items() if folder is None]
     if missing:
@@ -353,12 +361,14 @@ def main():
             print('MISMATCH: %s overlaps %.1f%%, under %.0f%%' % (w, 100 * s, 100 * TERRAIN_FLOOR))
             ok = False
 
-    n, same, cells, wrong, mixed = compare_biomes(chunks['A'], chunks['B'])
+    n, same, cells, wrong, mixed, missing = compare_biomes(chunks['A'], chunks['B'])
     print()
     print('Biomes: %d chunks with biomes in both, %d identical, %d of %d cells differ' % (n, same, wrong, cells))
     if mixed:
         print(f'MISMATCH: biome resolution differs in {mixed} common sections (quart and per-block)')
-    if wrong or mixed:
+    if missing:
+        print(f'MISMATCH: {missing} sections of the full chunks have biomes in only one world')
+    if wrong or mixed or missing:
         ok = False
     sa, sb = compare_structures(chunks['A'], chunks['B'])
     print('Structure starts in the common chunks: A %d, B %d, in both %d' % (len(sa), len(sb), len(sa & sb)))

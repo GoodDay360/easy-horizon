@@ -45,8 +45,6 @@ pub fn start(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     config::Config::load(dir)?;
-    // easy-horizon: prepare missing game files here so the first start shows its progress.
-    crate::auto_resources::ensure(dir)?;
     // Left by a supervisor that was killed: the new one writes its own.
     let endpoint = dir.join(".horizon/api.json");
     let _ = std::fs::remove_file(&endpoint);
@@ -130,7 +128,7 @@ pub fn stop(dir: &Path, restart: bool) -> Result<(), String> {
     }
     client.call("POST", "/api/v1/stop", None)?;
     let deadline = Instant::now() + STOP_TIMEOUT;
-    while supervisor::lock(dir).is_err() {
+    while supervisor::lock_if_idle(dir)?.is_none() {
         if Instant::now() > deadline {
             return Err("the server is still stopping".into());
         }

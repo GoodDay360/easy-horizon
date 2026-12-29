@@ -732,7 +732,7 @@
   "Open the screenshots folder": "Ôtwōrz katalog zdjyńć ekranu",
   "Open the source": "Ôtworz zdrzōdło",
   "Open the web panel": "Ôtwōrz paneł internetowy",
-  "Open this link in a private window to pick another account.": "Ôtworz ten link w prywatnym ôknie, żeby wybrać inksze kōnto.",
+  "For another account, open this link in a private window, a different browser or on another device.": "Żeby wybrać inksze kōnto, ôtworz ten link w prywatnym ôknie, w inkszyj przeglōndarce abo na inkszym urzōndzyniu.",
   "Open {link} in your browser and enter this code:": "Ôtwōrz {link} we swojim przeglōndarzu i wkludź tyn kod:",
   "Open {page}": "Ôtwarte {page}",
   "Opened {path}": "Ôtworzōne {path}",
@@ -1069,7 +1069,7 @@
   "Upload": "Przesyłać",
   "Upload this log to mclo.gs, a paste service for Minecraft logs? Anyone with the link can read it, until it is deleted or unread for 90 days. Your home folder, user name and account names are taken out first.": "Przesyłaj tyn dziynnik na mclo.gs, usługa wkludzanio dlo dziynnikōw Minecraft? Kożdy, fto mo link, może go przeczytać, podwiela niy bydzie usuniynty abo niy przeczytany bez 90 dni. Twōj folder dōmowy, miano ôd używocza i nazwy kōntōw sōm wyjmowane nojprzōd.",
   "Use": "Użyj",
-  "Use a different Microsoft account": "Użyj inkszego kōnta Microsoft",
+  "Could not open a private window.": "Niy szło ôtworzić prywatnego ôkna.",
   "Use a number from 1024 to 65535 (25565 is Minecraft's own).": "Użyj numeru ôd 1024 do 65535 (25565 je włosny ôd Minecraft).",
   "Use an access token…": "Użyj tokena dostympu...",
   "Use jars from my instance…": "Użyj słokōw z mojij instancyje...",
@@ -1386,5 +1386,10 @@
   "Your router did not open the port: {reason}": "Your router did not open the port: {reason}",
   "Asking your router to open the port…": "Asking your router to open the port…",
   "The port is opened once the server runs.": "The port is opened once the server runs.",
-  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask."
+  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask.",
+  "Finding the mod that stops the build": "Finding the mod that stops the build",
+  "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Do tych modōw Cargo potrzebuje jednyj wersyje paketu {crate}, ale żodno z zablokowanych wersyji niy społnio wszyjskich wymogań ({requirements}). Autory muszōm sie dogodać co do wersyje.",
+  "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: {crate} {version} niy społnio wymogań modōw.",
+  "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: w Cargo.lock niy ma {crate} {version} na liście zależności paketu {parent}.",
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Żodyn zainstalowany mod niy dostarczo zablokowanych zależności paketu {crate} {version}."
 }

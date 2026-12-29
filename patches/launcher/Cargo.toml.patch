@@ -1,5 +1,5 @@
 diff --git a/launcher/Cargo.toml b/launcher/Cargo.toml
-index d24071d79a..80d5991fc5 100644
+index d9a387aab2..587e0164a0 100644
 --- a/launcher/Cargo.toml
 +++ b/launcher/Cargo.toml
 @@ -32,6 +32,8 @@ quote = "1"
@@ -11,13 +11,3 @@ index d24071d79a..80d5991fc5 100644
  reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "socks", "stream"] }
  futures-util = "0.3"
  # A controller drives the launcher (`gamepad.rs`): the gilrs the game reads controllers with, and
-@@ -150,6 +152,9 @@ libmimalloc-sys = { path = "../third_party/libmimalloc-sys" }
- 
- [profile.release]
- strip = true
-+# easy-horizon: max performance for prod builds.
-+lto = true
-+codegen-units = 1
- 
- # Debug builds keep line tables only: enough for a backtrace to name a file and line, without the
- # type and variable debug info that made the launcher's dev artifacts several times larger.

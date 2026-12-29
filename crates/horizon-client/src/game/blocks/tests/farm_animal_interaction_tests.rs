@@ -6,7 +6,7 @@ use crate::game::*;
 use horizon_client::chunk::Chunk;
 use horizon_client::mobs::{Mob, Who};
 use horizon_client::motion::PlayerMotion;
-use horizon_core::{geometry::Vec3, position::ChunkPos};
+use horizon_core::{geometry::Vec3, nbt::Tag, position::ChunkPos};
 use std::sync::Arc;
 
 fn game<'a>(resources: &'a mut Option<Arc<Resources>>) -> Game<'a> {
@@ -163,5 +163,49 @@ fn a_hoglin_takes_crimson_fungus_and_stays() {
         assert_eq!(hoglin.extra.age, fed_age, "age {age}");
         assert!(hoglin.persistent, "age {age}");
         assert_eq!(game.inventory[0].as_ref().unwrap().count, 15, "age {age}");
+    }
+}
+
+/// `Mob.usePlayerItem` gives the `use_remainder` of what a mob was fed back, in the emptied hand or
+/// the inventory; `ItemStack.consume` (an ingot on an iron golem) gives nothing back.
+#[test]
+#[ignore = "daily"]
+fn a_fed_mob_gives_the_items_container_back() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let mut feed = |kind: &str, stack: ItemStack| {
+        spawn(&mut game, &format!("minecraft:{kind}"), 7, [2.5, 64.0, 2.5]);
+        let mob = &mut game.mobs[0];
+        mob.extra.tame = kind == "wolf";
+        mob.extra.age = -24000;
+        mob.health = 1.0;
+        game.inventory.fill(None);
+        game.inventory[0] = Some(stack);
+        assert!(game.interact_mob(target(7)).unwrap(), "{kind}");
+        let left = game.inventory.iter().flatten();
+        left.map(|s| format!("{} {}", s.count, s.item))
+            .collect::<Vec<_>>()
+    };
+    let stew = ItemStack::new("minecraft:rabbit_stew", 1);
+    assert_eq!(feed("wolf", stew), ["1 minecraft:bowl"]);
+    for (kind, item, given_back) in [
+        ("cow", "minecraft:wheat", true),
+        ("panda", "minecraft:bamboo", true),
+        ("nautilus", "minecraft:pufferfish", true),
+        ("sulfur_cube", "minecraft:slime_ball", true),
+        ("copper_golem", "minecraft:honeycomb", true),
+        ("iron_golem", "minecraft:iron_ingot", false),
+    ] {
+        let mut stack = ItemStack::new(item, 2);
+        let sticks = Tag::compound([
+            ("id", Tag::String("minecraft:stick".into())),
+            ("count", Tag::Int(2)),
+        ]);
+        stack
+            .data_mut()
+            .set_other("minecraft:use_remainder", Some(sticks));
+        let mut left = vec![format!("1 {item}")];
+        left.extend(given_back.then(|| "2 minecraft:stick".to_owned()));
+        assert_eq!(feed(kind, stack), left, "{kind}");
     }
 }

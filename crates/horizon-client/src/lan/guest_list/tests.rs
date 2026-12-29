@@ -1,4 +1,6 @@
 use super::*;
+use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
+use std::sync::{Arc, Mutex};
 fn guest(conn: u32) -> Guest {
     let (tx, _) = std::sync::mpsc::channel();
     Guest::new(
@@ -105,9 +107,6 @@ const VALUE: horizon_mod_runtime::attachments::AttachmentType<i32> =
 
 #[test]
 fn canonical_attachment_retirement_does_not_wait_for_removed_records_or_clones() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
-
     for action in ["remove", "replace", "retain", "clear", "drop", "update"] {
         let index = Arc::new(Mutex::new(AttachmentIndex::default()));
         let key = ("guest_test".into(), "value".into());
@@ -156,8 +155,6 @@ fn canonical_attachment_retirement_does_not_wait_for_removed_records_or_clones()
 
 #[test]
 fn identity_edits_retire_only_the_retained_old_attachment_registration() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
     for field in ["connection", "uuid", "entity"] {
         for replace_registration in [false, true] {
             let index = Arc::new(Mutex::new(AttachmentIndex::default()));
@@ -205,9 +202,6 @@ fn identity_edits_retire_only_the_retained_old_attachment_registration() {
 
 #[test]
 fn displaced_updates_retire_retained_owners() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
-
     for action in ["replace", "swap", "capture", "connection", "unwind"] {
         let index = Arc::new(Mutex::new(AttachmentIndex::default()));
         let key = ("guest_test".into(), "value".into());
@@ -248,9 +242,6 @@ fn displaced_updates_retire_retained_owners() {
 
 #[test]
 fn a_save_take_moves_canonical_binding_and_destruction_retires_it() {
-    use horizon_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-    use std::sync::{Arc, Mutex};
-
     let index = Arc::new(Mutex::new(AttachmentIndex::default()));
     let key = ("guest_test".into(), "value".into());
     let mut player = guest(1);

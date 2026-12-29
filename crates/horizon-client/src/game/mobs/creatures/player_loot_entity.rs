@@ -10,19 +10,31 @@ impl Game<'_> {
         guest: Option<u32>,
     ) -> horizon_world::loot::LootEntity {
         // `FillPlayerHeadFunction`'s source is the acting player's profile
-        // in its saved form (name and uuid; no authlib properties are
-        // carried for the acting player). The pair is resolved from one
-        // player record and handed to `own`, never assembled from the
-        // host's name and a guest's uuid.
+        // in its saved form, with the skin the player list gives them. The
+        // name and uuid are resolved from one player record and handed to
+        // `own`, never assembled from the host's name and a guest's uuid.
         let own = |g: &Self, profile: Option<(String, Option<[i32; 4]>)>| {
             let mut e = horizon_world::loot::LootEntity::new("minecraft:player");
             if let Some((name, uuid)) = profile {
-                let mut fields =
-                    vec![("name", horizon_core::nbt::Tag::String(name.as_str().into()))];
-                if let Some(uuid) = uuid {
-                    fields.push(("id", horizon_core::nbt::Tag::IntArray(uuid.to_vec())));
-                }
-                e.profile = Some(horizon_core::nbt::Tag::compound(fields));
+                // A guest may already be acting when the caller uses the in-place player.
+                let holder = if guest.is_some() {
+                    name.as_str()
+                } else {
+                    g.acting_player_name()
+                };
+                e.scores = g.holder_scores(holder);
+                let properties = guest.or(g.lan_acting).and_then(|conn| {
+                    let hub = &g.lan.as_ref()?.hub;
+                    Some(hub.listed_profile_properties(hub.guests.connection_index(conn)?))
+                });
+                e.profile = Some(horizon_client::entity_nbt::profile_nbt(
+                    &horizon_protocol::entity_data::Profile {
+                        name: Some(name),
+                        uuid: uuid.map(horizon_client::lan::playerdata::ints_uuid),
+                        properties: properties.unwrap_or_default(),
+                        ..Default::default()
+                    },
+                ));
             }
             e.on_fire = g.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
             e.position = g

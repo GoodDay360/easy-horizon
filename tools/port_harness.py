@@ -26,9 +26,11 @@ import uuid
 
 try:
     from . import lab, port_regen
+    from .parity_harness_settings import harness_settings
 except ImportError:
     import lab
     import port_regen
+    from parity_harness_settings import harness_settings
 
 RESOURCES_URL = "https://resources.download.minecraft.net"
 # What horizon-prepare's sounds and panorama steps copy from the launcher's asset store
@@ -134,15 +136,22 @@ def run_harnesses(root, names=None, timeout=None):
 
 
 def harness_logs(logs, harness):
-    """A harness's logs: its own, and its shards' (NAME#N.log)."""
-    return sorted([*logs.glob(f"{harness}.log"), *logs.glob(f"{harness}#*.log")])
+    """A harness's own log and, for a base name, its shards' logs (NAME#N.log)."""
+    own = list(logs.glob(f"{harness}.log"))
+    return own if "#" in harness else sorted([*own, *logs.glob(f"{harness}#*.log")])
 
 
-def statuses(state):
-    """{harness: "pass" | "fail"} from a tools/parity.py state; a harness fails if one of its shards does."""
+def statuses(state, names=None):
+    """{harness: "pass" | "fail"} from a tools/parity.py state.
+    Explicitly selected shards retain their identity; a selected base name (or all harnesses)
+    fails if any of its shards does."""
+    selected = set(names or ())
     found = {}
     for name, record in state.get("harnesses", {}).items():
-        harness = name.split("#")[0]
+        base = name.split("#")[0]
+        if selected and name not in selected and base not in selected:
+            continue
+        harness = name if name in selected and base not in selected else base
         found[harness] = "fail" if record.get("status") != "pass" or found.get(harness) == "fail" else "pass"
     return found
 
@@ -151,12 +160,10 @@ def classify(state, logs, baseline=None, names=None):
     """{harness: {status: pass | oracle | fail, baseline, new, compile_errors}} for the harnesses that ran.
     oracle: the run's log has javac errors (the oracle no longer compiles against the new version). new: it does
     not pass now and passed in the baseline (or there is no baseline)."""
-    now = statuses(state)
-    before = statuses(baseline) if baseline else {}
+    now = statuses(state, names)
+    before = statuses(baseline, names) if baseline else {}
     result = {}
     for harness, status in sorted(now.items()):
-        if names and harness not in names:
-            continue
         entry = {"status": status, "baseline": before.get(harness)}
         if status != "pass":
             text = "".join(path.read_text(errors="replace")[-(1 << 20):] for path in harness_logs(logs, harness))
@@ -199,6 +206,15 @@ def harnesses(version, store, root, baseline=None, names=None, timeout=None, pre
         print("tools/parity.py " + (" ".join(names) if names else "--all"), flush=True)
         state = json.loads(run_harnesses(root, names, timeout).read_text())
     base = json.loads(Path(baseline).read_text()) if baseline else None
+    if names:
+        # A named phase is recorded under its driver's name, including when reclassifying with --no-run.
+        scripts = {path.name: path for path in (root / "tools").glob("test_*_parity.py")}
+        selected = []
+        for name in names:
+            path = scripts.get(f"test_{name}_parity.py")
+            alias = harness_settings(path).get("PARITY_ALIAS") if path else None
+            selected.append(alias or name)
+        names = selected
     results = classify(state, root / ".local" / "parity-runner" / "logs", base, names)
     return {"candidate": str(root), "commit": port_regen.git("rev-parse", "HEAD", cwd=root).strip(),
             "baseline": str(baseline) if baseline else None, "prepare": prepared, "harnesses": results,

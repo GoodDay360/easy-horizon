@@ -158,7 +158,10 @@ pub fn what(file: &Path) -> Result<Dropped, String> {
 /// `kubejs/`...), as long as it stays inside.
 fn target(home: &Path, relative: &str, java: bool) -> Option<PathBuf> {
     let path = Path::new(relative);
-    if relative.ends_with('/') || !path.components().all(|c| matches!(c, Component::Normal(_))) {
+    if relative.is_empty()
+        || relative.ends_with('/')
+        || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
         return None;
     }
     // The browser's list of what it installed is the launcher's, never a pack's: it names the
@@ -388,6 +391,11 @@ fn fill(
     let mut unpacked = 0u64;
     for (done, i) in order.into_iter().enumerate() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        // An explicit overrides/ directory would leave an empty file name after stripping
+        // the prefix. The parent folders for actual files are made below.
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         let relative = match index {
             Some(_) => match OVERRIDES.iter().find_map(|o| name.strip_prefix(o)) {

@@ -732,7 +732,7 @@
   "Open the screenshots folder": "Öffnen de Screenshots Dossier",
   "Open the source": "Öffnen d'Quell",
   "Open the web panel": "Öffnen de Web Panel",
-  "Open this link in a private window to pick another account.": "Maach dëse Link an engem privaten Fënster op, fir en anere Kont ze wielen.",
+  "For another account, open this link in a private window, a different browser or on another device.": "Fir en anere Kont ze wielen, maach dëse Link an enger privater Fënster, an engem anere Browser oder op engem aneren Apparat op.",
   "Open {link} in your browser and enter this code:": "Öffnen {link} an Ärem Browser a gitt dëse Code an:",
   "Open {page}": "{page} opmaachen",
   "Opened {path}": "{path} opgemaach",
@@ -1069,7 +1069,7 @@
   "Upload": "Eroplueden",
   "Upload this log to mclo.gs, a paste service for Minecraft logs? Anyone with the link can read it, until it is deleted or unread for 90 days. Your home folder, user name and account names are taken out first.": "Eroplueden dëse Log op mclo.gs, e Paste Service fir Minecraft Logbicher? Jiddereen deen de Link huet kann et liesen, bis et fir 90 Deeg geläscht oder ongelies ass. Ären Dossier doheem, Benotzernumm a Kont Nimm ginn als éischt erausgeholl.",
   "Use": "Benotzt",
-  "Use a different Microsoft account": "Aneren Microsoft Kont notzen",
+  "Could not open a private window.": "Eng privat Fënster konnt net opgemaach ginn.",
   "Use a number from 1024 to 65535 (25565 is Minecraft's own).": "Benotzt eng Nummer vun 1024 bis 65535 (25565 ass Minecraft seng eege).",
   "Use an access token…": "Benotzt en Zougang Token ...",
   "Use jars from my instance…": "Benotzt Jar aus menger Instanz ...",
@@ -1386,5 +1386,10 @@
   "Your router did not open the port: {reason}": "Your router did not open the port: {reason}",
   "Asking your router to open the port…": "Asking your router to open the port…",
   "The port is opened once the server runs.": "The port is opened once the server runs.",
-  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask."
+  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask.",
+  "Finding the mod that stops the build": "Finding the mod that stops the build",
+  "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Cargo brauch fir dës Mods eng gemeinsam Versioun vu {crate}, mee keng vun de festgeluechte Versiounen erfëllt all d’Ufuerderungen ({requirements}). D’Auteure musse sech op eng Versioun eenegen.",
+  "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: {crate} {version} erfëllt d’Ufuerderunge vun de Mods net.",
+  "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: Cargo.lock féiert {crate} {version} net als Ofhängegkeet vu {parent} op.",
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Keen installéierte Mod liwwert déi festgeluechten Ofhängegkeete vu {crate} {version}."
 }

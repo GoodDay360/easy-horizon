@@ -1599,10 +1599,14 @@ mod apply_effect_tick_tests {
         impl crate::Host for World {}
         crate::impl_host_areas!(World);
 
+        #[derive(Default)]
+        struct Observations {
+            calls: AtomicUsize,
+            saw_present: AtomicBool,
+            saw_absent: AtomicBool,
+        }
         struct Listener {
-            calls: Arc<AtomicUsize>,
-            saw_present: Arc<AtomicBool>,
-            saw_absent: Arc<AtomicBool>,
+            observed: Arc<Observations>,
             present: EffectKey,
             absent: EffectKey,
         }
@@ -1611,41 +1615,33 @@ mod apply_effect_tick_tests {
                 &[Some(crate::HookId::ApplyEffectTick)]
             }
             fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.saw_present
+                self.observed.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed
+                    .saw_present
                     .store(event.has_effect(self.present), Ordering::SeqCst);
-                self.saw_absent
+                self.observed
+                    .saw_absent
                     .store(event.has_effect(self.absent), Ordering::SeqCst);
             }
         }
 
         let present = EffectKey(1);
         let absent = EffectKey(2);
-        let owner_calls = Arc::new(AtomicUsize::new(0));
-        let other_calls = Arc::new(AtomicUsize::new(0));
-        let saw_present = Arc::new(AtomicBool::new(false));
-        let saw_absent = Arc::new(AtomicBool::new(true));
+        let owner = Arc::new(Observations {
+            saw_absent: AtomicBool::new(true),
+            ..Observations::default()
+        });
+        let other = Arc::new(Observations::default());
+        let listener = |observed| {
+            Box::new(Listener {
+                observed,
+                present,
+                absent,
+            })
+        };
         let mods = Arc::from([
-            crate::ModEntry::new(
-                "owner_mod",
-                Box::new(Listener {
-                    calls: owner_calls.clone(),
-                    saw_present: saw_present.clone(),
-                    saw_absent: saw_absent.clone(),
-                    present,
-                    absent,
-                }),
-            ),
-            crate::ModEntry::new(
-                "other_mod",
-                Box::new(Listener {
-                    calls: other_calls.clone(),
-                    saw_present: Arc::new(AtomicBool::new(false)),
-                    saw_absent: Arc::new(AtomicBool::new(false)),
-                    present,
-                    absent,
-                }),
-            ),
+            crate::ModEntry::new("owner_mod", listener(owner.clone())),
+            crate::ModEntry::new("other_mod", listener(other.clone())),
         ]);
         let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
         let mut changes = Vec::new();
@@ -1669,10 +1665,10 @@ mod apply_effect_tick_tests {
                 },
             );
         });
-        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
-        assert!(saw_present.load(Ordering::SeqCst));
-        assert!(!saw_absent.load(Ordering::SeqCst));
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+        assert!(owner.saw_present.load(Ordering::SeqCst));
+        assert!(!owner.saw_absent.load(Ordering::SeqCst));
     }
 }
 

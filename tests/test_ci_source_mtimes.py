@@ -332,6 +332,13 @@ class BlacksmithBuildFolderTests(unittest.TestCase):
                 self.assertLess(restore, builds[0])
                 self.assertEqual(steps[restore]["run"], f"tools/ci/build_folder.sh {steps[mount]['with']['path']}")
                 self.assertEqual(steps[mount]["if"], steps[restore]["if"])
+                # Mutually exclusive queue and non-queue jobs must use the
+                # same test disk. All concurrently runnable keys stay distinct.
+                if name == "verify-queue-test":
+                    self.assertEqual(job["if"], "github.event_name == 'merge_group'")
+                    self.assertTrue(jobs["verify-test"]["if"].startswith("github.event_name != 'merge_group' && "))
+                    self.assertEqual(steps, jobs["verify-test"]["steps"])
+                    continue
                 keys.append(steps[mount]["with"]["key"])
                 commits.append(steps[mount]["with"].get("commit"))
         self.assertGreaterEqual(len(keys), 4)
@@ -345,6 +352,16 @@ class BlacksmithBuildFolderTests(unittest.TestCase):
         self.assertEqual(commits.pop(launcher),
                          "${{ github.event_name == 'merge_group' && 'false' || env.SAVE_BUILD_DISK }}")
         self.assertEqual(commits, ["${{ env.SAVE_BUILD_DISK }}"] * (len(keys) - 1))
+
+    def test_the_testbox_accepts_the_same_disk_as_verify_test_without_saving_it(self):
+        workflows = ROOT / ".github/workflows"
+        checks = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]["verify-test"]["steps"]
+        box = yaml.safe_load((workflows / "testbox.yml").read_text())["jobs"]["testbox"]["steps"]
+        for steps in (checks, box):
+            restore = next(step for step in steps if "tools/ci/build_folder.sh" in step.get("run", ""))
+            self.assertEqual(restore["env"]["TRIM_TEST_DISK"], "1")
+        mount = next(step for step in box if step.get("uses", "").startswith("useblacksmith/stickydisk@"))
+        self.assertIs(mount["with"]["commit"], False)
 
     def test_the_testbox_builds_with_verify_tests_incremental_setting(self):
         # The testbox mounts verify-test's disk, and the setting is part of every workspace crate's build hash.

@@ -55,6 +55,40 @@ impl mod_api::Hooks for InvalidCatch {
     }
 }
 
+/// A hook with a fish on it, ready to reel in.
+fn biting_hook() -> Hook {
+    Hook {
+        uuid: [0; 4],
+        attachment_lifetime: Default::default(),
+        join: horizon_client::join_seq::JoinSeq::UNJOINED,
+        caster: None,
+        caster_generation: horizon_client::join_seq::JoinSeq::UNJOINED,
+        id: 999,
+        position: Vec3::new(2.0, 64.0, 2.0),
+        previous: Vec3::ZERO,
+        velocity: Vec3::ZERO,
+        state: State::Bobbing,
+        left_owner: false,
+        last_deflected_by: None,
+        needs_sync: false,
+        tick_count: 0,
+        life: 0,
+        on_ground: false,
+        nibble: 1,
+        time_until_lured: 0,
+        time_until_hooked: 0,
+        fish_angle: 0.0,
+        out_of_water: 0,
+        open_water: true,
+        luck: 0,
+        lure: 0,
+        medium: None,
+        lerp: HookLerp::default(),
+        base: Default::default(),
+        random: EntityRandom::own(LegacyRandom::new(42)),
+    }
+}
+
 fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
     let (stacks, orbs, stat, damage, random, advancement) = run_with(mode, &Default::default());
     let items = stacks.iter().map(|s| (s.item.to_string(), s.count));
@@ -94,36 +128,7 @@ fn run_with(
             )
             .unwrap();
             game.server_loot.set(Some(Arc::new(loot)));
-            let mut hook = Hook {
-                uuid: [0; 4],
-                attachment_lifetime: Default::default(),
-                join: horizon_client::join_seq::JoinSeq::UNJOINED,
-                caster: None,
-                caster_generation: horizon_client::join_seq::JoinSeq::UNJOINED,
-                id: 999,
-                position: Vec3::new(2.0, 64.0, 2.0),
-                previous: Vec3::ZERO,
-                velocity: Vec3::ZERO,
-                state: State::Bobbing,
-                left_owner: false,
-                last_deflected_by: None,
-                needs_sync: false,
-                tick_count: 0,
-                life: 0,
-                on_ground: false,
-                nibble: 1,
-                time_until_lured: 0,
-                time_until_hooked: 0,
-                fish_angle: 0.0,
-                out_of_water: 0,
-                open_water: true,
-                luck: 0,
-                lure: 0,
-                medium: None,
-                lerp: HookLerp::default(),
-                base: Default::default(),
-                random: EntityRandom::own(LegacyRandom::new(42)),
-            };
+            let mut hook = biting_hook();
             let mods = mode
                 .map(|m| {
                     let mut mods = vec![mod_api::ModEntry::new(
@@ -145,7 +150,11 @@ fn run_with(
             let stat = |game: &Game<'_>| game.stats.get("custom", "minecraft:fish_caught");
             let before_stat = stat(game);
             let damage = mod_platform::testing::with_mods(mods, || {
-                game.retrieve_hook_extracted(&ItemStack::new("minecraft:fishing_rod", 1), &mut hook)
+                game.retrieve_hook_extracted(
+                    &ItemStack::new("minecraft:fishing_rod", 1),
+                    &mut hook,
+                    game.dim,
+                )
             });
             result = Some((
                 game.dropped
@@ -423,8 +432,11 @@ fn reeling_in_a_hooked_dropped_item_tests_its_stack() {
                 base: Default::default(),
                 random: EntityRandom::own(LegacyRandom::new(42)),
             };
-            let damage = game
-                .retrieve_hook_extracted(&ItemStack::new("minecraft:fishing_rod", 1), &mut hook);
+            let damage = game.retrieve_hook_extracted(
+                &ItemStack::new("minecraft:fishing_rod", 1),
+                &mut hook,
+                game.dim,
+            );
             assert_eq!(damage, 3, "`hookedIn instanceof ItemEntity ? 3 : 5`");
             let has = |c: &str| game.adv.progress.has("test:fishy", c);
             assert!(has("cod"), "the hooked item's stack meets `item`");
@@ -432,5 +444,54 @@ fn reeling_in_a_hooked_dropped_item_tests_its_stack() {
             assert!(!has("tagged"), "a stack without the custom data does not");
             assert!(has("an_item"), "the hooked item is the trigger's entity");
         });
+    });
+}
+
+/// `FishingHook.retrieve` rolls in its level: a `weather_check` entry comes in
+/// the rain only, and a `time_check` one at its time only.
+#[test]
+#[ignore = "daily"]
+fn a_catch_asks_the_levels_weather_and_time() {
+    crate::game::native_entity_refs::tests::with_game(|game| {
+        let scratch = tempfile::tempdir().unwrap();
+        game.world_root = scratch.path().into();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        game.next_entity = 1000;
+        let files = [(
+            "loot_table/minecraft:gameplay/fishing".to_owned(),
+            vec![
+                br#"{"pools":[
+                {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}],
+                 "condition":{"type":"minecraft:weather_check","raining":true}},
+                {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}],
+                 "condition":{"type":"minecraft:time_check","clock":"minecraft:overworld",
+                    "period":24000,"value":{"min":13000,"max":23000}}}]}"#
+                    .to_vec(),
+            ],
+        )];
+        let loot = horizon_world::loot::LootData::load(
+            &game.options.resources,
+            &horizon_world::loot::PackOverlay::new(&files),
+            game.res.item_defaults(),
+        )
+        .unwrap();
+        game.server_loot.set(Some(Arc::new(loot)));
+        let mut catch = |raining: bool, time: i64| {
+            game.world.weather.raining = raining;
+            let level = if raining { 1.0 } else { 0.0 };
+            game.world.weather.rain_level = (level, level);
+            game.world.day_time = time;
+            let before = game.dropped.len();
+            let rod = ItemStack::new("minecraft:fishing_rod", 1);
+            game.retrieve_hook_extracted(&rod, &mut biting_hook(), game.dim);
+            game.dropped
+                .iter()
+                .skip(before)
+                .map(|e| e.stack.item.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(catch(false, 6000), [""; 0]);
+        assert_eq!(catch(true, 6000), ["minecraft:diamond"]);
+        assert_eq!(catch(false, 24000 + 14000), ["minecraft:emerald"]);
     });
 }

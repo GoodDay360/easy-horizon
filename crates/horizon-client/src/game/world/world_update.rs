@@ -349,9 +349,11 @@ impl Game<'_> {
             if arm_first_load {
                 lod.arm_first_load();
             }
+            lod.set_biome_blend(self.streaming.biome_blend);
             // Far tiles are never in the ray scene: the arenas' looks alone.
             lod.set_looks(self.streaming.looks, self.streaming.nether_shading);
             lod.set_shader_pack(self.streaming.shader_pack);
+            lod.set_leaf_faces(self.streaming.cutout_leaves, self.streaming.leaf_culling);
             self.lod = Some(lod);
             let resident: Vec<_> = self.world.chunks.keys().copied().collect();
             self.lod_observe_later(resident);
@@ -480,6 +482,7 @@ impl Game<'_> {
     fn advance_chunk_streaming(&mut self) -> (Uploads, Vec<Arc<horizon_client::chunk::Chunk>>) {
         self.observe_light_edits();
         self.ask_edited_light_emission();
+        self.world.remesh_opened_ghosts();
         if let Some(p) = &self.player {
             let own = super::player_chunk(p.position);
             self.streaming.center = self

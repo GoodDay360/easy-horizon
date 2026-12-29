@@ -119,21 +119,11 @@ impl Game<'_> {
         candidate: &SlotCandidate,
         selected: &mut usize,
         stack: Option<&ItemStack>,
-        nonempty: bool,
     ) -> bool {
-        if *selected >= candidate.limit || (nonempty && stack.is_none()) {
-            return false;
-        }
         let air = ItemStack::new("minecraft:air", 0);
-        if !candidate
-            .filters
-            .iter()
-            .all(|f| self.loot_item_filter(f, stack.unwrap_or(&air)))
-        {
-            return false;
-        }
-        *selected += 1;
-        true
+        self.select_slot(candidate, selected, |g, f| {
+            g.loot_item_filter(f, stack.unwrap_or(&air))
+        })
     }
     fn contents_can_grow(&self, component: Component, slots: &[Option<ItemStack>]) -> bool {
         match component {
@@ -228,7 +218,7 @@ impl Game<'_> {
         let mut changed = 0;
         let mut mints = Vec::new();
         for i in 0..slots.len() {
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
+            if !self.select_contents_item(candidate, selected, slots[i].as_ref()) {
                 continue;
             }
             let current = slots[i]
@@ -284,7 +274,7 @@ impl Game<'_> {
             if !has_next(items, *position, mode) {
                 break;
             }
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
+            if !self.select_contents_item(candidate, selected, slots[i].as_ref()) {
                 continue;
             }
             let mut next = next_item(items, position, mode);
@@ -299,7 +289,7 @@ impl Game<'_> {
             }
         }
         while has_next(items, *position, mode) && self.contents_can_grow(component, &slots) {
-            if !self.select_contents_item(candidate, selected, None, false) {
+            if !self.select_contents_item(candidate, selected, None) {
                 break;
             }
             if component != Component::Container && !find_nonempty(items, position, mode) {

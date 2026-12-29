@@ -1,5 +1,7 @@
 """tools/cpu_bench_compare.py and tools/cpu_bench_callgrind.py verdict/parse logic (no box is used)."""
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -262,6 +264,56 @@ class CompareAnalyzeTests(unittest.TestCase):
                 write_compare_results(Path(tmp), branch_by_pair={4: 110}), compare_cfg())
         self.assertEqual(summary["verdict"], "NO WIN")
 
+    def test_negative_metrics_are_invalid_not_a_win_for_a_worse_branch(self):
+        # Branch -90 is higher (worse) than base -100, but (branch-base)/base
+        # is -10%: a negative base flips the delta sign and the spread.
+        cfg = compare_cfg(metric_regex=r"metric=(?P<value>-?[0-9.]+)")
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = compare.analyze(
+                write_compare_results(Path(tmp), base=-100, branch=-90), cfg)
+        self.assertEqual(summary["verdict"], "INCONCLUSIVE (incomplete evidence)")
+        self.assertFalse(summary["complete_evidence"])
+        self.assertEqual(summary["valid_runs"], 0)
+        self.assertEqual(summary["spread_pct"], 0.0)
+        # The .timing fallback is a difference and can likewise go negative.
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            (runs / "pair1-base-1.out").write_text("")
+            (runs / "pair1-base-1.timing").write_text("10.0 5.0\n")
+            with self.assertRaises(ValueError):
+                compare.extract_value(runs, "pair1-base-1", {}, "metric")
+
+    def test_non_finite_metric_is_incomplete_evidence(self):
+        cfg = compare_cfg(metric_regex=r"metric=(?P<value>\S+)")
+        for bad in ("NaN", "inf", "-inf"):
+            with self.subTest(metric=bad), tempfile.TemporaryDirectory() as tmp:
+                summary = compare.analyze(
+                    write_compare_results(Path(tmp), base_by_pair={1: bad}), cfg)
+                self.assertEqual(summary["verdict"], "INCONCLUSIVE (incomplete evidence)")
+                self.assertFalse(summary["complete_evidence"])
+                self.assertEqual(summary["valid_runs"], 14)
+                self.assertEqual(summary["failed_runs"], ["pair1-base-1", "pair1-base-2"])
+
+    def test_identical_binaries_gate_win_only_when_require_differ(self):
+        cases = (
+            # (branch sha differs, require_differ, verdict)
+            (False, True, "INCONCLUSIVE (binaries identical)"),
+            (False, False, "WIN"),  # base-vs-base smoke test
+            (True, True, "WIN"),  # normal positive win still wins
+        )
+        for differs, require_differ, verdict in cases:
+            with self.subTest(differs=differs, require_differ=require_differ), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = write_compare_results(Path(tmp))
+                branch_sha = "b" * 64 if differs else "a" * 64
+                (root / "sha256.txt").write_text(
+                    "a" * 64 + " base\n" + branch_sha + " branch\n", encoding="utf-8")
+                summary = compare.analyze(root, compare_cfg(require_differ=require_differ))
+                self.assertEqual(summary["verdict"], verdict)
+                self.assertTrue(summary["complete_evidence"])
+                self.assertEqual(summary["binaries_differ"], differs)
+                self.assertEqual(summary["config"]["require_differ"], require_differ)
+
     def test_analyze_cli_keeps_partial_summary_with_invalid_exit_status(self):
         for contents in (b"", b"not an exit code\n", b"\xff", None):
             with self.subTest(contents=contents), tempfile.TemporaryDirectory() as tmp:
@@ -365,7 +417,9 @@ class CompareAnalyzeTests(unittest.TestCase):
                 other = "base" if changed_side == "branch" else "branch"
                 self.assertEqual(changed[f"{other}_valid_repeats"], [1, 2])
 
-    def test_analyze_cli_reports_a_zero_baseline_without_a_percent_delta(self):
+    def test_analyze_cli_reports_a_zero_baseline_as_invalid_evidence(self):
+        # A zero metric is non-positive, hence an invalid sample (like a
+        # negative or NaN one), not a valid run without a percent delta.
         with tempfile.TemporaryDirectory() as tmp:
             root = write_compare_results(Path(tmp), base_by_pair={1: 0})
             (root / "config.json").write_text(json.dumps(compare_cfg()), encoding="utf-8")
@@ -374,11 +428,13 @@ class CompareAnalyzeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
 
-        self.assertIn(["1", "ABBA", "0", "90", "n/a"], [line.split() for line in result.stdout.splitlines()])
+        self.assertIn(["1", "ABBA", "n/a", "90", "n/a"], [line.split() for line in result.stdout.splitlines()])
         self.assertIn(["2", "BAAB", "100", "90", "-10.000"], [line.split() for line in result.stdout.splitlines()])
         self.assertEqual(summary["verdict"], "INCONCLUSIVE (incomplete evidence)")
-        self.assertEqual(summary["valid_runs"], 16)
-        self.assertIsNone(summary["pairs"][0]["delta_pct"])
+        self.assertEqual(summary["valid_runs"], 14)
+        self.assertEqual(summary["failed_runs"], ["pair1-base-1", "pair1-base-2"])
+        self.assertEqual(summary["pairs"][0]["base"], [])
+        self.assertNotIn("delta_pct", summary["pairs"][0])
 
 
 def write_callgrind(path, summary_ir, body="fn=foo\n10 1\n"):
@@ -420,6 +476,7 @@ class CallgrindParseTests(unittest.TestCase):
                 "fn=(2)\n"
                 "5 60\n"
                 "cob=0\n"
+                "calls=1 0\n"
                 "7 999\n"
                 "summary: 1 2\n"
             )
@@ -427,15 +484,58 @@ class CallgrindParseTests(unittest.TestCase):
         self.assertEqual(summary, 300)
         self.assertEqual(funcs, {"foo": 240, "bar": 60})
 
+    def test_self_cost_resumes_after_call_associations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "callgrind-branch.out.1").write_text(
+                "# callgrind format\n"
+                "positions: line\n"
+                "events: Ir\n"
+                "summary: 1210\n"
+                "fl=probe.rs\n"
+                "fn=(1) hot\n"
+                "10 10\n"
+                "cfn=(2) helper\n"
+                "calls=1 50\n"
+                "# Calls associate exactly one inclusive cost row.\n"
+                "10 100\n"
+                "\n"
+                "+2 400\n"
+                "cob=(1) probe\n"
+                "cfi=(2) helper.rs\n"
+                "cfn=(3) other\n"
+                "\n"
+                "calls=2 80\n"
+                "* 200\n"
+                "+1 300\n"
+                "cfn=(2)\n"
+                "calls=1 50\n"
+                "*\n"  # Omitted cost is zero, but still consumes this association.
+                "+1 100\n"
+                "cfn=(2)\n"
+                "# A callee reference alone does not change the caller.\n"
+                "+1 100\n"
+                "fn=(2)\n"
+                "50 100\n"
+                "fn=(3)\n"
+                "80 200\n"
+                "totals: 1210\n"
+            )
+            total, top, without_total = callgrind.collect_ir(root, "branch")
+        self.assertEqual(without_total, [])
+        self.assertEqual(total, 1210)
+        self.assertEqual(top, [("hot", 910), ("other", 200), ("helper", 100)])
+
     def test_collect_ir_sums_files_and_aggregates_functions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             write_callgrind(root / "callgrind-base.out.1", 100, "fn=foo\n10 70\nfn=bar\n10 30\n")
             write_callgrind(root / "callgrind-base.out.2", 50, "fn=foo\n10 10\n")
-            total, top = callgrind.collect_ir(root, "base")
-            missing_total, missing_top = callgrind.collect_ir(root, "branch")
+            total, top, without_total = callgrind.collect_ir(root, "base")
+            missing_total, missing_top, _ = callgrind.collect_ir(root, "branch")
         self.assertEqual(total, 150)
         self.assertEqual(top, [("foo", 80), ("bar", 30)])
+        self.assertEqual(without_total, [])
         self.assertIsNone(missing_total)
         self.assertEqual(missing_top, [])
 
@@ -470,6 +570,56 @@ class CallgrindAnalyzeTests(unittest.TestCase):
             summary = callgrind.analyze(root, write_callgrind_compare(root, branch_exit=3))
         self.assertTrue(summary["verdict"].startswith("INCOMPLETE"))
         self.assertEqual(summary["delta_ir"], -100)
+
+    def test_a_file_without_a_total_makes_its_side_incomplete(self):
+        # The second process: its header without the summary line, without a usable Ir total in it, and the empty file
+        # that Valgrind leaves behind for a process that was killed.
+        for name, damaged in (("no summary", "events: Ir\nfn=foo\n10 500\ntotals: 500\n"),
+                              ("no Ir event", "events: Dr\nsummary: 500\nfn=foo\n10 500\n"),
+                              ("summary without Ir", "events: Dr Ir\nsummary: 500\nfn=foo\n10 1 500\n"),
+                              ("empty summary", "events: Ir\nsummary:\nfn=foo\n10 500\n"),
+                              ("damaged summary", "events: Ir\nsummary: 12x\nfn=foo\n10 500\n"),
+                              ("empty", "")):
+            for side in ("base", "branch"):
+                with self.subTest(case=name, side=side), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    cfg = write_callgrind_compare(root, base_ir=1000, branch_ir=600)
+                    (root / f"callgrind-{side}.out.333").write_text(damaged)
+                    (root / "config.json").write_text(json.dumps(cfg))
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(callgrind.main(["--analyze-only", str(root)]), 0)
+                    summary = json.loads((root / "summary.json").read_text())
+                    self.assertTrue(summary["verdict"].startswith("INCOMPLETE"), summary["verdict"])
+                    self.assertEqual(summary[side]["files_without_total"], [f"callgrind-{side}.out.333"])
+                    self.assertIn(f"no Ir total in callgrind-{side}.out.333", out.getvalue())
+                    self.assertNotIn("WIN", out.getvalue())
+
+    def test_every_file_with_a_total_is_compared_as_the_sum(self):
+        for branch_child, verdict in ((500, "NO WIN"), (300, "WIN (Ir drop)")):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = write_callgrind_compare(root, base_ir=600, branch_ir=600)
+                write_callgrind(root / "callgrind-base.out.333", 400)
+                write_callgrind(root / "callgrind-branch.out.333", branch_child)
+                summary = callgrind.analyze(root, cfg)
+                self.assertEqual((summary["base"]["ir"], summary["branch"]["ir"]), (1000, 600 + branch_child))
+                self.assertEqual(summary["verdict"], verdict)
+
+    def test_profile_all_leaves_a_profile_with_a_file_without_a_total_out_of_the_ranking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, preset in enumerate(callgrind.PROFILE_PRESETS):
+                label = f"preset{index}-{preset['name']}"
+                write_callgrind(root / f"callgrind-{label}.out.1", 100)
+                (root / f"exit-{label}.txt").write_text("0\n")
+            damaged = callgrind.PROFILE_PRESETS[0]["name"]
+            (root / f"callgrind-preset0-{damaged}.out.2").write_text("")
+            summary = callgrind.analyze(root, {"mode": "profile-all"})
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                callgrind.print_summary(summary)
+        self.assertEqual([row["bench"] for row in summary["partial_profiles"]], [damaged])
+        self.assertEqual(summary["total_ir"], 100 * (len(callgrind.PROFILE_PRESETS) - 1))
+        self.assertIn(f"no Ir total in callgrind-preset0-{damaged}.out.2", out.getvalue())
 
     def test_profile_all_excludes_partial_profiles_from_ranking(self):
         with tempfile.TemporaryDirectory() as tmp:

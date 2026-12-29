@@ -305,12 +305,18 @@ renderer has the same order, the renderer in the model's place, so it changes wi
 `draw` starts at the entity's feet, turned with its body (+z the way it faces, +x its left, +y up,
 in blocks), and keeps what each hook draws. Setting `canceled` in a pre hook skips the entity's own
 drawing this frame: its model (or its type's registered renderer), its layers, its name tag, leash and
-glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge. A mod that draws one entity's model of
+glowing outline, and the post hooks. Its shadow and its flames while it burns stay, as in NeoForge
+(hide the flames with `render_entity_flames_pre`, [below](#hiding-an-entitys-flames)). A mod that draws one entity's model of
 its own draws it in `render_living_pre` and cancels; one that draws every entity of a type registers
 a renderer for the type instead; one that wants the name tag then draws it itself, or doesn't cancel.
 Canceling only `render_living_pre` of a player still asks its `render_player_post`. An entity the
 frame culls gets neither hook. The game asks once a frame whether any mod listens to the four (and
 to `render_worn_equipment`), and with none builds nothing for them.
+
+An armour stand in view gets `render_living_pre` and `render_living_post` too, with
+`entity.kind` `minecraft:armor_stand`, `entity.baby` for a small one and a humanoid's `parts`: a pre hook hides
+the parts a mod's gear covers, or cancels the stand's own drawing. `render_worn_equipment` and
+`render_living_tint` aren't asked about it yet.
 
 ## Models the game keeps
 
@@ -388,7 +394,7 @@ if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
 `render_living_post` and `render_player_post` get a humanoid's parts as vanilla posed them this frame (`parts`,
 `HumanoidModel.setupAnim`), read-only, to attach geometry to an arm or the head without
 animating it again. Only `HumanoidMobRenderer`'s families have them (players, zombies and their
-kin, skeletons, piglins); every other mob gets `None`, a cow included, though its model has a
+kin, skeletons, piglins) and armour stands; every other mob gets `None`, a cow included, though its model has a
 head and a body. `PosedParts` is a fixed-size snapshot: `get(part)` or `iter()`. It is taken
 from the vanilla body's own draw, so a part `render_player_pre` hid (below) has `visible` false.
 
@@ -458,6 +464,24 @@ hand; the main arm is left when `host.gui_options().main_hand_left` is true,
 and the off arm is the opposite. Pose the part in the draw context's hand space
 (blocks, +x right, +y up, -z away). Return `Flow::Continue` to keep the default
 held item in addition to the arm you drew.
+
+## Hiding an entity's flames
+
+`render_entity_flames_pre(id, kind, canceled)` is asked before the flames on a burning entity are drawn: mobs, armor
+stands, players (this window's own in third person and in the inventory's preview too), dropped items, arrows, tridents
+and thrown items. Cancel it to leave them out, as a Java mod does with the render state's `displayFireAnimation`:
+
+```rust,ignore
+fn render_entity_flames_pre(&self, _: &dyn ClientHost, event: &mut RenderEntityFlamesPreEvent<'_>) -> Flow {
+    if event.kind == "minecraft:zombie" { Flow::Cancel } else { Flow::Continue }
+}
+```
+
+The inventory's preview of your own player asks separately from the world, so in third person with the inventory open
+the same player is asked twice in a frame: answer both the same way.
+
+Only the flames go: the entity and its shadow are drawn as before and it keeps burning. The fire over the screen in
+first person is `extract_block_screen_effect`'s.
 
 ## A living entity's armour and held items
 

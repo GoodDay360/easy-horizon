@@ -60,6 +60,8 @@ impl Game<'_> {
             ],
         )?;
         let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        // The region stamp covers the same box that powder snow contacts reads,
+        // so a block change wakes the stand without a second contact scan here.
         Some(horizon_client::entities::StandRestKey {
             position: bits(a.position),
             velocity: bits(a.velocity),

@@ -55,13 +55,16 @@ def world_gen_settings(seed: int = 42) -> bytes:
     ])))
 
 
-def full_chunk(biome: str = "minecraft:plains", *, stone_by_section=(True,)) -> bytes:
-    """A full chunk with 4096 stone blocks in each section marked True."""
+def full_chunk(biome: str = "minecraft:plains", *, stone_by_section=(True,), biomes=None,
+               status="minecraft:full") -> bytes:
+    """A full chunk with 4096 stone blocks in each section marked True. `biomes` names each section's own biome,
+    None for a section saved without one."""
     sections = []
     for y, stone in enumerate(stone_by_section):
-        fields = [entry(1, "Y", struct.pack(">b", y)), entry(10, "biomes", compound([
-            entry(9, "palette", list_of(8, [tag_string(biome)])),
-        ]))]
+        fields = [entry(1, "Y", struct.pack(">b", y))]
+        own = biomes[y] if biomes else biome
+        if own:
+            fields.append(entry(10, "biomes", compound([entry(9, "palette", list_of(8, [tag_string(own)]))])))
         if stone:
             fields.append(entry(10, "block_states", compound([
                 entry(9, "palette", list_of(8, [tag_string("minecraft:stone")])),
@@ -70,7 +73,7 @@ def full_chunk(biome: str = "minecraft:plains", *, stone_by_section=(True,)) -> 
     return entry(10, "", compound([
         entry(3, "xPos", struct.pack(">i", 0)),
         entry(3, "zPos", struct.pack(">i", 0)),
-        entry(8, "Status", tag_string("minecraft:full")),
+        entry(8, "Status", tag_string(status)),
         entry(9, "sections", list_of(10, sections)),
     ]))
 
@@ -247,6 +250,31 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(mixed.returncode, 1, mixed.stdout + mixed.stderr)
         self.assertIn("biome resolution differs", mixed.stdout)
 
+    def test_a_full_chunks_section_with_biomes_in_one_world_only_differs(self):
+        stone = (True, True)
+        plains, desert = "minecraft:plains", "minecraft:desert"
+        whole = make_world(self.root, "whole", chunk=full_chunk(stone_by_section=stone, biomes=(plains, desert)))
+        same = make_world(self.root, "same", chunk=full_chunk(stone_by_section=stone, biomes=(plains, desert)))
+        equal = run_tool(self.root, whole, same)
+        self.assertEqual(equal.returncode, 0, equal.stdout + equal.stderr)
+        for name, kept, identical, count in (("one", (plains, None), "1 chunks with biomes in both, 0 identical", 1),
+                                             ("none", (None, None), "0 chunks with biomes in both, 0 identical", 2)):
+            part = make_world(self.root, name, chunk=full_chunk(stone_by_section=stone, biomes=kept))
+            for a, b in ((whole, part), (part, whole)):
+                with self.subTest(missing=name, reference=a.name):
+                    result = run_tool(self.root, a, b)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(identical, result.stdout)
+                    self.assertIn(f"MISMATCH: {count} sections", result.stdout)
+
+    def test_an_unfinished_chunk_may_lack_biomes(self):
+        # 26.4 saves noise_biomes in place of biomes until a chunk's blocks are baked.
+        whole = make_world(self.root, "finished", chunk=full_chunk(stone_by_section=(True, True)))
+        early = make_world(self.root, "unfinished", chunk=full_chunk(
+            stone_by_section=(True, True), biomes=("minecraft:plains", None), status="minecraft:noise"))
+        result = run_tool(self.root, whole, early)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_compares_ambiguous_uniform_26_4_palettes_with_legacy_sections(self):
         early = make_world(self.root, "earlyUniform", chunk=biome_chunk(5136))
         old = make_world(self.root, "oldUniform", chunk=biome_chunk(5115))
@@ -279,6 +307,28 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertIn("1 chunks with biomes in both, 1 identical, 0 of 64 cells differ", ok.stdout)
         self.assertIn("RESULT: matches", ok.stdout)
+
+    def test_noise_floor_requires_the_reference_seed(self):
+        a = make_world(self.root, "A", chunk=full_chunk())
+        b = make_world(self.root, "B", chunk=full_chunk())
+        c = make_world(self.root, "C", chunk=status_chunk({"status": "minecraft:full"}, block="minecraft:deepslate"))
+
+        same = run_tool(self.root, a, b, "--noise", c)
+        self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+        self.assertIn("A vs C (the floor)", same.stdout)
+        self.assertRegex(same.stdout, r"minecraft:stone\s+100\.0%\s+0\.0%")
+
+        settings = c / "data/minecraft/world_gen_settings.dat"
+        settings.write_bytes(world_gen_settings(43))
+        for case in ("different", "missing"):
+            with self.subTest(seed=case):
+                if case == "missing":
+                    settings.unlink()
+                other = run_tool(self.root, a, b, "--noise", c)
+                self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+                self.assertIn("ignoring --noise", other.stdout)
+                self.assertNotIn("A vs C", other.stdout)
+                self.assertIn("RESULT: matches", other.stdout)
 
     def test_world_spawn_must_match_its_dimension_as_well_as_its_position(self):
         worlds = {}

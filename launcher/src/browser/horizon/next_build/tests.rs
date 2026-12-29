@@ -42,6 +42,13 @@ fn a_build_that_refuses_an_installed_mod_names_the_version_that_fits_or_leaves_i
     on_build(dir.path(), NEW, || {
         let mods = check(&index);
         assert_eq!(mods.unfit, []);
+        // The build sees the Wasm dependency graph it will actually play, while
+        // the installed version is unchanged until the transaction commits.
+        let out = tempfile::tempdir().unwrap();
+        native_after_from(&home, true, &mods, &loaded(&index), out.path(), &|| Ok(())).unwrap();
+        let staged = out.path().join("horizon-mods/coords_hud.hmod");
+        assert_eq!(Package::read(&staged).unwrap().manifest.version, "2.0.0");
+        assert_eq!(fs::read(&file).unwrap(), ours);
         let fitting = &mods.fitting[0];
         assert_eq!(
             (fitting.from.as_str(), fitting.to.as_str(), fitting.drops),
@@ -168,7 +175,15 @@ fn a_failed_version_leaves_every_file_as_it_was() {
     on_build(dir.path(), NEW, || {
         let mods = check_from(&home, true, || load(&index)).unwrap();
         let install = |index: &index::Index, shown: &Mods, before: Before<'_>| {
-            install_all(&home, true, shown, &|| load(index), before, &|_, _| {})
+            install_all(
+                &home,
+                true,
+                shown,
+                &|| load(index),
+                before,
+                &|_, _| {},
+                &|| Ok(()),
+            )
         };
         let never = |_: &Mods| panic!("nothing to install");
         // The worlds' backup fails, after the download and before any change.
@@ -183,7 +198,7 @@ fn a_failed_version_leaves_every_file_as_it_was() {
         };
         assert_eq!(failed[0].0, "coords_hud");
         assert_eq!(fs::read(&file).unwrap(), ours);
-        let left = without(&home, &mods, &failed);
+        let left = without(&home, &mods, &failed).unwrap();
         assert_eq!(left.fitting, []);
         let ids: Vec<_> = left.unfit.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["coords_hud", "addon"]);
@@ -274,11 +289,19 @@ fn a_library_that_is_replaced_too_is_part_of_the_plan() {
         ];
         assert_eq!(planned, both);
         let failed = [("coords_hud".to_owned(), "no space".to_owned())];
-        assert_eq!(without(&home, &mods, &failed).fitting, []);
+        assert_eq!(without(&home, &mods, &failed).unwrap().fitting, []);
         // A plan that didn't say so isn't what the player agreed to.
         let mut untold = mods.clone();
         untold.fitting.retain(|m| m.wanted);
-        let done = install_all(&home, true, &untold, &load, &|_| panic!(), &|_, _| {});
+        let done = install_all(
+            &home,
+            true,
+            &untold,
+            &load,
+            &|_| panic!(),
+            &|_, _| {},
+            &|| Ok(()),
+        );
         assert_eq!(done, Err(NotInstalled::Changed(mods)));
     });
 }
@@ -412,7 +435,7 @@ fn a_native_build_gets_the_new_versions_before_the_game_folder_does() {
         let mods = check_from(&home, true, load).unwrap();
         assert_eq!(mods.fitting[0].to, "2.0.0");
         let out = tempfile::tempdir().unwrap();
-        native_after_from(&home, true, &mods, &load, out.path()).unwrap();
+        native_after_from(&home, true, &mods, &load, out.path(), &|| Ok(())).unwrap();
         assert_eq!(fs::read(&file).unwrap(), ours);
         let copies = out.path().join(crate::native_mods::INSTALLED);
         assert_eq!(fs::read(copies.join("broken.hmod")).unwrap(), b"broken");
@@ -423,7 +446,10 @@ fn a_native_build_gets_the_new_versions_before_the_game_folder_does() {
         crate::browser::java::set_enabled(out.path(), "coords_hud", false).unwrap();
         assert!(crate::browser::java::is_enabled(&home, "coords_hud"));
 
-        install_all(&home, true, &mods, &load, &|_| Ok(()), &|_, _| {}).unwrap();
+        install_all(&home, true, &mods, &load, &|_| Ok(()), &|_, _| {}, &|| {
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(fs::read(&file).unwrap(), new);
     });
 }
@@ -474,7 +500,7 @@ fn a_native_build_gets_a_library_that_was_turned_off() {
     on_build(dir.path(), "new", || {
         let mods = check_from(&home, true, load).unwrap();
         let out = tempfile::tempdir().unwrap();
-        let after = native_after_from(&home, true, &mods, &load, out.path()).unwrap();
+        let after = native_after_from(&home, true, &mods, &load, out.path(), &|| Ok(())).unwrap();
         let mut ids: Vec<_> = after
             .iter()
             .map(|(id, version, _)| (&**id, &**version))
@@ -483,4 +509,87 @@ fn a_native_build_gets_a_library_that_was_turned_off() {
         assert_eq!(ids, [("coords_hud", "2.0.0"), ("library", "3.0.0")]);
         assert!(!crate::browser::java::is_enabled(&home, "library"));
     });
+}
+
+#[test]
+fn a_new_required_edge_stops_a_switch_planned_with_the_old_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("profile");
+    fs::create_dir_all(home.join("horizon-mods")).unwrap();
+    let index = registry(dir.path());
+    let load = || {
+        Ok(Loaded {
+            index: std::sync::Arc::new(index.clone()),
+            files: Files::LOCAL,
+            at: std::time::Instant::now(),
+        })
+    };
+    on_build(dir.path(), OLD, || {
+        let p = &index.projects[0];
+        install_version(&index, &Files::LOCAL, p, &p.versions[1], &home, &|_, _| {}).unwrap();
+        needs(&home, "map", "coords_hud", "*");
+        needs(&home, "pins", "coords_hud", "*");
+        let plan = check_from(&home, true, load).unwrap();
+        needs(&home, "pins", "map", "*");
+        assert!(matches!(
+            install_all(&home, true, &plan, &load, &|_| Ok(()), &|_, _| {}, &|| Ok(
+                ()
+            )),
+            Err(NotInstalled::Changed(_))
+        ));
+    });
+}
+
+#[test]
+fn stopping_native_staging_does_not_cancel_an_independent_mod_check() {
+    use super::super::fit::tests::{game_data, native, PLAYED};
+    use crate::native_mods::{sdk_cache::LocalFit, CANCELLED, INSTALLED};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("profile");
+    let mods = home.join(INSTALLED);
+    fs::create_dir_all(&mods).unwrap();
+    native(dir.path(), "1.0.0", "right");
+    fs::copy(dir.path().join("1.0.0.hmod"), mods.join("coords_hud.hmod")).unwrap();
+    crate::browser::java::set_enabled(&home, "coords_hud", true).unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let registry = || Err("offline".to_owned());
+    let check = |cancelled: bool| {
+        let sdk = dir.path().join(format!("sdk-{cancelled}"));
+        let build = LocalFit::registry_sdk(&sdk, PLAYED, "same", Some(&game_data()));
+        crate::game_shader_api::wasm_target()
+            .unwrap()
+            .plays_native(build);
+        if cancelled {
+            let result = native_after_from(
+                &home,
+                true,
+                &Mods::default(),
+                &registry,
+                stage.path(),
+                &|| Err(CANCELLED.into()),
+            );
+            assert_eq!(result, Err(NotInstalled::Stopped(CANCELLED.into())));
+            assert!(!stage.path().join(INSTALLED).exists());
+        } else {
+            let plan = check_from(&home, true, registry).unwrap();
+            assert!(plan.unfit.is_empty() && plan.total == 1);
+        }
+    };
+    crate::game_shader_api::tests::with_game(&[], || check(true));
+    crate::game_shader_api::tests::with_game(&[], || check(false));
+}
+
+#[test]
+fn historical_stop_before_the_final_switch_keeps_the_instance() {
+    let home = tempfile::tempdir().unwrap();
+    let result = install_all(
+        home.path(),
+        true,
+        &Mods::default(),
+        &|| panic!(),
+        &|_| Ok(()),
+        &|_, _| {},
+        &|| Err("Stopped".into()),
+    );
+    assert_eq!(result, Err(NotInstalled::Stopped("Stopped".into())));
 }

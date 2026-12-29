@@ -33,8 +33,6 @@ default = ["audio", "controllers", "horizon-extras", "horizon-client/client-lib-
 audio = ["horizon-client/audio"]
 controllers = ["horizon-client/controllers", "dep:horizon-gamecontroller"]
 horizon-extras = ["horizon-client/horizon-extras"]
-# easy-horizon: dedicated-server parallel mob islands (opt-in build feature; server archive only).
-upstream-parallel-mobs = ["horizon-client/upstream-parallel-mobs"]
 testing = ["horizon-client/testing"]
 friends = ["horizon-client/friends"]
 rng-trace = ["horizon-client/rng-trace"]

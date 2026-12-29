@@ -45,9 +45,7 @@ pub fn cached_answer(
         .load_with_child_command(&engine, bytes, Some((command, cache.budget.limit)))
         .map_err(|e| e.to_string())?;
     let mut store = wasmtime::Store::new(&engine, ());
-    store
-        .set_fuel(crate::runtime::LOAD_FUEL_BUDGET)
-        .map_err(|e| e.to_string())?;
+    store.set_epoch_deadline(u64::MAX / 2);
     let instance = wasmtime::Instance::new(&mut store, &module, &[]).map_err(|e| e.to_string())?;
     let answer = instance
         .get_typed_func::<(), i32>(&mut store, "answer")
@@ -56,8 +54,8 @@ pub fn cached_answer(
     Ok((answer, source == crate::module_cache::Source::Cached))
 }
 
-/// Invoke a synthetic fixture's load hook with the production load fuel budget.
-/// Overflow proofs must not race the shorter ordinary call budget.
+/// Invoke a synthetic fixture's load hook with the production load deadline.
+/// Overflow proofs must not race the shorter per-tick epoch deadline.
 pub fn call_load(module: &WasmMod) -> Option<()> {
     module.call(
         runtime::CallClass::Load,

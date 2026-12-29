@@ -10,7 +10,7 @@ in vanilla's Anvil format.
 
 **Status:** playable; players get it through [the launcher](../launcher/README.md). The [harness table](status.md#what-the-harnesses-compare)
 scores each subsystem against vanilla and lists what is still
-missing; [Rust rewrite status](rust-parity.md) has the details.
+missing.
 
 On Windows, the launcher uses a stable executable path for each game home across
 release and native-mod updates. Its private runtime copy lives under the launcher's
@@ -108,6 +108,23 @@ Updates are manual: download and extract the next musl archive, prepare its reso
 programs. Keep your saves in a separate `HORIZON_HOME` and point each version at it. Back up saves before
 updating. The bundled `horizon-server` also refuses automatic updates because the server update archives use
 glibc. An absent musl archive is not a reason to install the glibc archive on a musl system.
+
+## FreeBSD
+
+On FreeBSD x86-64, the supported target is FreeBSD 15.1 or newer, where libc
+includes `renameat2`. Horizon resolves that symbol at run time, so builds also
+link and start on older FreeBSD releases: where the symbol is absent, file
+publication falls back to hard links and directory publication to its
+create-dir claim. A filesystem without hard links needs FreeBSD 15.1 for those
+paths. Build the client from a checkout with the native target. The full desktop
+build needs the ALSA and libudev libraries (`pkg install alsa-lib
+libudev-devd`) and a working Vulkan driver; `--no-default-features` builds the
+headless server without them. The launcher has no official FreeBSD binary yet.
+
+FreeBSD sizes the main thread stack from `RLIMIT_STACK`. Horizon raises its
+soft limit and re-executes when needed; if the hard limit is too low, raise it
+with `ulimit -Hs`. Do not set `LIBPTHREAD_SPLITSTACK_MAIN`, which reduces the
+main stack to 4 MiB and prevents guest mods from starting.
 
 ## Run from a checkout
 
@@ -219,7 +236,7 @@ listening; `HORIZON_AUDIO=1` opens it there anyway, so send it to a null sink
 (`PIPEWIRE_PROPS='{ target.object=<sink> node.dont-fallback=true }'`). Don't
 mute a test run's stream in the mixer: PipeWire remembers the mute for every
 later `horizon-client`. The launcher starts the game as "Horizon" for that
-reason. On Linux, Horizon requests a 1024-frame fixed buffer for lower latency;
+reason. On Linux and FreeBSD, Horizon requests a 1024-frame fixed buffer for lower latency;
 if your audio server underruns (e.g. PipeWire with `min-quantum` ≥ 1024), set
 `HORIZON_AUDIO_BUFFER=2048` or `HORIZON_AUDIO_BUFFER=default` to use the backend's
 default buffer size.
@@ -538,7 +555,7 @@ the large one; there are no game-mode images yet.
 
 ### Play on another of your machines
 
-Horizon targets desktop Linux, macOS and Windows (see [Windows ARM64](windows-arm64.md)).
+Horizon targets desktop Linux, macOS, Windows and FreeBSD x86-64 (see [Windows ARM64](windows-arm64.md)).
 To play on another machine without Rust, JDK or prepared resources,
 package a release build where they exist:
 

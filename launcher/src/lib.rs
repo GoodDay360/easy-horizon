@@ -79,6 +79,8 @@ pub mod worlds;
 
 pub mod jars;
 
+#[cfg(target_os = "linux")]
+pub mod steam;
 pub mod storage;
 
 pub mod cache_cleanup;

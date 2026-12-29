@@ -87,10 +87,21 @@ NUL (where a proxy appends its data), and a transfer's is the one the transferri
 fake player, the single-player owner and a client that typed nothing. A mod can announce a resource pack URL under it
 that this client can reach.
 
+`player.protocol_version(host)` gives the network protocol number of the release the client is on, 769 for a 1.21.4
+client on a server that accepts older ones. A client on the server's own release has `host.game_protocol_version()`, so
+a mod can tell a player that their version can't show something, or put the version in a tab list. Behind a Horizon
+proxy that translates it is still the client's own. It is `None` for a fake player.
+
 The online list includes connected players during nested player turns. Name,
 permission and address reads work for connected players whose bodies are displaced
 by another player's turn; stale handles are refused. Entity and living handles
 provide world-state reads, which require a resolvable body.
+
+`player.locale(host)` reads the latest language code the player sent, such as `de_de`.
+A help menu can use it to pick a translation when the menu opens, even if the mod missed
+`client_information_updated` at login. Match the code against the languages the mod supports
+and fall back to a default for an unknown code. A stale handle, an unavailable player or a
+player without a client (such as a fake player) gives `None`.
 
 `player.level(host)` returns the authoritative `LevelRef`;
 `player.dimension(host)` returns its dimension `Identifier`, including registered
@@ -395,10 +406,24 @@ hook is asked once for each placed receiver, the sender included, before any of 
 `sender`, `sender_name`, the `message` players see and the `recipient`. Set `hidden` and that one receiver is sent
 nothing, no chat index and no pending acknowledgement; the others still get the line signed as it was sent, so its
 signature verifies for them. It covers a player's chat after `server_chat` let it through and `/say` and `/me`, signed
-or not; whispers (`/msg`) are not public and are not asked. It is not a second `server_chat`: that hook is heard once
+or not; whispers (`/msg`) are not public and are not asked here. It is not a second `server_chat`: that hook is heard once
 for a typed line and cancels it for everyone, while this one is per receiver and also covers `/say` and `/me`. With no
 listener nothing is asked or allocated. A wasm listener's fault or timeout answers nothing, so the line is sent. The
 server's log keeps every line, hidden or not.
+
+Keeping one player's whisper from one recipient (an ignore list that also covers `/msg`, a mute, a channel that
+restricts who may whisper whom): the `whisper_recipient` hook is asked once per target, before that target's incoming
+line is sent, with the `sender`, `sender_name`, the `message` the recipient would see and the `recipient`. Set `hidden`
+and that one target is not sent the incoming line; the sender's outgoing line is still sent, once per target, and the
+command result is unchanged, so an ignored sender cannot probe whether they are being ignored. It covers every
+player-to-player path: a guest's packet, a command, captured command output, region roster targets, and a command
+another region forwarded for its targets. Console, command-block,
+and other non-player whispers are not asked and are always delivered. It composes with
+`player_hide_messages` of `PlayerMessageKind::Whisper`: either control hiding the line is enough, and neither changes
+the other's state. With no listener nothing is asked or allocated. A wasm listener's fault or timeout answers nothing,
+so the line is sent. The sender's state may be swapped in: a guest's packet and command paths ask inside that guest's
+turn, so work that must run outside every player's hook (respawning, say) has to be deferred, to `server_tick` for
+example.
 
 `player.respawn(host)` presses the Respawn button for a dead player, as their client's does (`PERFORM_RESPAWN`): they
 are placed at their respawn point or the world spawn and `player_respawned` is heard. Call it outside every player's
@@ -423,8 +448,21 @@ Use it in the entity's active server level. A connected player must be loaded an
 that negotiated additive movement; vanilla and older Horizon clients are refused before anything moves.
 Players sleeping, spectating through another entity, riding, or waiting for a teleport or level arrival
 are not moved. Independently simulated mobs, armor stands, dropped items, orbs, falling blocks, TNT,
-projectiles, fireworks, tridents and empty vehicles can move; occupied vehicles, attached and
-unsimulated entities cannot.
+projectiles, fireworks, tridents, declared general entities and empty vehicles can move; occupied
+vehicles, attached and unsimulated entities cannot.
+
+For a declared general entity, `kind(host)` is its registered type, also used by `@e[type=…]`.
+`set_rotation` and `/rotate` turn it without leaving its seat. A same-level `teleport_to` or
+`/tp` moves the vehicle with its passengers. Targeting a rider directly first requests a
+dismount. A canceled dismount leaves the rider in place. Both forms of `/tp` still count
+the selected targets in feedback and `execute store result`, as vanilla does. Use `move_by`
+on the root to shift a tree by whole blocks without losing the root's velocity.
+
+A part can do this during `general_entity_tick`. A pending `discard` or `/kill` makes the row
+unavailable to handles and selectors immediately. Passengers leave at removal, subject to the
+mount hook. If the hook vetoes a player's dismount, the server retains the removed
+vehicle until the player can leave, including for LAN guests. A general tree cannot
+change levels during the general entity tick walk.
 
 ## Player rules and sleep
 

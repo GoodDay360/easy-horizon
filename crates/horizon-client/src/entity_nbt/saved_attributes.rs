@@ -67,7 +67,7 @@ pub(super) fn read_attribute_modifiers(m: &mut Mob, tag: &Tag) {
 }
 /// On a mob's tag: an earlier build saved it, with its effects and without their modifiers.
 pub const EFFECTS_WITHOUT_MODIFIERS: &str = "horizon:effects_without_modifiers";
-/// Marks the mobs with effects in `tag` and its `Passengers`, read from an entity record
+/// Marks the mobs with effects in `tag` and riding it, read from an entity record
 /// of an earlier build. Armor stands and mannequins keep their effects in another store.
 pub fn mark_effects_without_modifiers(tag: &mut Tag) {
     let other = matches!(
@@ -80,9 +80,7 @@ pub fn mark_effects_without_modifiers(tag: &mut Tag) {
     if !other && map.get(&"active_effects".into()).is_some() {
         map.insert(EFFECTS_WITHOUT_MODIFIERS.into(), Tag::Byte(1));
     }
-    if let Some(Tag::List(riders)) = map.get_mut(&"Passengers".into()) {
-        riders.iter_mut().for_each(mark_effects_without_modifiers);
-    }
+    super::for_each_rider(tag, mark_effects_without_modifiers);
 }
 /// Gives a marked mob the modifiers of its saved effects that have none.
 pub(super) fn restore_effect_modifiers(m: &mut Mob, tag: &Tag) {

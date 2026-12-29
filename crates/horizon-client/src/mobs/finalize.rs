@@ -401,7 +401,7 @@ impl SpawnRegistries {
             }
             VariantRegistry::from_entries(&entries, &structure_tag)
         };
-        let mut registries = Self {
+        Self {
             pig: r("pig_variant"),
             cow: r("cow_variant"),
             chicken: r("chicken_variant"),
@@ -414,13 +414,10 @@ impl SpawnRegistries {
             chicken_sound: r("chicken_sound_variant"),
             cat_sound: r("cat_sound_variant"),
             wolf_sound: r("wolf_sound_variant"),
-            sound_sets: Vec::new(),
-            world_names: Vec::new(),
+            sound_sets,
+            world_names,
             biome_tags: std::sync::RwLock::new(biome_tags.clone()),
-        };
-        registries.sound_sets = sound_sets;
-        registries.world_names = world_names;
-        registries
+        }
     }
     /// Makes this world's sound variants the ones mobs play and breed: the
     /// sound sets a pack or a mod gave (`variant_sound`) and the registries'
@@ -621,6 +618,8 @@ pub struct Attributes {
     pub name_tag_distance: Option<f64>,
     /// `BELOW_NAME_DISTANCE` from a server attribute update.
     pub below_name_distance: Option<f64>,
+    /// Synced `GRAVITY` for client-side travel of a mount. Never saved.
+    pub remote_gravity: Option<f64>,
     /// The transient minecraft:baby speed modifier was taken away
     /// (`/attribute ... modifier remove`) until the next setBaby. Not
     /// saved: a load runs setBaby again.
@@ -2146,11 +2145,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             set_item(m, OFFHAND, "minecraft:nautilus_shell");
             set_drop_chance(m, OFFHAND, 2.0);
         }
-        let at = [
-            m.position.x.floor() as i32,
-            m.position.y.floor() as i32,
-            m.position.z.floor() as i32,
-        ];
+        let at = block(m);
         if matches!(reason, Reason::Natural | Reason::Structure)
             && m.extra.main_hand_id() == Some("minecraft:trident")
             && self.float() < 0.5
@@ -2779,11 +2774,7 @@ pub fn finalize<L: FinalizeLevel + ?Sized, R: RandomSource>(
 }
 
 fn block(m: &Mob) -> [i32; 3] {
-    [
-        m.position.x.floor() as i32,
-        m.position.y.floor() as i32,
-        m.position.z.floor() as i32,
-    ]
+    m.position.components().map(horizon_core::jmath::floor_i32)
 }
 /// A brain memory finalizeSpawn sets: value and ticks until it expires.
 fn set_memory(m: &mut Mob, name: &'static str, value: i64, ttl: i64) {
@@ -3130,7 +3121,7 @@ pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
     // A handful of ids in all: keep each one as a `&'static str`.
     static IDS: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
     let mut ids = IDS.lock().ok()?;
-    let ids = ids.get_or_insert_with(HashMap::new);
+    let ids = ids.get_or_insert_default();
     Some(
         *ids.entry(id)
             .or_insert_with_key(|k| Box::leak(k.clone().into_boxed_str())),

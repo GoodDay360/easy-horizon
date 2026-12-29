@@ -75,6 +75,14 @@ pub(super) fn bob_offset(position: Vec3, drawn: f32, still: bool) -> f32 {
     drawn * std::f32::consts::PI * 2.0
 }
 
+/// `Entity.<init>` takes the orb's UUID from its own random before
+/// `ExperienceOrb` draws a launch direction or `Entity.load` restores a UUID.
+pub(super) fn orb_random() -> (horizon_core::random::LegacyRandom, [i32; 4]) {
+    let mut random = random_source::entity();
+    let uuid = horizon_client::save::insecure_uuid(&mut random);
+    (random, uuid)
+}
+
 /// `Player.aiStep` sees sections in traversal order and each section's orbs
 /// in the order they entered it.
 pub(super) fn touching_orbs(
@@ -204,6 +212,39 @@ fn provenance_spill_snapshot(active: bool, stack: &ItemStack) -> Option<ItemStac
     }
 }
 
+/// Whether the stack's patch neither sets nor removes `minecraft:damage_resistant`, which is
+/// all [`horizon_client::item_damage::stack_can_be_hurt_by`] reads of it.
+fn resists_as_its_item(stack: &ItemStack) -> bool {
+    stack.data().is_none_or(|data| {
+        !data
+            .other
+            .iter()
+            .any(|(key, _)| key.strip_prefix('!').unwrap_or(key) == "minecraft:damage_resistant")
+    })
+}
+
+// Each pass may replace the stack. Only reuse this pass's answer for the
+// same item, a resistance its patch leaves alone and the in-fire damage type.
+fn with_fire_answer<F: Fn(&ItemStack, &str) -> bool>(
+    original: &ItemStack,
+    in_fire: bool,
+    resolver: F,
+) -> impl Fn(&ItemStack, &str) -> bool + use<F> {
+    let in_fire_item = original.item.clone();
+    let in_fire_by_item = resists_as_its_item(original);
+    move |stack, damage| {
+        if damage == "minecraft:in_fire"
+            && in_fire_by_item
+            && resists_as_its_item(stack)
+            && (std::sync::Arc::ptr_eq(&in_fire_item, &stack.item) || *in_fire_item == *stack.item)
+        {
+            in_fire
+        } else {
+            resolver(stack, damage)
+        }
+    }
+}
+
 impl Game<'_> {
     /// `Player.aiStep`'s `pickupArea`, shared by item and orb pickup:
     /// standing, the player's box inflated by (1, 0.5, 1); riding, the union
@@ -233,14 +274,53 @@ impl Game<'_> {
         }
     }
 
+    /// Item `i` of the lifted `items` merges with its neighbours, each merge first put to
+    /// the mods (`item_entity_merge`).
+    pub(in crate::game) fn merge_dropped<I>(
+        &mut self,
+        items: &mut I,
+        removed: &mut [bool],
+        cells: &mut horizon_client::entities::ItemCells,
+        i: usize,
+        age_is_ticked: bool,
+    ) where
+        I: AsRef<[horizon_client::entities::ItemEntity]>
+            + std::ops::IndexMut<usize, Output = horizon_client::entities::ItemEntity>
+            + ?Sized,
+    {
+        let dimension = self.dim.id();
+        // The stack limit and the hook both ask the game, never at once.
+        let game = std::cell::RefCell::new(self);
+        horizon_client::entities::merge_with_neighbours_if(
+            items,
+            removed,
+            cells,
+            i,
+            age_is_ticked,
+            &|stack| game.borrow().item_merge_limit(stack),
+            &|into, from| {
+                let mut canceled = false;
+                game.borrow_mut().native_item_entity_merge(
+                    dimension,
+                    into.id,
+                    &into.stack,
+                    from.id,
+                    &from.stack,
+                    &mut canceled,
+                );
+                !canceled
+            },
+        );
+    }
+
     /// Whether `stack` can be hurt by fire (`minecraft:in_fire`), which every
     /// item tick asks at least twice (the burning and the environment pass).
-    /// A stack with no component patch answers from its item's prototype
-    /// alone, so the last such item's answer is kept in `cache` and reused:
-    /// farms drop long runs of one item, and the resolver's two tree lookups
-    /// per ask dwarf the name comparison. A patched stack always asks the
-    /// resolver, and never fills the cache.
-    fn item_hurt_by_in_fire(
+    /// A stack whose patch leaves `damage_resistant` alone answers from its
+    /// item's prototype, so the last such item's answer is kept in `cache` and
+    /// reused: farms drop long runs of one item, and the resolver's two tree
+    /// lookups per ask dwarf the name comparison. A stack that patches the
+    /// component always asks the resolver, and never fills the cache.
+    pub(in crate::game) fn item_hurt_by_in_fire(
         &self,
         stack: &ItemStack,
         cache: &mut Option<(std::sync::Arc<str>, bool)>,
@@ -254,7 +334,7 @@ impl Game<'_> {
             )
             .unwrap_or(true)
         };
-        if stack.data().is_some() {
+        if !resists_as_its_item(stack) {
             return ask(stack);
         }
         if let Some((item, hurt)) = cache.as_ref()
@@ -341,7 +421,7 @@ impl Game<'_> {
         let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
         let mut gone = Vec::new();
         let item_type = horizon_threads::work::entity_id("minecraft:item");
-        // The last unpatched stack's fire answer, for `item_hurt_by_in_fire`.
+        // The last prototype fire answer, for `item_hurt_by_in_fire`.
         let mut hurt_cache: Option<(std::sync::Arc<str>, bool)> = None;
         let original_len = items.len();
         for i in 0..original_len {
@@ -405,6 +485,8 @@ impl Game<'_> {
                     continue;
                 }
             }
+            #[cfg(feature = "state-digest")]
+            self.trace_dispatch(&items[i], false);
             // `ItemEntity.tick` first discards an entity whose stack has gone
             // empty, before it moves, ages or merges.
             if items[i].stack.is_empty() {
@@ -476,6 +558,20 @@ impl Game<'_> {
             for splash in entered {
                 self.apply_item_splash(splash);
             }
+            if discarded && item.health <= 0 {
+                // Step damage destroyed the moving item before its inside walk.
+                removed[i] = true;
+                if provenance && !fake_item {
+                    gone.push((Destroy::Damage, item.id, item.stack.clone()));
+                }
+                cells.remove(i, item.previous);
+                let at = item.position;
+                if let Some(spilled) = item.hurt(0) {
+                    destroyed.extend(spilled.into_iter().map(|stack| (stack, at)));
+                }
+                finish_each_item!();
+                continue;
+            }
             // `Entity.baseTick`'s burning, heard where the tick started.
             let item_id = item.id;
             // The saved refusals, filled only for a damage actually attempted
@@ -483,30 +579,16 @@ impl Game<'_> {
             let mut saved: [Option<bool>; 4] = [None; 4];
             let held = provenance_spill_snapshot(provenance && !fake_item, &item.stack);
             let in_fire = self.item_hurt_by_in_fire(&item.stack, &mut hurt_cache);
-            let in_fire_item = item.stack.item.clone();
-            let in_fire_unpatched = item.stack.data().is_none();
             // Scoped so the resolver's borrows of the pack end with the call.
             let burning = {
                 let resolver = native_components::item_damage_resolver(
                     &self.pack.item_renderer.models,
                     &self.health_resources.damage,
                 );
-                item.burning_tick_with_hook(
-                    start_in_lava,
-                    &|stack: &ItemStack, damage: &str| {
-                        if damage == "minecraft:in_fire"
-                            && in_fire_unpatched
-                            && stack.data().is_none()
-                            && (std::sync::Arc::ptr_eq(&in_fire_item, &stack.item)
-                                || *in_fire_item == *stack.item)
-                        {
-                            in_fire
-                        } else {
-                            resolver(stack, damage)
-                        }
-                    },
-                    |damage| item_refuses!(self, item_id, saved, &mut self.world, damage),
-                )
+                let resolver = with_fire_answer(&item.stack, in_fire, resolver);
+                item.burning_tick_with_hook(start_in_lava, &resolver, |damage| {
+                    item_refuses!(self, item_id, saved, &mut self.world, damage)
+                })
             };
             self.post_item_hits(merging, burning.events, start);
             if item.health <= 0 {
@@ -616,28 +698,16 @@ impl Game<'_> {
                 // landing, the block contacts), so its fire answer is asked
                 // again here, through the same cache.
                 let in_fire = self.item_hurt_by_in_fire(&item.stack, &mut hurt_cache);
-                let in_fire_item = item.stack.item.clone();
-                let in_fire_unpatched = item.stack.data().is_none();
                 let environment = {
                     let resolver = native_components::item_damage_resolver(
                         &self.pack.item_renderer.models,
                         &self.health_resources.damage,
                     );
+                    let resolver = with_fire_answer(&item.stack, in_fire, resolver);
                     item.environment_tick_with_hook(
                         &mut self.world,
                         self.res.facts(),
-                        &|stack: &ItemStack, damage: &str| {
-                            if damage == "minecraft:in_fire"
-                                && in_fire_unpatched
-                                && stack.data().is_none()
-                                && (std::sync::Arc::ptr_eq(&in_fire_item, &stack.item)
-                                    || *in_fire_item == *stack.item)
-                            {
-                                in_fire
-                            } else {
-                                resolver(stack, damage)
-                            }
-                        },
+                        &resolver,
                         in_rain,
                         |world, damage| item_refuses!(self, item_id, saved, world, damage),
                     )
@@ -693,15 +763,7 @@ impl Game<'_> {
                 && (alive || item.age == 6000 && item.position.y >= void)
                 && item.ticks.is_multiple_of(rate)
             {
-                let max_stack = |stack: &ItemStack| self.item_merge_limit(stack);
-                horizon_client::entities::merge_with_neighbours(
-                    &mut items,
-                    &mut removed,
-                    &mut cells,
-                    i,
-                    true,
-                    &max_stack,
-                );
+                self.merge_dropped(&mut items, &mut removed, &mut cells, i, true);
             }
             let item = &mut items[i];
             let mut alive = alive || (!item.expired(merging) && item.position.y >= void);
@@ -876,6 +938,7 @@ impl Game<'_> {
         let area = Aabb::new(centre.subtract(half), centre.add_vector(half));
         // A server's orbs are its own; a LAN or server guest only shows them.
         if self.remote.is_none() {
+            let can_override = mod_api::__private::listened(mod_api::HookId::ExperienceOrbCanMerge);
             let candidates = if self.orbs.len() >= 16 {
                 let tick = self.ticks;
                 let orbs = &self.orbs;
@@ -892,10 +955,7 @@ impl Game<'_> {
                 // Where the grid found it, unless a merge hook has moved it in the list.
                 let Some(i) = candidates.as_ref().map_or(Some(slot), |list| {
                     let (at, join) = list[slot];
-                    match self.orbs.get(at) {
-                        Some(o) if o.join == join => Some(at),
-                        _ => self.orbs.locate(join),
-                    }
+                    self.orbs.locate_hinted(join, at)
                 }) else {
                     continue;
                 };
@@ -904,13 +964,16 @@ impl Game<'_> {
                     continue;
                 }
                 let vanilla = o.can_merge(merge_id as u32, value as i32);
+                if !vanilla && !can_override {
+                    continue;
+                }
                 let (join, id, count, age) = (o.join, o.id, o.count, o.age);
                 let orb_value = o.value;
                 if !self.orb_merges(id, orb_value, count, 0, value as i32, 1, vanilla) {
                     self.restore_orb(join, orb_value, count, age);
                     continue;
                 }
-                let Some(i) = self.orbs.locate(join) else {
+                let Some(i) = self.orbs.locate_hinted(join, i) else {
                     continue;
                 };
                 let o = &mut self.orbs[i];
@@ -979,32 +1042,36 @@ impl Game<'_> {
         if !self.orbs[i].ticks.is_multiple_of(20) {
             return;
         }
-        let into_join = self.orbs[i].join;
-        let area = self.orbs[i].bounds().inflate(Vec3::new(0.5, 0.5, 0.5));
-        let candidates: Vec<_> = if self.orbs.len() >= 16 {
+        let into = &self.orbs[i];
+        let into_join = into.join;
+        let area = into.bounds().inflate(Vec3::new(0.5, 0.5, 0.5));
+        // A hook can allow an unlike pair, or change the value for later pairs.
+        let hooks = mod_api::__private::listened(mod_api::HookId::ExperienceOrbCanMerge)
+            || mod_api::__private::listened(mod_api::HookId::ExperienceOrbMerge);
+        let candidate = |o: &ExperienceOrb| {
+            o.join != into_join
+                && (hooks || o.can_merge(into.id, into.value))
+                && o.bounds().intersects(area)
+        };
+        let mut candidates = Vec::new();
+        if self.orbs.len() >= 16 {
             let tick = self.ticks;
             let orbs = &self.orbs;
             self.orb_grid.ensure(tick, orbs);
-            let mut near = Vec::new();
-            self.orb_grid.collect_near_ordered(
-                area,
-                orbs,
-                |o| o.join != into_join && o.bounds().intersects(area),
-                &mut near,
-            );
-            near.into_iter().map(|(_, join)| join).collect()
+            self.orb_grid
+                .collect_near_ordered(area, orbs, candidate, &mut candidates);
         } else {
-            self.orbs
-                .iter()
-                .filter(|o| o.join != into_join && o.bounds().intersects(area))
-                .map(|o| o.join)
-                .collect()
-        };
-        for from_join in candidates {
-            let Some(i) = self.orbs.locate(into_join) else {
+            for (j, o) in self.orbs.iter().enumerate() {
+                if candidate(o) {
+                    candidates.push((j, o.join));
+                }
+            }
+        }
+        for (j, from_join) in candidates {
+            let Some(i) = self.orbs.locate_hinted(into_join, i) else {
                 return;
             };
-            let Some(j) = self.orbs.locate(from_join) else {
+            let Some(j) = self.orbs.locate_hinted(from_join, j) else {
                 continue;
             };
             let (a, b) = (&self.orbs[i], &self.orbs[j]);
@@ -1017,11 +1084,11 @@ impl Game<'_> {
                 self.restore_orb(into_join, into_value, into_count, into_age);
                 continue;
             }
-            let Some(i) = self.orbs.locate(into_join) else {
+            let Some(i) = self.orbs.locate_hinted(into_join, i) else {
                 return;
             };
             let written = (self.orbs[i].value, self.orbs[i].count) != (into_value, into_count);
-            let fresh = self.orbs.locate(from_join).filter(|&j| {
+            let fresh = self.orbs.locate_hinted(from_join, j).filter(|&j| {
                 let (a, b) = (&self.orbs[i], &self.orbs[j]);
                 (b.value, b.count) == (from_value, from_count)
                     && b.bounds()
@@ -1077,8 +1144,8 @@ impl Game<'_> {
             roughly.map(|v| v / len)
         };
         let at = self.unstuck_orb([0, 1, 2].map(|a| at[a] + unit[a] * 0.25));
-        let mut r = random_source::entity();
-        let _yaw = r.next_float();
+        let (mut r, uuid) = orb_random();
+        let yaw = r.next_float() * 360.0;
         let p = Vec3::new(at[0], at[1], at[2]);
         let mut velocity = Vec3::new(
             (r.next_double() * 0.2 - 0.1) * 2.0,
@@ -1090,10 +1157,11 @@ impl Game<'_> {
             velocity = Vec3::new(-velocity.x, -velocity.y, -velocity.z);
         }
         self.next_entity += 1;
+        self.persist.uuids.insert(self.next_entity, uuid);
         self.orbs.push(ExperienceOrb {
             attachment_lifetime: Default::default(),
             fall_distance: 0.0,
-            rotation: [0.0, 0.0],
+            rotation: [yaw, 0.0],
             join: Default::default(),
             section_order: 0,
             no_gravity: false,
@@ -1167,9 +1235,15 @@ impl Game<'_> {
     /// `Player.dropEquipment` for the player who died: unless keep_inventory
     /// is on, `destroyVanishingCursedItems`, then `Inventory.dropAll` from
     /// `at` (the eyes less 0.3): slots 0..36, armor feet to head (36..39),
-    /// the off hand (40), each thrown in a random direction. The mods hear
-    /// the drops (`native_living_drops`) before they join the level.
-    pub(super) fn drop_inventory(&mut self, at: [f64; 3], dying: &creatures::DyingDrops<'_>) {
+    /// the off hand (40), each thrown in a random direction. `loot`, what their
+    /// loot table gave, drops before it. The mods hear the drops
+    /// (`native_living_drops`) before they join the level.
+    pub(super) fn drop_inventory(
+        &mut self,
+        at: [f64; 3],
+        loot: Vec<(ItemStack, [f64; 3], i32)>,
+        dying: &creatures::DyingDrops<'_>,
+    ) {
         let mut stacks: Vec<ItemStack> = Vec::new();
         if !self
             .ui
@@ -1193,15 +1267,19 @@ impl Game<'_> {
             stacks.retain(|s| !enchantments.has_component(s, "minecraft:prevent_equipment_drop"));
             self.apply_equipment();
         }
-        let stacks = stacks.into_iter().map(|stack| (stack, at, 0)).collect();
+        if let Some(mint) = &dying.mint {
+            mint.moves(&stacks);
+        }
+        let rolled = loot.len();
+        let mut drops = loot;
+        drops.extend(stacks.into_iter().map(|stack| (stack, at, 0)));
         let mut random = random_source::entity();
-        self.drop_death_items(dying, stacks, 40, |game| {
-            Some(horizon_client::entities::drop_motion(
-                &mut random,
-                game.yaw,
-                game.pitch,
-                true,
-            ))
+        self.drop_death_items(dying, drops, |game, i| {
+            (i >= rolled).then(|| {
+                let (yaw, pitch) = (game.yaw, game.pitch);
+                let motion = horizon_client::entities::drop_motion(&mut random, yaw, pitch, true);
+                (motion, 40)
+            })
         });
     }
 
@@ -1218,7 +1296,11 @@ impl Game<'_> {
         i: usize,
         reason: mod_api::LeaveReason,
     ) -> ItemEntity {
-        let e = self.dropped.remove(i);
+        let known = self.pass_stamps.as_mut().map(|s| &mut s.dropped);
+        let e =
+            crate::game::block_entity_ticks::write_in_place(&mut self.dropped, known, |items| {
+                items.remove(i)
+            });
         self.note_leave(e.id, reason, Some(&e.stack));
         self.native_entity_left(e.id, reason);
         e
@@ -1603,7 +1685,7 @@ impl Game<'_> {
         };
         self.award_recipes(recipes);
         for recipe in recipes {
-            self.trigger_recipe_crafted(recipe, &items);
+            self.trigger_recipe_crafted("minecraft:recipe_crafted", recipe, &items);
         }
     }
 }

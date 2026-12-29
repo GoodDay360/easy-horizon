@@ -9,8 +9,7 @@ pub trait Hooks {
     /// times one minus Distortion Effects. Lower it to fade that part, or set `canceled` to
     /// leave it out. An answer outside 0 to 1 is clamped and one that is not a number is
     /// ignored. The effect, the options and the portal's own spin stay as they are.
-    /// `Overlay` is not asked while a portal's overlay shows, and Horizon does not draw the
-    /// swirl yet, so its answer has no visible effect until it does. Client-side.
+    /// `Overlay` is not asked while a portal's overlay shows. Client-side.
     #[hook(
         side = "client",
         contract = "cancel",

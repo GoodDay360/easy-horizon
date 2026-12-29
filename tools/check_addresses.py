@@ -41,7 +41,7 @@ DOC = "docs/layers.md#built-in-addresses"
 # (`options.online`, `mco.info`), so the common words are left out.
 TLDS = "com|net|org|dev|gg|io|ms|me|app|xyz|co|za|uk|de|fr|tv|eu|ch|nl|ru|jp|au|br|ca|us|sh|cc|ai"
 HOST = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:" + TLDS + r")"
-URL = re.compile(r"\b(?:https?|wss?)://(?:[^/@\s\"]*@)?(\[[0-9a-f:]+\]|[a-z0-9.-]+)", re.I)
+URL = re.compile(r"\b(?:https?|wss?)://(?:[^/?#@\s\"]*@)?(\[[0-9a-f:]+\]|[a-z0-9.-]+)", re.I)
 WHOLE = re.compile(r"^(" + HOST + r"|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?(?:/\S*)?$", re.I)
 # Files with neither a URL nor a whole-string host skip the tokenizer. Rust's hex/Unicode escapes and
 # line continuations can build or split an ASCII host while the raw source has no plain host and no
@@ -269,7 +269,7 @@ def hosts(content):
         host = host.lower().rstrip(".")
         if "." not in host and ":" not in host:
             continue
-        if PLACEHOLDER.search(host) or ".example." in host or ip_skipped(host):
+        if PLACEHOLDER.search(host) or ip_skipped(host):
             continue
         out.append(host)
     return out

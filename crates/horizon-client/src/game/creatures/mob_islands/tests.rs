@@ -80,25 +80,10 @@ fn startup_and_turn_failures_release_lanes_and_preserve_payload() {
                     start,
                     &mut turns,
                     &shared,
-                )
+                );
             }));
             FAIL_THREADS.with(|f| *f.borrow_mut() = None);
-            // easy-horizon: a refused lane thread stops the islands before any lane runs, and
-            // hands the list back as it came for the serial loop.
-            if at == FailAt::Spawn {
-                let Ok(Err(back)) = caught else {
-                    panic!("{expected}: the islands give the list back, unrun and without a panic");
-                };
-                let came: Vec<_> = mobs.iter().map(|m| (m.id, m.position)).collect();
-                let left: Vec<_> = back.mobs.iter().map(|m| (m.id, m.position)).collect();
-                assert_eq!(left, came, "no mob moved before the refusal");
-                assert!(back.start.ticked.is_empty(), "no mob ticked before the refusal");
-                assert_eq!(back.snapshot.len(), came.len());
-                continue;
-            }
-            let payload = caught
-                .err()
-                .expect("injected failure reaches the server caller");
+            let payload = caught.expect_err("injected failure reaches the server caller");
             let text = payload
                 .downcast_ref::<&str>()
                 .copied()
@@ -639,8 +624,7 @@ fn moved_riders_use_loaded_and_ticking_state_at_their_turn() {
         start,
         &mut turns,
         &shared,
-    )
-    .unwrap_or_else(|_| panic!("every lane's thread starts"));
+    );
     let expected: FxHashSet<_> = [10, 11, 12].into_iter().collect();
     assert_eq!(serial.ticked, expected);
     assert_eq!(grouped.ticked, expected);

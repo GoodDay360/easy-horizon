@@ -1,4 +1,5 @@
 use super::*;
+use horizon_core::nbt::Tag;
 use std::rc::Rc;
 
 /// The pre-hint allocator: first fit from sector 0. The hint must keep
@@ -717,7 +718,7 @@ fn power_cut_run(
         match order {
             Order::Synced => {
                 let shared = Mutex::new(region);
-                RegionFile::sync_shared(&shared).unwrap();
+                RegionFile::sync_shared(&shared, true).unwrap();
                 region = shared.into_inner().unwrap();
             }
             Order::Unsynced => region.file.sync_data().unwrap(),
@@ -1115,7 +1116,7 @@ fn a_shared_sync_lets_readers_in_and_writers_not() {
         assert!(region.sync().is_err());
         counted.set(counted.get() + 1);
     }));
-    RegionFile::sync_shared(&region).unwrap();
+    RegionFile::sync_shared(&region, true).unwrap();
     drive.borrow_mut().meanwhile = None;
     assert_eq!(syncs.get(), 2, "the chunk's sectors, then the header");
     assert_eq!(
@@ -1170,12 +1171,12 @@ fn a_reader_during_a_failed_shared_sync_finds_the_batch_until_it_is_dropped() {
     // The sync's first operation: the sectors' sync.
     let ops = drive.borrow().ops;
     drive.borrow_mut().fail = Some(ops);
-    assert!(RegionFile::sync_shared(&region).is_err());
+    assert!(RegionFile::sync_shared(&region, true).is_err());
     assert_eq!(reads.get(), 1);
     assert_eq!(found(&region), before);
 
     change(&mut region.lock().unwrap());
-    RegionFile::sync_shared(&region).unwrap();
+    RegionFile::sync_shared(&region, true).unwrap();
     drive.borrow_mut().meanwhile = None;
     assert_eq!(found(&region), after);
     assert_eq!(
@@ -1304,6 +1305,21 @@ fn a_sibling_region_syncs_the_folders_another_handle_made() {
     );
     // The first region's own name waits for a sync of that region.
     assert_eq!(unsynced_under(&dir), [first]);
+}
+
+/// A flush puts the header in the file and leaves the disk to the next sync, which finishes it.
+#[test]
+fn a_flushed_region_needs_a_sync_until_it_is_synced() {
+    let folder = scratch_folder();
+    let (mut region, _drive) = sim_region(&folder);
+    let chunk = position(region.position, 0);
+    region
+        .write(chunk, &slot_0(Compression::None, 1, false))
+        .unwrap();
+    region.flush().unwrap();
+    assert!(!region.has_staged_changes() && region.needs_sync());
+    region.sync().unwrap();
+    assert!(!region.needs_sync());
 }
 
 /// A clear whose sync failed is still staged: retried, the clear finds
@@ -1775,4 +1791,64 @@ fn an_external_metadata_error_is_not_a_missing_record() {
     assert!(region.read(chunk).unwrap().is_none());
     std::os::unix::fs::symlink(&mcc, &mcc).unwrap();
     assert!(region.read(chunk).is_err());
+}
+
+/// `nbt_entries` against `nbt`: the named entries alone, and the same records refused.
+#[test]
+fn chosen_entries_are_the_whole_reads_and_damage_is_refused_alike() {
+    let root = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(4997)),
+            (
+                "sections",
+                Tag::List(vec![Tag::compound([
+                    ("Y", Tag::Byte(-4)),
+                    ("BlockLight", Tag::ByteArray(vec![7; 64])),
+                    ("data", Tag::LongArray(vec![-1; 9])),
+                ])]),
+            ),
+            (
+                "structures",
+                Tag::compound([(
+                    "starts",
+                    Tag::compound([("minecraft:mineshaft", Tag::Int(3))]),
+                )]),
+            ),
+            ("Status", Tag::String("minecraft:full".into())),
+        ]),
+    };
+    let keys = ["DataVersion", "structures", "absent"];
+    let bytes = nbt::write_named(&root, Limits::saved()).unwrap();
+    let record =
+        |bytes: &[u8]| ChunkRecord::from_bytes(bytes, Compression::Zlib, 0).expect("record");
+    let chosen = record(&bytes).nbt_entries(Limits::saved(), &keys).unwrap();
+    let Tag::Compound(entries) = &chosen.tag else {
+        panic!("a compound")
+    };
+    assert_eq!(entries.len(), 2);
+    for key in ["DataVersion", "structures"] {
+        assert_eq!(chosen.tag.get(key), root.tag.get(key), "{key}");
+    }
+    // Cut at every byte, and each byte set to a tag type nothing has or to a negative length.
+    let agree = |bytes: &[u8], what: &str| {
+        let whole = record(bytes).nbt(Limits::saved());
+        let chosen = record(bytes).nbt_entries(Limits::saved(), &keys);
+        assert_eq!(whole.is_ok(), chosen.is_ok(), "{what}");
+        if let (Ok(whole), Ok(chosen)) = (whole, chosen) {
+            for key in keys {
+                assert_eq!(chosen.tag.get(key), whole.tag.get(key), "{what}: {key}");
+            }
+        }
+    };
+    for at in 0..bytes.len() {
+        agree(&bytes[..at], &format!("cut at {at}"));
+        for value in [0, 1, 13, 0xff] {
+            let mut damaged = bytes.clone();
+            damaged[at] = value;
+            agree(&damaged, &format!("{value} at {at}"));
+        }
+    }
+    // A root that is no compound has no entries.
+    agree(&[3, 0, 0, 0, 0, 0, 5], "an int");
 }

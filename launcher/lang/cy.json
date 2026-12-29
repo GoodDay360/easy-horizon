@@ -732,7 +732,7 @@
   "Open the screenshots folder": "Agorwch y ffolder sgrinluniau",
   "Open the source": "Agorwch y ffynhonnell",
   "Open the web panel": "Agorwch y panel gwe",
-  "Open this link in a private window to pick another account.": "Agorwch y ddolen hon mewn ffenestr breifat i ddewis cyfrif arall.",
+  "For another account, open this link in a private window, a different browser or on another device.": "I ddewis cyfrif arall, agorwch y ddolen hon mewn ffenestr breifat, mewn porwr arall neu ar ddyfais arall.",
   "Open {link} in your browser and enter this code:": "Agorwch {link} yn eich porwr a rhowch y cod hwn:",
   "Open {page}": "Agor {page}",
   "Opened {path}": "Wedi agor {path}",
@@ -1069,7 +1069,7 @@
   "Upload": "Llwytho i fyny",
   "Upload this log to mclo.gs, a paste service for Minecraft logs? Anyone with the link can read it, until it is deleted or unread for 90 days. Your home folder, user name and account names are taken out first.": "Llwythwch y log hwn i mclo.gs, gwasanaeth pastio ar gyfer logiau Minecraft? Gall unrhyw un sydd â'r ddolen ei darllen, nes iddo gael ei ddileu neu heb ei ddarllen am 90 diwrnod. Mae eich ffolder cartref, enw defnyddiwr ac enwau cyfrif yn cael eu tynnu allan yn gyntaf.",
   "Use": "Defnydd",
-  "Use a different Microsoft account": "Defnyddio cyfrif Microsoft gwahanol",
+  "Could not open a private window.": "Methu agor ffenestr breifat.",
   "Use a number from 1024 to 65535 (25565 is Minecraft's own).": "Defnyddiwch rif rhwng 1024 a 65535 (rhif Minecraft yw 25565).",
   "Use an access token…": "Defnyddiwch docyn mynediad…",
   "Use jars from my instance…": "Defnyddiwch jariau o fy achos i…",
@@ -1386,5 +1386,10 @@
   "Your router did not open the port: {reason}": "Your router did not open the port: {reason}",
   "Asking your router to open the port…": "Asking your router to open the port…",
   "The port is opened once the server runs.": "The port is opened once the server runs.",
-  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask."
+  "This computer has no private network address, so there is no router to ask.": "This computer has no private network address, so there is no router to ask.",
+  "Finding the mod that stops the build": "Finding the mod that stops the build",
+  "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Mae angen un fersiwn o {crate} ar Cargo ar gyfer y modiau hyn, ond nid oes yr un o’r fersiynau sydd wedi’u cloi yn bodloni’r holl ofynion ({requirements}). Rhaid i’r awduron gytuno ar fersiwn.",
+  "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: nid yw {crate} {version} yn bodloni gofynion y modiau.",
+  "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: nid yw Cargo.lock yn rhestru {crate} {version} fel dibyniaeth i {parent}.",
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Nid oes mod wedi’i osod sy’n darparu dibyniaethau wedi’u cloi {crate} {version}."
 }

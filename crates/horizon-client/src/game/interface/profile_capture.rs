@@ -467,6 +467,11 @@ impl Game<'_> {
         trigger: Trigger,
     ) -> Result<Option<serde_json::Value>> {
         let parsed = request::parse(words)?;
+        if self.options.agent_session.is_some()
+            && matches!(&parsed.request, Request::Open(_) | Request::Share(_))
+        {
+            return Err(unavailable().into());
+        }
         match parsed.request {
             Request::Start(options) => {
                 if parsed.side == Some(ProfileSide::Server) && self.integrated.is_none() {
@@ -720,16 +725,19 @@ impl Game<'_> {
             let mut stop = (reason, bench);
             if let Some(pending) = self.profile.memory_pending.take() {
                 if pending.label != "stop" {
-                    let server = pending.answer;
-                    let server = server.and_then(|a| a.recv_timeout(MEMORY_ANSWER_WAIT).ok());
-                    self.write_memory_snapshot(pending.t, &pending.label, server);
+                    let server = pending.server.unwrap_or_else(|| {
+                        let answer = pending.answer;
+                        answer.and_then(|a| a.recv_timeout(MEMORY_ANSWER_WAIT).ok())
+                    });
+                    // Whatever was walked is dropped: the closing frame walks the rest at once.
+                    self.write_memory_snapshot(pending.t, &pending.label, server, None);
                 }
                 stop = pending.stop.unwrap_or(stop);
             }
             let (reason, bench) = stop;
             let server = self.ask_server_side();
             let server = server.and_then(|a| a.recv_timeout(MEMORY_ANSWER_WAIT).ok());
-            self.write_memory_snapshot(t, "stop", server);
+            self.write_memory_snapshot(t, "stop", server, None);
             return self.end_capture(reason, bench);
         }
         match &mut self.profile.memory_pending {
@@ -898,7 +906,8 @@ impl Game<'_> {
         let full = horizon_client::logging::game_home().join(path);
         self.profile.last_capture = Some(full.clone());
         let secs = self.profile.stopped_after.take().unwrap_or_default();
-        let can_open_and_share = horizon_hooks::engine::captures().is_some();
+        let can_open_and_share =
+            self.options.agent_session.is_none() && horizon_hooks::engine::captures().is_some();
         self.notify(lines::saved(secs, &full, path, can_open_and_share));
         if summary_saved == Some(false) {
             self.notify(lines::summary_failed());
@@ -916,7 +925,7 @@ impl Game<'_> {
 
     /// `/profiler open|share [ID]`: runs the captures hook on a saved capture, off the game thread.
     fn profiler_job(&mut self, job: Job, id: Option<&str>) {
-        if horizon_hooks::engine::captures().is_none() {
+        if self.options.agent_session.is_some() || horizon_hooks::engine::captures().is_none() {
             return self.notify(lines::unavailable());
         }
         match self.capture_named(id) {
@@ -1049,8 +1058,9 @@ impl Game<'_> {
             .as_ref()
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.profile.perf.set_connection(connection);
-        let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
+        self.finish_memory_before_window_ends(t);
+        let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         self.profile.perf.frame_with_gpu(
             t,
             wall_ms,

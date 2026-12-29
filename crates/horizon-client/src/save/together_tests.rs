@@ -215,6 +215,46 @@ fn random(state: &mut u64, below: u64) -> u64 {
     (*state >> 33) % below
 }
 
+/// A cart that moved is in its new record already when an edit writes it there again, unchanged. Its old record, still
+/// waiting to lose it, doesn't get it back for good.
+#[test]
+fn a_moved_entity_that_is_on_the_disk_already_leaves_its_old_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let level = dir.path().join("level");
+    let save = SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD);
+    let on_disk = |key: Key| {
+        SaveDir::new(level.clone(), crate::save::LevelShape::OVERWORLD).load_entities(key.0, key.1)
+    };
+    let (from, to) = ((31, 0), (32, 0));
+    save.save_entities(vec![(from, vec![cart(1, 5)])]).unwrap();
+    let refuse: faults::Fault = Arc::new(|_, kind, file| kind == "entities" && file == (1, 0));
+    faults::set(&level, Some(refuse));
+    let leaves = EntityEdit {
+        remove: HashSet::from([uuid(1)]),
+        add: vec![],
+    };
+    let comes = EntityEdit {
+        remove: HashSet::new(),
+        add: vec![cart(1, 5)],
+    };
+    let moves = HashMap::from([(from, leaves), (to, comes.clone())]);
+    queue_job(&save, moves, true);
+    save.flush().unwrap();
+    assert_eq!(
+        on_disk(from),
+        [cart(1, 5)],
+        "kept while its new record is refused"
+    );
+    faults::set(&level, None);
+    save.save_entities(vec![(to, vec![cart(1, 5)])]).unwrap();
+    assert!(save.owes_records(), "the old record still waits");
+    queue_job(&save, HashMap::from([(to, comes)]), true);
+    save.flush().unwrap();
+    assert!(!save.owes_records());
+    assert!(on_disk(from).is_empty());
+    assert_eq!(on_disk(to), [cart(1, 5)]);
+}
+
 /// Edits and whole records of the same chunks in any order, on a disk that is slow and refuses writes: a record that is
 /// read is what was last asked for, and so is every record in the end.
 #[test]
@@ -714,4 +754,47 @@ fn a_whole_record_cannot_pass_an_edit_waiting_for_submission() {
     let disk = SaveDir::new(level, crate::save::LevelShape::OVERWORLD);
     assert!(disk.try_load_entities(a.0, a.1).unwrap().is_empty());
     assert_eq!(disk.load_entities(b.0, b.1), [cart(2, 4)]);
+}
+
+/// A mod's entity, whose mob riders have a list of their own.
+fn robot(id: i32, riders: Vec<Tag>, mobs: Vec<Tag>) -> Tag {
+    let mut robot = entity(id, "robot", vec![], riders);
+    if let Tag::Compound(fields) = &mut robot {
+        fields.insert("id".into(), Tag::String("mymod:robot".into()));
+        if !mobs.is_empty() {
+            fields.insert("HorizonMobPassengers".into(), Tag::List(mobs));
+        }
+    }
+    robot
+}
+
+#[test]
+fn riders_of_a_mods_entity_stay_in_the_list_they_were_in() {
+    let mob = |id, riders| entity(id, "mob", vec![], riders);
+    let inner = |mobs| robot(2, vec![mob(7, vec![])], mobs);
+    let tree = robot(
+        1,
+        vec![inner(vec![mob(3, vec![]), mob(4, vec![])])],
+        vec![mob(5, vec![mob(6, vec![])]), mob(8, vec![])],
+    );
+    // Only a mod's entity has that list: elsewhere the key is data nobody reads.
+    let mut cart = mob(9, vec![]);
+    if let Tag::Compound(fields) = &mut cart {
+        let other = Tag::List(vec![mob(3, vec![])]);
+        fields.insert("HorizonMobPassengers".into(), other);
+    }
+    let mut ids = HashSet::new();
+    tree_uuids(&tree, &mut ids);
+    assert_eq!(ids, (1..=8).map(uuid).collect());
+    let mut ids = HashSet::new();
+    tree_uuids(&cart, &mut ids);
+    assert_eq!(ids, HashSet::from([uuid(9)]));
+    let edit = EntityEdit {
+        remove: HashSet::from([uuid(3), uuid(5)]),
+        add: vec![],
+    };
+    let stored = vec![tree, cart.clone()];
+    let (_, full) = edited(&[StoredEdit { stored, edit }]).remove(0);
+    let left = robot(1, vec![inner(vec![mob(4, vec![])])], vec![mob(8, vec![])]);
+    assert_eq!(full, [left, cart, mob(6, vec![])]);
 }

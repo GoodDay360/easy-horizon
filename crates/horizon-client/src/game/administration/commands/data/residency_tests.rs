@@ -252,3 +252,34 @@ fn merging_an_ordinary_rabbit_to_evil_keeps_the_killer_goals() {
         ));
     });
 }
+
+/// `Entity.load` into a live happy ghast runs `ageBoundaryReached`: one that becomes a baby flies
+/// like a ghastling, and one that grows up has the adult's goals.
+#[test]
+#[ignore = "daily"]
+fn a_happy_ghast_whose_age_is_edited_moves_like_its_age() {
+    use horizon_client::{
+        chunk::Chunk,
+        mobs::{Species, nav::NavKind},
+    };
+    with_game(|game| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        let chunk = std::sync::Arc::new(Chunk::empty(0, 0));
+        game.world.chunks.insert((0, 0), chunk);
+        let at = horizon_core::position::ChunkPos::new(0, 0);
+        game.block_ticks.add_empty_chunk(at).unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon happy_ghast 8.5 80 8.5"));
+        for (age, nav, floats) in [(-24000, NavKind::Flying, false), (0, NavKind::Ground, true)] {
+            let edit = format!("data merge entity @e[type=happy_ghast,limit=1] {{Age:{age}}}");
+            game.tick_mobs().unwrap();
+            assert!(game.run_command(&edit));
+            game.tick_mobs().unwrap();
+            let mut mobs = game.mobs.iter();
+            let ghast = mobs.find(|m| m.species() == Species::HappyGhast).unwrap();
+            assert_eq!(ghast.ai.nav.kind, nav, "Age {age}");
+            assert_eq!(ghast.ai.goals.has("HappyGhastFloatGoal"), floats);
+        }
+    });
+}

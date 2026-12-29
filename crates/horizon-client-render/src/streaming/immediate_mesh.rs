@@ -8,7 +8,8 @@
 use super::{INLINE_RELIGHT_MAX, Streaming, mesh_section, model_data_snapshot};
 use crate::{
     fast_hash::{FxHashMap, FxHashSet},
-    mesher::{Region, SectionMesh},
+    ghost_blocks::DrawnRegion,
+    mesher::SectionMesh,
     section_mask::SectionMask,
     world::{DirtySections, World},
 };
@@ -93,10 +94,10 @@ fn neighbours_lit(
 /// ones, i.e. a handful of columns, so a linear scan beats hashing into a map
 /// allocated (and grown) per frame.
 fn region_for(
-    regions: &[((i32, i32), Arc<Region>, Arc<crate::mesher::ModelData>)],
+    regions: &[((i32, i32), Arc<DrawnRegion>, Arc<crate::mesher::ModelData>)],
     x: i32,
     z: i32,
-) -> Option<(&Arc<Region>, &Arc<crate::mesher::ModelData>)> {
+) -> Option<(&Arc<DrawnRegion>, &Arc<crate::mesher::ModelData>)> {
     regions
         .iter()
         .find(|&&(c, _, _)| c == (x, z))
@@ -230,7 +231,8 @@ impl Streaming {
                 |x, z| chunks.contains_key(&(x, z)),
             )
         };
-        let mut regions: Vec<((i32, i32), Arc<Region>, Arc<crate::mesher::ModelData>)> = Vec::new();
+        let mut regions: Vec<((i32, i32), Arc<DrawnRegion>, Arc<crate::mesher::ModelData>)> =
+            Vec::new();
         let mut player = Vec::with_capacity(
             ready_columns
                 .iter()
@@ -238,8 +240,10 @@ impl Streaming {
                 .sum(),
         );
         for ((x, z), sections) in ready_columns {
-            let Some(region) = Self::region(world, x, z) else {
-                // Keep sections dirty for workers if a neighbour column disappeared.
+            let region = Self::region(world, x, z).filter(|region| region.drawn_inline());
+            let Some(region) = region else {
+                // Keep sections dirty for workers if a neighbour column disappeared, or a mod has
+                // too many ghost blocks there to put in on this thread.
                 for sy in sections.iter().map(|sy| sy as i32) {
                     world.dirty_sections.insert((x, sy, z));
                 }
@@ -271,7 +275,8 @@ impl Streaming {
                     if region_for(&regions, x, z).is_some() {
                         return true;
                     }
-                    let Some(region) = Self::region(world, x, z) else {
+                    let region = Self::region(world, x, z).filter(|region| region.drawn_inline());
+                    let Some(region) = region else {
                         return false;
                     };
                     regions.push(((x, z), region, model_data_snapshot(world, x, z)));
@@ -304,7 +309,8 @@ impl Streaming {
                     &mut self.immediate_scratch,
                     region_for(&regions, x, z)
                         .expect("region built for every meshed column")
-                        .0,
+                        .0
+                        .drawn(),
                     region_for(&regions, x, z)
                         .expect("region built for every meshed column")
                         .1,

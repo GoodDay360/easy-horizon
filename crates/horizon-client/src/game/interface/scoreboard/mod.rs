@@ -386,7 +386,7 @@ impl Game<'_> {
     }
     /// The saved compound an entity's components and command tags are read
     /// from (`Entity.saveWithoutId`); `None` without one.
-    fn saved_entity(&self, t: Target) -> Option<&Tag> {
+    pub(super) fn saved_entity(&self, t: Target) -> Option<&Tag> {
         match t {
             Target::Mob(id)
             | Target::Item(id)
@@ -530,7 +530,13 @@ impl Game<'_> {
                         horizon_client::advancements::FactsAsked::default(),
                         |all, json| all.or(horizon_client::advancements::facts_asked_in(json)),
                     );
-                let view = self.entity_view_asking(t, asked);
+                let nbt_asked = (s.predicates.iter())
+                    .filter_map(|(id, _)| self.fns.store.predicates.get(id))
+                    .any(horizon_client::advancements::nbt_asked_in);
+                let mut view = self.entity_view_asking(t, asked);
+                if nbt_asked {
+                    view.nbt = self.command_target_nbt(t);
+                }
                 let origin = self.target_position(t).unwrap_or_default();
                 for (id, negated) in &s.predicates {
                     // EntitySelectorOptions rejects a missing registry entry
@@ -763,6 +769,14 @@ impl Game<'_> {
             self.mobs.iter().find(|m| m.id == id).and_then(tame_owner)
         })
     }
+    /// [`mob_team`](Self::mob_team) of an armor stand, which is never tamed: no search of the
+    /// mobs for its owner, which each named stand would pay every frame.
+    pub(super) fn stand_team(&self, id: u32) -> Option<&sb::Team> {
+        if self.score.board.teams.is_empty() {
+            return None;
+        }
+        self.team_with_owner(id, || None)
+    }
     /// [`mob_team`](Self::mob_team) of a mob at hand, without looking it up.
     pub(super) fn mob_team_of(&self, m: &horizon_client::mobs::Mob) -> Option<&sb::Team> {
         if self.score.board.teams.is_empty() {
@@ -870,8 +884,13 @@ impl Game<'_> {
             _ => uuid_text(root),
         })
     }
+    /// The acting player's team: a server's client is in it by its profile name.
     pub(super) fn player_team(&self) -> Option<&sb::Team> {
-        self.score.board.players_team(self.acting_player_name())
+        let name = match &self.remote {
+            Some(r) => r.profile_name.as_str(),
+            None => self.acting_player_name(),
+        };
+        self.score.board.players_team(name)
     }
     /// The teams of the player and of the mobs on one (empty without teams).
     pub(super) fn mob_teams(&self) -> horizon_client::mobs::Teams<'_> {
@@ -926,6 +945,10 @@ impl Game<'_> {
                     let owner = || tame_owners.get(id).copied();
                     Some((*id, self.team_with_owner(*id, owner)?))
                 })
+                .chain(self.command_players().filter_map(|guest| {
+                    let id = u32::try_from(guest.entity_id).ok()?;
+                    Some((id, self.score.board.players_team(&guest.name)?))
+                }))
                 .collect(),
         }
     }
@@ -1041,13 +1064,8 @@ impl Game<'_> {
         if board.display.is_empty() {
             return None;
         }
-        // A server's client is in its team by its profile name.
-        let name = self
-            .remote
-            .as_ref()
-            .map_or(PLAYER_NAME, |r| r.profile_name.as_str());
-        let team_slot = board
-            .players_team(name)
+        let team_slot = self
+            .player_team()
             .and_then(|t| t.color.as_ref())
             .map(|c| format!("sidebar.team.{c}"))
             .and_then(|slot| board.display_objective(&slot));

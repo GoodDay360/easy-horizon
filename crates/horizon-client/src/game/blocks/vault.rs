@@ -60,7 +60,7 @@ impl Game<'_> {
     }
     /// The vault at `key` with its block's state and ominous flag.
     pub(super) fn take_vault(&mut self, key: Pos) -> Option<TakenVault> {
-        let state = self.world.block(key.0, key.1, key.2);
+        let state = self.trial_block(key);
         let block = self.pack.assets.registry.state(state)?;
         if horizon_client::block_entity_types::factory_block(&block.name) != "minecraft:vault" {
             return None;
@@ -153,11 +153,17 @@ impl Game<'_> {
     /// is a window.
     pub(super) fn tick_vault(&mut self, key: Pos) -> Result<()> {
         let pos = [key.0, key.1, key.2];
-        let ticked = self.with_vault(key, |v, l, random, state, ominous, roll, events| {
-            v.server_tick(l, random, pos, state, ominous, roll, events);
-        });
-        if let Some(result) = ticked {
-            result?;
+        let waits = matches!(
+            self.world.block_entities.get(&key),
+            Some(BlockEntity::Vault(v)) if v.waits(self.world.game_time)
+        );
+        if !waits {
+            let ticked = self.with_vault(key, |v, l, random, state, ominous, roll, events| {
+                v.server_tick(l, random, pos, state, ominous, roll, events);
+            });
+            if let Some(result) = ticked {
+                result?;
+            }
         }
         if self.options.dedicated.is_none() {
             self.client_tick_vault(key);

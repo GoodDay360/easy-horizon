@@ -52,24 +52,6 @@ impl std::fmt::Display for WriteFenced {
 impl std::error::Error for WriteFenced {}
 /// The background thread that encodes chunks and writes them into the region files, in
 /// submission order.
-/// easy-horizon: the region writer's stack when the OS refuses a guest-sized one.
-const WRITER_FALLBACK_STACK: usize = 8 * 1024 * 1024;
-
-/// easy-horizon: a thread's start that runs the body waiting in `slot`, if no other thread took it.
-fn writer_runner<F: FnOnce() + Send + 'static>(
-    slot: Arc<std::sync::Mutex<Option<F>>>,
-) -> impl FnOnce() + Send + 'static {
-    move || {
-        let body = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(body) = body {
-            body();
-        }
-    }
-}
-
 pub(super) struct Writer {
     pub(super) send: mpsc::Sender<Submission>,
     pub(super) thread: std::thread::JoinHandle<()>,
@@ -136,6 +118,53 @@ impl From<bool> for Wait<'_> {
 }
 
 impl Outstanding {
+    /// The source still holds a fallback. A whole snapshot queued during
+    /// the move still wins, but inherits the same recovery data.
+    pub(super) fn defer_transfer(
+        &self,
+        queue: &PendingWrites,
+        (x, z): (i32, i32),
+        sequence: u64,
+        record: &Record,
+        error: &str,
+    ) {
+        let key = (Folder::Entities, x, z);
+        let mut pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, newer)) = pending.get_mut(&key)
+            && *at > sequence
+        {
+            if let Record::Limbo(_, old) = record {
+                *newer = newer.clone().inherit_originals(old);
+            }
+        } else {
+            pending.insert(key, (sequence, record.clone()));
+        }
+        let mut rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        rejected.insert(
+            key,
+            Rejection {
+                sequence,
+                error: error.to_owned(),
+            },
+        );
+    }
+
+    /// Whole snapshots that can still hold the destination of a refused transfer.
+    pub(super) fn pending_destinations(&self, queue: &PendingWrites) -> Vec<((i32, i32), Record)> {
+        let pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        if !rejected.keys().any(|key| key.0 == Folder::Entities) {
+            return Vec::new();
+        }
+        // Registering a whole destination replaces its failed edit before
+        // the writer has tried that snapshot, so it need not be rejected yet.
+        pending
+            .iter()
+            .filter(|(key, _)| key.0 == Folder::Entities)
+            .map(|(key, (_, record))| ((key.1, key.2), record.clone()))
+            .collect()
+    }
+
     /// The entity records whose write failed and that nothing replaced.
     pub(super) fn refused_entities(&self) -> Vec<(i32, i32)> {
         let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,9 +333,16 @@ impl SaveDir {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             });
-            for (key, record, on_persisted) in records {
+            for (key, mut record, on_persisted) in records {
+                // A second stop can have read the pending snapshot, which lacks the
+                // entity still owed to another file. Keep its original until settled.
+                if folder == Folder::Entities
+                    && let Some((_, Record::Limbo(_, prior))) = pending.get(&(folder, key.0, key.1))
+                {
+                    record = record.inherit_originals(prior);
+                }
                 if let Some(records) = entity_records.as_mut()
-                    && !matches!(record, Record::Delete)
+                    && !record.deletes()
                 {
                     records.insert(key);
                 }
@@ -336,7 +372,7 @@ impl SaveDir {
                         Record::Chunk(..) | Record::Tag(_) => {
                             columns.entry(region).or_default()[word] |= mask;
                         }
-                        Record::Poi(..) => unreachable!(),
+                        Record::Poi(..) | Record::Limbo(..) => unreachable!(),
                     }
                 }
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -391,20 +427,13 @@ impl SaveDir {
             complete: false,
         });
         let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
-        // easy-horizon: a writer whose thread could not start fails this write (it is tried again with the next
-        // save) instead of the whole server.
-        if writer.is_none() {
-            *writer = Some(self.start_writer()?);
-        }
-        let Some(writer) = writer.as_mut() else {
-            unreachable!("the writer was just started");
-        };
+        let writer = writer.get_or_insert_with(|| self.start_writer());
         if writer.send.send(submission).is_err() {
             return Err("the region writer stopped".into());
         }
         Ok(())
     }
-    fn start_writer(&self) -> Result<Writer> {
+    fn start_writer(&self) -> Writer {
         let (send, receive) = mpsc::channel::<Submission>();
         let root = self.root.clone();
         let (regions, entity_regions, poi_regions) = (
@@ -419,7 +448,7 @@ impl SaveDir {
         let backend = self.backend.clone();
         let damaged_entities = self.damaged_entities.clone();
         // Encoding a record can enter a wasm mod, which needs the guest stack.
-        let body = move || {
+        let thread = horizon_guest_stack::spawn("horizon-region-writer".into(), move || {
             let mut buffer: std::collections::VecDeque<Submission> =
                 std::collections::VecDeque::new();
             const MAX_BATCH_CHUNKS: usize = 64;
@@ -498,13 +527,13 @@ impl SaveDir {
                         let pending = pending
                             .lock()
                             .map_err(|_| "pending writes poisoned".to_owned())?;
-                        for (index, &(key, ref record, seq, _)) in batch.iter().enumerate() {
+                        for (index, (key, record, seq, _)) in batch.iter_mut().enumerate() {
+                            let (key, seq) = (*key, *seq);
                             // Producers can submit out of registration order. A missing entry
                             // means a newer write already finished, including a deletion.
-                            if pending
-                                .get(&(kind, key.0, key.1))
-                                .is_none_or(|p| p.0 != seq)
-                            {
+                            let Some((_, current)) =
+                                pending.get(&(kind, key.0, key.1)).filter(|p| p.0 == seq)
+                            else {
                                 if reply.is_some() {
                                     errors.push(format!(
                                         "{folder} record {},{} superseded",
@@ -512,9 +541,13 @@ impl SaveDir {
                                     ));
                                 }
                                 continue;
+                            };
+                            // An earlier move may have failed since registration.
+                            if matches!(current, Record::Limbo(..)) {
+                                *record = current.clone();
                             }
                             current_seqs.insert(seq);
-                            records.push((key, record));
+                            records.push((key, &*record));
                             if let Some(snapshot) = poi.get(index) {
                                 claims.push((key, snapshot));
                             }
@@ -562,6 +595,17 @@ impl SaveDir {
                             backend.as_deref(),
                             &records,
                             &mut poi_failures,
+                        );
+                    }
+                    if kind == Folder::Entities {
+                        together::restore_transfers(
+                            &around,
+                            backend.as_deref(),
+                            batch.iter().filter_map(|(key, record, seq, _)| {
+                                current_seqs.contains(seq).then_some((*key, record))
+                            }),
+                            std::iter::empty(),
+                            &mut failures,
                         );
                     }
                     Ok::<_, String>(current_seqs)
@@ -619,7 +663,9 @@ impl SaveDir {
                     }
                     if !storage_failed {
                         for (&(x, z), error) in &outcome.records {
-                            crate::chunk_io::report_save_failure(&root, x, z, error);
+                            if !outcome.deferred.contains(&(x, z)) {
+                                crate::chunk_io::report_save_failure(&root, x, z, error);
+                            }
                         }
                     }
                     if let Ok(mut pending) = pending.lock() {
@@ -657,7 +703,7 @@ impl SaveDir {
                                 } else {
                                     pending.remove(&key);
                                     rejected.remove(&key);
-                                    if matches!(record, Record::Delete)
+                                    if record.deletes()
                                         && let Some(records) = entity_records.as_mut()
                                     {
                                         records.remove(k);
@@ -682,29 +728,9 @@ impl SaveDir {
                 receipt.complete = true;
                 drop(receipt);
             }
-        };
-        // easy-horizon: the body waits in a slot for whichever thread starts; a refused spawn drops only its own
-        // handle to the slot.
-        let slot = Arc::new(std::sync::Mutex::new(Some(body)));
-        let thread = match horizon_guest_stack::spawn(
-            "horizon-region-writer".into(),
-            writer_runner(Arc::clone(&slot)),
-        ) {
-            Ok(thread) => thread,
-            Err(e) => {
-                // easy-horizon: out of address space for a guest-sized stack (a 32-bit server): an ordinary stack
-                // still writes the world; a wasm mod's encoder refuses to enter on it (`check_current`).
-                log::warn!(
-                    "Horizon: the region writer has no guest-sized stack ({e}); it starts on an ordinary one"
-                );
-                std::thread::Builder::new()
-                    .name("horizon-region-writer".into())
-                    .stack_size(WRITER_FALLBACK_STACK)
-                    .spawn(writer_runner(slot))
-                    .map_err(|e| format!("the region writer could not start: {e}"))?
-            }
-        };
-        Ok(Writer { send, thread })
+        })
+        .expect("spawn region writer");
+        Writer { send, thread }
     }
     /// Terrain and POI snapshots still needing a save. Entity saves are
     /// selected independently of the level's dirty terrain.
@@ -816,7 +842,22 @@ impl SaveDir {
         drop(count);
         // The writes are on disk: their counters are final for this save.
         self.report_final_stats();
-        self.write_result()
+        self.write_result()?;
+        self.sync_behind()
+    }
+
+    /// Put on the disk the chunks saved with `syncChunkWrites` off.
+    fn sync_behind(&self) -> Result<()> {
+        let mut result = Ok(());
+        for (cache, folder) in [
+            (&self.regions, Folder::Region),
+            (&self.entity_regions, Folder::Entities),
+            (&self.poi_regions, Folder::Poi),
+        ] {
+            // Every folder, even after an error, keeping the first one.
+            result = result.and(super::sync_behind(&self.root, cache, folder.name()));
+        }
+        result
     }
     /// Print the save-palette counters for the writes now on disk, and mark
     /// the drain reported so a later [`Self::writes_finished`] poll at no
@@ -904,37 +945,8 @@ impl Drop for SaveDir {
             drop(writer.send);
             let _ = writer.thread.join();
         }
-    }
-}
-
-/// easy-horizon: the region writer's body runs once, on whichever thread started: a start the OS refused drops
-/// its runner unused, and the next one still finds the body.
-#[cfg(test)]
-mod easy_writer_start_tests {
-    use super::writer_runner;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn a_refused_start_leaves_the_body_for_the_next_thread() {
-        let ran = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&ran);
-        let slot = Arc::new(Mutex::new(Some(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-        })));
-        // The guest-sized start was refused: its runner is dropped without running.
-        drop(writer_runner(Arc::clone(&slot)));
-        assert_eq!(ran.load(Ordering::SeqCst), 0);
-        std::thread::spawn(writer_runner(Arc::clone(&slot)))
-            .join()
-            .unwrap();
-        assert_eq!(
-            ran.load(Ordering::SeqCst),
-            1,
-            "the fallback thread ran the body"
-        );
-        // A later runner finds nothing to run.
-        writer_runner(slot)();
-        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        if let Err(error) = self.sync_behind() {
+            log::warn!("Horizon: a level closed before its chunks reached the disk: {error}");
+        }
     }
 }

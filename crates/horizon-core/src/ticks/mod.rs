@@ -445,6 +445,12 @@ pub struct LevelTicks {
     pass_peak: usize,
 }
 impl LevelTicks {
+    /// Whether a pass owns ticks outside the chunk queues. A move of
+    /// queued work must wait until the pass finishes or stops.
+    pub fn is_collecting(&self) -> bool {
+        self.collecting
+    }
+
     pub fn add_chunk(&mut self, pos: ChunkPos, ticks: ChunkTicks) -> Result<(), TickError> {
         let key = pos.pack();
         if self.chunks.contains_key(&key) {
@@ -605,19 +611,16 @@ impl LevelTicks {
         let chunks = &mut self.chunks;
         let compare = |a: DueChunk, b: DueChunk| a.order.cmp(&b.order);
         self.deadlines.visit(|key, deadline| {
-            if *deadline > game_time {
+            // A chunk outside simulation distance can stay overdue for many
+            // ticks. Check eligibility before looking up its queue.
+            if *deadline > game_time || !can_tick(ChunkPos::unpack(key)) {
                 return false;
             }
-            let Some(head) = chunks.get(&key).and_then(ChunkTicks::peek) else {
-                return true;
-            };
-            if head.trigger_tick > game_time {
-                *deadline = head.trigger_tick;
-                return false;
-            }
-            if !can_tick(ChunkPos::unpack(key)) {
-                return false;
-            }
+            // LevelTicks keeps each indexed deadline in sync with its head.
+            let head = chunks[&key]
+                .peek()
+                .expect("deadline without a scheduled tick");
+            debug_assert_eq!(*deadline, head.trigger_tick);
             containers.push(DueChunk::new(key, head), compare);
             true
         });
@@ -743,6 +746,11 @@ impl LevelTicks {
         for (key, again) in replaced {
             if let Some(chunk) = self.chunks.get_mut(&key) {
                 chunk.remove_if(|tick| again.contains(&tick.key()));
+                // The removed replacement may have been the head, with the
+                // restored tick due later than the next tick still queued.
+                if let Some(head) = chunk.peek() {
+                    self.deadlines.put(key, head.trigger_tick);
+                }
             }
         }
         while let Some(tick) = self.to_run.pop_front() {
@@ -828,7 +836,8 @@ impl LevelTicks {
         self.to_run.retain(|tick| !area.contains(tick.pos));
         // Vanilla clearArea leaves its lazily computed membership set intact.
     }
-    fn area_ticks(&self, area: TickArea) -> Vec<ScheduledTick> {
+    /// The ticks `copyAreaFrom` reads in its source level.
+    pub fn area_ticks(&self, area: TickArea) -> Vec<ScheduledTick> {
         let mut ticks: Vec<_> = self
             .already_run
             .iter()
@@ -849,7 +858,8 @@ impl LevelTicks {
         }
         ticks
     }
-    fn schedule_copy(&mut self, ticks: Vec<ScheduledTick>, offset: BlockPos) {
+    /// Schedules another level's `area_ticks` here, `offset` away and after one another.
+    pub fn schedule_copy(&mut self, ticks: Vec<ScheduledTick>, offset: BlockPos) {
         let Some(min) = ticks.iter().map(|t| t.sub_tick_order).min() else {
             return;
         };
@@ -1295,6 +1305,25 @@ mod tests {
         level.finish_tick().unwrap();
     }
     #[test]
+    fn stopping_a_pass_does_not_leave_a_replacements_earlier_deadline() {
+        let mut level = level();
+        let original = tick(0, 0, 10, 0, 0);
+        let other = tick(0, 1, 5, 0, 1);
+        level.schedule(original);
+        level.begin_tick(10, 10, |_| true).unwrap();
+        level.schedule(tick(0, 0, 1, 0, 2));
+        level.schedule(other);
+        level.stop_tick().unwrap();
+
+        let mut ran = Vec::new();
+        for time in [1, 5, 10] {
+            level
+                .tick(time, 10, |_| true, |_, t| ran.push((time, t)))
+                .unwrap();
+        }
+        assert_eq!(ran, [(5, other), (10, original)]);
+    }
+    #[test]
     fn a_stopped_pass_keeps_duplicate_ticks_and_drops_a_removed_chunks() {
         let mut level = LevelTicks::default();
         let dup_a = SavedTick {
@@ -1543,9 +1572,7 @@ mod tests {
         index.put(2, 200);
         index.put(3, 150);
         index.remove(1);
-        let mut scans = 0usize;
         if index.has_due(50) {
-            scans += 1;
             let mut visited = 0usize;
             index.visit(|_, deadline| {
                 visited += 1;
@@ -1553,7 +1580,6 @@ mod tests {
             });
             assert_eq!(visited, 2);
         }
-        assert!(scans <= 1);
         assert!(!index.has_due(149));
         assert!(index.has_due(150));
     }

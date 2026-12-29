@@ -118,6 +118,16 @@ impl Navigation {
     pub fn stop(&mut self) {
         self.path = None;
     }
+    /// Discard level-local pathfinding work while keeping the mob's navigation
+    /// settings. Ordinary `stop` keeps the last search for `recomputePath`.
+    pub fn reset_for_level_change(&mut self) {
+        self.stop();
+        self.delayed_recompute = false;
+        self.target_pos = None;
+        self.climb_to = None;
+        self.time_last_recompute = 0;
+        self.reset_stuck_timeout();
+    }
     /// A mob whose AI step a mod paused (`mobs::ai_pause`) keeps its path,
     /// and `doStuckDetection`'s timeout clock does not count the pause: on
     /// resume it adds one tick, not the paused game time.
@@ -200,8 +210,13 @@ impl Mob {
         sacrifice -= (3 - i32::from(difficulty)) * 4;
         comfortable_fall_distance(sacrifice.max(0) as f32)
     }
+    /// `Mob.getPathfindingMalus`: a mob steering a strider reads the
+    /// strider's (`Strider.shouldPassengersInheritMalus`), else its own.
     pub fn malus(&self, t: PathType) -> f32 {
-        self.ai.malus[t as usize].unwrap_or_else(|| t.malus())
+        match &self.ai.navigation_redirect {
+            Some(r) if r.body.stands_on_lava => r.body.malus(t),
+            _ => self.ai.malus[t as usize].unwrap_or_else(|| t.malus()),
+        }
     }
     pub fn set_malus(&mut self, t: PathType, v: f32) {
         self.ai.malus[t as usize] = Some(v);
@@ -894,8 +909,14 @@ impl Mob {
         {
             return stable;
         }
-        // StriderPathNavigation: lava too.
-        if self.kind.flags.lava_walker && w.block_name(p[0], p[1], p[2]) == "minecraft:lava" {
+        // StriderPathNavigation: lava too, also for the mob steering the
+        // strider (`Mob.getNavigation` is then the strider's).
+        let lava_walker = self
+            .ai
+            .navigation_redirect
+            .as_ref()
+            .map_or(self.kind.flags.lava_walker, |r| r.body.stands_on_lava);
+        if lava_walker && w.block_name(p[0], p[1], p[2]) == "minecraft:lava" {
             return true;
         }
         match self.ai.nav.kind {

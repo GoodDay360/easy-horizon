@@ -4,6 +4,7 @@
 mod loading;
 #[path = "functions/registry_graph.rs"]
 mod registry_graph;
+pub(super) use registry_graph::PreparedFiles;
 #[path = "functions/slot_sources.rs"]
 mod slot_sources;
 
@@ -139,9 +140,19 @@ impl TimerQueue {
 /// One successful server data reload, shared by every resident region.
 pub(super) type DataResources = Arc<[(ResourceSource, Option<PackFilter>)]>;
 
+type PredicateTags = HashMap<String, HashMap<String, std::collections::HashSet<String>>>;
+type DataFiles = BTreeMap<String, Vec<Vec<u8>>>;
+
 #[derive(Default)]
 pub(super) struct FnState {
+    /// Expanded fallback tags, including misses, for the current data pack selection.
+    pub(super) predicate_tags: std::sync::Mutex<PredicateTags>,
     pub store: DataStore,
+    /// Raw data-pack files are immutable after a load. Regions share this snapshot with the
+    /// server instead of cloning every file on a reload handoff.
+    files: Arc<DataFiles>,
+    /// Monotonically changes whenever the server installs a new function store.
+    revision: u64,
     /// The `#minecraft:tick` functions, resolved once per store (`ServerFunctionManager`
     /// keeps `ticking` from the last reload): `None` until the first tick after the store was
     /// replaced.
@@ -169,47 +180,21 @@ pub(super) struct FnState {
     /// The `/datapack enable` and `disable` commands asked inside a permission answer, in order:
     /// done against the live selection at the next tick (`run_deferred_reload`).
     pack_changes_waiting: Vec<(String, Context)>,
-    // easy-horizon: compiled-command cache (performance). Delete this field, the
-    // CompiledFunction/CompiledLine types and the methods marked easy-horizon to
-    // return to upstream's parse-per-call functions (see patches/).
-    /// Each function's command lines parsed against the command tree once, as
-    /// vanilla's `ServerFunctionLibrary` compiles them at load: a tick or
-    /// scheduled function would otherwise parse its whole body every call.
-    /// Dropped when the store is replaced or the function permission changes.
-    compiled: HashMap<String, Arc<CompiledFunction>>,
-}
-
-/// easy-horizon: one function line compiled at the function permission level.
-struct CompiledLine {
-    /// The whole parsed chain (`run_parsed_chain`'s root).
-    context: Context,
-    /// Its executable context (`ParseResults::executable`'s context).
-    executable: Context,
-    /// Raw text a native mod command reads (`ExecState::native_command_input`).
-    native_input: Option<String>,
-}
-
-/// easy-horizon: a non-macro function compiled as a whole. A line that did not parse
-/// here is `None` and skipped at its turn, as `execute_line`'s ignored error was.
-struct CompiledFunction {
-    permission: u8,
-    lines: Vec<Option<CompiledLine>>,
 }
 impl FnState {
+    /// Raw data-pack files from the active snapshot.
+    pub(super) fn data_files(&self) -> &DataFiles {
+        &self.files
+    }
     /// A region's game takes what the server's game loaded from the world's packs: the functions, their tags, the
     /// predicates and item modifiers they name. A region never loads packs itself (a reload is the server
-    /// thread's); it is copied when the server's differs in size (a reload), not at every lend.
-    pub(super) fn share_from(&mut self, from: &FnState) {
-        let (a, b) = (&self.store, &from.store);
-        if self.loaded
-            && a.functions.len() == b.functions.len()
-            && a.function_tags.len() == b.function_tags.len()
-            && a.predicates.len() == b.predicates.len()
-            && a.item_modifiers.len() == b.item_modifiers.len()
-        {
-            return;
+    /// thread's); it is copied when the server installs a new revision, not at every lend.
+    pub(super) fn share_from(&mut self, from: &FnState) -> bool {
+        if self.loaded && self.revision == from.revision {
+            return false;
         }
         self.store.functions.clone_from(&from.store.functions);
+        self.predicate_tags = Default::default();
         self.store
             .function_tags
             .clone_from(&from.store.function_tags);
@@ -217,11 +202,12 @@ impl FnState {
         self.store
             .item_modifiers
             .clone_from(&from.store.item_modifiers);
+        self.files = Arc::clone(&from.files);
         self.ticking = None;
         self.permission = from.permission;
-        // easy-horizon: the compiled cache belongs to the store replaced above.
-        self.compiled.clear();
+        self.revision = from.revision;
         self.loaded = true;
+        true
     }
     /// Resident regions do not necessarily return to the server between
     /// commands. Take the new sources before consulting even a cached miss.
@@ -236,14 +222,16 @@ impl FnState {
         let next = Arc::clone(&current);
         drop(current);
         self.resources = next;
+        self.predicate_tags = Default::default();
         true
     }
     /// Installs a reloaded store; what was resolved from the old one is dropped.
-    fn replace_store(&mut self, store: DataStore) {
+    fn replace_store(&mut self, mut store: DataStore) {
+        self.files = Arc::new(std::mem::take(&mut store.files));
         self.store = store;
+        self.revision = self.revision.wrapping_add(1);
+        self.predicate_tags = Default::default();
         self.ticking = None;
-        // easy-horizon: a reload drops the compiled bodies of the old store.
-        self.compiled.clear();
     }
     /// The functions of `#minecraft:tick`, resolved when first asked for after a reload.
     fn ticking(&mut self) -> Arc<[String]> {
@@ -311,6 +299,8 @@ pub(super) struct PackStack {
     skipped_recipes: std::sync::OnceLock<SkippedRecipes>,
     /// The same for the mods' loot tables, predicates, advancements and the like.
     skipped_files: std::sync::OnceLock<registry_graph::SkippedFiles>,
+    /// The registries' files of the built-in pack, when they were read ahead (loading.rs).
+    prepared: std::sync::Mutex<Option<PreparedFiles>>,
 }
 impl PackStack {
     /// The enabled packs in `enabled` (the selected) order, later overriding
@@ -437,6 +427,7 @@ pub(super) fn pack_stack_with(
         tags: Default::default(),
         skipped_recipes: Default::default(),
         skipped_files: Default::default(),
+        prepared: Default::default(),
     }
 }
 
@@ -616,14 +607,24 @@ impl Game<'_> {
         }
         let _ = self.reload_datapacks(false, &self.level.enabled_features.clone());
     }
+    /// Loads the opened world's data packs, reading all of their files now.
     pub(super) fn open_world_datapacks(
         &mut self,
         enabled_features: &[String],
     ) -> Result<PackStack, ReloadStageError> {
+        self.open_world_datapacks_with(enabled_features, None)
+    }
+    /// Loads the opened world's data packs. `prepared`: the built-in pack's registry files, when
+    /// they were read ahead.
+    pub(super) fn open_world_datapacks_with(
+        &mut self,
+        enabled_features: &[String],
+        prepared: Option<PreparedFiles>,
+    ) -> Result<PackStack, ReloadStageError> {
         // Function admission parses commands immediately, including block arguments.
         // Populate static registries on first open; admission synchronizes pack IDs.
         horizon_client::spans::startup::time("dp.registries", || self.build_registries());
-        self.load_datapacks(enabled_features, PackLoad::OpenWorld)
+        self.load_datapacks(enabled_features, PackLoad::OpenWorld, prepared)
             .inspect_err(|error| {
                 if let ReloadStageError::DataSource(reason) = error {
                     log::error!("{reason}");
@@ -644,7 +645,7 @@ impl Game<'_> {
         } else {
             PackLoad::LibraryOnly
         };
-        self.load_datapacks(enabled_features, mode)
+        self.load_datapacks(enabled_features, mode, None)
     }
 
     /// `ServerFunctionLibrary.reload`: the world's registry and tags must be
@@ -653,6 +654,7 @@ impl Game<'_> {
         &mut self,
         enabled_features: &[String],
         mode: PackLoad,
+        prepared: Option<PreparedFiles>,
     ) -> Result<PackStack, ReloadStageError> {
         let jars_step = horizon_client::spans::startup::step("dp.check_jars");
         horizon_client::mod_content::check_jars(
@@ -697,6 +699,7 @@ impl Game<'_> {
             enabled_features,
             &additional,
         );
+        stack.prepared = std::sync::Mutex::new(prepared);
         if mode == PackLoad::Reload && self.cmds.vanilla_disabled {
             // The saved selection has no `vanilla` to take the place from, so
             // it would read as 0 and flip the packs below it (and the passive
@@ -935,7 +938,7 @@ impl Game<'_> {
         // `/effect give|clear` take a `ResourceOrTagArgument`, whose parse
         // checks the tag against this registry.
         let mut effect_tags = self.ui.registries.tags("minecraft:mob_effect").to_vec();
-        for id in self.fns.store.files.keys() {
+        for id in self.fns.data_files().keys() {
             if let Some(rest) = id.strip_prefix("tags/")
                 && let Some((ns, path)) = rest.split_once(':')
                 && let Some(path) = path.strip_prefix("mob_effect/")
@@ -1027,8 +1030,7 @@ impl Game<'_> {
         let mut ids = crate::game::chat::resource_recipe_ids(&self.options.resources);
         ids.extend(
             self.fns
-                .store
-                .files
+                .data_files()
                 .keys()
                 .filter_map(|id| id.strip_prefix("recipe/").map(str::to_owned)),
         );
@@ -1162,12 +1164,19 @@ impl Game<'_> {
         if !self.fns.loaded || self.remote.is_some() {
             return;
         }
-        if self.fns.schedule.is_empty() && !self.schedule_path().exists() {
-            return;
+        let path = self.schedule_path();
+        if let Err(error) = self.fns.schedule.save(&path) {
+            log::warn!("{}: cannot save scheduled events: {error}", path.display());
+        }
+    }
+}
+
+impl TimerQueue {
+    fn save(&self, path: &std::path::Path) -> horizon_client::Result<()> {
+        if self.is_empty() && !path.try_exists()? {
+            return Ok(());
         }
         let list = self
-            .fns
-            .schedule
             .iter()
             .map(|(id, time, _)| {
                 let (kind, name) = match id.strip_prefix('#') {
@@ -1187,15 +1196,17 @@ impl Game<'_> {
                 ])
             })
             .collect();
-        let _ = save::write_dat(
-            &self.schedule_path(),
+        save::write_dat(
+            path,
             Tag::compound([
                 ("data", Tag::compound([("events", Tag::List(list))])),
                 ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
             ]),
-        );
+        )
     }
+}
 
+impl Game<'_> {
     // ---- ticking -----------------------------------------------------------------
 
     /// `ServerFunctionManager.tick`: the `#minecraft:load` functions after a
@@ -1243,16 +1254,6 @@ impl Game<'_> {
     }
     fn run_function_by_id(&mut self, id: &str, args: Option<&Tag>, source: Source) {
         self.exec.commands = 0;
-        // easy-horizon: run the compiled body when the function is a plain one.
-        if let Some(compiled) = self.compiled_function_by_id(id) {
-            if let Err(e) = self.run_compiled_function(id, &compiled, source) {
-                log::warn!(
-                    "Horizon: failed to run function {id}: {}",
-                    e.message.plain()
-                );
-            }
-            return;
-        }
         if let Some(f) = self.fns.store.functions.get(id).cloned() {
             // `ServerFunctionManager.execute` logs a function that failed to
             // instantiate or run; its lines' own failures stay silent.
@@ -1264,67 +1265,6 @@ impl Game<'_> {
             }
         }
     }
-
-    // easy-horizon: the compiled-command cache starts.
-    /// The compiled body of store function `f`, or None for a macro (its lines
-    /// parse after substitution) or a function not in the loaded store.
-    fn compiled_function(&mut self, f: &Function) -> Option<Arc<CompiledFunction>> {
-        if self.fns.store.functions.get(&f.id) != Some(f) {
-            return None;
-        }
-        self.compiled_function_by_id(&f.id)
-    }
-
-    fn compiled_function_by_id(&mut self, id: &str) -> Option<Arc<CompiledFunction>> {
-        // easy-horizon: dedicated server only; integrated client/SP keeps upstream behavior.
-        if !self.is_dedicated_server() {
-            return None;
-        }
-        let level = self.fns.command_level();
-        if let Some(cached) = self.fns.compiled.get(id)
-            && cached.permission == level
-        {
-            return Some(Arc::clone(cached));
-        }
-        let f = self.fns.store.functions.get(id)?.clone();
-        if f.is_macro() {
-            return None;
-        }
-        let dispatcher = self.function_dispatcher();
-        let previous = std::mem::replace(&mut self.ui.registries.permission, level);
-        let mut lines = Vec::with_capacity(f.lines.len());
-        for line in &f.lines {
-            let compiled = match line {
-                datapack::FunctionLine::Command(text) => {
-                    let parsed = dispatcher.parse(text, &self.ui.registries);
-                    match parsed.executable() {
-                        Ok(_) => {
-                            let executable = parsed.context.last_child().clone();
-                            let native_input =
-                                (executable.command == Some("native_mod_command"))
-                                    .then(|| parsed.input.clone());
-                            Some(CompiledLine {
-                                context: parsed.context,
-                                executable,
-                                native_input,
-                            })
-                        }
-                        Err(_) => None,
-                    }
-                }
-                datapack::FunctionLine::Macro(_) => None,
-            };
-            lines.push(compiled);
-        }
-        self.ui.registries.permission = previous;
-        let compiled = Arc::new(CompiledFunction {
-            permission: level,
-            lines,
-        });
-        self.fns.compiled.insert(id.to_owned(), Arc::clone(&compiled));
-        Some(compiled)
-    }
-    // easy-horizon: the compiled-command cache ends.
 
     /// The function branch of advancement rewards: resolve the optional function
     /// and execute it as the rewarded player, with suppressed output and GAMEMASTER permission.
@@ -1370,10 +1310,6 @@ impl Game<'_> {
         args: Option<&Tag>,
         source: Source,
     ) -> R<Outcome> {
-        // easy-horizon: a store function runs from the compiled cache.
-        if let Some(compiled) = self.compiled_function(f) {
-            return self.run_compiled_function(&f.id, &compiled, source);
-        }
         let failure = |key: &str, a: &[String]| {
             let args: Vec<&dyn std::fmt::Display> =
                 a.iter().map(|s| s as &dyn std::fmt::Display).collect();
@@ -1444,77 +1380,6 @@ impl Game<'_> {
             Some(None) => Outcome::Fail,
         })
     }
-    // easy-horizon: runs a cached compiled body without re-parsing its lines.
-    /// [`run_function`](Self::run_function) over a compiled non-macro body:
-    /// the same return, store, pins and command-limit handling, without
-    /// re-parsing each line.
-    fn run_compiled_function(
-        &mut self,
-        id: &str,
-        compiled: &CompiledFunction,
-        source: Source,
-    ) -> R<Outcome> {
-        // The stack budget `run_function` documents.
-        const FUNCTION_CALL_STACK_BYTES: usize = 16 * 1024;
-        const MAX_FUNCTION_DEPTH: usize =
-            horizon_guest_stack::GUEST_STACK_BYTES / FUNCTION_CALL_STACK_BYTES;
-        if self.exec.functions.len() >= MAX_FUNCTION_DEPTH {
-            return Ok(Outcome::NoReturn);
-        }
-        self.exec.functions.push(id.to_owned());
-        let outer = self.exec.returned.take();
-        let pins = std::mem::take(&mut self.exec.pins);
-        let held = self.exec.held_stores.take();
-        let elsewhere = std::mem::take(&mut self.exec.stores_elsewhere);
-        let level = std::mem::replace(&mut self.ui.registries.permission, self.fns.command_level());
-        let inner = Source {
-            silent: true,
-            store: None,
-            ..source
-        };
-        for line in &compiled.lines {
-            if let Some(line) = line {
-                let _ = self.execute_compiled_line(line, inner);
-            }
-            if self.exec.returned.is_some() {
-                break;
-            }
-            if self.exec.commands
-                > self
-                    .ui
-                    .rules
-                    .int_at(horizon_client::gamerules::vanilla::MAX_COMMAND_SEQUENCE_LENGTH)
-                    .max(1) as u32
-            {
-                break;
-            }
-        }
-        self.ui.registries.permission = level;
-        let returned = std::mem::replace(&mut self.exec.returned, outer);
-        self.exec.pins = pins;
-        self.exec.held_stores = held;
-        self.exec.stores_elsewhere = elsewhere;
-        self.exec.functions.pop();
-        Ok(match returned {
-            None => Outcome::NoReturn,
-            Some(Some(v)) => Outcome::Value(v),
-            Some(None) => Outcome::Fail,
-        })
-    }
-    /// One line of a compiled function: what
-    /// [`execute_line`](Self::execute_line) does after its parse.
-    fn execute_compiled_line(&mut self, line: &CompiledLine, source: Source) -> R<i32> {
-        let input = line.native_input.clone();
-        let saved = std::mem::replace(&mut self.exec.native_command_input, input);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.with_source(source, |g| {
-                g.run_parsed_chain(&line.context, &line.executable)
-            })
-        }));
-        self.exec.native_command_input = saved;
-        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    }
-    // easy-horizon: compiled-body helpers end.
     /// `MacroFunction.MacroEntry.instantiate`: a `$` line is parsed only after
     /// substitution, at the function compilation permission
     /// (`CommandFunction.fromLines`' `compilationContext`), and a line that
@@ -2457,7 +2322,7 @@ impl Game<'_> {
                     .map(|(objective, value)| (objective.name.clone(), value))
                     .collect()
             });
-            let mut view = self.entity_view_asked(t, &json);
+            let mut view = self.command_entity_view(t, &json);
             view.scores = scores;
             view
         });
@@ -2468,6 +2333,7 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
 
     /// `DataPackCommand`'s inserters edit the whole selected list, the
     /// built-in pack included: `first` and `before vanilla` put a pack under
@@ -2609,16 +2475,90 @@ mod tests {
         });
     }
 
+    /// A world's commands and functions name its data packs' features from its first open, except
+    /// those that do not decode, and the next world's do not.
+    #[test]
+    #[ignore = "daily"]
+    fn commands_name_only_the_open_worlds_pack_features() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            for (folder, packed) in [("pack-feature", true), ("no-pack-feature", false)] {
+                let world = std::env::current_dir().unwrap().join("saves").join(folder);
+                if packed {
+                    let pack = world.join("datapacks/x");
+                    let features = pack.join("data/x/worldgen/feature");
+                    let functions = pack.join("data/x/function");
+                    std::fs::create_dir_all(&features).unwrap();
+                    std::fs::create_dir_all(&functions).unwrap();
+                    let f = horizon_core::version::DATA_PACK_FORMAT;
+                    std::fs::write(
+                        pack.join("pack.mcmeta"),
+                        serde_json::json!({"pack":{
+                            "description":"Pack feature", "pack_format":f.0,
+                            "min_format":[f.0,f.1], "max_format":[f.0,f.1]
+                        }})
+                        .to_string(),
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        features.join("layer.json"),
+                        r#"{"type":"minecraft:fill_layer","height":0,"state":"minecraft:stone"}"#,
+                    )
+                    .unwrap();
+                    std::fs::write(features.join("bad.json"), "{}").unwrap();
+                    let placed = pack.join("data/x/worldgen/placed_feature");
+                    std::fs::create_dir_all(&placed).unwrap();
+                    std::fs::write(
+                        placed.join("layer.json"),
+                        r#"{"feature":"x:layer","placement":[]}"#,
+                    )
+                    .unwrap();
+                    std::fs::write(placed.join("bad.json"), "{}").unwrap();
+                    for (function, feature) in [("place", "x:layer"), ("place_bad", "x:bad")] {
+                        std::fs::write(
+                            functions.join(format!("{function}.mcfunction")),
+                            format!("place feature {feature} 0 64 0\n"),
+                        )
+                        .unwrap();
+                    }
+                }
+                let request = crate::game::world_loading::WorldRequest::new(
+                    folder,
+                    None,
+                    Some(1),
+                    true,
+                    None,
+                    game.level.rule_registry.clone(),
+                )
+                .unwrap();
+                game.load_world(request).unwrap();
+                let ids = game.ui.registries.ids("minecraft:worldgen/feature");
+                assert!(ids.iter().any(|id| id == "minecraft:oak"), "{ids:?}");
+                for registry in [
+                    "minecraft:worldgen/feature",
+                    "minecraft:worldgen/placed_feature",
+                ] {
+                    let ids = game.ui.registries.ids(registry);
+                    assert_eq!(ids.iter().any(|id| id == "x:layer"), packed, "{registry}");
+                    assert!(!ids.iter().any(|id| id == "x:bad"), "{registry}");
+                }
+                assert!(!game.fns.store.functions.contains_key("x:place_bad"));
+                assert_eq!(
+                    game.fns.store.functions.contains_key("x:place"),
+                    packed,
+                    "{:?}",
+                    game.fns.store.errors
+                );
+            }
+        });
+    }
+
     /// arismoko/horizon#4449: the mods' commands are in the tree before functions load, from the first world open
     /// on, so a plain line and a macro line naming one both load and run; an unknown command is
     /// refused as before, and a command the mods stop registering is refused after a reload.
     #[test]
     #[ignore = "daily"]
     fn functions_name_mod_commands_from_the_first_world_open() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU32, Ordering},
-        };
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         struct Commands {
             offered: Arc<AtomicBool>,
             ran: Arc<AtomicU32>,
@@ -2735,7 +2675,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn prepared_function_calls_keep_causality_and_fallback_boundaries() {
-        use crate::game::native_entity_refs::tests::with_game;
         use horizon_client::motion::PlayerMotion;
         use horizon_core::geometry::Vec3;
         with_game(|game| {
@@ -3039,7 +2978,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn forked_function_replies_keep_task_order_and_actual_callbacks() {
-        use crate::game::native_entity_refs::tests::with_game;
         use horizon_client::motion::PlayerMotion;
         use horizon_core::geometry::Vec3;
         with_game(|game| {
@@ -3220,8 +3158,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn function_frames_restore_outer_frame() {
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::datapack::{Function, FunctionLine};
+        use horizon_client::datapack::FunctionLine;
 
         let mut ran = false;
         with_game(|game| {
@@ -3438,7 +3375,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn world_open_loads_functions_before_first_tick() {
-        use crate::game::{native_entity_refs::tests::with_game, world_loading::WorldRequest};
+        use crate::game::world_loading::WorldRequest;
 
         let root = std::env::current_dir()
             .unwrap()
@@ -3506,6 +3443,12 @@ mod tests {
             );
             assert!(game.items().item_tags["test:sample"].contains("minecraft:stone"));
             assert!(game.stations().recipe_index.contains("test:sample"));
+            assert!(
+                game.ui
+                    .registries
+                    .recipes
+                    .contains(&"test:sample".to_owned())
+            );
             // Changes on disk must not make the first tick reload any table.
             std::fs::write(&function, "scoreboard objectives add changed dummy\n").unwrap();
             std::fs::write(
@@ -3540,6 +3483,11 @@ mod tests {
                 r#"{"pack":{"description":"Feature fixture"},"features":{"enabled":["test:feature"]}}"#,
             )
             .unwrap();
+            std::fs::write(
+                pack.join("data/test/recipe/reloaded.json"),
+                r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:dirt"],"result":{"id":"minecraft:emerald","count":1}}"#,
+            )
+            .unwrap();
             let stack = game
                 .reload_datapacks(false, &["test:feature".into()])
                 .unwrap();
@@ -3547,6 +3495,19 @@ mod tests {
                 game.ui.registries.by_registry["minecraft:worldgen/biome"]
                     .tags
                     .contains(&"test:feature_marker".to_owned())
+            );
+            assert!(
+                !game
+                    .ui
+                    .registries
+                    .recipes
+                    .contains(&"test:sample".to_owned())
+            );
+            assert!(
+                game.ui
+                    .registries
+                    .recipes
+                    .contains(&"test:reloaded".to_owned())
             );
             (game.world_tables, game.health_resources, _) = game
                 .stage_world_tables(&stack, false, &game.options.resources.clone())
@@ -3857,7 +3818,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn the_pack_selection_is_level_dats() {
-        use crate::game::native_entity_refs::tests::with_game;
         use horizon_client::save::{Level, data_pack_selection};
         let root_dir = tempfile::tempdir().unwrap();
         let root = root_dir.path().to_owned();
@@ -4079,7 +4039,6 @@ mod tests {
 mod entity_score_tests {
     use super::*;
     use crate::game::commands::Target;
-    use horizon_core::nbt::Tag;
 
     #[test]
     #[ignore = "daily"]
@@ -4727,6 +4686,60 @@ mod required_tag_tests {
         // ...until a reload replaces the store.
         fns.replace_store(store_with(&["t:b", "t:c"]));
         assert_eq!(&*fns.ticking(), ["t:b", "t:c"]);
+    }
+
+    #[test]
+    fn region_store_handoff_uses_revision_and_shares_data_files() {
+        let store_with = |command: &str, file: &[u8]| {
+            let mut store = DataStore::default();
+            store.functions.insert(
+                "test:fn".into(),
+                Function {
+                    id: "test:fn".into(),
+                    lines: vec![datapack::FunctionLine::Command(command.into())],
+                    parameters: Vec::new(),
+                },
+            );
+            store
+                .files
+                .insert("tags/test:item/changed".into(), vec![file.to_vec()]);
+            store
+        };
+
+        let mut server = FnState::default();
+        server.replace_store(store_with("say old", b"old"));
+        let mut region = FnState::default();
+        assert!(region.share_from(&server));
+        let files = Arc::clone(&region.files);
+        assert!(Arc::ptr_eq(&files, &server.files));
+        assert_eq!(
+            region.store.functions["test:fn"].lines[0],
+            datapack::FunctionLine::Command("say old".into())
+        );
+
+        region
+            .predicate_tags
+            .lock()
+            .unwrap()
+            .entry("item".into())
+            .or_default()
+            .insert("changed".into(), ["test:old".into()].into_iter().collect());
+        assert!(!region.share_from(&server));
+        assert!(Arc::ptr_eq(&files, &region.files));
+        assert!(!region.predicate_tags.lock().unwrap().is_empty());
+
+        server.replace_store(store_with("say new", b"new"));
+        assert!(region.share_from(&server));
+        assert_eq!(
+            region.store.functions["test:fn"].lines[0],
+            datapack::FunctionLine::Command("say new".into())
+        );
+        assert!(Arc::ptr_eq(&region.files, &server.files));
+        assert_eq!(
+            region.files["tags/test:item/changed"],
+            vec![b"new".to_vec()]
+        );
+        assert!(region.predicate_tags.lock().unwrap().is_empty());
     }
 
     #[test]

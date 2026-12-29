@@ -266,11 +266,24 @@ impl Fields {
             "enchantment_active_check" => &["active"],
             // A mod's own kind, or a missing type, which already refuses.
             _ if kind.is_empty() || kind.contains(':') => &[],
-            "all_of" | "any_of" | "inverted" | "random_chance"
-            | "random_chance_with_enchanted_bonus" | "entity_properties" | "entity_scores"
-            | "killed_by_player" | "match_block" | "match_tool" | "table_bonus"
-            | "survives_explosion" | "damage_source_properties" | "location_check"
-            | "weather_check" | "time_check" | "int_value_check" | "float_value_check" => &[],
+            "all_of"
+            | "any_of"
+            | "inverted"
+            | "random_chance"
+            | "random_chance_with_enchanted_bonus"
+            | "entity_properties"
+            | "entity_scores"
+            | "killed_by_player"
+            | "match_block"
+            | "match_tool"
+            | "table_bonus"
+            | "survives_explosion"
+            | "damage_source_properties"
+            | "location_check"
+            | "weather_check"
+            | "time_check"
+            | "int_value_check"
+            | "float_value_check" => &[],
             _ => {
                 let problem = format!("Unknown loot condition type {kind}");
                 self.warnings.push((path.to_owned(), problem));
@@ -378,6 +391,14 @@ impl Fields {
                 for (field, registry) in [("floats", Registry::Float), ("colors", Registry::Int)] {
                     if let Some(entries) = value[field]["values"].as_array() {
                         for (index, entry) in entries.iter().enumerate() {
+                            // COLOR_PROVIDER_CODEC also accepts a literal RGB vector.
+                            if field == "colors"
+                                && let Some(rgb) = entry.as_array()
+                                && rgb.len() == 3
+                                && rgb.iter().all(Value::is_number)
+                            {
+                                continue;
+                            }
                             self.holder(
                                 entry,
                                 registry,

@@ -7,6 +7,9 @@
     python3 tools/pr_ready.py --harnesses           # also run the affected vanilla harnesses here
     python3 tools/pr_ready.py --quick               # never run the vanilla harnesses
     python3 tools/pr_ready.py --timings             # also report each cargo step's slowest compile units
+    python3 tools/pr_ready.py --list-parts          # the parts this change needs, for side-by-side machines
+    python3 tools/pr_ready.py --part clippy --results DIR   # one part's checks, its results kept in DIR
+    python3 tools/pr_ready.py --merge DIR           # the block of a run made of parts
 
 From the files the branch changes since its merge base with --base (committed or not) it decides what to run:
 rustfmt, and clippy with warnings denied exactly as CI's verify job runs it (the whole workspace with the game's code
@@ -21,6 +24,10 @@ Harnesses run where the vanilla data is (a prepared .local/ here, or the Mac min
 Tests select library, binary and integration targets explicitly, followed by doc tests, so unrelated example
 executables are not built and linked again.
 
+--part runs one part of the same checks, so machines side by side finish in the time of the slowest part
+(.github/workflows/self-check.yml does this on a fork's free runners). Together the parts are the whole run: every
+check belongs to exactly one, and --merge fails a check whose part left no result for this commit.
+
 --timings additionally runs each cargo step with `--timings`: each report is kept as
 `cargo-timing-<step>.html` under that step's own Cargo target directory (its cargo-timings folder, wherever
 CARGO_TARGET_DIR or cargo config puts the target directory), and the block gains the step's slowest units.
@@ -30,10 +37,9 @@ Progress, and the end of a failed check's output, go to stderr (--verbose: all o
 
 import argparse
 import concurrent.futures
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import datetime
 import fnmatch
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,6 +67,7 @@ if "PARITY_SHARED" not in os.environ and not (ROOT / ".local" / "minecraft").exi
     os.environ["PARITY_SHARED"] = str(FLEET_SHARED)
 from tools import lab, parity, process_tree, release_train  # noqa: E402
 from tools.ci import cargo_timings, rust_changes  # noqa: E402
+from tools.ci.prepare_key import prepare_key as prepare_key_for_root  # noqa: E402
 
 RBUILD = Path.home() / "fleet" / "rbuild"
 LINE_LIMIT = 3000
@@ -489,11 +496,7 @@ def dependent_crates(crates, dependencies):
 
 
 def prepare_key():
-    """tools/ci/vanilla-data.sh's preparation key, for a copy without Git history."""
-    listing = git("ls-files", "-s", "crates/horizon-prepare", "mods/horizon/src/test/java", "research-lock.json",
-                  "tools/ci/vanilla-data.sh", "tools/ci/seed_prepared_extras.py", "tools/ci/prepare_vanilla_extras.py",
-                  "tools/ci/preparation_step.py", "tools/prepare_output.py")
-    return hashlib.sha256(listing.encode()).hexdigest()[:16]
+    return prepare_key_for_root(ROOT)
 
 
 class Step:
@@ -502,6 +505,7 @@ class Step:
         self.status, self.detail, self.seconds, self.output = ("skip", skip, None, "") if skip else (None, "", None, "")
         # --timings (main): set by mark_timings on cargo steps; timings_lines is the summarised report.
         self.timings, self.timings_slug, self.timings_dir, self.timings_lines = False, "", "target/cargo-timings", []
+        self.machine = None  # --merge: machine_facts() of the machine that ran it; None: this one
 
 
 def tests_passed(output):
@@ -512,6 +516,16 @@ def tests_passed(output):
 
 UNITTEST_DETAIL_ORDER = ("failures", "errors", "skipped", "expected failures", "unexpected successes")
 PYTHON_TEST_MAX_WORKERS = 8
+PYTHON_TEST_COMPLETED = re.compile(r"^@@pr_ready:python-tests-complete@@$", re.M)
+PYTHON_TEST_WORKER = """
+import unittest
+class CompletedRunner(unittest.TextTestRunner):
+    def run(self, test):
+        result = super().run(test)
+        print("\\n@@pr_ready:python-tests-complete@@", flush=True)
+        return result
+unittest.main(module=None, testRunner=CompletedRunner)
+"""
 
 
 def _parse_unittest_counts(output):
@@ -597,7 +611,8 @@ def is_cargo_step(step):
     name = step.name
     return (name in ("holder actor", "tokens.css up to date", "doc tests", "content root tests", "launcher tests",
                      "dispatch tests tests", "mod registry tests tests")
-            or name.startswith("tests:") or name.endswith("clippy"))
+            or name.startswith("tests:") or name.endswith("clippy")
+            or name in SPLIT_TESTS)
 
 
 def timings_report_dir(step):
@@ -714,11 +729,189 @@ def mod_features(crates):
 # they are #[ignore]d and run here only when one of these changes.
 CONTENT_ROOT = ("crates/horizon-client/src/mod_content", "crates/horizon-client-render/src/assets.rs", "crates/horizon-items/",
                 "crates/horizon-mod-package/", "crates/horizon-assets/")
+# As ci.yml's verify-test: horizon-client's daily tests, which no step here runs, are type-checked but not built
+# (crates/horizon-test-macros). The parity harnesses run some of them, so that step builds them.
+SKIP_DAILY = "HORIZON_SKIP_DAILY_TESTS"
 CONTENT_ROOT_TESTS = "cargo test --locked -p horizon-client-lib --lib mod_content::tests:: -- --ignored"
 
 # holder::tests spawns target/<profile>/examples/holder_actor beside its test binary.
 # --tests does not build that executable; use the same explicit prerequisite as CI.
 HOLDER_ACTOR = "cargo build --locked -p horizon-mod-package --features runtime-process --example holder_actor"
+
+
+# --part: the checks of each part. A cold 4-core, 16 GB runner finishes each in under 10 minutes; the client's unit
+# tests are alone because compiling them takes nearly all of its memory. split_steps makes the names here that
+# plan() doesn't.
+PARTS = {
+    "rules": ("Cargo.lock", "Public tree", "Repository hygiene", "Layers", "Health", "Addresses", "Export lists",
+              "Test stand-ins", "Scoped review records", "rustfmt", "launcher rustfmt"),
+    "python": ("Python tests",),
+    "clippy": ("clippy",),
+    "server-clippy": ("server clippy",),
+    "client-tests": ("client unit tests",),
+    # The content root tests run from the client library's unit test binary, so they come after it.
+    "client-lib-tests": ("client library tests", "content root tests", "tokens.css up to date"),
+    # The holder actor first: horizon-mod-package's tests start it.
+    "mod-tests": ("holder actor", "mod tests"),
+    "other-tests": ("other tests",),
+    # Both need the client's library and little else.
+    "doc-tests": ("doc tests", "client integration tests"),
+    "mod-tools": ("dispatch tests clippy", "dispatch tests tests", "mod registry tests clippy",
+                  "mod registry tests tests"),
+    "launcher-clippy": ("launcher clippy",),
+    "launcher-tests": ("launcher tests",),
+    "parity": ("Parity",),
+}
+# What split_steps makes of the one `tests` step.
+SPLIT_TESTS = ("client unit tests", "client library tests", "client integration tests", "mod tests", "other tests")
+CLIENT_LIBRARIES = ("horizon-client-lib", "horizon-client-render")
+# Cargo turns features on for the packages selected, so a part alone would build and test its crates with fewer than
+# `--workspace` does. This resolver mode (unstable, so with the bootstrap switch) gives every selection the workspace's.
+WORKSPACE_FEATURES = ("RUSTC_BOOTSTRAP=1 CARGO_UNSTABLE_FEATURE_UNIFICATION=true "
+                      "CARGO_RESOLVER_FEATURE_UNIFICATION=workspace ")
+
+
+def split_steps(steps, crates, members):
+    """plan()'s steps with clippy and the tests cut where parts divide them; together they check the same."""
+    def tests(name, selection):
+        command = f"{WORKSPACE_FEATURES}cargo test --locked {selection}" if selection else None
+        return Step(name, command, skip=None if selection else "no crate touched", summary=tests_passed)
+
+    def packages_of(names):
+        return " ".join(f"-p {shlex.quote(name)}" for name in names)
+
+    left = sorted(members) if crates is None else list(crates)
+
+    def take(wanted):
+        """The crates still left that `wanted` accepts; what no part takes stays for the other tests."""
+        taken = [name for name in left if wanted(name)]
+        left[:] = [name for name in left if name not in taken]
+        return taken
+
+    client = take(lambda name: name == "horizon-client")
+    libraries = take(lambda name: name in CLIENT_LIBRARIES)
+    mods = take(lambda name: name.startswith(("horizon-mod-", "cargo-horizon-mod")))
+    split = []
+    for step in steps:
+        if step.name == "clippy":
+            server = step.skip or (None if CI_CLIPPY_SERVER in step.command else "game untouched")
+            split += [Step("clippy", CI_CLIPPY, skip=step.skip),
+                      Step("server clippy", CI_CLIPPY_SERVER, skip=server)]
+        elif step.name == "tests" or step.name.startswith("tests:"):
+            split += [tests("client unit tests", "-p horizon-client --lib --bins" if client else ""),
+                      tests("client library tests", libraries and f"{packages_of(libraries)} --tests"),
+                      tests("client integration tests", "-p horizon-client --test '*'" if client else ""),
+                      tests("mod tests", mods and f"{packages_of(mods)} --tests"),
+                      tests("other tests", left and f"{packages_of(left)} --tests")]
+        else:
+            if step.name in ("holder actor", "content root tests", "tokens.css up to date", "doc tests"):
+                step.command = WORKSPACE_FEATURES + step.command  # reuse what the part's other steps built
+            split.append(step)
+    return split
+
+
+def part_of(step):
+    return next(part for part, names in PARTS.items() if step.name in names)
+
+
+def check_of(step):
+    """What a step checks, to tell whether a saved result answers it; --timings doesn't change that."""
+    return [step.command and step.command.replace(" --timings", ""), step.skip]
+
+
+def save_results(directory, part, base, revision, changed_during_run, seconds, steps):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{part}.json"
+    # Written aside and renamed: --merge never meets half a file.
+    path.with_suffix(".tmp").write_text(json.dumps({
+        "part": part, "commit": revision[0], "base": base, "clean": not revision[1],
+        "changed_during_run": changed_during_run, "seconds": seconds,
+        "machine": machine_facts(),
+        "steps": {step.name: {"check": check_of(step), "status": step.status, "detail": step.detail,
+                              "seconds": step.seconds, "timings": step.timings_lines,
+                              "datafix": getattr(step, "datafix_selected", False)} for step in steps}}), encoding="utf-8")
+    path.with_suffix(".tmp").replace(path)
+
+
+# What save_results writes for a check; a skipped one has no seconds.
+RESULT_FIELDS = {"check": (list,), "status": (str,), "detail": (str,), "seconds": (int, float, type(None)),
+                 "timings": (list,), "datafix": (bool,)}
+
+
+def typed(value, kinds):
+    if type(value) not in kinds:
+        raise TypeError(f"{value!r} is not what a part writes")
+    return value
+
+
+def merge_results(directory, base, revision, steps):
+    """Fill the steps from the parts' result files; returns the slowest part's seconds. A check that should have run
+    fails unless a part ran that very check on this clean commit, against this base: a part that crashed, never started
+    or checked something else must not read as passed. A file counts only as its own part's: named <part>.json, in
+    the results directory or that part's self-check-<part> artifact directory, claiming no other part's checks, and
+    the only file for its part — anything else could let one part's run overwrite another's verdict."""
+    results, changed, duplicates, seen, seconds = {}, set(), set(), {}, {}
+    for path in sorted(directory.rglob("*.json")):
+        try:
+            found = json.loads(path.read_text(encoding="utf-8"))
+            if (found["commit"], found["base"], found["clean"]) != (revision[0], base, True) or revision[1]:
+                continue
+            part = typed(found["part"], (str,))
+            if part not in PARTS or path.name != f"{part}.json" or \
+                    path.parent not in (directory, directory / f"self-check-{part}"):
+                raise ValueError(f"{part!r} results belong in {part}.json or self-check-{part}/{part}.json")
+            if part in seen:  # two verdicts for one part's checks: neither counts, whichever sorted first
+                duplicates.add(part)
+                seconds.pop(part, None)
+                for name in PARTS[part]:
+                    results.pop(name, None)
+                raise ValueError(f"duplicate {part} results in {seen[part]} and {path}; neither counts")
+            seen[part] = path
+            if found["changed_during_run"]:
+                changed.add(part)
+                continue
+            # Checked whole before anything counts: a damaged file adds nothing.
+            machine = {name: typed(found["machine"][name], (bool,)) for name in ("gpu_tests_skipped", "prepared_data")}
+            part_results = {name: {"machine": machine, **{key: typed(result[key], kind) for key, kind in RESULT_FIELDS.items()}}
+                            for name, result in found["steps"].items()}
+            for line in (line for result in part_results.values() for line in result["timings"]):
+                typed(line, (str,))
+            if foreign := sorted(part_results.keys() - PARTS[part]):
+                raise ValueError(f"the {part} part does not run {', '.join(foreign)}")
+            seconds[part] = typed(found["seconds"], (int, float))
+            results.update(part_results)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print(f"pr_ready: {path} is no part's result: {error!r}", file=sys.stderr)
+    for step in steps:
+        found, part = results.get(step.name), part_of(step)
+        if part in duplicates and step.status in {None, "list", "pass"}:
+            # Before the planned-status guard below: a listed or already-passing Parity plan is only a
+            # placeholder for the part's verdict, so duplicate verdicts fail it; a skipped step stays skipped.
+            step.status = "fail"
+            step.machine = {"gpu_tests_skipped": False, "prepared_data": True}  # ran nowhere: the failure says it all
+            step.detail = f"duplicate results from the {part} part; neither counts"
+            continue
+        if found and found["status"] not in {"pass", "fail"}:
+            found = None  # no verdict: the part didn't run it
+        # Parity is only listed where the vanilla data is missing, but a part may have had it. A part that left
+        # datafix out doesn't answer a merge that asks for it. A failure always shows, also where the records here
+        # select no harness and the plan already says "pass".
+        ran_elsewhere = found and (
+            step.status in {"list", "pass"} and found["status"] == "fail"
+            or step.status == "list" and (found["datafix"] or not getattr(step, "datafix_selected", False)))
+        if step.status is not None and not ran_elsewhere:
+            continue
+        if ran_elsewhere or (found and found["check"] == check_of(step)):
+            step.status, step.detail, step.seconds = found["status"], found["detail"], found["seconds"]
+            step.timings_lines, step.machine = found["timings"], found["machine"]
+            if step.name == "Parity":  # that machine chose the harnesses: its host rules and records can differ from these
+                step.detail = "; ".join(filter(None, (step.detail, "as selected on the machine that ran it")))
+        else:
+            step.status = "fail"
+            step.machine = {"gpu_tests_skipped": False, "prepared_data": True}  # ran nowhere: the failure says it all
+            step.detail = (f"the checkout changed while the {part} part ran" if part in changed else
+                           f"no result from the {part} part for this commit, base and selection")
+    return max(seconds.values(), default=0)
 
 
 def plan(args, base, changed, crates_of, libraries, dependencies, review_base=None):
@@ -841,6 +1034,8 @@ PARITY_HOSTS= python3 tools/parity.py --changed-files "$RUNNER_TEMP/changed" --t
         if harness.command:
             harness.command += ' --exclude datafix'
     steps.append(harness)
+    if any(getattr(args, name, None) for name in ("part", "list_parts", "merge")):
+        steps = split_steps(steps, crates, crates_of)
     if getattr(args, "timings", False):
         mark_timings(steps)
     return steps
@@ -946,6 +1141,15 @@ class CheckProcesses:
                         raise
 
 
+def completed_python_output(output):
+    """Strip the actual runner's completion record; missing completion is never a successful test run."""
+    complete = len(PYTHON_TEST_COMPLETED.findall(output)) == 1
+    output = PYTHON_TEST_COMPLETED.sub("", output)
+    if not complete:
+        output += "\nparallel unittest worker exited without a completed test run\n"
+    return output, complete
+
+
 def run_python_tests(step, verbose, environment=None, tests_dir=None, max_workers=None, processes=None):
     """Run each discovered Python test file in its own subprocess across a bounded worker pool."""
     processes = processes or CheckProcesses()
@@ -960,16 +1164,16 @@ def run_python_tests(step, verbose, environment=None, tests_dir=None, max_worker
     started = time.monotonic()
 
     if not files:
-        command = [sys.executable, "-m", "unittest", "discover", "-s", str(tests_root)]
+        command = [sys.executable, "-c", PYTHON_TEST_WORKER, "discover", "-s", str(tests_root)]
         try:
             with processes.output(command, cwd=ROOT, env=env) as process:
                 if process is None:
                     return
-                step.output = process.stdout.read()
+                step.output, complete = completed_python_output(process.stdout.read())
             if verbose and step.output:
                 for line in step.output.splitlines(keepends=True):
                     print("    " + line, end="", file=sys.stderr)
-            step.status = "pass" if process.returncode == 0 else "fail"
+            step.status = "pass" if process.returncode == 0 and complete else "fail"
         except OSError as error:
             step.status, step.detail = "fail", str(error)
         step.seconds = int(time.monotonic() - started)
@@ -981,16 +1185,16 @@ def run_python_tests(step, verbose, environment=None, tests_dir=None, max_worker
 
     def run_one(path):
         label = _python_test_label(path, tests_root)
-        command = [sys.executable, "-m", "unittest", "discover", "-s", str(path.parent), "-t", str(tests_root),
+        command = [sys.executable, "-c", PYTHON_TEST_WORKER, "discover", "-s", str(path.parent), "-t", str(tests_root),
                    "-p", path.name]
         try:
             with processes.output(command, cwd=ROOT, env=env) as process:
                 if process is None:
                     return
-                output = process.stdout.read()
+                output, complete = completed_python_output(process.stdout.read())
             returncode = process.returncode
         except OSError as error:
-            returncode, output = 1, f"{error}\n"
+            returncode, output, complete = 1, f"{error}\n", False
         if verbose:
             with print_lock:
                 print(f"    === {label} ===", file=sys.stderr)
@@ -999,7 +1203,7 @@ def run_python_tests(step, verbose, environment=None, tests_dir=None, max_worker
                 if output and not output.endswith("\n"):
                     print(file=sys.stderr)
                 sys.stderr.flush()
-        return label, returncode, output
+        return label, returncode, output, complete
 
     results = []
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
@@ -1023,8 +1227,8 @@ def run_python_tests(step, verbose, environment=None, tests_dir=None, max_worker
     failed_files = []
     sections = []
 
-    for label, returncode, output in results:
-        ran, failed, counts = _parse_unittest_counts(output)
+    for label, returncode, output, complete in results:
+        ran, failed, counts = _parse_unittest_counts(output) if complete else (None, True, {})
         # Python 3.12+ exits 5 ("NO TESTS RAN") when an individual file has 0 tests; only fail if the whole suite does.
         empty_file = returncode == 5 and ran == 0 and not failed and "NO TESTS RAN" in output
         worker_failed = failed or (returncode != 0 and not empty_file)
@@ -1091,7 +1295,7 @@ def run_script(steps, host, verbose, processes=None):
         if batch:
             run_script(batch, host, verbose, processes)
         return
-    parts = [HOST_SETUP.get(host, ""), "set +e"]
+    parts = [HOST_SETUP.get(host, ""), "set +e", f"export {SKIP_DAILY}=1"]
     first_clippy = True
     for index, step in enumerate(steps):
         if step.name.endswith("clippy") and first_clippy:
@@ -1100,6 +1304,8 @@ def run_script(steps, host, verbose, processes=None):
                          f'*) printf \'%s\\n\' {shlex.quote("@@pr_ready:hint:" + CLIPPY_CACHE_HINT)} ;; esac')
         clear = summary = ""
         command = step.command
+        if step.name == "Parity":
+            command = f"export {SKIP_DAILY}=0\n{command}"
         if getattr(step, "timings", False):
             # Clear Cargo's report first so only this step's own report is summarised (tools/parity.py does the
             # same), then keep a per-step copy and report its slowest units back between the step's markers.
@@ -1195,6 +1401,10 @@ def run_windows(steps, verbose, environment=None, processes=None):
         cwd = ROOT
         env = (os.environ if environment is None else environment).copy()
         env["PYTHONUTF8"] = "1"
+        if step.name == "Parity":
+            env[SKIP_DAILY] = "0"
+        else:
+            env[SKIP_DAILY] = "1"
         if command and command[0].startswith("CARGO_BUILD_JOBS="):  # the shell form, with no shell to read it
             command.pop(0)
             env.setdefault("CARGO_BUILD_JOBS", "4")
@@ -1333,7 +1543,19 @@ def finish(step, verbose):
     elif step.status == "fail":
         step.detail = (step.summary(step.output) if step.summary else "") or step.detail or "failed"
         if not verbose and step.output:
-            print("".join(step.output.splitlines(keepends=True)[-40:]), end="", file=sys.stderr)
+            lines = step.output.splitlines(keepends=True)
+            tail = 40
+            if step.name == "Python tests" and len(lines) > tail:
+                # unittest puts the case name before the traceback. Keep clipped
+                # headers, but don't repeat ones already visible in the tail.
+                headers = [line for i, line in enumerate(lines[:-tail])
+                           if i and lines[i - 1].startswith("===")
+                           and line.startswith(("FAIL: ", "ERROR: ", "UNEXPECTED SUCCESS: "))]
+                limit = 8
+                sys.stderr.writelines(headers[:limit])
+                if len(headers) > limit:
+                    print(f"... {len(headers) - limit} more test cases (use --verbose)", file=sys.stderr)
+            print("".join(lines[-tail:]), end="", file=sys.stderr)
     took = f" ({duration(step.seconds)})" if step.seconds is not None else ""
     print(f"  {step.name}: {step.status}{took}", file=sys.stderr, flush=True)
 
@@ -1372,12 +1594,24 @@ def gpu_backend():
     return value.get("value") if isinstance(value, dict) else value
 
 
+def machine_facts():
+    """What this machine's tests leave out though Cargo counts them: the block says so, also for a part run elsewhere."""
+    resource_override = os.environ.get("HORIZON_TEST_RESOURCES")
+    resources = lab.RESOURCES.relative_to(lab.ROOT)
+    resource_roots = [Path(resource_override)] if resource_override is not None else [
+        ROOT / resources, ROOT.parent.parent / resources]
+    return {"gpu_tests_skipped": sys.platform != "win32" and gpu_backend() == "dx12",
+            "prepared_data": any((root / "gameplay-facts.json").is_file() for root in resource_roots)}
+
+
 def block(args, base, merge_base, changed, counts, steps, label, elapsed, revision, changed_during_run=False,
           skipped=(0, 0)):
-    where = socket.gethostname().split(".")[0] if args.host == "local" else args.host
+    where = "parts side by side" if getattr(args, "merge", None) else \
+        socket.gethostname().split(".")[0] if args.host == "local" else args.host
     head, status, _ = revision
     dirty = bool(status)
     flags = "".join(f" --{flag}" for flag in ("quick", "harnesses", "timings") if getattr(args, flag, False)) + \
+        (f" --part {args.part}" if getattr(args, "part", None) else " --merge" if getattr(args, "merge", None) else "") + \
         (" --serial-python-tests" if getattr(args, "serial_python_tests", False) else "") + \
         ("" if args.host == "local" else f" --host {args.host}") + ("" if base == "origin/main" else f" --base {base}")
     added, removed = (sum(count[i] for count in counts.values()) for i in (0, 1))
@@ -1398,15 +1632,15 @@ def block(args, base, merge_base, changed, counts, steps, label, elapsed, revisi
         detail = f" {step.detail}" if step.detail else ""
         lines.append(f"| {step.name} | {MARK[step.status]}{detail}{took} |")
     # A GPU test without an adapter returns early, and Cargo counts it as passed.
-    if (args.host == "local" and sys.platform != "win32" and gpu_backend() == "dx12"
-            and any(step.name.startswith("tests") and step.status != "skip" for step in steps)):
+    here = machine_facts()
+    if args.host == "local" and any(
+            (step.name.startswith("tests") or step.name in SPLIT_TESTS) and step.status != "skip"
+            and (step.machine or here)["gpu_tests_skipped"] for step in steps):
         lines.append("| GPU tests | skipped, though counted as passed above: WGPU_BACKEND=dx12 has no adapter here |")
     content = next((step for step in steps if step.name == "content root tests"), None)
-    resource_override = os.environ.get("HORIZON_TEST_RESOURCES")
-    resources = lab.RESOURCES.relative_to(lab.ROOT)
-    resource_roots = [Path(resource_override)] if resource_override is not None else [
-        ROOT / resources, ROOT.parent.parent / resources]
-    if args.host == "local" and not any((root / "gameplay-facts.json").is_file() for root in resource_roots):
+    if content and content.status == "skip":
+        data_tests = "data-backed tests not run: content root untouched"
+    elif args.host == "local" and not ((content and content.machine) or here)["prepared_data"]:
         data_tests = "data-backed tests not run: no prepared data here"
     elif content and content.status in {"pass", "fail"}:
         data_tests = f"data-backed tests: horizon-client-lib mod_content::tests:: (--ignored): {content.detail or content.status}"
@@ -1446,34 +1680,72 @@ def main():
     parser.add_argument('--datafix', action='store_true', help='opt in to datafix parity downloads in a private HORIZON_DATAFIX_ROOT')
     parser.add_argument("--timings", action="store_true",
                         help="run cargo steps with --timings and add each step's slowest units to the printed block")
+    parts = parser.add_mutually_exclusive_group()
+    parts.add_argument("--list-parts", action="store_true", help="print the parts with checks to run, as JSON, and stop")
+    parts.add_argument("--part", choices=PARTS, help="run only this part's checks")
+    parts.add_argument("--merge", type=Path, metavar="DIR", help="run nothing: print the block from the parts' results in DIR")
+    parser.add_argument("--results", type=Path, metavar="DIR",
+                        help="with --part: keep its results in DIR for --merge; DIR belongs outside the checkout, which must stay clean")
     args = parser.parse_args()
+    if args.part and (os.name == "nt" or args.host != "local"):
+        parser.error("--part runs on this machine, with a Unix shell")
+    if args.results and not args.part:
+        parser.error("--results goes with --part")
     if args.host != "local" and not RBUILD.exists():
         parser.error(f"--host {args.host} needs {RBUILD}; without the fleet, run it here (no --host)")
+    if args.results:
+        (args.results / f"{args.part}.json").unlink(missing_ok=True)  # an interrupted retry must not leave the old verdict
     started = time.monotonic()
     revision = revision_state()
-    changed = parity.changed_files(args.base)
+    # A part's checks, its changed files and the merge name the commit: a base branch that moves meanwhile changes nothing.
+    try:
+        base_commit = git("rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}").strip()
+    except subprocess.CalledProcessError:
+        parser.error(f"no commit {args.base} (git fetch?)")
+    changed = parity.changed_files(base_commit)
     if changed is None:
         parser.error(f"no merge base with {args.base} (git fetch?)")
-    merge_base = git("merge-base", "HEAD", args.base).strip()
+    if args.results and revision[1]:
+        parser.error("--results needs a clean checkout: its results stand for a commit")
+    merge_base = git("merge-base", "HEAD", base_commit).strip()
     counts = line_counts(merge_base, changed)
     skipped = skipped_in_branch(merge_base, changed)
     crates_of, libraries, dependencies = packages() if any(workspace_rust(p) for p in changed) else ({}, set(), {})
-    steps = plan(args, args.base, changed, crates_of, libraries, dependencies, review_base=merge_base)
-    print(f"pr_ready: {len(changed)} files changed since {args.base}; checks on {args.host}", file=sys.stderr, flush=True)
+    base = base_commit if args.part or args.merge else args.base
+    # The parity runner's notes go to stderr: --list-parts prints JSON, and a merge the block to paste.
+    with redirect_stdout(sys.stderr if args.list_parts or args.merge else sys.stdout):
+        steps = plan(args, base, changed, crates_of, libraries, dependencies, review_base=merge_base)
+    if args.list_parts:
+        due = {part_of(step) for step in steps if step.status is None}
+        print(json.dumps([part for part in PARTS if part in due]))
+        return 0
+    if args.part:
+        steps = [step for step in steps if part_of(step) == args.part]
+    print(f"pr_ready: {len(changed)} files changed since {args.base}; "
+          + ("merging the parts' results" if args.merge else f"checks on {args.host}"), file=sys.stderr, flush=True)
 
-    lock = steps[0]
+    if args.merge:
+        slowest = merge_results(args.merge, base_commit, revision, steps)
+        print(block(args, args.base, merge_base, sorted(changed), counts, steps,
+                    suggested_label(changed, release_train.exporters()), slowest, revision,
+                    revision_state() != revision, skipped))
+        return 1 if any(step.status == "fail" for step in steps) else 0
     problem = lock_problem(changed)
-    lock.status, lock.detail = ("fail", problem) if problem else ("pass", "unchanged" if not any(
-        p.endswith("Cargo.lock") for p in changed) else "changes with a Cargo.toml")
+    for lock in (step for step in steps if step.name == "Cargo.lock"):  # not in every part
+        lock.status, lock.detail = ("fail", problem) if problem else ("pass", "unchanged" if not any(
+            p.endswith("Cargo.lock") for p in changed) else "changes with a Cargo.toml")
     run_checks(steps, args.host, args.verbose)
     warning = old_rust(rust_version(), datetime.date.today()) if args.host == "local" else None
     if warning and any(step.name.endswith("clippy") and step.skip is None for step in steps):
         print(f"pr_ready: Rust {warning}", file=sys.stderr)
-    mark_old_rust(steps, warning)
 
+    changed_during_run = revision_state() != revision
+    if args.results:
+        save_results(args.results, args.part, base_commit, revision, changed_during_run, time.monotonic() - started, steps)
+    mark_old_rust(steps, warning)  # after the save: a merge shows only the plan's rows, so not the one this points at
     label = suggested_label(changed, release_train.exporters())
     print(block(args, args.base, merge_base, sorted(changed), counts, steps, label,
-                time.monotonic() - started, revision, revision_state() != revision, skipped))
+                time.monotonic() - started, revision, changed_during_run, skipped))
     return 1 if any(step.status == "fail" for step in steps) else 0
 
 

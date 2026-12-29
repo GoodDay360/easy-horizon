@@ -68,7 +68,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_mob_is_aggressive(&self, mob: MobRef) -> Option<bool> {
-        Some(self.live_mob(mob)?.ai.aggressive)
+        Some(self.live_mob(mob)?.is_aggressive())
     }
 
     pub(super) fn r_mob_persistence_required(&self, mob: MobRef) -> Option<bool> {

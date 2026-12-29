@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `levels` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -23,6 +22,19 @@ pub trait LevelsHost {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackend {
+    /// Side: server.
+    /// Whether a resident entity or player intersects the box from `origin` (inclusive)
+    /// to `origin + size` (exclusive) in this level, in place or parked. Includes spectators.
+    /// Call from `server_tick` or a global `scheduled_task`. Loads nothing. An incomplete view
+    /// returns an error, never a false empty answer. Uses the same bounds and work limits
+    /// as [`LevelRef::exchange_region`]. The answer reserves nothing.
+    #[access(WorldOnly)]
+    fn level_region_occupied(
+        &self,
+        level: LevelRef,
+        origin: [i32; 3],
+        size: [i32; 3],
+    ) -> Result<bool, RegionExchangeError>;
     /// Side: server.
     /// Whether any watered-area ticket covers this block. Minimum bounds are inclusive and
     /// maximum bounds exclusive on all three axes. Reads active and parked levels, loads no
@@ -988,6 +1000,25 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_has_collisions(&self, level: LevelRef, aabb: [f64; 6]) -> Option<bool>;
     /// Side: both.
+    /// Whether `aabb` is free for `entity` (`CollisionGetter.noCollision(entity, aabb)`).
+    /// Before a teleport or change of pose, `level.no_collision(host, Some(entity), aabb)`
+    /// checks blocks using the entity's current feet and equipment, as for scaffolding and
+    /// powder snow. Boats and living shulkers can block the box unless they share the entity's
+    /// root vehicle. Moving a boat or minecart also checks pushable entities. The border counts
+    /// when the entity is close to it at its current position. With `None`, uses the empty
+    /// block context, checks collidable entities and skips the border.
+    ///
+    /// The box format, walk limits and missing-column rules are those of `has_collisions`.
+    /// Returns `None` also for a stale or unavailable entity or one outside this level.
+    /// A client can check a viewed level with `None` while the view is open.
+    #[access(WorldOnly)]
+    fn level_no_collision(
+        &self,
+        level: LevelRef,
+        entity: Option<EntityRef>,
+        aabb: [f64; 6],
+    ) -> Option<bool>;
+    /// Side: both.
     /// The fluid's shape at `pos` (`FluidState.getShape`), as block-local boxes: none for no
     /// fluid, else one box from the floor to the fluid's height (`FluidState.getHeight`), a
     /// full block under the same fluid, else the fluid's own height (`amount / 9`). None as for
@@ -1150,6 +1181,29 @@ pub trait LevelsBackend {
 #[doc(hidden)]
 #[horizon_mod_api_macros::host_area]
 pub trait LevelsBackendMut {
+    /// Side: server.
+    /// Exchange two boxes of `size` blocks, from `origin` here and `destination` in
+    /// another loaded level. Each origin is the lowest included corner. Call directly
+    /// from `server_tick` or a global `scheduled_task`, outside a transaction. Either level may
+    /// be parked. Both boxes must be resident and fit in 32,768 blocks and 64 columns
+    /// of chunks each. A busy or oversized scan refuses the entire exchange.
+    ///
+    /// Moves block states, supported block entities with their inventories, pending
+    /// block and fluid ticks with their deadlines, priorities and relative order, and
+    /// supported occupants with their relative positions and passenger links.
+    /// Players, split groups, open containers and unsupported state refuse the exchange.
+    /// No drops, placement callbacks or neighbour updates. Each error leaves both
+    /// regions unchanged. Success changes live server state immediately. Disk saves
+    /// still write levels separately, so a crash between saves needs external recovery.
+    #[access(WorldOnly)]
+    fn level_exchange_region(
+        &mut self,
+        level: LevelRef,
+        origin: [i32; 3],
+        other: LevelRef,
+        destination: [i32; 3],
+        size: [i32; 3],
+    ) -> Result<(), RegionExchangeError>;
     /// Side: server.
     /// Mark the half-open box `min <= pos < max` as watered (`FarmlandWaterManager.addAABBTicket`).
     /// For 5x1x5 farmland starting at [0, 64, 0], use min [0, 64, 0], max [5, 65, 5].
@@ -1613,6 +1667,33 @@ pub trait LevelsBackendMut {
         colors: &[u8],
     ) -> Option<i32>;
     /// Side: server.
+    /// Schedule `block` at `pos` in `delay` game ticks at normal priority
+    /// (`Level.scheduleTick`). Even a zero delay waits for the scheduled tick pass.
+    /// A duplicate keeps the original deadline and returns true. The block must still
+    /// match when the tick runs. In a transaction the request waits for root commit.
+    /// False for an unknown block, a stale or parked level, a client, a refused write
+    /// or a position outside the build height or without a loaded tick queue.
+    #[access(WorldOnly)]
+    fn level_schedule_block_tick(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        block: BlockKey,
+        delay: i32,
+    ) -> bool;
+    /// Side: server.
+    /// Schedule `fluid` at `pos` in `delay` game ticks at normal priority, under the
+    /// same rules as `schedule_block_tick`. Source and flowing forms share a tick.
+    /// False for an unknown fluid or one with no world form.
+    #[access(WorldOnly)]
+    fn level_schedule_fluid_tick(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        fluid: FluidKey,
+        delay: i32,
+    ) -> bool;
+    /// Side: server.
     /// Run the block at `pos`'s scheduled tick now (`ServerLevel.tickBlock`): the path a due
     /// tick from the queue takes, the block's part first, else `BlockState.tick`, with the same
     /// random draws and level events. The queue is not read or changed; `schedule_block_tick`
@@ -1877,6 +1958,29 @@ pub trait LevelsBackendMut {
         origin: [f64; 3],
         tool: Option<&ItemStack>,
         entity: Option<EntityRef>,
+    ) -> Result<Option<Vec<ItemStack>>, StackWriteError>;
+    /// Side: server.
+    /// Roll a named table with the supplied [`LootRoll`] parameters. As with `roll_loot`, the
+    /// table's sequence or the level random advances and the split stacks are returned without
+    /// spawning drops. An omitted block state or block entity stays absent even at a loaded origin.
+    ///
+    /// Start with `LootRoll::new(origin)` or `LootRoll::default()` for no origin. Set
+    /// `roll.luck = Some(2.5)` for a reward with bonus rolls. For a virtual block, use
+    /// `roll.block_state = host.block_state_id("minecraft:oak_log[axis=x]")`. A `match_block`
+    /// condition reads that state and the supplied [`LootBlockEntity`] when needed, while
+    /// `location_check` reads the level at the origin. Set `roll.explosion_radius` to apply
+    /// explosion survival and decay.
+    ///
+    /// Returns `Ok(None)` before drawing for a missing table, an unavailable level, a stale handle,
+    /// invalid state, excessive NBT depth, non-finite origin or radius, or luck outside vanilla's
+    /// attribute range (-1024 through 1024). An invalid tool returns a stack error. An empty roll is
+    /// `Ok(Some(Vec::new()))`.
+    #[access(WorldOnly)]
+    fn level_roll_loot_with(
+        &mut self,
+        level: LevelRef,
+        table: &str,
+        roll: &LootRoll,
     ) -> Result<Option<Vec<ItemStack>>, StackWriteError>;
     /// Side: server.
     /// Send `ServerLevel.destroyBlockProgress` in this level: stages 0..9 show a crack,

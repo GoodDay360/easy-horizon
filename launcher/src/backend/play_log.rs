@@ -107,14 +107,15 @@ pub(super) fn spawn(cmd: &mut Command, stop: Option<&AtomicBool>) -> Result<Chil
     })
 }
 
-/// `start`s `cmd`. When Windows refused to run Horizon's own game, its error is led by what to do:
-/// Windows' words name no way on (#10354). A wrapper's block is its own.
+/// Writes `cmd`'s session files and `start`s it. When Windows refused to run Horizon's own game, its
+/// error is led by what to do: Windows' words name no way on (#10354). A wrapper's block is its own.
 pub fn starting<T>(
     cmd: &mut Command,
     start: impl FnOnce(&mut Command) -> Result<T, String>,
 ) -> Result<T, String> {
     // Asked first: starting it takes the record this goes by out of the command.
     let game = crate::refusals::runs_horizon_directly(cmd);
+    crate::account::write_sessions(cmd)?;
     start(cmd).map_err(|error| {
         match game && crate::rust_toolchain::blocked_by_app_control(&error) {
             true => format!("{}\n\n{error}", crate::rust_toolchain::app_control_game()),

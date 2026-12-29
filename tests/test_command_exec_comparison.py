@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -165,6 +165,63 @@ class CommandReportTests(unittest.TestCase):
             else:
                 harness.main()
         return output.getvalue()
+
+    def test_empty_selection_fails_before_preparing_or_running_either_lane(self):
+        missing = ['--only', 'unmatched-command-group-fixture']
+        cases = (
+            (missing, None),
+            ([*missing, '--reference-only'], None),
+            ([*missing, '--prepare', '--allow-gaps'], None),
+            ([], [('unrecorded fixture', [
+                {'op': 'cmd', 'cmd': '/say setup', 'record': False},
+                {'op': 'tick', 'n': 1},
+            ])]),
+            (['--reference-only'], []),
+        )
+        lock = json.loads(harness.lab.LOCK.read_text(encoding='utf-8'))
+        for flags, groups in cases:
+            with self.subTest(flags=flags, groups=groups), tempfile.TemporaryDirectory() as tmp:
+                build = Path(tmp)
+                calls = []
+                args = ['command_exec', '--work-dir', str(build), '--binary', harness.__file__, *flags]
+                if groups is not None:
+                    source = build / 'groups.json'
+                    source.write_text(json.dumps(groups), encoding='utf-8')
+                    args.extend(['--groups-file', str(source)])
+                # A prior successful report must not survive the rejected selection.
+                report = build / 'report.json'
+                report.write_text('{}', encoding='utf-8')
+
+                def artifacts():
+                    calls.append('verify')
+                    return lock, {'server': build / 'unused.jar'}, []
+
+                def java(command, **_):
+                    calls.append(command[0])
+                    if command[0] == 'java':
+                        Path(command[-2]).write_text('', encoding='utf-8')
+                    elif command[0] != 'javac':
+                        self.fail(f'unexpected subprocess: {command}')
+                    return SimpleNamespace(returncode=0)
+
+                def native(_, **kwargs):
+                    calls.append('game')
+                    Path(kwargs['env']['HORIZON_COMMAND_OUTPUT']).write_text('', encoding='utf-8')
+                    return SimpleNamespace(returncode=0)
+
+                errors = io.StringIO()
+                with patch.object(harness.lab, 'prepare', side_effect=lambda: calls.append('prepare')), \
+                        patch.object(harness.base, 'verify_artifacts', side_effect=artifacts), \
+                        patch.object(harness.seed_agent, 'java_option', return_value='-Dsynthetic=true'), \
+                        patch.object(harness, 'subprocess', SimpleNamespace(run=java, STDOUT=subprocess.STDOUT)), \
+                        patch.object(harness, 'run_game', side_effect=native), \
+                        patch.object(sys, 'argv', args), redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as failure:
+                        harness.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn('no recorded operations', errors.getvalue())
+                self.assertEqual(calls, [])
+                self.assertFalse(report.exists())
 
     def test_missing_results_writes_mismatch_and_report(self):
         expected = CommandComparisonTests.record(1)

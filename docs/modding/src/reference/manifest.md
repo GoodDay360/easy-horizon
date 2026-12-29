@@ -354,7 +354,7 @@ Code and content use the same top-level resource trees; there is no separate nat
 
 `icon.png` is optional for both kinds. It has no manifest key. The package reader fully validates it once:
 a PNG, nonzero square dimensions, at most 512 × 512 pixels and 256 KiB encoded. The launcher shows it in
-the mod list. The scaffold does not create a default icon.
+the mod list, the game on the Mods screen. The scaffold does not create a default icon.
 
 ## Limits
 

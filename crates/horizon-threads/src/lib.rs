@@ -9,9 +9,13 @@ pub mod allocator_stats;
 #[cfg(target_os = "windows")]
 pub mod boot_paint;
 pub mod callgrind;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "sampler/eh.rs"]
+mod eh;
 #[cfg(target_os = "macos")]
 pub mod file_acl;
-#[cfg(windows)]
+pub mod file_change;
+#[cfg(any(windows, target_os = "freebsd"))]
 pub mod file_publish;
 pub mod heap_census;
 /// Which heap, that is which thread, holds the memory: measuring only (#19332).
@@ -30,6 +34,9 @@ pub mod sampler;
 pub mod server_core;
 pub mod sizing;
 pub mod stack_dump;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "profile/symbols.rs"]
+mod symbols;
 /// Alt+Space and a bare Alt never open the window's system menu, as in GLFW.
 #[cfg(target_os = "windows")]
 pub mod system_menu;
@@ -767,7 +774,12 @@ static STOP_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// (`Main.java`) halts the integrated server when the JVM shuts down, and the JVM does that on
 /// these signals, so a killed game still saves. The caller's event loop turns the first request
 /// into a normal quit; a second one (the save is stuck) ends the process at once.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android"
+))]
 pub fn catch_stop_signals() {
     extern "C" fn handle(_: libc::c_int) {
         if STOP_REQUESTS.fetch_add(1, Ordering::SeqCst) >= 1 {
@@ -789,7 +801,12 @@ pub fn catch_stop_signals() {
 }
 
 /// Windows and the other systems keep their default: a closed window is a `CloseRequested`.
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android"
+)))]
 pub fn catch_stop_signals() {}
 
 /// The game's global allocator (`#[global_allocator]` in `horizon-client`'s library).

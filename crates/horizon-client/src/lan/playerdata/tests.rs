@@ -1,29 +1,7 @@
 use super::*;
-use crate::lan::{Joined, PlayerSender};
+use crate::lan::menu::tests::guest;
 use crate::save::read_dat;
-use horizon_protocol::packets::configuration::ClientInformation;
-use std::sync::{Arc, atomic::AtomicI32, mpsc};
-
-fn guest() -> Guest {
-    let (tx, _rx) = mpsc::channel();
-    Guest::new(
-        Joined {
-            conn: 2,
-            uuid: 2,
-            name: "Alex".into(),
-            properties: Vec::new(),
-            info: ClientInformation::new(8),
-            brand: "test".into(),
-            sender: PlayerSender::new(tx, Arc::default()),
-            latency: Arc::new(AtomicI32::new(0)),
-            address: "127.0.0.1:25565".parse().unwrap(),
-            expected: false,
-        },
-        2,
-        [0.0, 64.0, 0.0],
-        8,
-    )
-}
+use std::sync::Arc;
 
 /// An autosave of many players whose files land but one: each landed player gets its seal with
 /// its own census, in order, and the one whose file isn't on the disk gets none.
@@ -109,10 +87,7 @@ fn a_failed_player_write_stays_unsaved_until_one_of_theirs_lands() {
     );
 }
 
-/// #9965: the owner's warden warning level and cooldown reach the file on
-/// a save, instead of the ones the file was loaded with.
-#[test]
-fn a_stored_warden_tracker_replaces_the_loaded_one() {
+fn guest_with_old_tracker() -> (Guest, crate::sculk::WardenSpawnTracker) {
     let mut g = guest();
     g.saved = Some(Tag::compound(vec![
         (
@@ -130,13 +105,16 @@ fn a_stored_warden_tracker_replaces_the_loaded_one() {
         warning_level: 3,
         cooldown_ticks: 200,
     };
+    (g, tracker)
+}
+
+/// #9965: the owner's warden warning level and cooldown reach the file on
+/// a save, instead of the ones the file was loaded with.
+#[test]
+fn a_stored_warden_tracker_replaces_the_loaded_one() {
+    let (mut g, tracker) = guest_with_old_tracker();
     with_warden(&mut g, Some(tracker.to_nbt()));
-    let (tag, _) = round_trip(&g);
-    let mut back = guest();
-    let mut level = Level::default();
-    level.read_player(&tag);
-    level.player_extra = Some(tag);
-    apply(&mut back, &level, &Default::default());
+    let (_, back) = round_trip(&g);
     let saved = back.saved.as_ref().unwrap();
     let read =
         crate::sculk::WardenSpawnTracker::from_nbt(saved.get("warden_spawn_tracker").unwrap());
@@ -149,30 +127,9 @@ fn a_stored_warden_tracker_replaces_the_loaded_one() {
 /// one and `apply` reads it back as theirs, instead of the file's older one.
 #[test]
 fn a_guests_own_warden_tracker_round_trips() {
-    let mut g = guest();
-    g.saved = Some(Tag::compound(vec![
-        (
-            "warden_spawn_tracker",
-            Tag::compound(vec![
-                ("warning_level", Tag::Int(2)),
-                ("cooldown_ticks", Tag::Int(77)),
-                ("ticks_since_last_warning", Tag::Int(5)),
-            ]),
-        ),
-        ("unrelated_key", Tag::Int(9)),
-    ]));
-    let tracker = crate::sculk::WardenSpawnTracker {
-        ticks_since_last_warning: 0,
-        warning_level: 3,
-        cooldown_ticks: 200,
-    };
+    let (mut g, tracker) = guest_with_old_tracker();
     g.warden = tracker;
-    let (tag, _) = round_trip(&g);
-    let mut back = guest();
-    let mut level = Level::default();
-    level.read_player(&tag);
-    level.player_extra = Some(tag);
-    apply(&mut back, &level, &Default::default());
+    let (_, back) = round_trip(&g);
     assert_eq!(back.warden, tracker);
     let saved = back.saved.as_ref().unwrap();
     let read =
@@ -1191,15 +1148,11 @@ fn a_migration_leaves_another_accounts_world_alone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn a_saved_burn_and_fall_come_back() {
-    // A player saved burning in mid-fall (#1323, #1327): Entity.saveWithoutId's
-    // Fire, Air and fall_distance, read back for the next body.
-    let mut g = guest();
-    g.loaded_body = Some(SavedBody {
-        fire_ticks: 96,
-        air: 250,
-        fall_distance: 9.5,
+fn saved_body() -> SavedBody {
+    SavedBody {
+        fire_ticks: -20,
+        air: 300,
+        fall_distance: 0.0,
         velocity: [0.0; 3],
         food_exhaustion: 0.0,
         food_tick_timer: 0,
@@ -1210,15 +1163,21 @@ fn a_saved_burn_and_fall_come_back() {
         no_gravity: false,
         impulse: Default::default(),
         spawn_extra_particles_on_fall: false,
+    }
+}
+
+#[test]
+fn a_saved_burn_and_fall_come_back() {
+    // A player saved burning in mid-fall (#1323, #1327): Entity.saveWithoutId's
+    // Fire, Air and fall_distance, read back for the next body.
+    let mut g = guest();
+    g.loaded_body = Some(SavedBody {
+        fire_ticks: 96,
+        air: 250,
+        fall_distance: 9.5,
+        ..saved_body()
     });
-    let mut level = Level::default();
-    store(&g, &mut level, None);
-    let tag = level.player_tag();
-    let mut read = Level::default();
-    read.read_player(&tag);
-    read.player_extra = Some(tag);
-    let mut back = guest();
-    apply(&mut back, &read, &Default::default());
+    let (_, back) = round_trip(&g);
     assert_eq!(back.loaded_body, g.loaded_body);
 }
 
@@ -1229,19 +1188,9 @@ fn a_saved_burn_and_fall_come_back() {
 fn a_saved_flag_and_window_come_back() {
     let mut g = guest();
     g.loaded_body = Some(SavedBody {
-        fire_ticks: -20,
-        air: 300,
-        fall_distance: 0.0,
-        velocity: [0.0; 3],
-        food_exhaustion: 0.0,
-        food_tick_timer: 0,
-        ticks_frozen: 0,
-        tick_count: 0,
         invulnerable: true,
         invulnerable_time: 41,
-        no_gravity: false,
-        impulse: Default::default(),
-        spawn_extra_particles_on_fall: false,
+        ..saved_body()
     });
     let (tag, back) = round_trip(&g);
     assert_eq!(tag.get("Invulnerable"), Some(&Tag::Byte(1)));
@@ -1263,19 +1212,9 @@ fn a_saved_flag_and_window_come_back() {
 fn a_saved_fall_particles_flag_comes_back_for_the_next_body() {
     let mut g = guest();
     g.loaded_body = Some(SavedBody {
-        fire_ticks: -20,
-        air: 300,
         fall_distance: 4.0,
-        velocity: [0.0; 3],
-        food_exhaustion: 0.0,
-        food_tick_timer: 0,
-        ticks_frozen: 0,
-        tick_count: 0,
-        no_gravity: false,
-        invulnerable: false,
-        invulnerable_time: 0,
-        impulse: Default::default(),
         spawn_extra_particles_on_fall: true,
+        ..saved_body()
     });
     let (tag, back) = round_trip(&g);
     assert_eq!(
@@ -1388,19 +1327,8 @@ fn a_saved_motion_comes_back() {
     // Entity.load reads each component back, as 0 when it is over 10.
     let mut g = guest();
     g.loaded_body = Some(SavedBody {
-        fire_ticks: -20,
-        air: 300,
-        fall_distance: 0.0,
         velocity: [0.25, -0.0784, 12.5],
-        food_exhaustion: 0.0,
-        food_tick_timer: 0,
-        ticks_frozen: 0,
-        tick_count: 0,
-        invulnerable: false,
-        invulnerable_time: 0,
-        no_gravity: false,
-        impulse: Default::default(),
-        spawn_extra_particles_on_fall: false,
+        ..saved_body()
     });
     let (tag, back) = round_trip(&g);
     let mut read = Level::default();
@@ -1433,19 +1361,9 @@ fn a_saved_exhaustion_and_food_timer_come_back() {
     // and foodTickTimer (an int) with the food level and saturation.
     let mut g = guest();
     g.loaded_body = Some(SavedBody {
-        fire_ticks: -20,
-        air: 300,
-        fall_distance: 0.0,
-        velocity: [0.0; 3],
         food_exhaustion: 2.75,
         food_tick_timer: 37,
-        ticks_frozen: 0,
-        tick_count: 0,
-        invulnerable: false,
-        invulnerable_time: 0,
-        no_gravity: false,
-        impulse: Default::default(),
-        spawn_extra_particles_on_fall: false,
+        ..saved_body()
     });
     let (tag, back) = round_trip(&g);
     assert_eq!(
@@ -1483,19 +1401,8 @@ fn a_saved_freeze_comes_back_and_a_thaw_clears_it() {
     // Entity.saveWithoutId writes TicksFrozen (an int) only when it is
     // above 0; Entity.load reads it with 0 for a missing key.
     let frozen = |ticks| SavedBody {
-        fire_ticks: -20,
-        air: 300,
-        fall_distance: 0.0,
-        velocity: [0.0; 3],
-        food_exhaustion: 0.0,
-        food_tick_timer: 0,
         ticks_frozen: ticks,
-        tick_count: 0,
-        invulnerable: false,
-        invulnerable_time: 0,
-        no_gravity: false,
-        impulse: Default::default(),
-        spawn_extra_particles_on_fall: false,
+        ..saved_body()
     };
     let mut g = guest();
     g.loaded_body = Some(frozen(120));
@@ -1516,19 +1423,8 @@ fn a_saved_no_gravity_comes_back_and_a_thaw_clears_it() {
     // Entity.saveWithoutId writes NoGravity only while it is set; the
     // key goes once it clears, as Entity.load reads it back.
     let flying = |no_gravity| SavedBody {
-        fire_ticks: -20,
-        air: 300,
-        fall_distance: 0.0,
-        velocity: [0.0; 3],
-        food_exhaustion: 0.0,
-        food_tick_timer: 0,
-        ticks_frozen: 0,
         no_gravity,
-        tick_count: 0,
-        invulnerable: false,
-        invulnerable_time: 0,
-        impulse: Default::default(),
-        spawn_extra_particles_on_fall: false,
+        ..saved_body()
     };
     let mut g = guest();
     g.loaded_body = Some(flying(true));
@@ -1683,14 +1579,7 @@ fn a_saved_air_comes_back() {
             .expect("a body");
     motion.air = 99;
     g.motion = Some(Box::new(motion));
-    let mut level = Level::default();
-    store(&g, &mut level, None);
-    let tag = level.player_tag();
-    let mut read = Level::default();
-    read.read_player(&tag);
-    read.player_extra = Some(tag);
-    let mut back = guest();
-    apply(&mut back, &read, &Default::default());
+    let (_, back) = round_trip(&g);
     assert_eq!(back.loaded_body.expect("a body").air, 99);
 }
 

@@ -340,6 +340,11 @@ impl Game<'_> {
         let angles = self.display_camera_angles();
         let scale = self.view_scale();
         let mut displays = std::mem::take(&mut self.text_displays);
+        let renderer = &self.pack.item_renderer;
+        let mut items =
+            horizon_client::item_render::ItemDisplayFrame::new(renderer, &self.gui.atlas.sprites);
+        let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
+        let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
         for shows in [Shows::Block, Shows::Item] {
             let kind = if shows == Shows::Block {
                 "minecraft:block_display"
@@ -427,12 +432,25 @@ impl Game<'_> {
                         9 => DisplayContext::OnShelf,
                         _ => DisplayContext::None,
                     };
-                    // updateForNonLiving: seeded by the entity id.
-                    let state = self.resolve_item(stack, context, None, *id);
                     let pose = matrix * glam::Mat4::from_rotation_y(std::f32::consts::PI);
                     let item_start = out.len();
                     self.mark_material(item_start, &stack.item, EntityKind::Item);
-                    self.submit_item_world(&state, pose, light, out);
+                    if let Some(model) = renderer.resolve_static_stack(stack, context) {
+                        let hdr = self.item_hdr(&stack.item, hdr_on);
+                        let mut sink = self.item_world_sink(hdr, light, lights, out);
+                        items.submit(model, &self.item_host(), pose, &mut sink);
+                    } else {
+                        // updateForNonLiving: seed a dynamic model by the entity id.
+                        let state = self.resolve_item_uncached_into(
+                            stack,
+                            context,
+                            None,
+                            *id,
+                            horizon_client::cit::Hand::Main,
+                            Vec::new(),
+                        );
+                        self.submit_item_world(&state, pose, light, out);
+                    }
                     self.lit_item(item_start..out.len(), self.posed_vertices());
                 }
                 if start != out.len()
@@ -492,6 +510,9 @@ impl Game<'_> {
         let replaced = mod_api::__private::listened(mod_api::HookId::DrawnText)
             .then(|| self.replaced_display_texts(camera, partial, scale));
         let mut displays = std::mem::take(&mut self.text_displays);
+        // Drawn after every opaque line (`CachedQuads::blended_and_solid`): a background a pack's
+        // shader spreads over the screen must not hide the texts of the displays after it.
+        let mut blended = Vec::new();
         for (id, display) in in_spawn_order(&mut displays, |d| d.shows == Shows::Text) {
             display.last_progress = display.progress(partial as f32);
             let mut d = display.shown.blend(&display.from, display.last_progress);
@@ -506,25 +527,20 @@ impl Game<'_> {
                     continue;
                 }
             }
-            let cached = display.lines.take();
             let rotation = std::array::from_fn(|i| {
                 display.old_rotation[i]
                     + angle(display.rotation[i] - display.old_rotation[i]) * partial as f32
             });
-            let mut cached = cached
-                .filter(|c| {
-                    c.matches(
-                        &d,
-                        background,
-                        self.gui.atlas.font.epoch(),
-                        self.gui.atlas.revision,
-                    )
-                })
-                .unwrap_or_else(|| CachedQuads::new(&self.gui.atlas, &d, background));
+            let cached = match &mut display.lines {
+                Some(cached) => {
+                    cached.refresh(&self.gui.atlas, &d, background);
+                    cached
+                }
+                empty @ None => empty.insert(CachedQuads::new(&self.gui.atlas, &d, background)),
+            };
             // A visited display keeps its geometry even when its transformed
             // bounds miss the frustum; rebuilding just to reject it costs more.
             self.map_patches.append(&mut cached.batch.patches);
-            let cached = display.lines.insert(cached);
             let matrix = glam::Mat4::from_translation((position - camera).as_vec3())
                 * d.matrix(rotation, angles)
                 * cached.lines.pose();
@@ -550,7 +566,6 @@ impl Game<'_> {
                     continue;
                 }
             }
-            let batch = &cached.batch;
             let light = Self::display_light(&self.world, &d, position);
             if !self.mod_entity_pre(camera, normal, || {
                 super::native_thing_draw::Thing::new(
@@ -568,22 +583,33 @@ impl Game<'_> {
             }
             // Font.DisplayMode: SEE_THROUGH over everything, else POLYGON_OFFSET.
             let through = d.flags & 2 != 0;
-            let (out, layer) = if through {
-                (&mut *see_through, 2)
+            let layer = if through {
+                2
             } else {
-                (&mut *normal, TEXT_POLYGON_OFFSET_OVERLAY)
+                TEXT_POLYGON_OFFSET_OVERLAY
             };
-            for quad in batch.vertices.as_chunks::<6>().0 {
-                for i in text_display::CORNERS {
-                    let v = quad[i];
-                    let point =
-                        matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
-                    out.push(v.world_text_vertex(point.to_array(), layer, light));
+            let put = |vertices: &[horizon_client::hud::HudVertex], out: &mut Vec<Vertex>| {
+                for quad in vertices.as_chunks::<6>().0 {
+                    for i in text_display::CORNERS {
+                        let v = quad[i];
+                        let point =
+                            matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
+                        out.push(v.world_text_vertex(point.to_array(), layer, light));
+                    }
                 }
+            };
+            let (blends, solid) = cached.blended_and_solid();
+            if through {
+                put(blends, see_through);
+                put(solid, see_through);
+            } else {
+                put(blends, &mut blended);
+                put(solid, normal);
             }
-            self.text_display_vertices += batch.vertices.len() / 6 * 4;
+            self.text_display_vertices += cached.batch.vertices.len() / 6 * 4;
             self.mod_entity_post(camera, normal);
         }
+        normal.append(&mut blended);
         self.text_displays = displays;
     }
 }
@@ -658,12 +684,8 @@ mod tests {
         let allocation = cache.batch.vertices.as_ptr();
         display.lines = Some(cache);
         for _ in 0..2 {
-            let cached = display
-                .lines
-                .take()
-                .filter(|c| c.matches(&d, 0, atlas.font.epoch(), atlas.revision))
-                .unwrap_or_else(|| panic!("culled display rebuilt its glyphs"));
-            let cached = display.lines.insert(cached);
+            let cached = display.lines.as_mut().unwrap();
+            cached.refresh(&atlas, &d, 0);
             let matrix = glam::Mat4::from_translation(glam::Vec3::Z * 5.0) * cached.lines.pose();
             let (lo, _) = cached.transformed_bounds(matrix);
             assert!(lo.z > 0.0, "the display is behind the camera");
@@ -717,6 +739,25 @@ mod tests {
         d.text = std::sync::Arc::new(horizon_client::text::Text::literal("§kSecret"));
         let cache = CachedQuads::new(&atlas, &d, 0);
         assert!(!cache.matches(&d, 0, atlas.font.epoch(), atlas.revision));
+    }
+
+    #[test]
+    fn fading_text_repaints_and_changes_draw_order_with_opacity() {
+        let atlas = horizon_client::hud::HudAtlas::boot();
+        let mut d = TextDisplayData {
+            text: std::sync::Arc::new(horizon_client::text::Text::literal("Shop")),
+            ..Default::default()
+        };
+        let mut cache = CachedQuads::new(&atlas, &d, 0);
+        let solid = cache.blended_and_solid().1;
+        assert!(!solid.is_empty());
+        let count = cache.batch.vertices.len();
+        d.opacity = 70;
+        cache.refresh(&atlas, &d, 0);
+        let (blended, solid) = cache.blended_and_solid();
+        assert_eq!(blended.len(), count);
+        assert!(solid.is_empty());
+        assert_eq!(blended.last().unwrap().color >> 24, 70);
     }
 
     #[test]
@@ -978,6 +1019,27 @@ mod tests {
                 (posed.z + 4.0).abs() < 0.25 && posed.x.abs() < 0.5,
                 "display should sit 4 blocks along -Z for posed yaw 180, got {posed:?}"
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_display_redraws_obfuscated_glyphs_without_accumulating_earlier_frames() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let mut display = RemoteTextDisplay::new(Shows::Text, [0.0, 0.0, -5.0], 0.0);
+            display.data.text =
+                std::sync::Arc::new(horizon_client::text::Text::literal("Shop\n§k0123456789"));
+            display.tick();
+            game.text_displays.insert(1, display);
+            let mut draw = |seed| {
+                game.gui.atlas.font.reseed(seed);
+                let mut out = Vec::new();
+                game.text_display_geometry(glam::DVec3::ZERO, 1.0, &mut out, &mut Vec::new());
+                out.into_iter().map(|v| (v.pos, v.uv)).collect::<Vec<_>>()
+            };
+            let first = draw(12);
+            assert_ne!(draw(34), first);
+            assert_eq!(draw(12), first);
         });
     }
 

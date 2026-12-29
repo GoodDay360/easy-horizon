@@ -473,7 +473,7 @@ mod tests {
     fn the_stack_given_stays_and_one_item_comes_back() {
         let stack = bag(3);
         let (moved, one) = insert_one(&stack, Some(1), &of("minecraft:stone", 1), 64).unwrap();
-        assert_eq!((moved, one.count, stack.count), (1, 1, 3));
+        assert_eq!((moved, one.count), (1, 1));
         assert_eq!(stack, bag(3));
     }
 
@@ -565,6 +565,13 @@ mod tests {
                 ),
                 "{id}"
             );
+            assert!(
+                mod_api::__private::parts_installation::builtin_item_capability_registered(
+                    mod_api::ITEM_STORAGE.name,
+                    id
+                ),
+                "{id}"
+            );
         }
         for id in [
             "minecraft:stone",
@@ -577,6 +584,13 @@ mod tests {
             assert!(
                 !mod_api::__private::parts_installation::builtin_item_capability_registered(
                     mod_api::ITEM_ITEMS.name,
+                    id
+                ),
+                "{id}"
+            );
+            assert!(
+                !mod_api::__private::parts_installation::builtin_item_capability_registered(
+                    mod_api::ITEM_STORAGE.name,
                     id
                 ),
                 "{id}"

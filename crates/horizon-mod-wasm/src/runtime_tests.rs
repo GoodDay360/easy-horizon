@@ -196,7 +196,7 @@ fn a_reply_reaching_past_guest_memory_is_refused_and_one_ending_at_its_edge_is_r
             };
             let module = module(&format!("i64.const {}", reply(size) as i64));
             let mut group = module.running.group.lock().unwrap();
-            group.store.set_fuel(LOAD_FUEL_BUDGET).unwrap();
+            group.store.set_epoch_deadline(30_000);
             let mut input = Writer::new();
             input.put(&42u32);
             let mut output = Vec::new();
@@ -406,7 +406,7 @@ fn calls_do_not_leave_an_active_module_ownership_cycle() {
 }
 
 #[test]
-fn trap_and_runaway_stop_the_group() {
+fn trap_and_deadline_stop_the_group() {
     crate::test_stack::on_guest_stack(|| {
         let module = module("unreachable");
         assert_eq!(call(&module), None);
@@ -414,7 +414,7 @@ fn trap_and_runaway_stop_the_group() {
         let module = super::runtime_tests::module("(loop br 0) unreachable");
         let started = Instant::now();
         assert_eq!(call(&module), None);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(module.running.poisoned.load(Ordering::Relaxed));
     })
 }
@@ -483,7 +483,7 @@ fn guest_input_pool_stays_flat_for_100k_no_import_calls() {
         );
         let id = crate::boundary::export_id("Hooks", "server_stopped").unwrap();
         let mut group = module.running.group.lock().unwrap();
-        group.store.set_fuel(LOAD_FUEL_BUDGET).unwrap();
+        group.store.set_epoch_deadline(30_000);
         fn step(module: &WasmMod, store: &mut Store<State>, id: u32) {
             let memory = store.data().memory.unwrap();
             let input = module.input.call(&mut *store, 1).unwrap();
@@ -699,18 +699,22 @@ fn linker_heap_symbols_follow_all_members_static_data() {
     })
 }
 
-#[test]
-fn boundary_exports_are_per_member_but_other_horizon_symbols_are_not() {
-    crate::test_stack::on_guest_stack(|| {
-        let bytes = guest_with_exports(
-            *mod_api::wire::LAYOUT,
-            "i64.const 0",
-            r#"
+fn equipment_guest() -> Vec<u8> {
+    guest_with_exports(
+        *mod_api::wire::LAYOUT,
+        "i64.const 0",
+        r#"
             (func (export "prepare_can_equip") (result i64) i64.const 2199023255560)
             (func (export "ask_can_equip") (result i64) i64.const 0)
             (func (export "release_can_equip") (result i64) i64.const 0)
         "#,
-        );
+    )
+}
+
+#[test]
+fn boundary_exports_are_per_member_but_other_horizon_symbols_are_not() {
+    crate::test_stack::on_guest_stack(|| {
+        let bytes = equipment_guest();
         let engine = engine().unwrap();
         let modules = WasmMod::instantiate(
             &engine,
@@ -791,7 +795,7 @@ fn loader_refuses_poi_registration_before_unsupported_metadata_can_run() {
         let module = guest(*mod_api::wire::LAYOUT, &body);
         let manifest = horizon_mod_package::manifest::Manifest::parse(&format!("id = 'poi_probe'\nname = 'POI probe'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[wasm]\nsha512 = '{}'\ntoolchain = 'test'\nbuilt_with = 'test'\n", "a".repeat(128))).unwrap();
         let loaded = crate::load(&std, vec![crate::WasmPackage { manifest, module }]);
-        assert!(loaded.mods.is_empty());
+        assert!(loaded.members.is_empty());
         assert_eq!(loaded.refused.len(), 1);
         assert!(
             loaded.refused[0]
@@ -825,9 +829,8 @@ fn loader_initializes_and_installs_a_wasm_entry() {
         let manifest = horizon_mod_package::manifest::Manifest::parse(&format!("id = 'roundtrip'\nname = 'Roundtrip'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[wasm]\nsha512 = '{}'\ntoolchain = 'test'\nbuilt_with = 'test'\n", "a".repeat(128))).unwrap();
         let loaded = crate::load(&std, vec![crate::WasmPackage { manifest, module }]);
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-        assert_eq!(loaded.mods.len(), 1);
-        assert_eq!(loaded.mods[0].fields().id, "roundtrip");
-        assert_eq!(loaded.manifests[0].id, "roundtrip");
+        assert_eq!(loaded.members.len(), 1);
+        assert_eq!(loaded.members[0].manifest.id, "roundtrip");
         let inventory: Vec<_> = ["native", "roundtrip", "content"]
             .into_iter()
             .map(|id| {
@@ -841,8 +844,9 @@ fn loader_initializes_and_installs_a_wasm_entry() {
                 )
             })
             .collect();
-        crate::initialize_modules(&loaded.modules, &inventory);
-        let echoed: Vec<mod_api::PackageInfo> = loaded.modules[0]
+        loaded.initialize(&inventory).unwrap();
+        let echoed: Vec<mod_api::PackageInfo> = loaded.members[0]
+            .module
             .call(
                 CallClass::Hook,
                 Frame::default(),
@@ -856,6 +860,7 @@ fn loader_initializes_and_installs_a_wasm_entry() {
             echoed.iter().map(|p| p.id()).collect::<Vec<_>>(),
             ["native", "roundtrip", "content"]
         );
+        assert_eq!(loaded.into_mods()[0].fields().id, "roundtrip");
     })
 }
 
@@ -895,7 +900,7 @@ fn callback_borrows_only_the_lent_context_and_restores_depth() {
     crate::test_stack::on_guest_stack(|| {
         let module = module("i64.const 2199023255556");
         let mut group = module.running.group.lock().unwrap();
-        group.store.set_fuel(HOOK_FUEL_BUDGET).unwrap();
+        group.store.set_epoch_deadline(100);
         group.store.data_mut().depth = 1;
         group.store.data_mut().cx.frames.push(Frame::default());
         let mut context = group.store.as_context_mut();
@@ -1088,54 +1093,34 @@ fn contended_hook_times_out_without_poisoning_the_group() {
 }
 
 #[test]
-fn a_slow_import_and_nested_load_call_keep_the_budget() {
+fn nested_load_calls_do_not_extend_the_outer_deadline() {
     crate::test_stack::on_guest_stack(|| {
         let id = crate::boundary::import_id("StructureRandom", "next_long").unwrap();
         let module = module(&format!(
             "local.get 0 i32.const 1 i32.eq if (result i64) i64.const 0 else i32.const {id} i32.const 0 i32.const 0 i32.const 2048 i32.const 8 call $host drop i64.const 8796093022216 end"
         ));
+        let epoch = module.running.group.lock().unwrap().store.engine().clone();
         let entered = Cell::new(false);
         let mut random = Random(|| {
             entered.set(true);
-            // Wall time in a host import spends no fuel: the old epoch deadline would have
-            // interrupted the call as soon as it resumed.
-            std::thread::sleep(Duration::from_millis(150));
-            assert_eq!(
-                module.call(
-                    CallClass::Load,
-                    Frame::default(),
-                    1,
-                    None,
-                    |_| {},
-                    |r| r.take::<()>()
-                ),
-                Some(())
-            );
-            7
-        });
-        let mut frame = Frame::default();
-        frame.set_structure_random_mut(&mut random);
-        assert_eq!(
-            module.call(CallClass::Hook, frame, 0, None, |_| {}, |r| r.take::<i64>()),
-            Some(7)
-        );
-        assert!(entered.get());
-        assert!(!module.is_stopped());
-    })
-}
-
-#[test]
-fn a_runaway_nested_loop_exhausts_the_shared_budget() {
-    crate::test_stack::on_guest_stack(|| {
-        let id = crate::boundary::import_id("StructureRandom", "next_long").unwrap();
-        let module = module(&format!(
-            "local.get 0 i32.const 1 i32.eq if (result i64) loop br 0 end i64.const 0 else i32.const {id} i32.const 0 i32.const 0 i32.const 2048 i32.const 8 call $host drop i64.const 8796093022216 end"
-        ));
-        let entered = Cell::new(false);
-        let mut random = Random(|| {
-            entered.set(true);
-            // The nested call draws from the outer call's fuel tank: its infinite loop empties
-            // what the outer call has left and traps.
+            // Busy-spinning exhausts the outer thread CPU budget so a nested Load cannot replenish it.
+            let cpu_start = thread_cpu();
+            let spin_cap = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < spin_cap {
+                let exhausted = matches!(
+                    cpu_start,
+                    Some(start)
+                        if thread_cpu()
+                            .is_some_and(|now| now.saturating_sub(start) >= Duration::from_millis(150))
+                );
+                if exhausted {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            for _ in 0..1000 {
+                epoch.increment_epoch();
+            }
             assert_eq!(
                 module.call(
                     CallClass::Load,
@@ -2140,11 +2125,11 @@ fn subscription_stack_refusal_is_not_cached() {
 fn a_guest_call_that_answers_nothing_names_why() {
     assert_eq!(
         fault_reason(
-            &wasmtime::Error::new(wasmtime::Trap::OutOfFuel),
+            &wasmtime::Error::new(wasmtime::Trap::Interrupt),
             100,
             &mut Limits::new("a+b".into(), 64)
         ),
-        "runaway guest: the call ran past its budget of 100 fuel"
+        "epoch deadline: the call ran past its budget of 100 ms of thread CPU time or the wall-clock backstop"
     );
     assert_eq!(
         fault_reason(
@@ -2207,15 +2192,7 @@ fn a_guest_call_that_answers_nothing_names_why() {
 fn prepared_runtime_writes_payload_once_for_eight_scalar_asks() {
     crate::test_stack::on_guest_stack(|| {
         // Protocol-only guest: slice B supplies the owned-stack slot dispatcher.
-        let bytes = guest_with_exports(
-            *mod_api::wire::LAYOUT,
-            "i64.const 0",
-            r#"
-            (func (export "prepare_can_equip") (result i64) i64.const 2199023255560)
-            (func (export "ask_can_equip") (result i64) i64.const 0)
-            (func (export "release_can_equip") (result i64) i64.const 0)
-        "#,
-        );
+        let bytes = equipment_guest();
         let engine = engine().unwrap();
         let module = WasmMod::instantiate(
             &engine,
@@ -2274,7 +2251,7 @@ fn grow_until_refused(memory_mib: u32) -> i32 {
         State::new(Limits::new("grower".into(), memory_mib)),
     );
     store.limiter(|state| &mut state.limits);
-    store.set_fuel(LOAD_FUEL_BUDGET).unwrap();
+    store.set_epoch_deadline(30_000);
     let memory = Memory::new(&mut store, wasmtime::MemoryType::new(1, None)).unwrap();
     let module = wasmtime::Module::new(
         &engine,
@@ -2485,6 +2462,98 @@ fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn epoch_ticker_parks_while_idle_and_interrupts_active_guest_calls() {
+    crate::test_stack::on_guest_stack(|| {
+        let ticker = Arc::new(EpochTicker::new());
+        let engine = Engine::new(&engine_config()).unwrap();
+        {
+            let mut state = ticker.state.lock().unwrap();
+            state.engines.push(engine.weak());
+            state.started = true;
+        }
+        let thread = std::thread::spawn({
+            let ticker = Arc::clone(&ticker);
+            move || ticker.run()
+        });
+
+        // No active guest call: the ticker stays parked and records zero ticks.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(ticker.ticks(), 0, "epoch ticker must not tick while idle");
+
+        // An active guest call wakes the ticker and interrupts a runaway loop.
+        let bytes = wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#).unwrap();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(10);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let spin = instance
+            .get_typed_func::<(), ()>(&mut store, "spin")
+            .unwrap();
+
+        let guard = ticker.enter();
+        let started = Instant::now();
+        let err = spin.call(&mut store, ()).unwrap_err();
+        drop(guard);
+
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::Interrupt),
+            "expected epoch interrupt trap, got {err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ticks_after_call = ticker.ticks();
+        assert!(
+            ticks_after_call >= 10,
+            "expected >= 10 ticks, got {ticks_after_call}"
+        );
+
+        // Once the guard drops, the ticker parks again and stops ticking.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            ticker.ticks(),
+            ticks_after_call,
+            "epoch ticker must stop ticking once idle again"
+        );
+
+        ticker.stop();
+        thread.join().unwrap();
+    });
+}
+
+#[test]
+fn hook_budget_counts_cpu_time_not_wall_time() {
+    // A descheduled or sleeping hook: wall time far past the 100 ms budget,
+    // almost no CPU spent, so the group is not stopped.
+    assert!(deadline_continue(
+        100,
+        Some(Duration::from_millis(2)),
+        Duration::from_millis(850)
+    ));
+    // A genuinely looping hook spends its CPU budget and traps.
+    assert!(!deadline_continue(
+        100,
+        Some(Duration::from_millis(100)),
+        Duration::from_millis(100)
+    ));
+    // The wall-clock backstop interrupts at the next guest epoch check after a host call returns;
+    // it cannot end a synchronous host call while it is blocked.
+    assert!(!deadline_continue(
+        100,
+        Some(Duration::ZERO),
+        Duration::from_secs(5)
+    ));
+    // Without a thread CPU clock, wall time decides as before.
+    assert!(!deadline_continue(100, None, Duration::from_millis(100)));
+    assert!(deadline_continue(100, None, Duration::from_millis(50)));
+    // Load budgets keep wall-time semantics.
+    assert!(!deadline_continue(
+        horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS,
+        Some(Duration::ZERO),
+        Duration::from_millis(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS)
+    ));
 }
 
 #[test]

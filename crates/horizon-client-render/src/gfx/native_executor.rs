@@ -8,8 +8,8 @@ use super::external::{
 };
 use super::native_pack::{NativePack, install_kept};
 use super::pack_timing::PassTiming;
-use super::prepass_tune::Key;
 use super::rt::scene::{RayScene, Traced};
+use super::tune::Key;
 
 impl ExternalPipeline for NativePack {
     fn capabilities(&self) -> Option<Capabilities> {

@@ -1,4 +1,4 @@
-//! Falling and just-landed blocks drawn as instances: each distinct model's vertices once, and 28
+//! Moving blocks and beacon beams drawn as instances: each distinct model's vertices once, and 28
 //! bytes a block,
 //! instead of its vertices rebuilt and uploaded every frame. A run of blocks is staged among the
 //! prepared draws, so it is drawn where its vertices would have been in the entity stream.
@@ -10,6 +10,9 @@ use super::{
 use crate::{mesher::Vertex, render_slots};
 use bytemuck::Zeroable;
 
+mod banners;
+pub use banners::BannerDraws;
+
 /// [`PreparedModelDraw::generation`] of a run of blocks; its `slot` numbers the run.
 const RUN: u64 = u64::MAX;
 /// The models one frame can hold: a 49,152-byte uniform, more than the 16,384 bytes Vulkan
@@ -17,6 +20,8 @@ const RUN: u64 = u64::MAX;
 const MESHES: usize = 64;
 /// A full cube's: six faces.
 const VERTICES: usize = 24;
+/// The high bit selects the beam layout in `vs_block_instance`.
+const BEAM: u32 = 1 << 31;
 const MESH_BYTES: u64 = (MESHES * VERTICES * std::mem::size_of::<Corner>()) as u64;
 
 /// A [`Vertex`] as the shader reads it: position, uv, colour, normal, and a spare word.
@@ -25,10 +30,18 @@ type Corner = [u32; 8];
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, Zeroable)]
 struct Instance {
+    /// For a flag, these seven words carry the sprite, pose and mesh,
+    /// tint and light instead (see [`BannerDraws`]).
     origin: [f32; 3],
     mesh: u32,
-    /// Each face's [`Vertex::light`], in the mesh's face order.
-    lights: [u16; 6],
+    /// Six packed face lights, or a beam section's vertical span, scale and colour.
+    data: [u32; 3],
+}
+
+struct Run {
+    first: u32,
+    count: u32,
+    quads: u32,
 }
 
 /// The frame's blocks to draw as instances. The game fills it and the renderer takes it; both
@@ -39,8 +52,11 @@ pub struct BlockInstances {
     /// Each model asked for this frame, by the caller's key; None when it can't be one.
     keys: crate::fast_hash::FxHashMap<u64, Option<u32>>,
     instances: Vec<Instance>,
-    /// First instance and count.
-    runs: Vec<(u32, u32)>,
+    runs: Vec<Run>,
+    /// All the world's beacons have the same sprite and animation time.
+    beam: Option<u32>,
+    /// A larger instance buffer, secured before replacing any vertices.
+    pub(super) replacement: Option<wgpu::Buffer>,
 }
 
 impl BlockInstances {
@@ -57,6 +73,8 @@ impl BlockInstances {
         self.keys.clear();
         self.instances.clear();
         self.runs.clear();
+        self.beam = None;
+        self.replacement = None;
     }
 
     /// The frame's mesh of the model `key` names, made by `model` the first time: its vertices at
@@ -90,19 +108,108 @@ impl BlockInstances {
         origin: [f32; 3],
         lights: [u16; 6],
     ) {
+        self.append(
+            draws,
+            cpu_vertices,
+            Instance {
+                origin,
+                mesh,
+                data: bytemuck::cast(lights),
+            },
+            (VERTICES / 4) as u32,
+        );
+    }
+
+    /// One pair of core and glow per colour section. Keep their order in the stream.
+    /// On failure nothing was staged and the caller emits the ordinary vertices.
+    pub fn beacon(
+        &mut self,
+        draws: &mut Vec<PreparedModelDraw>,
+        cpu_vertices: u32,
+        origin: glam::Vec3,
+        sections: &[(u32, i32)],
+        time: f32,
+        scale: f32,
+        sprite: crate::hud::Rect,
+    ) -> bool {
+        let Some((&(last, _), below)) = sections.split_last() else {
+            return true;
+        };
+        // The last section always reaches 2,048 blocks above its start. Both ends
+        // must fit before adding the first instance, including for modded beams.
+        let mut top = 2048u32;
+        for &(_, height) in below {
+            if !(0..=i32::from(u16::MAX)).contains(&height) {
+                return false;
+            }
+            top += height as u32;
+            if top > u32::from(u16::MAX) {
+                return false;
+            }
+        }
+        let mesh = if let Some(mesh) = self.beam {
+            mesh
+        } else {
+            let index = self.meshes.len() / VERTICES;
+            if index >= MESHES {
+                return false;
+            }
+            let unit = crate::block_entity_render::unit_beam(time, sprite);
+            let (core, glow) = unit.split_at(16);
+            let bottom = core[1].uv[1].to_bits();
+            for (a, b) in core.iter().zip(glow) {
+                self.meshes.push([
+                    a.pos[0].to_bits(),
+                    a.pos[2].to_bits(),
+                    b.pos[0].to_bits(),
+                    b.pos[2].to_bits(),
+                    a.uv[0].to_bits(),
+                    bottom,
+                    a.light,
+                    crate::mesher::BRIGHT.into(),
+                ]);
+            }
+            self.meshes.resize((index + 1) * VERTICES, [0; 8]);
+            let mesh = BEAM | index as u32;
+            self.beam = Some(mesh);
+            mesh
+        };
+        let mut start = 0;
+        for (rgb, height) in below.iter().copied().chain([(last, 2048)]) {
+            let end = start + height as u32;
+            let color = (rgb & 255) << 16 | (rgb & 0xff00) | (rgb >> 16 & 255);
+            self.append(
+                draws,
+                cpu_vertices,
+                Instance {
+                    origin: origin.to_array(),
+                    mesh,
+                    data: [start | end << 16, scale.to_bits(), color],
+                },
+                8,
+            );
+            start = end;
+        }
+        true
+    }
+
+    fn append(
+        &mut self,
+        draws: &mut Vec<PreparedModelDraw>,
+        cpu_vertices: u32,
+        instance: Instance,
+        quads: u32,
+    ) {
         let at = self.instances.len() as u32;
-        self.instances.push(Instance {
-            origin,
-            mesh,
-            lights,
-        });
+        self.instances.push(instance);
         if let Some(draw) = draws.last()
             && draw.generation == RUN
             && draw.cpu_vertices == cpu_vertices
             && let Some(run) = self.runs.get_mut(draw.slot as usize)
-            && run.0 + run.1 == at
+            && run.first + run.count == at
+            && run.quads == quads
         {
-            run.1 += 1;
+            run.count += 1;
             return;
         }
         draws.push(PreparedModelDraw {
@@ -111,7 +218,11 @@ impl BlockInstances {
             slot: self.runs.len() as u32,
             instance: PreparedModelInstance::zeroed(),
         });
-        self.runs.push((at, 1));
+        self.runs.push(Run {
+            first: at,
+            count: 1,
+            quads,
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,7 +238,17 @@ pub(super) struct BlockDraws {
     meshes: wgpu::Buffer,
     group: wgpu::BindGroup,
     instances: wgpu::Buffer,
-    runs: Vec<(u32, u32)>,
+    runs: Vec<Run>,
+}
+
+impl super::Renderer {
+    /// Flags, beams and transient blocks share one instance buffer. A failed
+    /// growth must leave enough room to draw everything already staged.
+    pub fn reserve_block_instances(&self, staged: &mut BlockInstances, additional: usize) -> bool {
+        let current = self.block_draws.as_ref().map(|draws| &draws.instances);
+        let count = staged.instances.len().saturating_add(additional);
+        reserve_instances(&self.device, current, &mut staged.replacement, count)
+    }
 }
 
 impl BlockDraws {
@@ -137,6 +258,7 @@ impl BlockDraws {
         bindings: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         linear: bool,
+        reserved: Option<wgpu::Buffer>,
     ) -> Self {
         let mesh_bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Block instance meshes"),
@@ -213,7 +335,7 @@ impl BlockDraws {
             ),
             meshes,
             group,
-            instances: instance_buffer(device, 1024),
+            instances: reserved.unwrap_or_else(|| instance_buffer(device, 1024)),
             runs: Vec::new(),
         }
     }
@@ -232,17 +354,18 @@ impl BlockDraws {
         if staged.instances.is_empty() {
             return true;
         }
-        let bytes: &[u8] = bytemuck::cast_slice(&staged.instances);
-        if bytes.len() as u64 > self.instances.size() {
-            let count = staged.instances.len().next_power_of_two();
-            let made = frame_targets::made(device, frame_targets::Kind::Buffers, || {
-                instance_buffer(device, count)
-            });
-            let Some(buffer) = made else {
-                return false;
-            };
+        if !reserve_instances(
+            device,
+            Some(&self.instances),
+            &mut staged.replacement,
+            staged.instances.len(),
+        ) {
+            return false;
+        }
+        if let Some(buffer) = staged.replacement.take() {
             self.instances = buffer;
         }
+        let bytes: &[u8] = bytemuck::cast_slice(&staged.instances);
         uploads.buffer(encoder, &self.instances, 0, bytes);
         uploads.buffer(
             encoder,
@@ -265,7 +388,12 @@ impl BlockDraws {
         if draw.generation != RUN {
             return false;
         }
-        if let Some(&(first, count)) = self.runs.get(draw.slot as usize) {
+        if let Some(&Run {
+            first,
+            count,
+            quads,
+        }) = self.runs.get(draw.slot as usize)
+        {
             pass.set_pipeline(if clipped {
                 &self.clipped
             } else {
@@ -277,10 +405,42 @@ impl BlockDraws {
             let offset = u64::from(first) * std::mem::size_of::<Instance>() as u64;
             pass.set_vertex_buffer(0, self.instances.slice(offset..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..(VERTICES / 4 * 6) as u32, 0, 0..count);
+            pass.draw_indexed(0..quads * 6, 0, 0..count);
         }
         true
     }
+}
+
+fn reserve_instances(
+    device: &wgpu::Device,
+    current: Option<&wgpu::Buffer>,
+    replacement: &mut Option<wgpu::Buffer>,
+    count: usize,
+) -> bool {
+    let stride = std::mem::size_of::<Instance>();
+    if replacement
+        .as_ref()
+        .or(current)
+        .is_some_and(|buffer| count as u64 <= buffer.size() / stride as u64)
+    {
+        return true;
+    }
+    let Some(room) = count.max(1024).checked_next_power_of_two() else {
+        return false;
+    };
+    if room
+        .checked_mul(stride)
+        .is_none_or(|n| n as u64 > device.limits().max_buffer_size)
+    {
+        return false;
+    }
+    let Some(buffer) = frame_targets::checked(device, frame_targets::Kind::Buffers, || {
+        instance_buffer(device, room)
+    }) else {
+        return false;
+    };
+    *replacement = Some(buffer);
+    true
 }
 
 fn instance_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
@@ -296,6 +456,119 @@ fn instance_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_growth_keeps_the_blocks_already_staged() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_, device, _)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let buffer = instance_buffer(&device, 2);
+        let mut next = None;
+        let room = |count, next: &mut Option<wgpu::Buffer>| {
+            reserve_instances(&device, Some(&buffer), next, count)
+        };
+        frame_targets::NO_ROOM.set(1);
+        assert!(room(2, &mut next));
+        assert!(!room(3, &mut next));
+        assert!(next.is_none());
+        assert!(room(2, &mut next));
+        assert!(room(3, &mut next));
+        let grown = next.clone().unwrap();
+        assert!(room(4, &mut next));
+        assert!(!room(usize::MAX, &mut next));
+        assert_eq!(next.as_ref(), Some(&grown));
+    }
+
+    #[test]
+    fn beam_sections_stay_in_order_between_block_runs() {
+        let mut blocks = BlockInstances::default();
+        let mut draws = Vec::new();
+        let sprite = crate::hud::Rect {
+            u0: 0.25,
+            u1: 0.5,
+            v0: 0.125,
+            v1: 0.25,
+            w: 32,
+            h: 32,
+        };
+        let block = blocks
+            .mesh(7, || Some(vec![Vertex::zeroed(); VERTICES]))
+            .unwrap();
+        blocks.push(&mut draws, 4, block, [0.0; 3], [0; 6]);
+        let beam = |b: &mut BlockInstances, d: &mut Vec<_>, sections: &[_]| {
+            b.beacon(d, 4, glam::Vec3::Z, sections, 2.5, 1.25, sprite)
+        };
+        // Failure even at the last span must leave the whole beam to the CPU.
+        assert!(!beam(
+            &mut blocks,
+            &mut draws,
+            &[(0, 2), (0, 65535), (0, 0)]
+        ));
+        assert_eq!(blocks.instances.len(), 1);
+        assert!(beam(
+            &mut blocks,
+            &mut draws,
+            &[(0x112233, 7), (0xffffff, 2)]
+        ));
+        assert!(beam(&mut blocks, &mut draws, &[(0, 1)]));
+        blocks.push(&mut draws, 4, block, [0.0; 3], [0; 6]);
+        assert_eq!(draws.len(), 3);
+        assert!(blocks.runs.iter().map(|r| (r.first, r.count, r.quads)).eq([
+            (0, 1, 6),
+            (1, 3, 8),
+            (4, 1, 6)
+        ]));
+        assert_eq!(blocks.meshes.len(), 2 * VERTICES);
+        assert_eq!(
+            blocks.instances[1].data,
+            [7 << 16, 1.25f32.to_bits(), 0x332211]
+        );
+        assert_eq!(blocks.instances[2].data[0], 7 | (2055 << 16));
+        blocks.clear();
+        assert!(blocks.beam.is_none());
+    }
+
+    #[test]
+    fn flag_layers_share_a_pose_and_stop_before_the_uniform_is_full() {
+        let face = [
+            [0., 0., 0., 0., 0.],
+            [16., 0., 0., 1., 0.],
+            [16., 16., 0., 1., 1.],
+            [0., 16., 0., 0., 1.],
+        ];
+        let sprite = crate::hud::Rect {
+            u0: 0.,
+            v0: 0.,
+            u1: 1.,
+            v1: 1.,
+            w: 16,
+            h: 16,
+        };
+        let mut blocks = BlockInstances::default();
+        let mut draws = vec![];
+        // Leave one model slot and one pose slot.
+        blocks.meshes.resize((MESHES - 2) * VERTICES, [0; 8]);
+        let mut flags = BannerDraws::new(&mut blocks, &mut draws, &|blocks| {
+            blocks.instances.len() < 2
+        });
+        let pose = glam::Mat4::IDENTITY;
+        assert!(flags.pose(false, &[face], pose).is_none());
+        let first = flags.pose(false, &[face; 6], pose).unwrap();
+        assert!(flags.layer(4, first, sprite, 0xffffffff, 240));
+        assert!(flags.layer(4, first, sprite, 0xff010203, 240));
+        assert!(flags.pose(true, &[face; 6], pose).is_none());
+        for _ in 1..12 {
+            assert_ne!(flags.pose(false, &[face; 6], pose).unwrap(), first);
+        }
+        assert!(flags.pose(false, &[face; 6], pose).is_none());
+        assert!(!flags.layer(4, first, sprite, 0xff010204, 240));
+        assert_eq!(blocks.meshes.len(), MESHES * VERTICES);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].cpu_vertices, 4);
+        assert_eq!(blocks.instances[0].mesh, blocks.instances[1].mesh);
+        assert_eq!(blocks.instances[1].data, [1f32.to_bits(), 0xff010203, 240]);
+    }
+
     /// Blocks join one run until vertices of the entity stream come between them, which keeps
     /// the stream's draw order; only a six-faced model becomes a mesh.
     #[test]
@@ -310,7 +583,13 @@ mod tests {
         for cpu in [0, 0, 4, 4, 4] {
             blocks.push(&mut draws, cpu, 0, [0.0; 3], [0; 6]);
         }
-        assert_eq!(blocks.runs, [(0, 2), (2, 3)]);
+        assert!(
+            blocks
+                .runs
+                .iter()
+                .map(|r| (r.first, r.count, r.quads))
+                .eq([(0, 2, 6), (2, 3, 6)])
+        );
         assert_eq!(
             draws.iter().map(|d| d.cpu_vertices).collect::<Vec<_>>(),
             [0, 4]

@@ -773,7 +773,7 @@ mod tests {
         riding.copies.push(RIDE.parse().unwrap());
         riding.copies.push(HELPER.parse().unwrap());
         riding.own.extend(["ride".to_owned(), "helper".to_owned()]);
-        crate_mirror(&mut source, "horizon_client", &mut tree, false, None).unwrap()
+        crate_mirror(&mut source, "horizon_client", &mut tree, &[], None).unwrap()
     }
 
     /// The modules of `items` that are mirrored (`pub mod x { … }`), by path below `prefix`.
@@ -936,7 +936,7 @@ mod tests {
         let game = tree.children.entry("game".into()).or_default();
         game.children.entry("gated".into()).or_default();
         game.children.entry("bench".into()).or_default();
-        let body = crate_mirror(&mut source, "horizon_client", &mut tree, false, None).unwrap();
+        let body = crate_mirror(&mut source, "horizon_client", &mut tree, &[], None).unwrap();
         let file: syn::File = syn::parse2(body).unwrap();
         let Some(Item::Mod(game)) = file.items.iter().find(|i| matches!(i, Item::Mod(_))) else {
             panic!("no game mirror");

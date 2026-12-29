@@ -503,12 +503,10 @@ impl Game<'_> {
             if only_if_seen && !self.can_see(m.center(), eye) {
                 continue;
             }
-            let target_uuid = if universal {
-                self.nearest_targetable_player_for_piglin(m)
-                    .map_or(player_uuid, |(_, uuid)| uuid)
-            } else {
-                player_uuid
-            };
+            let (target_conn, target_uuid) = universal
+                .then(|| self.nearest_targetable_player_for_piglin(m))
+                .flatten()
+                .unwrap_or((self.lan_acting, player_uuid));
             let id = self.mobs[i].id;
             let change = if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget) {
                 let original = self
@@ -528,6 +526,13 @@ impl Game<'_> {
                         horizon_client::mobs::TargetChange::Set,
                     )
             } else {
+                // `ANGRY_AT` names this player, not the nearest one.
+                if let Some(host) = self.lan.as_mut() {
+                    match target_conn {
+                        Some(conn) => host.mob_players.insert(id, conn),
+                        None => host.mob_players.remove(&id),
+                    };
+                }
                 horizon_client::mobs::TargetChange::Set(Some(horizon_client::mobs::Who::Player))
             };
             // The hook had `&mut self`: find the piglin again by id.
@@ -576,13 +581,20 @@ impl Game<'_> {
 
 impl PiglinLevel for Game<'_> {
     fn piglin_barter_items(&mut self) -> Vec<ItemStack> {
+        // `PiglinAi.getBarterResponseItems` gives the roll the level and no origin.
+        let place = self.hit_place(None);
         let items = world_items!(self);
         let table = "minecraft:gameplay/piglin_bartering";
         let sequence = items
             .loot_sequence(table)
             .unwrap_or_else(|| "minecraft:gameplay/piglin_bartering".to_owned());
         let random = self.rand_sequences.get(&sequence, self.level.seed);
-        items.loot_table(table, false, None, random)
+        let mut drops = horizon_world::loot::with_native_loot_place(place, || {
+            items.loot_table(table, false, None, random)
+        });
+        // `LootContextParamSets.PIGLIN_BARTER` has no ORIGIN.
+        self.search_drop_maps(&mut drops, None, false);
+        drops
     }
     fn res_items(&self) -> &Items {
         self.res.items()

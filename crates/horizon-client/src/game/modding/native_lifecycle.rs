@@ -65,6 +65,8 @@ impl OpenAttempt {
 pub(super) struct NativeLifecycle {
     attempt: Option<OpenAttempt>,
     read_scope: bool,
+    /// The server owns its service scope. Regions only borrow it.
+    pub(super) services: mod_api::__private::ServerServices,
     /// The mods' delayed tasks (`schedule_task`): dropped whenever a world opens or closes.
     pub(super) tasks: SharedTasks,
     /// The mods' HTTP requests (`http_get`): dropped whenever a world opens or closes.
@@ -96,6 +98,14 @@ pub(super) struct NativeLifecycle {
 }
 
 impl NativeLifecycle {
+    /// Only the outer server callbacks run between passes. In particular a
+    /// command or interaction fired *by* a tick callback is not a boundary.
+    pub(in crate::game) fn at_exchange_boundary(&self) -> bool {
+        self.read_scope
+            && mod_api::content::crash::current_native_call()
+                .is_some_and(|call| ["server_tick", "scheduled_task"].contains(&call.hook))
+    }
+
     /// A read is valid only during a tick hook with its current tick context.
     pub(super) fn permits_read(&self, context: &LifecycleContext) -> bool {
         self.read_scope
@@ -119,6 +129,7 @@ impl NativeLifecycle {
             tick_open: false,
             ..a
         });
+        self.services = from.services.for_region();
         self.tasks = from.tasks.clone();
         self.http = from.http.clone();
         self.client_http = from.client_http.clone();
@@ -250,6 +261,28 @@ impl NativeLifecycle {
 }
 
 impl Game<'_> {
+    pub(super) fn scoped_server_state(&mut self, name: &str) -> Option<mod_api::OwnProvider> {
+        self.native_lifecycle.services.scoped(name)
+    }
+
+    pub(super) fn resolve_mod_service(
+        &self,
+        name: &str,
+        identity: u64,
+    ) -> Option<mod_api::ServerServiceRef> {
+        self.native_lifecycle.services.resolve(name, identity)
+    }
+
+    pub(super) fn invoke_mod_service(
+        &mut self,
+        service: mod_api::ServerServiceRef,
+        method: u32,
+        args: &[u8],
+    ) -> Option<Vec<u8>> {
+        let session = self.native_lifecycle.services.for_region();
+        session.invoke(self, service, method, args)
+    }
+
     /// The role is fixed at construction; a mirror `Game` is remote whatever it is.
     fn native_lifecycle_authority(&self) -> Authority {
         if self.remote.is_some() {

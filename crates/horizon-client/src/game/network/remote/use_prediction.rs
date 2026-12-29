@@ -138,7 +138,11 @@ impl Game<'_> {
     /// `BlockPlaceContext.canPlace` on this client's level for `stack` clicked
     /// at `hit`: whether the clicked block or the block on `hit.face` can be
     /// replaced by `stack`.
-    fn remote_block_place_can_place(&mut self, hit: &super::super::Hit, stack: &ItemStack) -> bool {
+    pub(in crate::game) fn remote_block_place_can_place(
+        &mut self,
+        hit: &super::super::Hit,
+        stack: &ItemStack,
+    ) -> bool {
         let ctx = horizon_world::level::PlaceContext {
             clicked_pos: horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
             face: horizon_core::geometry::Direction::ALL[face_direction(hit.face) as usize],
@@ -152,13 +156,8 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        self.with_level(|b, level, _| {
-            let mut level = DryLevel::new(level);
-            b.block_place_can_place(
-                &mut level,
-                &mut horizon_world::level::Ticks::default(),
-                &ctx,
-            )
+        self.with_placed_stack(stack, |b, level, live| {
+            b.block_place_can_place_dry(&mut DryLevel::new(level), live, &ctx)
         })
     }
 
@@ -205,18 +204,24 @@ impl Game<'_> {
                 ),
                 inside: hit.inside,
             };
+            use horizon_world::level::{LevelAccess as _, classes::Class};
             let mut ticks = horizon_world::level::Ticks::default();
+            let state = level.block_state(hit.block);
             let result = if without_item {
-                use horizon_world::level::LevelAccess as _;
-                let state = level.block_state(hit.block);
                 b.use_without_item(&mut level, &mut ticks, state, hit, player)
             } else if hand == Hand::Main {
-                b.use_item_on(&mut level, &mut ticks, hit, player, held.map(|s| &*s.item))
+                b.use_item_on_branch(
+                    &mut level,
+                    &mut ticks,
+                    state,
+                    hit,
+                    player,
+                    held.map(|s| &*s.item),
+                )
+                .0
             } else {
                 // `ServerPlayerGameMode.useItemOn`: only the main hand follows a
                 // TRY_WITH_EMPTY_HAND with `useWithoutItem`.
-                use horizon_world::level::LevelAccess as _;
-                let state = level.block_state(hit.block);
                 b.block_use_item_on(
                     &mut level,
                     &mut ticks,
@@ -226,6 +231,17 @@ impl Game<'_> {
                     held.map(|s| &*s.item),
                 )
                 .unwrap_or(InteractionResult::Pass)
+            };
+            // CakeBlock.useWithoutItem: when eating fails, an empty main hand
+            // still consumes the click on plain cake without swinging.
+            let result = if result == InteractionResult::Pass
+                && hand == Hand::Main
+                && held.is_none()
+                && b.data(state).is(Class::Cake)
+            {
+                InteractionResult::Consume
+            } else {
+                result
             };
             let sounds = std::mem::take(&mut level.sounds);
             (result, (level.into_changes(), sounds))
@@ -306,10 +322,10 @@ impl Game<'_> {
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
         let registry = self.pack.assets.registry;
-        self.with_level(|b, level, _| {
+        self.with_placed_stack(stack, |b, level, live| {
             let mut level = DryLevel::new(level);
             let mut ticks = horizon_world::level::Ticks::default();
-            match b.place_block(&mut level, &mut ticks, &ctx) {
+            match b.place_block_dry(&mut level, live, &mut ticks, &ctx) {
                 horizon_world::level::PlaceOutcome::Placed { pos, state } => {
                     // `BlockItem.updateBlockStateFromTag` runs inside
                     // `placeBlock` on this client too (`MultiPlayerGameMode.
@@ -323,8 +339,9 @@ impl Game<'_> {
                     let placed =
                         super::super::block_items::item_block_state_in(registry, state, stack);
                     if placed != state {
-                        b.set_block(
+                        b.set_block_dry(
                             &mut level,
+                            live,
                             &mut ticks,
                             pos,
                             placed,
@@ -356,7 +373,7 @@ impl Game<'_> {
             let aim = if &*stack.item == "minecraft:bucket" {
                 self.bucket_hit()
             } else {
-                self.pick()
+                self.pick_without_ghosts()
             };
             if !aim.is_some_and(|hit| self.can_place_on_in_adventure(hit.pos)) {
                 return (false, None, Vec::new());
@@ -389,7 +406,7 @@ impl Game<'_> {
         let Some((content, sound, _)) = self.predicted_bucket_contents(stack) else {
             return (false, None, Vec::new());
         };
-        let Some(hit) = self.pick() else {
+        let Some(hit) = self.pick_without_ghosts() else {
             return (false, None, Vec::new());
         };
         let target = self.bucket_target(content, &hit);
@@ -460,9 +477,9 @@ impl Game<'_> {
         };
         let source = |want: Option<Fluid>| {
             let fluid_hit = self.pick_fluid();
-            // pick_fluid steps through waterlogged blocks, but their water is
-            // a source the SOURCE_ONLY ray stops at (and a BucketPickup).
-            if let Some(hit) = self.pick()
+            // pick_fluid tests a waterlogged block's water, not its outline, but
+            // the SOURCE_ONLY ray stops at both (and the block is a BucketPickup).
+            if let Some(hit) = self.pick_without_ghosts()
                 && facts(hit.pos).waterlogged
             {
                 let eye = self.aim().map_or(hit.point, |(eye, _)| eye);
@@ -491,7 +508,7 @@ impl Game<'_> {
             return !self.may_build() || !source(None);
         }
         if horizon_client::items::bucket_contents(id).is_some() {
-            return !self.may_build() || self.pick().is_none();
+            return !self.may_build() || self.pick_without_ghosts().is_none();
         }
         if id == "minecraft:glass_bottle" {
             // A dragon's breath cloud never counts here: its owner is not
@@ -654,7 +671,7 @@ impl Game<'_> {
             .canceled_swing()
         {
             if swing {
-                self.swing_hand(Hand::Off, SwingAnimation::DEFAULT);
+                self.with_hand(Hand::Off, Game::swing_arm);
             }
             self.suppress_legacy_block();
             return;
@@ -749,7 +766,7 @@ impl Game<'_> {
             .is_some_and(|s| &*s.item == "minecraft:brush")
         {
             let elapsed = ticks + 1;
-            let hit = self.pick().filter(|_| in_hand);
+            let hit = self.pick_without_ghosts().filter(|_| in_hand);
             if let Some(hit) = &hit
                 && elapsed % 10 == 5
             {

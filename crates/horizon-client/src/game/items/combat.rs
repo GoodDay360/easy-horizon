@@ -1376,7 +1376,7 @@ impl Game<'_> {
     /// `CombatTracker.getDeathMessage` for a mob, from the hits it recorded
     /// (`Mob::combat`), told the way the player's own tracker tells them.
     pub(super) fn mob_death_message(&mut self, m: &Mob, killer: Option<Option<u32>>) -> Text {
-        use horizon_client::mobs::{DamageKind, Who};
+        use horizon_client::mobs::DamageKind;
         let me = mob_name(m);
         // The player behind a `Who::Player` hit: the last one to hurt it, or
         // the one in place (a server with nobody acting has none).
@@ -2061,6 +2061,8 @@ mod guest_hit_tests {
             ];
             for hit in hits {
                 game.combat.pending.clear();
+                // A hit the cooldown swallows names nobody.
+                game.player.as_mut().unwrap().health.hurt.cooldown = 0;
                 game.guest_mob_event(5, hit);
                 let noted: Vec<u32> = (game.combat.pending.iter())
                     .map(|p| p.attacker.as_ref().unwrap().0)

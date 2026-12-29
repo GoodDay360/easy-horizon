@@ -25,7 +25,12 @@ pub fn preference(dir: &Path, key: &str) -> Option<String> {
 }
 /// Set (or with None remove) one preference, keeping the others.
 pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
-    let text = std::fs::read_to_string(dir.join("horizon.txt")).unwrap_or_default();
+    let path = dir.join("horizon.txt");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
@@ -36,7 +41,7 @@ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    let _ = std::fs::write(dir.join("horizon.txt"), out);
+    let _ = horizon_core::settings_file::write(&path, &out);
 }
 
 /// The overlays' palette (`menu_style`) in the HUD's colour encoding, plus the
@@ -1132,6 +1137,29 @@ fn alpha(rgb: u32, a: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn setting_a_preference_keeps_the_previous_file_readable() {
+        let dir = std::env::temp_dir().join(format!("horizon-ui-pref-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("horizon.txt");
+        std::fs::write(&path, "other:true\nchoice:old\n").unwrap();
+        let mut open = std::fs::File::open(&path).unwrap();
+        set_preference(&dir, "choice", Some("new"));
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, "other:true\nchoice:old\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "other:true\nchoice:new\n"
+        );
+        std::fs::write(&path, b"other:\xff").unwrap();
+        set_preference(&dir, "choice", Some("next"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other:\xff");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn atlas_reload_regenerates_text_and_corners_at_the_same_address() {

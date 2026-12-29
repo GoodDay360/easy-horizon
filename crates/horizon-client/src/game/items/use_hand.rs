@@ -631,13 +631,13 @@ impl Game<'_> {
         if self.use_ender_eye(&stack, block_hit.is_some())? {
             return Ok(true);
         }
-        // PlaceOnWaterBlockItem.use: the lily pad and frogspawn aim at the block
-        // or water source the SOURCE_ONLY ray meets and are placed on the
-        // position above it.
+        // PlaceOnFluidBlockItem.use: the lily pad and frogspawn aim at the block
+        // or water source the SOURCE_ONLY ray meets, a waterlogged block too,
+        // and are placed on the position above it.
         let water_placement = matches!(&*stack.item, "minecraft:lily_pad" | "minecraft:frogspawn");
         let water_hit;
         let hit = if water_placement {
-            let Some(h) = self.pick_fluid() else {
+            let Some(h) = self.bucket_hit() else {
                 return Ok(false);
             };
             water_hit = Hit {
@@ -680,12 +680,11 @@ impl Game<'_> {
             item: stack.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        let outcome = if self.player_placement_canceled(&ctx) {
-            PlaceOutcome::Failed
-        } else {
+        let review = self.review_player_placement(&ctx, &stack);
+        if !matches!(review, native_hooks::PlacementReview::Canceled) {
             self.sculk_prepare();
-            self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
-        };
+        }
+        let outcome = self.place_reviewed(&ctx, &stack, &review);
         let too_high = match outcome {
             PlaceOutcome::FailedTooHigh { limit } => Some(limit),
             _ => None,
@@ -707,6 +706,7 @@ impl Game<'_> {
             }
             return Ok(true);
         };
+        self.blocks_placed = self.blocks_placed.wrapping_add(1);
         let target = [pos.x, pos.y, pos.z];
         let game_master = self.can_use_game_master_blocks();
         let state = self.lectern_placed(target, state, &stack, game_master)?;
@@ -993,7 +993,7 @@ impl Game<'_> {
         let ammo_use = if self.creative || count == 0 {
             0
         } else {
-            self.process_ammo_use(stack, &ammo.item)
+            self.process_ammo_use(stack, &ammo)
         };
         let ammo_count = i32::try_from(ammo.count).unwrap_or(i32::MAX);
         let first_empty = ammo_use < 0 || ammo_use > ammo_count;
@@ -1041,8 +1041,6 @@ impl Game<'_> {
                 p,
                 Some(horizon_client::mobs::Who::Player),
             );
-            // AbstractArrow's constructor asks the weapon for its piercing count.
-            let pierce = self.bow_pierce(stack, &ammo);
             // ProjectileWeaponItem.useAmmo: an amount of 0 (creative, or
             // Infinity's `ammo_use` set 0 for this ammo) draws the arrow
             // intangible, so it is CREATIVE_ONLY; the extra arrows of a
@@ -1057,6 +1055,9 @@ impl Game<'_> {
                 },
                 intangible,
             );
+            // AbstractArrow's constructor asks the weapon for its piercing count,
+            // with one of the drawn arrows as the ammo (`ArrowItem.createArrow`).
+            let pierce = self.bow_pierce(stack, &Self::one_of(&drawn));
             if let Some(a) = arrow.arrow.as_mut() {
                 a.set_item(&drawn);
                 a.set_owner(Some(horizon_client::mobs::Who::Player));
@@ -1185,7 +1186,7 @@ impl Game<'_> {
     /// `projectile_piercing` (Piercing, one entity per level).
     fn bow_pierce(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> u8 {
         let ctx = horizon_client::enchant::EffectContext {
-            tool: Some(&ammo.item),
+            tool: Some(ammo),
             items: Some(world_items!(self)),
             ..Default::default()
         };

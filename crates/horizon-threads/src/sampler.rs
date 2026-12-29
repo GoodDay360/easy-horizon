@@ -1,8 +1,4 @@
 //! In-process stack sampling of named threads: per-thread rings filled by a signal handler, nothing running while off.
-//!
-//! On architectures other than x86_64 and aarch64 (32-bit ARM) the handler is never installed
-//! (`linux::install_handler` returns `Unsupported`), so its sampling path is compiled but unused there.
-#![cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::{Cell, RefCell};
@@ -15,14 +11,12 @@ use std::sync::atomic::{Ordering::*, compiler_fence};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::unwind::{self, MAX_FRAMES, StackBounds};
-
-mod eh;
+use crate::eh;
+use crate::unwind::{self, MAX_FRAMES, Regs, StackBounds};
 mod linux;
 #[cfg(any(test, feature = "sampling-test-support"))]
 pub mod test_support;
 
-pub(crate) use eh::{Loaded, StackUnwinder, loaded_modules};
 use linux as os;
 
 pub const DEFAULT_HZ: u32 = 250;
@@ -120,20 +114,8 @@ pub fn context() -> Context {
     })
 }
 
-/// The interrupted registers; `lr` is the link register on aarch64 and 0 elsewhere.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Regs {
-    pub(crate) pc: usize,
-    pub(crate) fp: usize,
-    pub(crate) sp: usize,
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-    pub(crate) lr: usize,
-}
-
 const TAG_PAD: u8 = 0;
 const TAG_FRAMES: u8 = 1;
-/// A TAG_FRAMES record's frame size: one return address, `usize` (8 bytes on 64-bit, 4 on 32-bit ARM).
-const FRAME_BYTES: usize = std::mem::size_of::<usize>();
 const TAG_COPY: u8 = 2;
 const TAG_TICK: u8 = 3;
 /// Set in a stack entry's `value` for a wall sample; bit 0 is then "was running".
@@ -297,7 +279,12 @@ struct ThreadState {
         reason = "`ring` points at a Ring, which must not move"
     )]
     rings: Mutex<Vec<Box<Ring>>>,
-    armed: AtomicBool,
+    /// A snapshot can outlive registration. Read and written under REGISTRY.
+    exited: AtomicBool,
+    /// Exclusive ring consumer, including setup and the final drain after disarming.
+    claimed: AtomicBool,
+    /// Low bit admits producers; each in-flight sample or tick holds two units.
+    producers: AtomicUsize,
     /// Bytes of stack each sample copies; 0 means the handler walks frame pointers instead.
     copy_bytes: AtomicUsize,
     busy: AtomicBool,
@@ -312,6 +299,14 @@ struct ThreadState {
     wall_timer: Mutex<Option<os::Timer>>,
     wall_period_ns: AtomicU64,
     wall_cpu_ns: AtomicU64,
+}
+
+struct Producer<'a>(&'a AtomicUsize);
+
+impl Drop for Producer<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(2, Release);
+    }
 }
 
 impl ThreadState {
@@ -332,12 +327,24 @@ impl ThreadState {
         Ok(self.ring().unwrap())
     }
 
+    fn producer(&self) -> Option<Producer<'_>> {
+        self.producers
+            .try_update(Acquire, Relaxed, |v| (v & 1 != 0).then_some(v + 2))
+            .ok()
+            .map(|_| Producer(&self.producers))
+    }
+
     fn disarm(&self) {
-        self.armed.store(false, Release);
+        // Closing admission and counting producers share one modification order.
+        // A handler that entered before disarm must publish before the final drain.
+        self.producers.fetch_and(!1, Acquire);
         for slot in [&self.timer, &self.wall_timer] {
             if let Some(timer) = slot.lock().unwrap().take() {
                 os::disarm(timer);
             }
+        }
+        while self.producers.load(Acquire) != 0 {
+            std::thread::yield_now();
         }
     }
 }
@@ -350,6 +357,7 @@ impl Drop for Registered {
     fn drop(&mut self) {
         let mut registry = REGISTRY.lock().unwrap();
         registry.retain(|s| !Arc::ptr_eq(s, &self.0));
+        self.0.exited.store(true, Relaxed);
         self.0.disarm();
         LOCAL.with(|l| l.set(std::ptr::null()));
     }
@@ -384,10 +392,10 @@ fn on_sample(regs: Regs, wall: bool) {
     let Some(state) = (unsafe { LOCAL.with(Cell::get).as_ref() }) else {
         return;
     };
-    let Some(ring) = state.ring() else { return };
-    if !state.armed.load(Acquire) {
+    let Some(_producer) = state.producer() else {
         return;
-    }
+    };
+    let Some(ring) = state.ring() else { return };
     let timed = state.seen.fetch_add(1, Relaxed) % TIME_EVERY == 0;
     let started = if timed || !wall {
         os::thread_cpu_ns()
@@ -421,14 +429,13 @@ fn on_sample(regs: Regs, wall: bool) {
     } else {
         0
     };
-    if let Some(slot) = ring.reserve(if copy == 0 { MAX_FRAMES * FRAME_BYTES } else { copied }) {
+    if let Some(slot) = ring.reserve(if copy == 0 { MAX_FRAMES * 8 } else { copied }) {
         if copy == 0 {
             // SAFETY: the slot's payload holds MAX_FRAMES words, 8-aligned.
             let frames =
                 unsafe { std::slice::from_raw_parts_mut(slot.payload().cast(), MAX_FRAMES) };
-            // SAFETY: bounds are this thread's stack and the registers are its interrupted ones.
-            let depth = unsafe { unwind::walk(regs.pc, regs.fp, regs.sp, bounds, frames) };
-            slot.write(TAG_FRAMES, depth * FRAME_BYTES, tag, regs);
+            let depth = unwind::walk_native(regs, bounds, frames);
+            slot.write(TAG_FRAMES, depth * 8, tag, regs);
         } else {
             // SAFETY: [sp, sp + copied) lies inside this thread's mapped stack and the slot's payload holds that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(regs.sp as *const u8, slot.payload(), copied) };
@@ -456,9 +463,10 @@ pub fn tick_end(duration_ns: u64) {
     let Some(state) = (unsafe { LOCAL.with(Cell::get).as_ref() }) else {
         return;
     };
-    let Some(ring) = state.ring().filter(|_| state.armed.load(Acquire)) else {
+    let Some(_producer) = state.producer() else {
         return;
     };
+    let Some(ring) = state.ring() else { return };
     // The handler drops its sample, rather than interleave with ours, while busy is set.
     state.busy.store(true, Relaxed);
     compiler_fence(SeqCst);
@@ -541,7 +549,7 @@ pub struct Session {
 pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Session> {
     os::install_handler()?;
     let copy = match config.unwind {
-        Unwind::FramePointer => 0,
+        Unwind::FramePointer if unwind::native_reader_available() => 0,
         Unwind::Auto if unwind::frame_pointers_present() => 0,
         _ => config.stack_copy_kib.max(1) * 1024,
     };
@@ -549,19 +557,25 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
         0 => 2 * config.hz as usize,
         n => n,
     } * (1 + usize::from(config.wall));
-    let ring_bytes = samples.max(2) * align8(HDR + copy.max(MAX_FRAMES * FRAME_BYTES));
-    let registry = REGISTRY.lock().unwrap();
+    let ring_bytes = samples.max(2) * align8(HDR + copy.max(MAX_FRAMES * 8));
+    // Selectors may register threads, start another session, or panic. Never
+    // run them under the lock needed by registration and TLS destruction.
+    let mut threads = REGISTRY.lock().unwrap().clone();
+    threads.retain(|s| select(s.name));
+
+    // Keep the pthread alive through timer creation. A thread may have exited
+    // during selection, even if a replacement has the same name or tid.
+    let _registry = REGISTRY.lock().unwrap();
+    threads.retain(|s| !s.exited.load(Relaxed) && !s.claimed.swap(true, Acquire));
     let mut session = Session {
-        threads: Vec::new(),
+        threads,
         unwinder: None,
         unwound: 0,
         unwind_ns: 0,
         counted: false,
     };
-    for state in registry
-        .iter()
-        .filter(|s| select(s.name) && !s.armed.load(Acquire))
-    {
+    // Session owns every claim before the first fallible setup operation.
+    for state in &session.threads {
         state.ring_of(ring_bytes)?.clear();
         state.seen.store(0, Relaxed);
         for counter in [
@@ -575,8 +589,7 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
             counter.store(0, Relaxed);
         }
         state.copy_bytes.store(copy, Relaxed);
-        state.armed.store(true, Release);
-        session.threads.push(state.clone());
+        state.producers.store(1, Release);
         *state.timer.lock().unwrap() = Some(os::arm(&state.target, config.hz)?);
         if config.wall {
             let period = 1_000_000_000 / u64::from(config.hz.max(1));
@@ -619,11 +632,11 @@ impl Session {
                         0
                     }
                     TAG_FRAMES => {
-                        let (words, _) = payload.as_chunks::<FRAME_BYTES>();
+                        let (words, _) = payload.as_chunks::<8>();
                         for (slot, w) in record.frames.iter_mut().zip(words) {
                             *slot = usize::from_ne_bytes(*w);
                         }
-                        payload.len() / FRAME_BYTES
+                        payload.len() / 8
                     }
                     _ => {
                         let unwinder = self.unwinder.get_or_insert_with(eh::StackUnwinder::new);
@@ -680,7 +693,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.threads.iter().for_each(|s| s.disarm());
+        for state in &self.threads {
+            state.disarm();
+            state.claimed.store(false, Release);
+        }
         if self.counted {
             SESSIONS.fetch_sub(1, Relaxed);
         }

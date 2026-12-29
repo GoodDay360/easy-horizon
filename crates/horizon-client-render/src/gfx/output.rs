@@ -232,6 +232,8 @@ pub struct EffectiveOutput {
     pub(crate) pack_lights: bool,
     /// The renderer can draw 4x terrain MSAA (`Renderer::output`).
     pub(crate) msaa: bool,
+    /// Active graphics API, including when Auto switched after a crash.
+    pub(crate) api: Option<crate::graphics::GraphicsApi>,
     /// What its ray tracing is to a pack that asks for it; `None` before a renderer.
     pub(crate) rays: Option<RayStatus>,
 }
@@ -284,6 +286,7 @@ impl EffectiveOutput {
         compositor: false,
         pack_lights: false,
         msaa: false,
+        api: None,
         rays: None,
     };
     /// This output while a shader pack runs (`pack`), a `shaders/` one or one of Horizon's
@@ -423,6 +426,7 @@ pub(crate) fn resolve_output(
         compositor: reading.compositor,
         pack_lights: false,
         msaa: false,
+        api: None,
         rays: None,
     }
 }

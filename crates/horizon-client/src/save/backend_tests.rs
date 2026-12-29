@@ -512,9 +512,49 @@ pub(super) fn streaming(save: Arc<SaveDir>) -> crate::streaming::Streaming {
     streaming
 }
 
+#[test]
+fn loaded_columns_share_uniform_sections_without_relighting() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::new(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+    ));
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let chunks = [0, 1].map(|x| {
+        let mut chunk = Chunk::empty(x, 0);
+        chunk.lit = true;
+        Arc::make_mut(&mut chunk.sections[0]).light = Light::Uniform(0x20);
+        Arc::new(chunk)
+    });
+    save.save(&chunks, registry(), biomes()).unwrap();
+
+    let mut world = crate::world::World::new(BlockStateId(0), 0);
+    let mut streaming = streaming(save);
+    for x in [0, 1] {
+        assert!(streaming.set_forced_loaded(&mut world, x, 0, true));
+        let chunk = &world.chunks[&(x, 0)];
+        assert!(chunk.light_loaded);
+        assert_eq!(chunk.sections[0].light(0), 0x20);
+        assert_eq!(chunk.sections[1].light(0), 0xF0);
+        let mut census = crate::chunk::ColumnCensus::default();
+        chunk.census(&mut census, &mut Default::default());
+        assert_eq!(census.unique_sections, 2);
+    }
+
+    // A tentative write and its rollback must leave the other air sections
+    // and a snapshot taken between the two writes alone.
+    assert!(world.set_stored(0, 64, 0, BlockStateId(1)));
+    assert_eq!(world.block(0, 80, 0), BlockStateId(0));
+    assert_eq!(world.block(16, 64, 0), BlockStateId(0));
+    let snapshot = Arc::clone(&world.chunks[&(0, 0)]);
+    assert!(world.set_stored(0, 64, 0, BlockStateId(0)));
+    assert_eq!(world.block(0, 64, 0), BlockStateId(0));
+    assert_eq!(snapshot.get(0, 64, 0), 1);
+}
+
 /// The chunks a pregeneration is past reach the generator of a saved world.
 #[test]
-fn a_saved_world_forgets_the_starts_its_generator_keeps() {
+fn a_saved_world_forgets_what_its_generator_keeps() {
     struct Starts(Mutex<HashSet<(i32, i32)>>);
     impl ChunkGenerator for Starts {
         type Worker = ();
@@ -527,6 +567,9 @@ fn a_saved_world_forgets_the_starts_its_generator_keeps() {
         }
         fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
             self.0.lock().unwrap().retain(|&(x, z)| !which(x, z));
+        }
+        fn forget_samples_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+            self.forget_starts_of(which);
         }
     }
     let root = tempfile::tempdir().unwrap();
@@ -546,6 +589,8 @@ fn a_saved_world_forgets_the_starts_its_generator_keeps() {
     };
     generator.forget_starts_of(&|x, _| x == 1);
     assert_eq!(*generator.inner.0.lock().unwrap(), HashSet::from([(3, 4)]));
+    generator.forget_samples_of(&|x, _| x == 3);
+    assert!(generator.inner.0.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1633,4 +1678,88 @@ fn a_native_store_keeps_an_entity_record_without_a_list_and_reads_a_missing_one_
     let stored = backend.read_tag("entities", 0, 0).unwrap().unwrap();
     assert_eq!(stored.tag, invalid.tag);
     assert_eq!(save.load_entities(1, 0), vec![entity]);
+}
+
+/// The bytes a region file gets decode to the record's tag, tick lists included, and the limits
+/// count the ticks as they do every other tag.
+#[test]
+fn a_records_bytes_are_its_tag() {
+    let tick = |kind: u32, x: i32| SavedTick {
+        kind: TickTypeId(kind),
+        pos: BlockPos::new(48 + x, 70 - x, -30),
+        delay: 17 - x,
+        priority: TickPriority::High,
+    };
+    let water = fluid_id("minecraft:water").unwrap();
+    // A kind without a name saves no tick.
+    for (blocks, fluids) in [
+        (vec![], vec![]),
+        (vec![tick(1, 0), tick(1, 1), tick(0, 2), tick(1, 3)], vec![]),
+        (vec![tick(u32::MAX, 4)], vec![tick(water, 5)]),
+        (
+            vec![tick(1, 6), tick(u32::MAX, 7)],
+            vec![tick(water, 8); 40],
+        ),
+    ] {
+        let mut chunk = Chunk::empty(3, -2);
+        chunk.set(1, 70, 2, 1);
+        let mut extras = ChunkExtras {
+            block_ticks: blocks,
+            fluid_ticks: fluids,
+            ..ChunkExtras::default()
+        };
+        extras.root.insert("block_ticks".into(), Tag::Int(1));
+        chunk.saved = Some(Arc::new(extras));
+        let encoding = Encoding {
+            registry: registry(),
+            biomes: biomes().clone(),
+            tables: Some(Arc::new(tables())),
+            shape: LevelShape::OVERWORLD,
+            section_palettes: None,
+            block_entities: None,
+            provenance: false,
+        };
+        let record = Record::Chunk(Arc::new(chunk), Arc::new(encoding), None);
+        let tag = record.tag().unwrap();
+        let limits = Limits::saved();
+        let bytes = |limits| {
+            record.with_bytes(limits, crate::save::Folder::Region, |bytes| {
+                Ok(bytes.to_vec())
+            })
+        };
+        let written = bytes(limits).unwrap().unwrap();
+        assert_eq!(nbt::read_named(&written, limits).unwrap().0, *tag);
+        let whole = nbt::write_named(&tag, limits).unwrap();
+        assert_eq!(written.len(), whole.len());
+        for (max_bytes, fits) in [(whole.len(), true), (whole.len() - 1, false)] {
+            let limits = Limits {
+                max_bytes,
+                ..limits
+            };
+            assert_eq!(nbt::write_named(&tag, limits).is_ok(), fits);
+            assert_eq!(bytes(limits).is_ok(), fits);
+        }
+        let nodes = (1..)
+            .find(|&max_nodes| {
+                nbt::write_named(
+                    &tag,
+                    Limits {
+                        max_nodes,
+                        ..limits
+                    },
+                )
+                .is_ok()
+            })
+            .unwrap();
+        for (max_nodes, fits) in [(nodes, true), (nodes - 1, false)] {
+            assert_eq!(
+                bytes(Limits {
+                    max_nodes,
+                    ..limits
+                })
+                .is_ok(),
+                fits
+            );
+        }
+    }
 }

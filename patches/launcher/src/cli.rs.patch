@@ -1,8 +1,8 @@
 diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
-index eb86e09097..0f732ab93e 100644
+index 007504a317..9c68547e02 100644
 --- a/launcher/src/cli.rs
 +++ b/launcher/src/cli.rs
-@@ -141,8 +141,13 @@ enum AccountCmd {
+@@ -142,8 +142,13 @@ enum AccountCmd {
          /// Its name or UUID
          who: String,
      },
@@ -17,16 +17,16 @@ index eb86e09097..0f732ab93e 100644
  }
  
  #[derive(Subcommand)]
-@@ -2217,17 +2222,28 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2326,17 +2331,28 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                          "selected": accounts.selected.as_ref() == Some(&a.uuid),
-                         "authentication": account::session::status(account::store(), &a.uuid),
+                         "authentication": status,
                      })).collect::<Vec<_>>(),
 +                    "offline": accounts.offline.iter().map(|n| serde_json::json!({
 +                        "name": n,
 +                        "selected": accounts.offline_selected() == Some(n.as_str()),
 +                    })).collect::<Vec<_>>(),
                      "sign_in_configured": account::client_id().is_some(),
-                     "owner": accounts.has_owner(account::store()),
+                     "owner": store.is_some_and(|store| accounts.has_owner(store)),
                  }));
 -            } else if accounts.accounts.is_empty() {
 +            } else if accounts.accounts.is_empty() && accounts.offline.is_empty() {
@@ -42,7 +42,7 @@ index eb86e09097..0f732ab93e 100644
 +                    let mark = if offline_plays.as_ref() == Some(name) { "*" } else { " " };
 +                    println!("{mark} {name}  (offline)");
 +                }
-                 for a in &accounts.accounts {
+                 for (a, status) in accounts.accounts.iter().zip(statuses) {
 -                    let mark = if accounts.selected.as_ref() == Some(&a.uuid) {
 +                    let mark = if offline_plays.is_none()
 +                        && accounts.selected.as_ref() == Some(&a.uuid)
@@ -50,7 +50,18 @@ index eb86e09097..0f732ab93e 100644
                          "*"
                      } else {
                          " "
-@@ -2335,11 +2351,33 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2353,7 +2369,9 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+                     };
+                     println!("{mark} {}  {}  {}{why}", a.name, a.uuid, status.label());
+                 }
+-                if !accounts.has_owner(store.expect("accounts were listed")) {
++                if offline_plays.is_none()
++                    && !accounts.has_owner(store.expect("accounts were listed"))
++                {
+                     println!(
+                         "{} {}",
+                         account::NoOwner::default(),
+@@ -2435,11 +2453,33 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
              println!("Signed out {}.", a.name);
          }
          AccountCmd::Select { who } => {

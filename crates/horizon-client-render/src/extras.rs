@@ -225,6 +225,9 @@ pub struct Extras {
     /// cursor and/or weathers with rust (`titleBannerMode`). Off by default: vanilla's title
     /// banner stays static clean stone.
     pub title_banner_mode: TitleBannerMode,
+    /// Animate the resource and shader reload overlay (`reloadAnimation`).
+    /// Off by default, keeping vanilla's calm static fade.
+    pub reload_animation: bool,
     /// The built-in music tracks the Music page turned off (sound ids): they
     /// leave every pool they play in (`musicOff`, empty by default: vanilla's
     /// random selection).
@@ -292,6 +295,7 @@ impl Default for Extras {
             splitscreen_names: true,
             wheel_cycles_settings: false,
             title_banner_mode: TitleBannerMode::Off,
+            reload_animation: false,
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
@@ -469,6 +473,7 @@ impl Extras {
                         e.title_banner_mode = mode;
                     }
                 }
+                "reloadAnimation" => e.reload_animation = flag(e.reload_animation),
                 "titleBannerParallax" => {
                     e.title_banner_mode = if flag(e.title_banner_mode.tilt()) {
                         TitleBannerMode::Tilt
@@ -555,6 +560,10 @@ impl Extras {
             bool_text(self.macos_shift_hotbar_scroll_fix),
             self.title_banner_mode.key(),
         );
+        text.push_str(&format!(
+            "reloadAnimation:{}\n",
+            bool_text(self.reload_animation)
+        ));
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
         text.push_str(&format!("shaderPackKey:{}\n", self.shader_pack_key));
@@ -773,6 +782,8 @@ pub enum Item {
     PackBrowser,
     /// Idle behaviour for the 3D title banner (`Off`, `Tilt`, `Rust`, `Both`).
     TitleBannerMode,
+    /// Animate the resource and shader reload overlay (`reloadAnimation`).
+    ReloadAnimation,
     /// On the PvP & HUD page (`pvp::rows`).
     Pvp(crate::pvp::Opt),
 }
@@ -812,6 +823,7 @@ pub(crate) fn rows_for(pack_browser_available: bool) -> Vec<Result<Item, &'stati
         out.push(Ok(PackBrowser));
     }
     out.push(Ok(TitleBannerMode));
+    out.push(Ok(ReloadAnimation));
     out
 }
 impl Item {
@@ -836,6 +848,7 @@ impl Item {
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_settings",
             Item::PackBrowser => "horizon.extras.pack_browser",
             Item::TitleBannerMode => "horizon.extras.title_banner_mode",
+            Item::ReloadAnimation => "horizon.extras.reload_animation",
             Item::Pvp(o) => o.caption_key(),
         }
     }
@@ -860,6 +873,7 @@ impl Item {
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_list_settings.tooltip",
             Item::PackBrowser => "horizon.extras.pack_browser.tooltip",
             Item::TitleBannerMode => "horizon.extras.title_banner_mode.tooltip",
+            Item::ReloadAnimation => "horizon.extras.reload_animation.tooltip",
             Item::Pvp(o) => o.description_key(),
         }
     }
@@ -893,6 +907,7 @@ impl Item {
             Item::WheelCyclesSettings => "Scroll wheel changes settings",
             Item::PackBrowser => "Resource pack browser",
             Item::TitleBannerMode => "3D title banner",
+            Item::ReloadAnimation => "Reload animation",
             Item::Pvp(o) => o.caption(),
         }
     }
@@ -905,7 +920,7 @@ impl Item {
             Pvp(o) => return o.parent().map(Pvp),
             Fullbright | DynamicLights | HideBlockParticles | ShaderPackKey | AutoReconnect
             | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
-            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerMode
+            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerMode | ReloadAnimation
             | SpyglassPolarLook | LodZoomDetail => {
                 return None;
             }
@@ -965,6 +980,9 @@ impl Item {
             Item::TitleBannerMode => {
                 "Leave the title screen idle for a minute and see how a Rust Edition does things. Off, the banner stays static."
             }
+            Item::ReloadAnimation => {
+                "Animate the resource and shader reload screen instead of a static fade. Off keeps vanilla's calm fade."
+            }
         }
     }
     /// The frame-time cost the main switch of an extra shows.
@@ -983,7 +1001,8 @@ impl Item {
             | Item::WheelCyclesSettings
             | Item::SpyglassPolarLook
             | Item::PackBrowser
-            | Item::TitleBannerMode => Some(Cost::None),
+            | Item::TitleBannerMode
+            | Item::ReloadAnimation => Some(Cost::None),
             _ => None,
         }
     }
@@ -1006,6 +1025,7 @@ impl Item {
             Item::Splitscreen => e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser,
+            Item::ReloadAnimation => e.reload_animation,
             Item::Pvp(o) => return o.switch(&e.pvp),
             Item::ShaderPackKey | Item::TitleBannerMode => return None,
         })
@@ -1043,6 +1063,7 @@ impl Item {
             Item::WheelCyclesSettings => e.wheel_cycles_settings = !e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser = !e.pack_browser,
             Item::TitleBannerMode => e.title_banner_mode = e.title_banner_mode.step(back),
+            Item::ReloadAnimation => e.reload_animation = !e.reload_animation,
             Item::Pvp(o) => o.cycle(&mut e.pvp, back),
             Item::ShaderPackKey => {}
         }
@@ -1211,6 +1232,17 @@ mod tests {
         );
         Item::TitleBannerMode.cycle(&mut e, true);
         assert_eq!(e.title_banner_mode, TitleBannerMode::Rust);
+        assert!(!d.reload_animation);
+        assert_eq!(Item::ReloadAnimation.switch(&e), Some(false));
+        Item::ReloadAnimation.cycle(&mut e, false);
+        assert!(e.reload_animation);
+        assert_eq!(Item::ReloadAnimation.switch(&e), Some(true));
+        let serialized = e.serialize();
+        assert!(serialized.contains("reloadAnimation:true\n"));
+        assert!(Extras::parse(&serialized).reload_animation);
+        assert!(Extras::parse("reloadAnimation:true\n").reload_animation);
+        Item::ReloadAnimation.cycle(&mut e, true);
+        assert!(!e.reload_animation);
         e.macos_shift_hotbar_scroll_fix = true;
         assert_eq!(Extras::parse(&e.serialize()), e);
     }
@@ -1425,7 +1457,6 @@ mod tests {
             lateral_px: f64,
             vertical_px: f64,
             roll_deg: f64,
-            forwards: [f32; 3],
         }
 
         let look = |pitch: f32, on: bool| LookOptions {
@@ -1471,39 +1502,15 @@ mod tests {
                 lateral_px: lateral.tan() / (tan_half * aspect) * (W / 2.0),
                 vertical_px: vertical.tan() / tan_half * (H / 2.0),
                 roll_deg: roll.to_degrees(),
-                forwards: forward_1,
             }
         };
 
         let pitches = [0.0f32, 45.0, 60.0, 80.0, 82.82, 89.0, 89.9, 90.0];
-        let mut table = String::from(
-            "pitch | factor | yaw_deg base | yaw_deg on | lateral_px base | lateral_px on | roll_deg base | roll_deg on\n",
-        );
-        let mut forwards_table = String::from("pitch | forwards base | forwards on\n");
         let mut sideways = Vec::new();
         for pitch in pitches {
             let off = measure(pitch, look(pitch, false), (100.0, 0.0));
             let on = measure(pitch, look(pitch, true), (100.0, 0.0));
             let factor = yaw_scale(pitch, true);
-            table += &format!(
-                "{pitch} | {factor} | {:.4} | {:.4} | {:.2} | {:.2} | {:.4} | {:.4}\n",
-                off.rotation.y_rot,
-                on.rotation.y_rot,
-                off.lateral_px,
-                on.lateral_px,
-                off.roll_deg,
-                on.roll_deg,
-            );
-            forwards_table += &format!(
-                "{pitch} | {:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}\n",
-                off.forwards[0],
-                off.forwards[1],
-                off.forwards[2],
-                on.forwards[0],
-                on.forwards[1],
-                on.forwards[2],
-            );
-
             // Off, a look built as it was before this option existed - the scale at vanilla's
             // 1.0 - turns exactly the same way, bit for bit.
             let legacy = measure(
@@ -1547,7 +1554,7 @@ mod tests {
                 sideways.push((pitch, factor, on.lateral_px));
             }
             if pitch >= 89.9 {
-                assert!(!on.lateral_px.is_nan() && on.lateral_px.is_finite());
+                assert!(on.lateral_px.is_finite());
                 assert_eq!(factor, MAX, "pitch {pitch}");
             }
         }
@@ -1568,7 +1575,6 @@ mod tests {
                 "pitch {pitch}: {px} px sideways against {horizon} at the horizon"
             );
         }
-        println!("{table}{forwards_table}");
     }
 
     #[test]

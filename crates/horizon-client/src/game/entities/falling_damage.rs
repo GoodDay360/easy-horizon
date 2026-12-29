@@ -299,12 +299,11 @@ impl Game<'_> {
                     }
                 }
             }
-            // `this.random.nextFloat()`: the falling block's own (unseeded)
-            // random, not the level's. The wear asks `BlockTags.ANVIL`
-            // (`FallingBlockEntity.java:274`), the damage source the class.
+            // Wear asks `BlockTags.ANVIL`, the damage source the class.
+            // Only a damaging anvil advances the block's own stream.
             if self.res.behaviours().is_anvil_tag(block.state)
                 && impact.wear_chance > 0.0
-                && horizon_client::random_source::entity().next_float() < impact.wear_chance
+                && block.random.next_float() < impact.wear_chance
                 && let Some(mut state) = self.pack.assets.registry.state(block.state).cloned()
             {
                 if falling_block::wear_anvil(&mut state) {
@@ -319,6 +318,28 @@ impl Game<'_> {
                 }
             }
         }
+    }
+
+    /// `block_changed_by`: until the guard drops, block changes are the falling block's, its UUID
+    /// the one it was loaded with or the one the server gives its id. None while nobody asks.
+    pub(super) fn falling_block_cause(
+        &mut self,
+        block: &FallingBlock,
+    ) -> Option<horizon_world::level::change_cause::Entered> {
+        use horizon_world::level::change_cause::{ChangeCause, active, enter};
+        active().then(|| {
+            let words = match &block.saved {
+                Some(saved) => saved.0,
+                None => self.uuid_for(block.id),
+            };
+            let uuid = words
+                .iter()
+                .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
+            enter(ChangeCause::Entity {
+                kind: "minecraft:falling_block".to_owned(),
+                uuid,
+            })
+        })
     }
 
     /// `FallingBlockEntity.tick`: finish a landing, including the placed block
@@ -366,23 +387,7 @@ impl Game<'_> {
             return;
         }
         let stuck_in_water = self.concrete_stuck_in_water(block.state, pos);
-        // `block_changed_by`: the landing is the falling block's change, its UUID the one it was
-        // loaded with or the one the server gives its id.
-        let _landing_cause = horizon_world::level::change_cause::active().then(|| {
-            let words = match &block.saved {
-                Some(saved) => saved.0,
-                None => self.uuid_for(block.id),
-            };
-            let uuid = words
-                .iter()
-                .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
-            horizon_world::level::change_cause::enter(
-                horizon_world::level::change_cause::ChangeCause::Entity {
-                    kind: "minecraft:falling_block".to_owned(),
-                    uuid,
-                },
-            )
-        });
+        let _landing_cause = self.falling_block_cause(&block);
         let landing = self.with_level(|b, level, ticks| {
             b.falling_block_landed(
                 level,
@@ -536,6 +541,38 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_core::position::BlockPos;
 
+    #[test]
+    #[ignore = "daily"]
+    fn only_damaging_hits_advance_the_anvils_wear_rolls() {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = game.pack.assets.registry;
+            let anvil = registry.default_state("minecraft:anvil").unwrap();
+            let chipped = registry.default_state("minecraft:chipped_anvil").unwrap();
+            horizon_client::random_source::repeat_seeds(1, || {
+                assert!(game.spawn_falling_block(
+                    game.dim.id(),
+                    anvil,
+                    [4.5, 80.0, 4.5],
+                    [0.0; 3],
+                    mod_api::Falling::default()
+                ));
+                let mut block = game.falling.remove(0);
+                // After Mth.createInsecureUUID the first two 26.4.1 nextFloat
+                // values are 0.1145344 and 0.0390506. A 2-block fall wears
+                // at 0.10, so the first damaging hit misses and the next hits.
+                game.falling_block_impact(&mut block, 1.0);
+                game.falling_block_impact(&mut block, 2.0);
+                assert_eq!(block.state, anvil);
+                game.falling_block_impact(&mut block, 2.0);
+                assert_eq!(block.state, chipped);
+            });
+        });
+    }
+
     /// `AnvilBlock.onLand` / `onBrokenAfterFall` and
     /// `SpeleothemBlock.onBrokenAfterFall`: a silent falling block sends no
     /// land (1031) or break (1029, 1045) level event; a loud one does.
@@ -574,6 +611,7 @@ mod tests {
                     ..Default::default()
                 };
                 FallingBlock {
+                    random: FallingBlock::initial_random().0,
                     on_ground: true,
                     support: Default::default(),
                     attachment_lifetime: Default::default(),
@@ -650,6 +688,7 @@ mod tests {
             game.world.set(0, 62, 0, water).unwrap();
             let at = Vec3::new(0.5, 70.0, 0.5);
             game.falling.push(Box::new(FallingBlock {
+                random: FallingBlock::initial_random().0,
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -722,6 +761,7 @@ mod tests {
                 // 60.96, past the pool's top block.
                 let at = Vec3::new(0.5, 64.0, 0.5);
                 game.falling.push(Box::new(FallingBlock {
+                    random: FallingBlock::initial_random().0,
                     on_ground: false,
                     support: Default::default(),
                     attachment_lifetime: Default::default(),

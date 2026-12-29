@@ -999,3 +999,35 @@ fn a_used_minecart_item_places_the_type_its_entity_data_names() {
         }
     });
 }
+
+/// `MinecartItem.useOn` on a block outside `BlockTags.RAILS` is FAIL: it makes no cart and ends
+/// the click, so `Minecraft.startUseItem` never comes to the off hand.
+#[test]
+#[ignore = "daily"]
+fn a_minecart_item_used_off_a_rail_fails() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let registry = &game.pack.assets.registry;
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        game.world.set(8, 64, 8, stone).unwrap();
+        let hit = crate::game::Hit {
+            pos: [8, 64, 8],
+            face: [0, 1, 0],
+            point: [8.5, 65.0, 8.5],
+            inside: false,
+        };
+        for (item, ends) in [
+            ("minecraft:minecart", true),
+            ("minecraft:chest_minecart", true),
+            ("minecraft:stick", false),
+        ] {
+            game.use_failed = false;
+            let ended = game.place_minecart(&hit, &ItemStack::new(item, 1));
+            assert_eq!([ended, game.use_failed], [ends; 2], "{item}");
+            assert!(game.carts.is_empty(), "{item}");
+        }
+    });
+}

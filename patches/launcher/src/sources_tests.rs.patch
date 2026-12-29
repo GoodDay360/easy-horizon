@@ -1,0 +1,73 @@
+diff --git a/launcher/src/sources_tests.rs b/launcher/src/sources_tests.rs
+index f467a90d9f..2fdd7c538c 100644
+--- a/launcher/src/sources_tests.rs
++++ b/launcher/src/sources_tests.rs
+@@ -986,3 +986,68 @@ fn atlauncher_local_version_json_is_accepted_without_network() {
+     assert!(mojang.urls.lock().unwrap().is_empty());
+     assert_linked(&linked, &dir, jar);
+ }
++
++/// easy-horizon: a library the folder lacks (such as lwjgl-freetype or a native linker jar) is
++/// downloaded from its version-file URL into the import, checked by sha1, and the folder is used;
++/// a download with the wrong sha1 is refused.
++#[test]
++fn a_missing_library_is_downloaded_into_the_import() {
++    let library = |path: &str, body: &[u8]| {
++        format!(
++            r#"{{"name": "x:{path}:1", "downloads": {{"artifact": {{"path": "{path}",
++            "sha1": "{}", "size": 3, "url": "https://libraries.example/{path}"}}}}}}"#,
++            sha1_hex(body)
++        )
++    };
++    let manifest_for = |path: &str| {
++        format!(
++            r#"{{"id": "26.3", "libraries": [{}]}}"#,
++            library(path, b"lib")
++        )
++    };
++    let run = |path: &str, served: &[u8]| {
++        let manifest = manifest_for(path);
++        let pins = Pins::read(&serde_json::json!({ "minecraft": {
++            "version": "26.3",
++            "client_sha1": sha1_hex(CLIENT),
++            "manifest_sha1": sha1_hex(manifest.as_bytes()),
++        }}))
++        .unwrap();
++        let s = Scratch::new(&format!("download-{}", path.len()));
++        let folder = s.0.join(".minecraft");
++        s.write(".minecraft/versions/26.3/26.3.jar", CLIENT);
++        s.write(".minecraft/versions/26.3/26.3.json", manifest.as_bytes());
++        let linked = s.0.join("linked");
++        let imported = linked.join("imported/26.3");
++        let mojang = Mojang::new(served);
++        let resolved = resolve(
++            &folder,
++            &pins,
++            &[],
++            &linked,
++            Some(&imported),
++            &|u| mojang.fetch(u),
++            &|_| {},
++        )
++        .unwrap();
++        let copy = fs::read(imported.join("libraries/client").join(path)).ok();
++        let urls = mojang.urls.lock().unwrap().clone();
++        (resolved == Resolved::Folder(folder), copy, urls)
++    };
++
++    for path in [
++        "org/lwjgl/lwjgl-freetype/3.4.3/lwjgl-freetype-3.4.3.jar",
++        "org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-windows.jar",
++        "com/mojang/brigadier/1/brigadier-1.jar",
++    ] {
++        let (used, copy, urls) = run(path, b"lib");
++        assert!(used, "{path}");
++        assert_eq!(copy.as_deref(), Some(&b"lib"[..]), "{path}");
++        assert_eq!(urls, [format!("https://libraries.example/{path}")], "{path}");
++    }
++
++    let lwjgl = "org/lwjgl/lwjgl-freetype/3.4.3/lwjgl-freetype-3.4.3.jar";
++    let (used, copy, _) = run(lwjgl, b"tampered");
++    assert!(!used);
++    assert_eq!(copy, None);
++}

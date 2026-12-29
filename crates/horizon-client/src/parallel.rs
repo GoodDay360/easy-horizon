@@ -15,6 +15,7 @@ use crate::graphics::ParallelTickMode;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// What `HORIZON_PARALLEL_TICK` asked for: the mode it forces, and whether it asks for the Auto
 /// setting instead of forcing one.
@@ -348,6 +349,17 @@ fn try_pool() -> Option<&'static rayon::ThreadPool> {
                 .thread_name(|i| format!("tick-helper-{i}"))
                 .start_handler(|_| {
                     horizon_threads::behind_server();
+                    // Windows runs a thread below normal only when none at normal wants the
+                    // core, and a frame that shares a crowd ([`share_crowd`]) waits for its
+                    // helpers: there they stand level with the render thread. A run that turns
+                    // the sharing off for a comparison keeps them as they were.
+                    if cfg!(windows)
+                        && frame_threads() == CROWD_THREADS
+                        && !crate::par::serial_frame()
+                        && forced().is_none()
+                    {
+                        horizon_threads::unfavour_current();
+                    }
                     horizon_threads::release_if_asked();
                 })
                 .build()
@@ -429,9 +441,83 @@ fn share_out_on(
     });
 }
 
-/// Fewer hardware threads than this and frames never share: the helpers can't take the render
-/// thread's priority there (`favour_current`), and would wait behind the chunk workers.
+/// Fewer hardware threads than this and frames don't share their long loops: the helpers can't
+/// take the render thread's priority there (`favour_current`), and would wait behind the chunk
+/// workers. The one exception is a large crowd ([`share_crowd`]).
 const FRAME_MIN_THREADS: usize = 5;
+
+/// The hardware threads on which a large crowd's posing is still shared, on Linux and Windows
+/// only. The limits below were measured on Linux; Windows takes them over unmeasured, with its
+/// helpers at normal priority ([`try_pool`]).
+const CROWD_THREADS: usize = 4;
+/// The fewest mobs worth sharing on [`CROWD_THREADS`]: with 300, waiting for a helper that lost
+/// its core cost the slowest frames more than sharing saved; with 600 it didn't.
+pub const CROWD_BODIES: usize = 400;
+/// The threads a crowd is posed on there, the render thread among them: one stays free for the
+/// integrated server.
+const CROWD_LANES: usize = 3;
+/// How long the chunk workers must have had nothing to do before a crowd is shared there. While
+/// terrain loads they never do, so a frame never waits for a helper behind them.
+const QUIET: Duration = Duration::from_millis(40);
+
+/// Since when the chunk workers were seen to have nothing to do; `None` while they were last seen
+/// busy.
+struct Quiet {
+    queued: u64,
+    since: Option<Instant>,
+}
+
+impl Quiet {
+    /// Takes in the job pool's [`activity`](horizon_threads::jobs::Pool::activity) at `now`:
+    /// whether it has been quiet for [`QUIET`].
+    fn observe(&mut self, (queued, running): (u64, usize), now: Instant) -> bool {
+        if running > 0 || queued != self.queued {
+            self.queued = queued;
+            self.since = None;
+        }
+        // A job's end isn't counted, so the wait starts at the first look that finds none running.
+        running == 0 && now.duration_since(*self.since.get_or_insert(now)) >= QUIET
+    }
+}
+
+thread_local! {
+    /// This thread holds a [`CrowdShare`].
+    static CROWD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While held, the frame loops of the thread that took it run on [`CROWD_LANES`] threads.
+pub struct CrowdShare(());
+
+impl Drop for CrowdShare {
+    fn drop(&mut self) {
+        CROWD.set(false);
+    }
+}
+
+/// On a machine of [`CROWD_THREADS`], where frames otherwise keep to the render thread: lets the
+/// caller share the posing of a crowd of [`CROWD_BODIES`] or more, if nothing else wants the
+/// helpers or the cores now. `None` there while the chunk workers have work, and on every other
+/// machine, whose frames go by [`frame_lanes`] alone.
+pub fn share_crowd() -> Option<CrowdShare> {
+    static SEEN: Mutex<Option<Quiet>> = Mutex::new(None);
+    if !FrameGate::now().crowd() {
+        return None;
+    }
+    let activity = horizon_threads::jobs::pool().activity();
+    let now = Instant::now();
+    let quiet = SEEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert(Quiet {
+            queued: activity.0,
+            since: None,
+        })
+        .observe(activity, now);
+    quiet.then(|| {
+        CROWD.set(true);
+        CrowdShare(())
+    })
+}
 
 /// The hardware threads frames count by: `horizon_threads::worker_count`, which
 /// `HORIZON_WORKER_THREADS` caps, never more than the machine's own count, the one
@@ -489,13 +575,26 @@ impl FrameGate {
             && !self.tick_shares
             && self.threads >= FRAME_MIN_THREADS
     }
+
+    /// Whether a large crowd may be shared on a machine whose frames are otherwise serial. The
+    /// helpers keep their priority ([`Self::open`] stays false).
+    fn crowd(self) -> bool {
+        cfg!(any(target_os = "linux", windows))
+            && self.frames
+            && !self.serial_frame
+            && self.forced.is_none()
+            && !self.tick_shares
+            && self.threads == CROWD_THREADS
+    }
 }
 
 /// How many threads a frame's loop may share now, the render thread among them
 /// (`horizon_client::par::FramePool::lanes`, handed over by [`hand_to_frames`]): the helpers and
 /// the render thread while `FrameGate` is open, else 1.
 pub fn frame_lanes() -> usize {
-    if FrameGate::now().open() {
+    if CROWD.get() {
+        CROWD_LANES
+    } else if FrameGate::now().open() {
         horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::TickHelper) + 1
     } else {
         1
@@ -505,7 +604,8 @@ pub fn frame_lanes() -> usize {
 /// Hands a window's frames the helpers for their long loops (`horizon_client::par::extend_frame`),
 /// as its game starts. They share them from then on whenever they may (Parallel Tick isn't
 /// sharing the tick, no `HORIZON_PARALLEL_TICK` or `HORIZON_SERIAL_FRAME=1`, five hardware
-/// threads or more), and the helpers run at the render thread's priority for as long.
+/// threads or more), and the helpers run at the render thread's priority for as long. Four
+/// threads share a large crowd only ([`share_crowd`]), at the helpers' own priority.
 pub fn hand_to_frames() {
     FRAMES.store(true, Ordering::Relaxed);
     crate::par::set_frame_pool(crate::par::FramePool {
@@ -733,136 +833,9 @@ pub fn par_map_on<T: Sync, R: Send>(
     out
 }
 
-// easy-horizon: threads kept between ticks for work whose parts must all run at the same time.
-thread_local! {
-    /// This thread's own lane threads: only the thread that owns them hands them work, so a part
-    /// never waits behind another caller's. Dropped, and its threads ended, with the thread.
-    static LANE_THREADS: std::cell::RefCell<Option<rayon::ThreadPool>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// easy-horizon: whether this thread has `extra` lane threads ready for [`run_on_lane_threads`],
-/// starting them (or more, for a larger call) if it has fewer. False when the OS refuses a thread:
-/// the caller then does without them.
-pub fn lane_threads_ready(extra: usize) -> bool {
-    LANE_THREADS.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        if cell
-            .as_ref()
-            .is_some_and(|pool| pool.current_num_threads() >= extra)
-        {
-            return true;
-        }
-        *cell = None;
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(extra.max(1))
-            .thread_name(|i| format!("mob-island-{i}"))
-            .build()
-        {
-            Ok(pool) => {
-                *cell = Some(pool);
-                true
-            }
-            Err(e) => {
-                static TOLD: std::sync::Once = std::sync::Once::new();
-                TOLD.call_once(|| log::warn!("Horizon: the lane threads didn't start: {e}"));
-                false
-            }
-        }
-    })
-}
-
-/// easy-horizon: `first` on this thread and every one of `parts` on a lane thread of its own, all
-/// at the same time, and true once they all have. A part's panic reaches the caller once the
-/// others are done. Each part gets a thread to itself, so parts that wait for one another (an
-/// ordered random stream) can't hold each other up. Without [`lane_threads_ready`] for
-/// `parts.len()` first, nothing runs and it returns false: running such parts one after another
-/// would never end.
-pub fn run_on_lane_threads<'a>(
-    parts: Vec<Box<dyn FnOnce() + Send + 'a>>,
-    first: impl FnOnce(),
-) -> bool {
-    // Taken out while it runs, so a call from inside `first` makes its own instead of finding this
-    // one borrowed.
-    let pool = LANE_THREADS.with(|cell| cell.borrow_mut().take());
-    match pool {
-        Some(pool) if pool.current_num_threads() >= parts.len() => {
-            pool.in_place_scope(|s| {
-                for part in parts {
-                    s.spawn(move |_| part());
-                }
-                first();
-            });
-            LANE_THREADS.with(|cell| *cell.borrow_mut() = Some(pool));
-            true
-        }
-        other => {
-            LANE_THREADS.with(|cell| *cell.borrow_mut() = other);
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// easy-horizon: the lane threads run every part at the same time as the caller's own (a part
-    /// waiting for the others would otherwise never end), on the same threads call after call.
-    #[test]
-    fn lane_threads_run_every_part_at_once_on_kept_threads() {
-        let (sent, got) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let call = || {
-                assert!(lane_threads_ready(3));
-                let barrier = std::sync::Barrier::new(4);
-                let ids = Mutex::new(Vec::new());
-                let parts: Vec<Box<dyn FnOnce() + Send + '_>> = (0..3)
-                    .map(|_| {
-                        let (barrier, ids) = (&barrier, &ids);
-                        Box::new(move || {
-                            barrier.wait();
-                            ids.lock().unwrap().push(std::thread::current().id());
-                        }) as Box<dyn FnOnce() + Send + '_>
-                    })
-                    .collect();
-                assert!(run_on_lane_threads(parts, || {
-                    barrier.wait();
-                }));
-                let mut ids = ids.into_inner().unwrap();
-                ids.sort_by_key(|id| format!("{id:?}"));
-                ids
-            };
-            let first = call();
-            let second = call();
-            sent.send((first, second)).unwrap();
-        });
-        let (first, second) = got
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("every part ran at the same time as the others");
-        assert_eq!(first.len(), 3);
-        assert_eq!(
-            first, second,
-            "the second call ran on the threads the first one started"
-        );
-    }
-
-    /// easy-horizon: without lane threads ready nothing runs, so parts that wait for each other are
-    /// never run one after another.
-    #[test]
-    fn lane_threads_run_nothing_when_not_ready() {
-        std::thread::spawn(|| {
-            let ran = std::sync::atomic::AtomicBool::new(false);
-            let parts: Vec<Box<dyn FnOnce() + Send + '_>> =
-                vec![Box::new(|| ran.store(true, Ordering::SeqCst))];
-            assert!(!run_on_lane_threads(parts, || {
-                ran.store(true, Ordering::SeqCst);
-            }));
-            assert!(!ran.load(Ordering::SeqCst));
-        })
-        .join()
-        .unwrap();
-    }
 
     /// `HORIZON_PARALLEL_TICK` forces a mode for `0`, `1` and `verify`, and asks for Auto for
     /// `auto` instead of forcing one, so the machine still decides; anything else, and no variable,
@@ -1255,6 +1228,75 @@ mod tests {
         ] {
             assert!(!gate.open(), "{case}");
         }
+    }
+
+    /// Four threads share a large crowd on Linux and Windows, and nothing else: not on two or
+    /// three threads, not where frames share anyway, and not while anything else closes the gate.
+    #[test]
+    fn only_four_threads_share_a_crowd() {
+        let four = FrameGate { threads: 4, ..OPEN };
+        assert_eq!(four.crowd(), cfg!(any(target_os = "linux", windows)));
+        assert!(!four.open(), "other loops stay serial");
+        for threads in [1, 2, 3, 5, 16] {
+            assert!(!FrameGate { threads, ..OPEN }.crowd(), "{threads} threads");
+        }
+        for (gate, case) in [
+            (
+                FrameGate {
+                    frames: false,
+                    ..four
+                },
+                "a dedicated server",
+            ),
+            (
+                FrameGate {
+                    serial_frame: true,
+                    ..four
+                },
+                "HORIZON_SERIAL_FRAME=1",
+            ),
+            (
+                FrameGate {
+                    forced: Some(0),
+                    ..four
+                },
+                "HORIZON_PARALLEL_TICK",
+            ),
+            (
+                FrameGate {
+                    tick_shares: true,
+                    ..four
+                },
+                "the tick's phases share the helpers",
+            ),
+        ] {
+            assert!(!gate.crowd(), "{case}");
+        }
+    }
+
+    /// The chunk workers count as quiet only after [`QUIET`] with nothing running and nothing
+    /// queued, a job that came and went between two frames included.
+    #[test]
+    fn a_crowd_waits_for_the_chunk_workers_to_fall_quiet() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut quiet = Quiet {
+            queued: 7,
+            since: None,
+        };
+        assert!(!quiet.observe((7, 0), at(0)));
+        assert!(!quiet.observe((7, 0), at(39)));
+        assert!(quiet.observe((7, 0), at(40)));
+        assert!(!quiet.observe((7, 1), at(50)), "a job is running");
+        assert!(
+            !quiet.observe((7, 0), at(100)),
+            "it may have ended just now"
+        );
+        assert!(!quiet.observe((7, 0), at(139)));
+        assert!(quiet.observe((7, 0), at(140)));
+        assert!(!quiet.observe((8, 0), at(150)), "a job came and went");
+        assert!(!quiet.observe((8, 0), at(189)));
+        assert!(quiet.observe((8, 0), at(190)));
     }
 
     /// `HORIZON_PARALLEL_TICK` keeps frames on the render thread and the helpers unraised

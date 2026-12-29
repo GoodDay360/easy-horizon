@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `mobs` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -122,7 +121,8 @@ pub trait MobsBackend {
     fn mob_target(&self, mob: MobRef) -> Option<LivingRef>;
     /// Side: server.
     /// `Mob.isAggressive`, the synced mob flag (the dragon's reaches its
-    /// clients as `DATA_MOB_FLAGS_ID`).
+    /// clients as `DATA_MOB_FLAGS_ID`). A panda answers from its gene instead,
+    /// whatever its flag says.
     #[access(WorldOnly)]
     fn mob_is_aggressive(&self, mob: MobRef) -> Option<bool>;
     /// Side: server.

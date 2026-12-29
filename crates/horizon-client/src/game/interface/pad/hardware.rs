@@ -23,6 +23,7 @@ mod trigger_effects;
 mod triggers;
 
 use grips::Grips;
+use steam_sdl::rumble;
 
 /// How long quitting waits for the pads' motors to stop: a pad that hangs isn't waited for.
 const LAST_STOP: Duration = Duration::from_millis(200);
@@ -39,6 +40,8 @@ pub(super) struct Devices {
     known: Vec<gilrs::GamepadId>,
     /// The pad last touched; only its input counts.
     active: Option<gilrs::GamepadId>,
+    sdl_only: bool,
+    sdl_motor: rumble::Motor,
     /// The pads whose first input the log has named.
     heard: Vec<gilrs::GamepadId>,
     /// Vibration for a pad without an output of its own.
@@ -280,7 +283,7 @@ fn is_dualshock(pad: &gilrs::Gamepad) -> bool {
 /// but never lose one (docs/layers.md#mod-points-stay-put).
 #[cfg(windows)]
 fn is_xbox_pad(pad: &gilrs::Gamepad) -> bool {
-    !is_dualsense(pad)
+    !is_dualsense(pad) && !rumble::supported(pad.vendor_id(), pad.product_id())
 }
 
 #[cfg(not(windows))]
@@ -492,6 +495,8 @@ impl Pads {
     /// their lightbar (`PadRouter::play_light`); adaptive triggers have no output path there yet.
     pub(in crate::game) fn release_hardware(&mut self) {
         if self.devices.started {
+            self.devices.sdl_motor.stop();
+            self.devices.sdl_only = false;
             // Its ids mean nothing to the next reader; the router's outlive this.
             if let Some(id) = self.devices.gilrs.take().and(self.played.pad()) {
                 self.played.gone(id);
@@ -525,13 +530,15 @@ impl Pads {
     /// Drain gilrs' events and read the active pad (opening gilrs the first time).
     pub(super) fn read(&mut self) -> PadState {
         self.start();
+        self.devices.sdl_only = false;
         self.peaks = [[0.0; 2]; 2];
         self.seen = gamepad::Seen::default();
-        steam_sdl::pump();
+        steam_sdl::pump(self.devices.gilrs.as_ref());
         let Some(gilrs) = self.devices.gilrs.as_mut() else {
             if let Some((state, name, vendor, product)) =
                 steam_sdl::state_any(&mut self.seen, &mut self.peaks)
             {
+                self.devices.sdl_only = rumble::supported(Some(vendor), Some(product));
                 self.device = Some(Device {
                     name,
                     vendor: Some(vendor),
@@ -557,6 +564,7 @@ impl Pads {
             }
             match event {
                 E::Connected => {
+                    steam_sdl::connected(id, &gilrs.gamepad(id));
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     // Some backends report the controllers already there as they open.
                     if !self.devices.known.contains(&id) {
@@ -652,6 +660,10 @@ impl Pads {
             && let Some((state, name, vendor, product)) =
                 steam_sdl::state_any(&mut self.seen, &mut self.peaks)
         {
+            self.devices.sdl_only = rumble::supported(Some(vendor), Some(product));
+            self.devices.xbox = false;
+            self.devices.dualsense = false;
+            self.devices.dualshock = false;
             self.device = Some(Device {
                 name,
                 vendor: Some(vendor),
@@ -718,6 +730,7 @@ impl Pads {
         }
         // Another pad, or none: its A going away isn't a release.
         if self.devices.active != active {
+            self.devices.sdl_motor.stop();
             self.menu.drop_held();
             self.radial.cancel();
             // The output follows the pad in use: a new one must not keep writing to the old.
@@ -863,12 +876,23 @@ fn state_for_id(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
     if let Some((left_id, right_id)) = joycon_pair::pair_ids(id, gilrs) {
         let left = gilrs.gamepad(left_id);
         let right = gilrs.gamepad(right_id);
-        return joycon_pair::merge(
-            &state_of(&left),
-            &state_of(&right),
-            sdl_row::uses_sideways_joycon_row(&left),
-            sdl_row::uses_sideways_joycon_row(&right),
-        );
+        let left_sdl = sdl_row::uses_sideways_joycon_row(&left);
+        let right_sdl = sdl_row::uses_sideways_joycon_row(&right);
+        let mut state =
+            joycon_pair::merge(&state_of(&left), &state_of(&right), left_sdl, right_sdl);
+        for (pad, half, sideways) in [
+            (left, joycon_pair::Half::Left, left_sdl),
+            (right, joycon_pair::Half::Right, right_sdl),
+        ] {
+            if sideways {
+                let pressed = pad
+                    .state()
+                    .buttons()
+                    .filter_map(|(code, data)| data.is_pressed().then_some(code.into_u32()));
+                joycon_pair::shoulders(&mut state, half, pressed);
+            }
+        }
+        return state;
     }
     state_of(&gilrs.gamepad(id))
 }
@@ -897,7 +921,7 @@ fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<PadState> {
     if !switch && !steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id()) {
         return None;
     }
-    let mut state = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())?;
+    let mut state = steam_sdl::state_for(gilrs, id, pad.vendor_id(), pad.product_id())?;
     if wgi_common(&pad) {
         // WGI and HIDAPI number the extra buttons differently. Keep the
         // working WGI layout and supplement only the three Pro buttons.
@@ -910,14 +934,24 @@ fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<PadState> {
 // backend still stores each physical button under its own zero-based code.
 #[cfg(windows)]
 fn wgi_extra(pad: &gilrs::Gamepad, code: gilrs::ev::Code) -> Option<Button> {
-    match (pad.vendor_id()?, pad.product_id()?, code.into_u32()) {
+    // gilrs uses a nil UUID for the standardized Gamepad interface. Its
+    // codes are not the numbered buttons of a RawGameController.
+    if pad.uuid() == [0; 16] {
+        return None;
+    }
+    raw_extra(pad.vendor_id()?, pad.product_id()?, code.into_u32())
+}
+
+#[cfg(any(windows, test))]
+fn raw_extra(vendor: u16, product: u16, code: u32) -> Option<Button> {
+    match (vendor, product, code) {
         (0x057e, 0x2069, 20) => Some(Button::C),
         (0x057e, 0x2069, 18) => Some(Button::GR),
         (0x057e, 0x2069, 19) => Some(Button::GL),
-        (0x28de, 0x1205, 12) => Some(Button::R4),
-        (0x28de, 0x1205, 13) => Some(Button::L4),
-        (0x28de, 0x1205, 14) => Some(Button::R5),
-        (0x28de, 0x1205, 15) => Some(Button::L5),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 12) => Some(Button::R4),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 13) => Some(Button::L4),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 14) => Some(Button::R5),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 15) => Some(Button::L5),
         _ => None,
     }
 }
@@ -949,7 +983,7 @@ fn state_of(pad: &gilrs::Gamepad) -> PadState {
     #[cfg(windows)]
     if matches!(
         (pad.vendor_id(), pad.product_id()),
-        (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205))
+        (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205 | 0x1302 | 0x1303))
     ) {
         for (code, data) in pad.state().buttons() {
             if let Some(button) = wgi_extra(pad, code) {
@@ -1082,11 +1116,30 @@ impl PadRouter {
         let pulses = std::mem::take(&mut pads.devices.routed_rumbles);
         let last = std::mem::replace(&mut pads.devices.routed_pad, id);
         if last != id || pads.devices.vibration_off {
+            pads.devices.sdl_motor.stop();
             self.rumbles.stop(|pad| Some(pad) == last);
         }
         let Some(id) = id else {
             return;
         };
+        if let Some(gilrs) = &mut self.gilrs
+            && gilrs
+                .connected_gamepad(id)
+                .is_some_and(|p| rumble::supported(p.vendor_id(), p.product_id()))
+        {
+            if !pads.devices.vibration_off {
+                #[cfg(windows)]
+                pads.devices
+                    .sdl_motor
+                    .resume(&mut self.rumbles, gilrs, Some(id));
+                for (_, pulse) in pulses {
+                    pads.devices
+                        .sdl_motor
+                        .play_mapped(&mut self.rumbles, gilrs, id, pulse);
+                }
+            }
+            return;
+        }
         // With impulse motors disabled, use native grip feedback even for
         // P1: its game queued the pulse here rather than using the open link.
         // Sending a four-channel Windows state with two channels zero produced much weaker
@@ -1188,6 +1241,8 @@ impl PadRouter {
         self.xbox.clear();
         self.rumbles.clear();
         horizon_dualsense::finish(LAST_STOP);
+        #[cfg(target_os = "macos")]
+        steam_sdl::close();
     }
 
     /// Routing ends: P1 gets the reader back, open as it was, and plays on with `owner`.
@@ -1280,7 +1335,7 @@ impl PadRouter {
         let mut events = Vec::new();
         self.peaks.clear();
         self.seen.clear();
-        steam_sdl::pump();
+        steam_sdl::pump(Some(gilrs));
         while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
             let use_gilrs = gilrs_history(gilrs, id);
             if use_gilrs && matches!(event, gilrs::EventType::AxisChanged(..)) {
@@ -1330,6 +1385,7 @@ impl PadRouter {
                     events.push(PadEvent::Gone(id));
                 }
                 gilrs::EventType::Connected => {
+                    steam_sdl::connected(id, &gilrs.gamepad(id));
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     self.xbox.iter().for_each(|(_, _, link, ..)| link.scan());
                     events.push(PadEvent::Back(id));
@@ -1338,6 +1394,14 @@ impl PadRouter {
             }
         }
         for (id, pad) in gilrs.gamepads() {
+            // A same-model hotplug can invalidate the pairing after the SDL
+            // pump. Recheck identity before consuming this frame's history.
+            if !steam_sdl::mapped(id)
+                && (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
+                    || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
+            {
+                let _ = steam_sdl::state_for(gilrs, id, pad.vendor_id(), pad.product_id());
+            }
             if steam_sdl::mapped(id) {
                 let mut peaks = [[0.0; 2]; 2];
                 steam_sdl::replay(
@@ -1421,6 +1485,7 @@ impl Game<'_> {
     /// Controllers are turned off: dropping the pads' outputs frees their triggers (and the
     /// Xbox pad's handle).
     pub(super) fn pad_output_off(&mut self) {
+        self.pad.devices.sdl_motor.stop();
         self.pad.devices.output = None;
         self.pad.devices.drop_xbox_output();
         self.pad.devices.shown = None;
@@ -1449,6 +1514,20 @@ impl Game<'_> {
         self.pad_show();
         self.pad.devices.rumbles.retain_playing(Instant::now());
         self.pad.devices.vibration_off = !self.settings.controller.vibration;
+        if self.pad.devices.vibration_off || !self.pad_has_window() {
+            self.pad.devices.sdl_motor.stop();
+        } else {
+            let source = self.pad.source();
+            let solo = self.pad.feed.is_none() && self.pad.devices.sdl_only;
+            self.pad.devices.sdl_motor.follow(source, solo);
+            #[cfg(windows)]
+            if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
+                self.pad
+                    .devices
+                    .sdl_motor
+                    .resume(&mut self.pad.devices.rumbles, gilrs, source);
+            }
+        }
         if self.pad.devices.vibration_off {
             self.pad.devices.rumbles.stop(|_| true);
         }
@@ -1642,6 +1721,7 @@ impl Game<'_> {
 
     /// Release the pads' outputs (the game is quitting).
     pub(in crate::game) fn pad_close_output(&mut self) {
+        self.pad.devices.sdl_motor.stop();
         self.pad.devices.haptics = None;
         self.pad.devices.output = None;
         self.pad.devices.drop_xbox_output();
@@ -1649,6 +1729,8 @@ impl Game<'_> {
         // Splitscreen's router waits once, for all its players.
         if self.pad.feed.is_none() {
             horizon_dualsense::finish(LAST_STOP);
+            #[cfg(target_os = "macos")]
+            steam_sdl::close();
         }
     }
 
@@ -1675,6 +1757,38 @@ impl Game<'_> {
                 );
             }
         };
+        // A routed guest queues its pulse for PadRouter, which owns its pad.
+        if self.pad.feed.is_none() && self.pad.devices.sdl_only {
+            if self.pad_has_window() && self.pad.devices.sdl_motor.play(None, pulse) {
+                describe("SDL gamepad");
+            } else {
+                describe("SDL output unavailable");
+            }
+            return;
+        }
+        if let (Some(gilrs), Some(id)) = (&self.pad.devices.gilrs, self.pad.devices.active)
+            && gilrs
+                .connected_gamepad(id)
+                .is_some_and(|p| rumble::supported(p.vendor_id(), p.product_id()))
+        {
+            if !self.pad_has_window() {
+                return;
+            }
+            if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
+                let sdl = self.pad.devices.sdl_motor.play_mapped(
+                    &mut self.pad.devices.rumbles,
+                    gilrs,
+                    id,
+                    pulse,
+                );
+                describe(if sdl {
+                    "SDL gamepad"
+                } else {
+                    "same-pad force feedback"
+                });
+            }
+            return;
+        }
         let level = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         if let Some(haptics) = self
             .pad
@@ -1752,6 +1866,27 @@ impl Game<'_> {
 #[cfg(test)]
 mod one_reader_tests {
     use super::*;
+
+    #[test]
+    fn raw_extra_buttons_remain_independent_without_sdl_pairing() {
+        for product in [0x1205, 0x1302, 0x1303] {
+            let mut players = [PadState::default(); 2];
+            for (player, code) in [(0, 12), (1, 13), (0, 14), (1, 15)] {
+                players[player].set(raw_extra(0x28de, product, code).unwrap(), true);
+            }
+            for button in [Button::R4, Button::R5] {
+                assert!(players[0].held(button) && !players[1].held(button));
+            }
+            for button in [Button::L4, Button::L5] {
+                assert!(players[1].held(button) && !players[0].held(button));
+            }
+        }
+        assert_eq!(raw_extra(0x057e, 0x2069, 20), Some(Button::C));
+        assert_eq!(raw_extra(0x057e, 0x2069, 19), Some(Button::GL));
+        assert_eq!(raw_extra(0x057e, 0x2069, 18), Some(Button::GR));
+        assert_eq!(raw_extra(0x057e, 0x2009, 18), None);
+        assert_eq!(raw_extra(0x28de, 0x11ff, 12), None);
+    }
 
     /// Whether a machine can open gilrs at all; a test without it has nothing to check.
     fn reader() -> Option<gilrs::Gilrs> {

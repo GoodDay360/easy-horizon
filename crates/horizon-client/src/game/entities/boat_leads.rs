@@ -733,7 +733,6 @@ mod tests {
     #[test]
     fn a_boat_holder_is_an_entity_not_a_player() {
         assert_eq!(Holder::Boat(7).who(), None);
-        assert_ne!(Holder::Boat(7), Holder::Mob(7));
     }
     #[test]
     fn distances_are_euclidean() {

@@ -2024,16 +2024,28 @@ impl ChatScreen {
                         .client_suggestions_asking(parse, cursor_b, c.registries);
                 if ask {
                     // ClientSuggestionProvider.customSuggestion: the
-                    // suggestions are done when the server answers.
+                    // suggestions are done when the server answers. Until
+                    // then the locally collected completions stay on show
+                    // as the fallback; the reply merges into them.
                     let id = SUGGESTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let truncated = command[..cursor_b].to_owned();
                     self.request = Some((id, truncated.clone()));
+                    self.pending = if list.is_empty() {
+                        None
+                    } else {
+                        Some((range.0, list.clone()))
+                    };
+                    let has_local = self.pending.is_some();
                     self.awaiting = Some(Awaiting {
                         id,
                         truncated,
                         local: list,
                     });
-                    self.pending = None;
+                    if has_local {
+                        // Automatic suggestions come from update_usage_info,
+                        // as in the branch below; Tab asks explicitly.
+                        self.update_usage_info(m, c);
+                    }
                 } else {
                     self.awaiting = None;
                     self.pending = Some((range.0, list));
@@ -2314,6 +2326,11 @@ impl ChatScreen {
     /// `SuggestionsList.useSuggestion`.
     fn use_suggestion(&mut self, m: &Measure, c: &Commands, l: &mut SuggestionList) {
         let s = l.list[l.current].clone();
+        // A local completion can win the race with a server reply. Its
+        // replacement range belongs to the old input, so keep cycling
+        // this list against its original text until the next edit.
+        self.awaiting = None;
+        self.request = None;
         self.keep_suggestions = true;
         let value = s.apply(&l.original);
         self.suggestions = Some(l.clone());
@@ -2335,6 +2352,22 @@ impl ChatScreen {
             text: s.text,
             input: self.input.value.clone(),
         });
+    }
+    /// After the layout's edit shortcuts have been checked, a physical A
+    /// (Q on French AZERTY) must not get a second chance to select all.
+    pub fn key_after_shortcut(
+        &mut self,
+        m: &Measure,
+        c: &Commands,
+        history: &VecDeque<String>,
+        key: winit::keyboard::KeyCode,
+        shift: bool,
+        ctrl: bool,
+    ) -> ChatAction {
+        if key == winit::keyboard::KeyCode::KeyA {
+            return ChatAction::None;
+        }
+        self.key(m, c, history, key, shift, ctrl)
     }
     /// `ChatScreen.keyPressed`.
     pub fn key(

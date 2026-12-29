@@ -222,7 +222,7 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
         record = {"ref": name, "sha": sha, "main": main.sha, "at": dt.datetime.now(dt.timezone.utc).isoformat(
             timespec="seconds"), "event": event, "dry_run": dry_run, "run": os.environ.get("GITHUB_RUN_ID", ""),
             "prs": [{k: e[k] for k in ("number", "head", "title", "author", "asked_by")} for e in kept],
-            "left_out": left_out}
+            "request": os.environ.get("NIGHTLY_REQUEST", ""), "left_out": left_out}
         if not dry_run:
             ns.update_state(lambda st, builds: (st, builds + json.dumps(record) + "\n", f"build {name}"), token)
     chosen = Ref(name, sha, dt.datetime.now(dt.timezone.utc))
@@ -499,11 +499,19 @@ def pick(force: bool) -> None:
     git("fetch", "--quiet", "origin", *refs)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
-    main = green_base(repo, os.environ.get("NIGHTLY_ISSUE", ""))
+    issue = os.environ.get("NIGHTLY_ISSUE", "")
+    main = green_base(repo, issue)
     dry_run = os.environ.get("DRY_RUN") == "true"
     if repo == "horizon-rust/horizon":
         if os.environ.get("NIGHTLY_PRS", "").strip():
-            stop(repo, os.environ.get("NIGHTLY_ISSUE", ""), "a Nightly builds main's commit, the one its SDK is built for, not PR picks")
+            stop(repo, issue, "a Nightly builds main's commit, the one its SDK is built for, not PR picks")
+        # An explicit base bypassed green_main_head. Check its resolved SHA before pushing a build branch
+        # or starting any runners, even on a forced cut or an SDK reuse. Publication checks again.
+        if not dry_run and os.environ.get("NIGHTLY_BASE", "").strip():
+            if not train.passed_on("checks", main.sha):
+                stop(repo, issue, f"the build stopped: checks have not passed on main at {main.sha}.")
+            if not train.parity_gate().passed(main.sha):
+                stop(repo, issue, f"the build stopped: the vanilla harnesses have not passed on main at {main.sha}.")
         return build_set(main, [], [], today, force, dry_run)
     if spec := os.environ.get("NIGHTLY_PRS", "").strip():  # a dry run's own set; the saved one stays
         return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run)

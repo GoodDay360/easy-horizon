@@ -104,7 +104,7 @@ fn fixture(root: &Path) -> [NamedTag; 4] {
     let pos = (TARGET.0 * 16, y, TARGET.1 * 16);
     full.set(0, y, 0, 2);
     full.set_revised_block_entities(vec![(pos, BlockEntity::Chest(vec![None; 27]))], [None]);
-    let extras = Arc::make_mut(full.saved.get_or_insert_with(Default::default));
+    let extras = Arc::make_mut(full.saved.get_or_insert_default());
     extras.block_ticks.push(SavedTick {
         kind: TickTypeId(1),
         pos: BlockPos::new(pos.0, pos.1, pos.2),
@@ -241,6 +241,50 @@ fn round_trip_preserves_full_proto_entities_and_poi() {
 }
 
 #[test]
+fn native_export_writes_the_entity_chunk_and_passenger_in_java_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let entity = tag([
+        ("DataVersion", Tag::Int(DATA_VERSION)),
+        ("Position", Tag::IntArray(vec![ENTITY.0, ENTITY.1])),
+        (
+            "Entities",
+            Tag::List(vec![Tag::compound([
+                ("id", Tag::String("minecraft:pig".into())),
+                ("Rotation", Tag::List(vec![])),
+            ])]),
+        ),
+    ]);
+    let backend = open_native_store(&root.join(STORE_DIR)).unwrap();
+    backend
+        .write("entities", &[(ENTITY, BackendRecord::Tag(&entity))])
+        .unwrap();
+    drop(backend);
+    run(root, Format::Anvil);
+
+    let chunk = RegionFile::open(root.join(ENTITY_FILE))
+        .unwrap()
+        .read(ChunkPos::new(ENTITY.0, ENTITY.1))
+        .unwrap()
+        .unwrap();
+    let bytes = chunk
+        .compression
+        .decode(&chunk.compressed, Limits::saved().max_bytes)
+        .unwrap();
+    let mut expected = b"\x0a\0\0\x0b\0\x08Position\0\0\0\x02".to_vec();
+    expected.extend(ENTITY.0.to_be_bytes());
+    expected.extend(ENTITY.1.to_be_bytes());
+    expected.extend(b"\x03\0\x0bDataVersion");
+    expected.extend(DATA_VERSION.to_be_bytes());
+    expected.extend(
+        b"\x09\0\x08Entities\x0a\0\0\0\x01\
+        \x08\0\x02id\0\x0dminecraft:pig\
+        \x09\0\x08Rotation\0\0\0\0\0\0\0",
+    );
+    assert_eq!(bytes, expected);
+}
+
+#[test]
 fn empty_anvil_export_stays_anvil_even_with_native_default() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -253,6 +297,121 @@ fn empty_anvil_export_stays_anvil_even_with_native_default() {
     assert_eq!(report.verified(), 0);
     assert!(factory()(root, root, SHAPE).unwrap().is_none());
     assert!(root.join("chunks.anvil.backup").join(EMPTY_FILE).is_file());
+}
+
+#[test]
+fn legacy_end_gateway_exits_survive_native_conversion_and_export() {
+    use horizon_client_lib::{
+        chunk::{LevelShape, LevelShapes},
+        containers::EndGateway,
+    };
+
+    super::install_once();
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    save::Level::default().write(world).unwrap();
+    let end = save::dimension_dir(world, "minecraft:the_end");
+    static BLOCKS: OnceLock<BlockRegistry> = OnceLock::new();
+    let registry = BLOCKS.get_or_init(|| {
+        super::test_registry(
+            br#"{"states":[
+        ["minecraft:air",true,false,"",{"id":"minecraft:air"}],
+        ["minecraft:end_gateway",false,false,"",{"id":"minecraft:end_gateway"}]
+    ],"defaults":{"minecraft:air":0,"minecraft:end_gateway":1}}"#,
+        )
+    });
+    let context = convert::WorldContext {
+        registry,
+        biomes: tables().biomes,
+        tables: &save_tables(registry),
+        shapes: &LevelShapes::VANILLA,
+    };
+    let shape = LevelShape::END;
+    let mut chunk = Chunk::with_layout(0, 0, shape.column());
+    for x in 1..=3 {
+        chunk.set(x, 75, 1, 1);
+    }
+    let entity = |exit_portal| {
+        BlockEntity::EndGateway(EndGateway {
+            age: 123,
+            exit_portal,
+            exact_teleport: false,
+        })
+    };
+    chunk.set_revised_block_entities(
+        vec![
+            ((1, 75, 1), entity(None)),
+            ((2, 75, 1), entity(Some([9, 80, 9]))),
+        ],
+        [None; 2],
+    );
+    let encode = |chunk: &Chunk| {
+        save::encode_with(chunk, registry, context.biomes, Some(context.tables), shape)
+    };
+    let original = encode(&chunk);
+    write(&end, PROTO_FILE, (0, 0), &original);
+    // Duplicate keys take the last value. Existing exits win, a missing entity is
+    // created for a gateway, and an entry at a removed gateway is stale.
+    let map = br#"[
+        [[1,75,1],[1,1,1],false], [[1,75,1],[100,80,100],true],
+        [[2,75,1],[101,80,101],true], [[3,75,1],[102,80,102],false],
+        [[4,75,1],[103,80,103],true]
+    ]"#;
+    let legacy = end.join("horizon-end-gateways.json");
+    fs::write(&legacy, map).unwrap();
+    let check = |record: &NamedTag| {
+        let Some(Tag::List(entities)) = record.tag.get("block_entities") else {
+            panic!("missing block entities");
+        };
+        let at = |x| {
+            entities
+                .iter()
+                .find(|e| e.get("x") == Some(&Tag::Int(x)))
+                .unwrap()
+        };
+        assert_eq!(
+            at(1).get("exit_portal"),
+            Some(&Tag::IntArray(vec![100, 80, 100]))
+        );
+        assert_eq!(at(1).get("ExactTeleport"), Some(&Tag::Byte(1)));
+        assert_eq!(at(1).get("Age"), Some(&Tag::Long(123)));
+        assert_eq!(
+            at(2).get("exit_portal"),
+            Some(&Tag::IntArray(vec![9, 80, 9]))
+        );
+        assert_eq!(at(2).get("ExactTeleport"), None);
+        assert_eq!(
+            at(3).get("exit_portal"),
+            Some(&Tag::IntArray(vec![102, 80, 102]))
+        );
+        assert_eq!(entities.len(), 3);
+    };
+    let convert =
+        |into| convert::convert_world(world, into, &context, Options::default(), |_| {}).unwrap();
+    assert_eq!(convert(Format::Native).verified(), 1);
+    {
+        let backend = factory()(world, &end, shape).unwrap().unwrap();
+        let ctx = BackendContext {
+            registry,
+            biomes: context.biomes,
+            tables: Some(context.tables),
+            shape,
+        };
+        let Some(save::BackendChunk::Chunk(chunk)) = backend.load_chunk(0, 0, &ctx).unwrap() else {
+            panic!("expected a full native End chunk");
+        };
+        check(&encode(&chunk));
+    }
+    let backup = end.join("chunks.anvil.backup");
+    assert_eq!(read(&backup, PROTO_FILE, (0, 0)), original);
+    assert_eq!(
+        fs::read(backup.join("horizon-end-gateways.json")).unwrap(),
+        map
+    );
+    assert!(!legacy.exists());
+    assert_eq!(convert(Format::Anvil).verified(), 1);
+    check(&read(&end, PROTO_FILE, (0, 0)));
+    assert!(!legacy.exists());
 }
 
 #[test]

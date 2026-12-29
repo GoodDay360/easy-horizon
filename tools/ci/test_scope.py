@@ -52,6 +52,7 @@ READERS = {
         "Cargo.lock", "crates/horizon-mod-api", "crates/horizon-mod-package/src/sdk/fixture.tar.xz",
         "crates/horizon-mod-package/tests/index", "docs/modding/src/how-to/native-mods.md", "tools/ci/rust-version",
     ],
+    "horizon-agent-session-game": ["packaging/executable_link.rs"],
     # The recorder settings' test reads the documented `[anticheat.recorder]` section.
     "horizon-anticheat": ["docs/anticheat.md"],
     "horizon-client": HORIZON_CLIENT,
@@ -96,6 +97,7 @@ READERS = {
     "horizon-mod-wasm": [*MOD_API_GEN, "crates/horizon-guest-stack/src/guest_stack_constants.rs"],
     "horizon-mod-wasm-wire-loopback": [
         *MOD_API_GEN, "crates/horizon-guest-stack/src/guest_stack_constants.rs", "crates/horizon-mod-wasm/src/prepared.rs",
+        "crates/horizon-mod-wasm/src/published_hooks.rs",
         "crates/horizon-mod-wasm/tests/fixture/src", "crates/horizon-mod-wasm/tests/support",
     ],
     "horizon-official": ["packaging/windows/exe.rs"],

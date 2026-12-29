@@ -1436,9 +1436,10 @@ impl SubtitleOverlay {
                 s.purge_old_instances(3000.0 * frame.multiplier, now);
             }
             if s.audible_from(position) && !s.played.is_empty() {
-                let text_width = width_of(&Text::translate(&s.key, &[]));
+                let text_value = Text::translate(&s.key, &[]);
+                let text_width = width_of(&text_value);
                 width = width.max(text_width);
-                audible.push((i, text_width));
+                audible.push((i, text_width, text_value));
             }
         }
         if audible.is_empty() {
@@ -1447,9 +1448,8 @@ impl SubtitleOverlay {
         let w = |s: &str| font.width(s) as i32;
         width += w("<") + w(" ") + w(">") + w(" ");
         let mut row = 0;
-        for (i, text_width) in audible {
+        for (i, text_width, text_value) in audible {
             let s = &self.subtitles[i];
-            let text_value = Text::translate(&s.key, &[]);
             let Some(closest) = s.best_candidate(position) else {
                 continue;
             };
@@ -1533,7 +1533,7 @@ mod subtitle_tests;
 #[cfg(test)]
 mod text_position_tests {
     use super::*;
-    use crate::{font::Font, hud::Rect};
+    use crate::hud::Rect;
     use std::collections::HashMap;
 
     /// The missing-glyph metrics let these tests run without game assets.
@@ -1553,6 +1553,39 @@ mod text_position_tests {
                 h: 1,
             },
         )
+    }
+
+    #[test]
+    fn a_live_subtitle_is_translated_and_recentred_when_the_language_changes() {
+        let font = font();
+        let mut overlay = SubtitleOverlay::default();
+        let frame = SubtitleFrame {
+            show: true,
+            position: [0.0; 3],
+            forward: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            multiplier: 1.0,
+            background: 0,
+            width: 320,
+            height: 240,
+        };
+        let key = "subtitles.block.chest.open";
+        overlay.on_play(Some(key), frame.forward, 16.0, false, 0);
+        for (code, caption) in [("en_us", "Chest opens"), ("fr_fr", "Ouverture du coffre")] {
+            let language = crate::lang::Language::of(code, [(key.into(), caption.into())]);
+            let (draws, _) = crate::lang::scoped(language, || overlay.extract(&frame, &font, 1));
+            let captions: Vec<_> = draws
+                .iter()
+                .filter_map(|draw| match draw {
+                    GuiDraw::Text { text, x, .. } => Some((text.plain(), *x)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                captions,
+                [(caption.to_owned(), -(font.width(caption) as i32) / 2)]
+            );
+        }
     }
 
     fn held() -> HeldName {
@@ -1644,11 +1677,7 @@ mod text_position_tests {
         });
         assert_eq!(translate, Some((240 - 68) as f32));
         // The text is drawn four pixels below that origin, as vanilla's is.
-        let relative = draws.iter().find_map(|d| match d {
-            GuiDraw::Text { y, .. } => Some(*y),
-            _ => None,
-        });
-        assert_eq!(relative, Some(-4));
+        assert_eq!(text_top(&draws), Some(-4));
     }
 
     /// Vanilla's title times are Java `int`s, so a sum past `i32::MAX`

@@ -74,6 +74,8 @@ Install a game program you have, such as a horizon-client built on your fork's A
 The program must match this computer's executable format and carry the exact `horizon-game-executable;`
 identity signature embedded by ordinary and launcher-generated games. It carries no mod API level or build id,
 and is not a signature of authenticity. Unmarked programs are refused.
+Linux imports must be 64-bit little-endian ELF builds for the launcher's architecture (x86_64 or aarch64);
+optional emulation of a different architecture is not detected.
 
 MCP: none: the player's switch.
 
@@ -151,12 +153,12 @@ Native mods (docs/modding/src/how-to/native-mods.md): compile flat Rust mod proj
 - `--catalog`
 - `--catalog-output`: Copy discovery catalogs into this caller-owned empty directory
 - `FOLDER`: A mod folder (horizon-mod.toml with [native], Cargo.toml and src/), or a folder of them (default: the native mods installed and turned on in the instance). Server exports also read wasm internals declarations from .hmod packages directly in this folder
-- `--server-output`: Export mode: build a standalone dedicated-server engine into this folder instead of an instance's build. Needs a mod FOLDER; no instance is read or changed, and no launcher config is written
+- `--server-output`: Export a standalone dedicated server from FOLDER. Approval stays with the launcher and does not travel with the export
 - `--allow-jar-downloads`: Allow exact-hash jar downloads into the local cache for the server export; jar bytes are never included in the exported folder
 - `--instance`: The instance whose installed native mods to build, and which then plays the build (default: the selected one)
 - `--version`: The installed version whose game files the build reuses, and whose commit it builds on when no mod pins one (default: the one the instance plays, so a rebuild stays on its Horizon)
 - `--update`: Move to the newest installed release or Nightly instead of the Horizon the instance plays (rebuilds the mods for that pinned SDK)
-- `--trust-native-code`: Allow native code for this install (remembered; revoke in Settings, Storage)
+- `--trust-native-code`: Approve this group of sources and resolved dependencies until they change. Revoke in Settings > Storage
 - `--profile` (optimized): Native mods use the pinned SDK's optimized compilation settings. The game is never rebuilt by a mod build
 - `--back-up-worlds`: When a mod this build can't use was saved into the instance's worlds, back those worlds up (into the game folder's backups/) and build without it. Without this the build stops and names the worlds, leaving the instance as it is
 - `--timings`: Write Cargo's HTML build timing report and print its retained path (registry builds)
@@ -210,19 +212,9 @@ Renew an account's session now, even when its access token is still fresh.
 
 MCP: `account_refresh`.
 
-## `horizon-launcher account session`
-
-Renew an account's session for a game already running: prints the read-once session file it hands over (`--json`: {"session_file"} or {"authentication"} when it can't).
-
-    horizon-launcher account session <WHO>
-
-- `WHO`
-
-MCP: none: the game's own session handoff.
-
 ## `horizon-launcher account sign-out`
 
-Sign out: the account's tokens leave the keychain (and the secrets file, where it kept them).
+Sign out and remove this account's tokens from the launcher's secrets file on macOS or its credential store on other systems.
 
     horizon-launcher account sign-out <WHO>
 

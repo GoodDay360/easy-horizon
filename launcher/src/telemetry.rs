@@ -62,9 +62,10 @@ pub fn ping_only_if_allowed(cmd: &mut std::process::Command, allowed: bool) {
     }
 }
 
-/// How many play Horizon now (exact), if the server says.
+/// How many play Horizon now (exact), if the server says. Only reads the number: it sends
+/// nothing about the player, so no switch covers it.
 pub fn playing_now() -> Option<u64> {
-    let endpoint = horizon_telemetry::endpoint()?;
+    let endpoint = horizon_telemetry::count_endpoint()?;
     horizon_telemetry::live::fetch(&endpoint)
         .ok()
         .map(|count| count.playing)
@@ -515,13 +516,6 @@ const ADDRESS_LINES: [(&str, &str); 10] = [
     ("older_server ping for ", " returned"),
 ];
 
-/// The older-server ping lines name the address too: harvested like
-/// [`ADDRESS_LINES`], though the lines themselves are hidden by the term.
-const PING_LINES: [(&str, &str); 2] = [
-    ("older_server ping failed for ", ": "),
-    ("older_server ping for ", " returned"),
-];
-
 /// `text` with the server addresses of [`ADDRESS_LINES`] replaced; the lines stay.
 fn hide_server_addresses(text: &str) -> String {
     let mut out = text.to_owned();
@@ -559,6 +553,10 @@ pub fn scrub_crash_report_for_home(text: &str, game_home: &Path) -> String {
     scrub_crash_report_with(text, &scrubber_for_home(game_home))
 }
 
+fn non_chat_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|line| !line.contains("[CHAT]"))
+}
+
 fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     // Chat goes the way bug-report logs drop it: the tail is recent lines
     // verbatim, other players' chat included, and a clipboard copy is for
@@ -571,7 +569,7 @@ fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     // tail is then scrubbed as a bug report log is, hosts it names
     // included.
     let mut scrubber = scrubber.clone();
-    for line in text.lines().filter(|l| !l.contains("[CHAT]")) {
+    for line in non_chat_lines(text) {
         if let Some(value) = line.trim_start().strip_prefix("Server: ") {
             let host = bare_host(value.trim());
             if !host.is_empty() {
@@ -581,7 +579,7 @@ fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     }
     let mut masked = String::with_capacity(text.len());
     let mut first = true;
-    for line in text.lines().filter(|l| !l.contains("[CHAT]")) {
+    for line in non_chat_lines(text) {
         if !first {
             masked.push('\n');
         }
@@ -609,13 +607,9 @@ pub fn report_log(text: &str, scrubber: &Scrubber) -> String {
 /// out of the kept tail while a later kick repeating it stays, so the report
 /// body is harvested against a wider tail than the one it keeps.
 fn report_log_harvesting(text: &str, harvest_from: &str, scrubber: &Scrubber) -> String {
-    let kept: Vec<&str> = text.lines().filter(|l| !l.contains("[CHAT]")).collect();
-    let joined = kept.join("\n");
-    let harvest: Vec<&str> = harvest_from
-        .lines()
-        .filter(|l| !l.contains("[CHAT]"))
-        .collect();
-    let harvest = harvest.join("\n");
+    let filtered = |log: &str| non_chat_lines(log).collect::<Vec<_>>().join("\n");
+    let joined = filtered(text);
+    let harvest = filtered(harvest_from);
     named_hosts_scrubber(&harvest, scrubber).scrub(&hide_server_addresses(&joined))
 }
 
@@ -660,21 +654,6 @@ fn named_hosts_scrubber(text: &str, scrubber: &Scrubber) -> Scrubber {
         if after.is_empty() {
             continue;
         }
-        let mut from = 0;
-        while let Some(at) = text[from..].find(before) {
-            let start = from + at + before.len();
-            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
-            let end = text[start..line_end]
-                .find(after)
-                .map_or(line_end, |i| start + i);
-            let host = bare_host(text[start..end].trim());
-            if !host.is_empty() {
-                scrubber = with_host(scrubber, host);
-            }
-            from = end;
-        }
-    }
-    for (before, after) in PING_LINES {
         let mut from = 0;
         while let Some(at) = text[from..].find(before) {
             let start = from + at + before.len();

@@ -5,18 +5,24 @@ Create a project, edit its JSON files, then build and run it.
 
 ## Create and package your mod
 
+[Install the mod tool](../tutorials/01-setup.md#1-install-the-tool), then create a project with one
+block, its model, loot and recipe. The mod id uses an underscore in place of the folder name's hyphen.
+
 ```sh
-cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-cargo horizon-mod new my-mod        # a content mod: manifest, one block with its model, loot and recipe
+cargo horizon-mod new my-mod
 cd my-mod
-cargo horizon-mod run               # build my-mod.hmod, then start the game with it turned on
-cargo horizon-mod build             # only build: target/horizon-mod/my_mod.hmod
-cargo horizon-mod check target/horizon-mod/my_mod.hmod   # the registry's checks; --json for JSON
+cargo horizon-mod build
+cargo horizon-mod check target/horizon-mod/my_mod.hmod
 ```
+
+To [play in a launcher instance](../start/first-content-mod.md#4-play-it), use `my_mod.hmod` and
+`mod.my_mod:true` for this example. If you have `horizon-client` on your `PATH` and prepared game
+resources, you can also use `cargo horizon-mod run`.
 
 - `new <path> [--name "Name"]` writes the content template. `--template native` writes
   a flat native mod instead, and `--template wasm` a wasm one: `horizon-mod.toml`, root `Cargo.toml`
-  and `src/lib.rs`, and empty `assets/` and `data/` directories. The mod is pinned to the build of the current
+  and `src/lib.rs`, the greeting in `assets/<id>/lang/en_us.json` and an empty `data/` directory.
+  The mod is pinned to the build of the current
   Nightly (players have it), or to `--horizon`'s: `nightly-<YYYY-MM-DD>`, or a commit sha (7 hex digits are enough when
   they name one build). A native mod pins it in `[native] horizon`, a wasm mod in `Cargo.toml`'s
   `[package.metadata.horizon] sdk`. `Cargo.toml` names the API by path,
@@ -29,12 +35,13 @@ cargo horizon-mod check target/horizon-mod/my_mod.hmod   # the registry's checks
   `HORIZON_SDK_BASE` (a URL or a folder), only for an offline copy or your own mirror, reads the releases from there
   instead. When that Nightly has no SDK, `new` says so and asks for `--horizon`. `update` repins a native mod the same way
   ([the SDK in a mod project](../reference/sdk/03-in-a-project.md)). Its root `impl Hooks` uses
-  `#[mod_api::horizon_mod]`. Compile it with `horizon-launcher native-build <path> --trust-native-code`
-  ([writing hooks](../start/writing-hooks.md)). Any other `--template` is refused.
+  `#[mod_api::horizon_mod]` ([writing hooks](../start/writing-hooks.md)). Any other `--template` is refused.
 - `build` removes any earlier `target/horizon-mod/<id>.hmod`, checks the project, and packs it into
   `target/horizon-mod/<id>.hmod`: `horizon-mod.toml`, `assets/`, `data/`, optional `icon.png` and, for code,
-  the root Cargo project. Without `--wasm`, it does not compile code. Native code requires both `Cargo.toml`
-  and `[native]`; inconsistent declarations and a manifest without capability `registries` are refused.
+  the root Cargo project. For a [native mod](../start/first-mod.md#3-build-and-play), `build` then compiles a
+  local library against the pinned SDK. For [WebAssembly](../start/first-wasm-mod.md), use `build --wasm`
+  to compile before packing. Native code requires both `Cargo.toml` and `[native]`. The tool rejects
+  inconsistent declarations and manifests without the `registries` capability.
 - `check` (run in a project folder) and `build` also run offline reference checks on the mod's own namespaces:
   missing textures or model parents in `models/`, missing models in `blockstates/` or `items/`, undeclared
   mod ids in `recipe/` or `loot_table/`, undeclared ids in `tags/{block,item,fluid,entity_type}/` and missing
@@ -43,11 +50,11 @@ cargo horizon-mod check target/horizon-mod/my_mod.hmod   # the registry's checks
   `en_us.json` names, item definitions, and registry content declared with `side = "client"` are reported as
   warnings. Own-id checks are skipped for code mods (which can declare ids in code), and file-existence checks
   are skipped when `[[jar]]` layers are declared.
-- `run` builds, then starts `horizon-client` (on `PATH`, or `--game PATH`, or `HORIZON_CLIENT`) with
+- For content mods, `run` builds, then starts `horizon-client` (on `PATH`, or `--game PATH`, or `HORIZON_CLIENT`) with
   `--dev-mod target/horizon-mod/<id>.hmod`, always on. Arguments after `--` go to the game. The game reads content once
   at start, so rebuild and run again after an edit.
 - `check <file>` runs what the registry runs: the file's size and SHA-256, its manifest and content, and a signature
-  with `--key <public key> --signature <file>.minisig`. It reads `.hmod`, `.hpack`, resource pack `.zip`
+  with `--key <public key> --signature <file>.minisig`. Use `--json` for JSON output. It reads `.hmod`, `.hpack`, resource pack `.zip`
   and `.hshader` files.
 - `registry build|review|check|list|release|page` is the registry repository's CI ([the registry index](../reference/registry-index.md)).
 - `use-jar <path> [--take <prefix>]...` records an original Java jar as an external asset/data source (staging its
@@ -192,9 +199,28 @@ takes `tick_delay` (1 or more, default 5), `drop_off` (1 to 7, default 1), `slop
 `source_conversion` (default false) and `bucket` (default true). The fluid is in no vanilla fluid tag, so entities don't
 swim in it or get pushed by it. In the world it draws its `sprite`, a block atlas texture such as `mymod:block/oil`, times
 its `tint`; with neither it looks like water, and a `tint` alone colours water's textures. A client mod's
-`register_fluid_models` hook collects `mod_api::FluidModel` values with separate flowing and overlay sprites.
+`register_fluid_models` hook collects `mod_api::FluidModel` values with separate flowing and overlay sprites and a
+`tint` (`0xRRGGBB`) that replaces the look's.
 It is collected again before each resource bake, so a resource reload can change model identifiers as well as textures. Far terrain (LOD) omits mod fluids. LAN and dedicated server players play with them when they run the same mods: a client whose mods add different
 content is refused when it joins, with the reason.
+
+A model may also name `minecraft:water` or `minecraft:lava` to restyle vanilla's fluid: `still`, `flowing`,
+`overlay` and `tint`, each absent one staying vanilla's. Replaced lava is see-through when a sprite it uses has
+translucent pixels, so this draws lava as red water that you can see into:
+
+```rust
+fn register_fluid_models(&self, _: &RegistrationContext, event: &mut RegisterFluidModelsEvent<'_>) {
+    let mut lava = mod_api::FluidModel::default();
+    lava.fluid = "minecraft:lava".into();
+    lava.still = Some("minecraft:block/water_still".into());
+    lava.flowing = Some("minecraft:block/water_flow".into());
+    lava.tint = Some(0xE0_5010);
+    event.models.push(lava);
+}
+```
+
+Only the near terrain and fluid items change. Flow, damage, fire, light, the fog and screen overlay inside the fluid,
+particles, cauldrons and far terrain (LOD) stay vanilla's.
 
 Every Horizon server checks loaded mods in the configuration phase (`horizon_protocol::mod_list`, channel
 `horizon:mod_list`), including when its own list is empty. Only the ids and versions of `side = "both"` mods cross

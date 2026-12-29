@@ -447,6 +447,7 @@ fn connect_to_play(game: &mut super::super::Game<'_>) -> horizon_protocol::conne
         .unwrap();
     server.recv().unwrap(); // Login acknowledged.
     server.recv().unwrap(); // Brand.
+    server.recv().unwrap(); // Mod list.
     server.recv().unwrap(); // Client information.
     server
         .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())

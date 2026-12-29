@@ -112,6 +112,14 @@ impl Launcher {
                 ))
                 // A version deleted while the window was open leaves none selected: why, here too.
                 .children(self.prepare_notice(cx))
+                // A failed Steam launch can open Home before any version is installed.
+                .children(self.client_error.clone().map(|message| {
+                    if t.glass {
+                        crate::glass_home::play_notice(message, &t)
+                    } else {
+                        notice(message, &t)
+                    }
+                }))
                 .child(middle)
                 .children(memory);
         };
@@ -511,7 +519,7 @@ impl Launcher {
     fn api_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         use backend::api_fallback::{self, Notice};
         let t = self.theme;
-        if self.client.is_some() || self.starting_client.is_some() {
+        if self.game_running() || self.starting_client.is_some() {
             return None;
         }
         let instance = self.selected_instance();
@@ -639,6 +647,41 @@ impl Launcher {
     pub(crate) fn crash_notice(&self, crash: Crash, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let mut actions = div().flex().flex_wrap().gap(px(8.)).mt(px(8.));
+        let retry = crash
+            .recovery
+            .as_ref()
+            .zip(self.selected_instance())
+            .filter(|(r, i)| r.applies(i));
+        if let Some((retry, instance)) = retry {
+            let action = |id, label, previous| {
+                let retry = retry.clone();
+                button(id, label, Kind::Secondary, &t)
+                    .bg(t.plate)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.retry_start(retry.clone(), previous) {
+                            this.client_error =
+                                Some(horizon_launcher::held_update::changed().into());
+                        }
+                        cx.notify();
+                    }))
+            };
+            let label = if retry.automatic() {
+                tr("Retry without the refused mod")
+            } else {
+                tr("Start without the tried mods")
+            };
+            actions = actions.child(action("crash-retry", label.to_owned(), false));
+            if let Some(old) = retry
+                .previous(instance)
+                .filter(|tag| self.installed.contains(tag))
+            {
+                actions = actions.child(action(
+                    "crash-previous",
+                    trf("Go back to {build}", &[("build", &old)]),
+                    true,
+                ));
+            }
+        }
         // The game refused its prepared resources: the fix is one press, never a command.
         if let Some((tag, instance)) = crash.prepare.clone() {
             actions = actions.child(
@@ -654,6 +697,7 @@ impl Launcher {
                 ),
             );
         }
+        let logs = crash.home.join("logs");
         if let Some(report) = crash.report.clone() {
             let open = report.clone();
             let home = crash.home;
@@ -693,8 +737,8 @@ impl Launcher {
         actions = actions.child(
             button("crash-logs", "Open logs folder", Kind::Secondary, &t)
                 .bg(t.plate)
-                .on_click(|_, _, cx| {
-                    let dir = backend::logs_dir();
+                .on_click(move |_, _, cx| {
+                    let dir = logs.clone();
                     let _ = std::fs::create_dir_all(&dir);
                     crate::glass_toast::open(cx, &dir);
                 }),
@@ -731,6 +775,9 @@ impl Launcher {
                     .text_color(t.ink)
                     .child(tr("Horizon crashed")),
             );
+        if let Some((retry, _)) = retry.filter(|(r, _)| !r.automatic()) {
+            body = body.child(div().text_color(t.warn).child(retry.summary()));
+        }
         if !crash.summary.is_empty() {
             body = body.child(div().text_color(t.ink_soft).child(crash.summary));
         }

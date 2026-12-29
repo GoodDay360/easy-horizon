@@ -39,6 +39,16 @@ pub(super) fn chat_tree(
         None => horizon_client::command::vanilla::game_dispatcher(),
     }
 }
+pub(super) fn chat_commands<'a>(
+    remote: &'a Option<super::remote::Remote>,
+    registries: &'a Registries,
+) -> Commands<'a> {
+    Commands {
+        dispatcher: chat_tree(remote),
+        registries,
+    }
+}
+
 /// `SharedSuggestionProvider.suggest` of `TagCommand.getTags`: the tags
 /// `SharedSuggestionProvider.matchesSubStr` matches the word at `start`.
 pub(in crate::game) fn tag_suggestions(
@@ -947,6 +957,22 @@ impl Game<'_> {
                 break;
             }
         }
+        // The features the open world can place, its data packs' and mods' among them. Like
+        // vanilla's worldgen registries they change with the world, not with `/reload`.
+        if self.remote.is_none()
+            && let Some(features) = self.res.behaviours().live_features()
+        {
+            let registries = &mut self.ui.registries.by_registry;
+            for registry in [
+                "minecraft:worldgen/feature",
+                "minecraft:worldgen/placed_feature",
+            ] {
+                if let Some(ids) = features.registry_ids(registry) {
+                    registries.entry(registry.to_owned()).or_default().ids =
+                        ids.iter().cloned().collect();
+                }
+            }
+        }
         // After the export: its damage type entry brings vanilla's tags, which the ids join.
         self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
@@ -964,6 +990,29 @@ impl Game<'_> {
             reg.entity_types.sort_unstable();
             reg.entity_types.dedup();
             keyed.ids.clone_from(&reg.entity_types);
+        }
+        // Mod-declared attributes (`Registrar::declare_attribute`) join both the
+        // flat list and the exported `minecraft:attribute` registry so `/attribute`
+        // accepts and completes them.
+        let mut mod_attributes: Vec<String> = self
+            .motion
+            .attributes
+            .attributes()
+            .map(|(_, attr)| attr.name.clone())
+            .filter(|id| !id.starts_with("minecraft:"))
+            .collect();
+        if !mod_attributes.is_empty() {
+            mod_attributes.sort_unstable();
+            mod_attributes.dedup();
+            let keyed = reg
+                .by_registry
+                .entry("minecraft:attribute".into())
+                .or_default();
+            reg.attributes.extend(keyed.ids.iter().cloned());
+            reg.attributes.extend(mod_attributes);
+            reg.attributes.sort_unstable();
+            reg.attributes.dedup();
+            keyed.ids.clone_from(&reg.attributes);
         }
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.
@@ -1155,10 +1204,7 @@ impl Game<'_> {
             .map_or([1280, 720], |r| [r.config.width, r.config.height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         let mut screen = ChatScreen::new(
             &m,
             &c,
@@ -1472,10 +1518,7 @@ impl Game<'_> {
     pub(super) fn chat_key(&mut self, event: &KeyEvent) {
         if let Some(shortcut) = self.edit_shortcut(event) {
             let m = Measure(&self.gui.atlas.font);
-            let c = Commands {
-                dispatcher: chat_tree(&self.remote),
-                registries: &self.ui.registries,
-            };
+            let c = chat_commands(&self.remote, &self.ui.registries);
             if let Some(screen) = self.ui.chat_screen.as_mut() {
                 screen.shortcut(&m, &c, shortcut, &mut self.clipboard);
             }
@@ -1484,10 +1527,11 @@ impl Game<'_> {
         let PhysicalKey::Code(key) = event.physical_key else {
             return;
         };
-        self.chat_key_code(key, event.text.as_deref());
+        self.chat_key_code(key, Some(event));
     }
-    /// A key (and the text it typed) while the chat screen is open.
-    pub(super) fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) {
+    /// Window events have already gone through `edit_shortcut`. Injected keys
+    /// (e.g. the control socket) have only a key code and still need Ctrl+A.
+    pub(super) fn chat_key_code(&mut self, key: KeyCode, event: Option<&KeyEvent>) {
         // Tab shows the list with what mods add to the text so far.
         self.ask_chat_suggestions();
         // The live modifiers, not `self.keys`: every ModifiersChanged runs
@@ -1527,11 +1571,13 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
+        let c = chat_commands(&self.remote, &self.ui.registries);
+        let handle_key = if event.is_some() {
+            ChatScreen::key_after_shortcut
+        } else {
+            ChatScreen::key
         };
-        match screen.key(&m, &c, &self.ui.chat.recent, key, shift, ctrl) {
+        match handle_key(&mut screen, &m, &c, &self.ui.chat.recent, key, shift, ctrl) {
             ChatAction::Close => {
                 // Escape: the box still holds its text, which close_chat keeps as the draft
                 // (a search's query gives way to the text it put aside: keep_chat_draft).
@@ -1543,7 +1589,7 @@ impl Game<'_> {
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
-                if let Some(text) = typed_text
+                if let Some(text) = event.and_then(|e| e.text.as_deref())
                     && self.types_text()
                 {
                     screen.type_text(&m, &c, text);
@@ -1599,10 +1645,7 @@ impl Game<'_> {
         list: Vec<(String, Option<String>)>,
     ) {
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.server_suggestions(&m, &c, id, range, list);
         }
@@ -1610,10 +1653,7 @@ impl Game<'_> {
     /// Text typed into the chat box (control socket `chat`).
     pub(super) fn chat_type(&mut self, text: &str) {
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.type_text(&m, &c, text);
         }
@@ -1639,6 +1679,7 @@ impl Game<'_> {
         // unless a client mod owns the command.
         if self.remote.is_some() {
             if let Some(command) = message.strip_prefix('/')
+                && !self.agent.mods_passed
                 && self.client_mod_command(command)
             {
                 return;
@@ -1710,10 +1751,7 @@ impl Game<'_> {
             .height
         });
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if self.ui.in_bed_chat && self.sleeping.is_some() {
             let width = self.renderer.as_ref().map_or(1280.0, |r| {
                 HudBatch::new(
@@ -1944,10 +1982,7 @@ impl Game<'_> {
         };
         self.pvp.chat_search = !self.pvp.chat_search;
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.suggest_command(&m, &c, &next);
         }
@@ -2185,7 +2220,7 @@ impl Game<'_> {
             .and_then(horizon_client::item_data::stack_from_hover)
             .filter(|s| self.items().get(&s.item).is_some())
         {
-            self.draw_stack_tooltip(batch, &stack, at.0, at.1);
+            self.draw_unsplit_stack_tooltip(batch, &stack, at.0, at.1);
         } else if let Some(entity) = style
             .hover_entity
             .as_deref()
@@ -2293,6 +2328,14 @@ impl Game<'_> {
             self.world.end_clock,
             &self.ui.command_clocks,
         )
+    }
+    /// Every clock this world has met with its total, for a loot roll's `time_check`.
+    pub(in crate::game) fn loot_clocks(&self) -> Vec<(String, i64)> {
+        [self.active_clock(), "minecraft:the_end"]
+            .into_iter()
+            .chain(self.ui.command_clocks.keys().map(String::as_str))
+            .map(|clock| (clock.to_owned(), self.command_clock_time(clock)))
+            .collect()
     }
     /// The named clock's total the sky samples a timeline on: a remote
     /// client's `ClientClockManager` total, else the integrated server's.
@@ -2685,6 +2728,9 @@ impl Game<'_> {
         &mut self,
         mut pending: horizon_client::gfx::PendingScreenshot,
     ) -> Option<std::result::Result<[u32; 2], String>> {
+        if self.options.agent_session.is_some() {
+            pending.no_replace = true;
+        }
         if !self.ui.screenshot_messages.contains(&pending.path) {
             if !pending.background {
                 return Some(pending.save().map_err(|e| e.to_string()));

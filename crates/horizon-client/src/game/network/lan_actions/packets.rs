@@ -350,6 +350,11 @@ impl Game<'_> {
                         });
                         StartDig::Accepted
                     });
+                    if matches!(start, Some(StartDig::Creative))
+                        && let Some(host) = self.lan.as_mut()
+                    {
+                        host.hub.anticheat_dig_broke_at_once(conn, pos);
+                    }
                     if matches!(start, Some(StartDig::Accepted | StartDig::Air)) {
                         let Some(host) = self.lan.as_mut() else {
                             return;
@@ -368,6 +373,9 @@ impl Game<'_> {
                     // only for a dig that takes more than one hit: a creative START
                     // and an instant one leave no block behind for a later STOP.
                     if matches!(start, Some(StartDig::Accepted)) {
+                        if let Some(host) = self.lan.as_mut() {
+                            host.hub.anticheat_dig_start(conn, pos);
+                        }
                         let one_hit = self
                             .as_guest(conn, |g| {
                                 let per_tick = g.destroy_progress(pos);
@@ -385,6 +393,8 @@ impl Game<'_> {
                         }
                         if !one_hit {
                             self.guest_dig_feedback(conn);
+                        } else if let Some(host) = self.lan.as_mut() {
+                            host.hub.anticheat_dig_broke_at_once(conn, pos);
                         }
                     }
                 }
@@ -717,7 +727,7 @@ impl Game<'_> {
                     (g.uuid, g.name.clone())
                 };
                 self.as_guest(conn, |g| {
-                    g.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                    g.swing_hand(Hand::Main, g.attack_animation());
                     g.reset_attack_strength();
                 });
                 self.native_player_attack_cooldown_reset(player, &name);
@@ -734,12 +744,24 @@ impl Game<'_> {
                     .update(gi, |g| g.use_on_waiting = g.use_on_waits.pop_front());
                 let hit = Hit::from_use_item_on(&p);
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
+                let blocks_placed = self.blocks_placed;
                 // An item put in a decorated pot: the ledger sees the hand and the pot.
                 let observation = self.provenance_pot_before(conn, hit.pos);
                 let using = self.guest_using(conn);
                 let _ = self.guest_use_item_on(conn, gi, hit, hand);
                 // A use this packet started (food that plants, a brush), for the prediction.
                 self.guest_block_use_judged(conn, p.sequence, hand, using);
+                // A placement alone: a lever or a door the use turned changes a block too.
+                if self.blocks_placed != blocks_placed {
+                    let ac_events = self
+                        .lan
+                        .as_mut()
+                        .map(|host| host.hub.anticheat_block_place(conn))
+                        .unwrap_or_default();
+                    for ev in ac_events {
+                        self.lan_log_event(ev);
+                    }
+                }
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.guests.update(gi, |g| g.use_on_waiting = None);
                 }
@@ -789,8 +811,11 @@ impl Game<'_> {
                 // What the use slows, for the prediction's replay of the tick it came in.
                 self.guest_use_judged(conn, p.sequence);
             }
+            // ServerGamePacketListenerImpl.handleAttack swings no arm: the client's Punch follows.
             S::Attack(p) => {
+                let prior = self.click_animations.take();
                 let _ = self.guest_attack(conn, gi, p.id);
+                self.click_animations = prior;
             }
             S::Interact(p) => {
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
@@ -1005,6 +1030,12 @@ impl Game<'_> {
                 }
                 if self.quarantine_click(conn, gi, &p) {
                     return;
+                }
+                if let Some(host) = self.lan.as_mut() {
+                    let ac_events = host.hub.anticheat_container_click(conn, &p);
+                    for ev in ac_events {
+                        self.lan_log_event(ev);
+                    }
                 }
                 if self.lan_mod_quick_move(conn, &p)
                     || self.lan_merchant_click(conn, &p)

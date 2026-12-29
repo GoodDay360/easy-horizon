@@ -18,12 +18,15 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
 };
 
+/// The names a server can make the social screen remember.
+const MOST_SOCIAL_NAMES: usize = 16_384;
+
 /// `PlayerSocialManager.hiddenPlayers` and the screen's state.
 pub(super) struct Social {
     pub hidden: HashSet<u128>,
     /// `discoveredNamesToUUID`, the other way: the names of the players seen, so a hidden player
     /// who left is still listed by name.
-    names: HashMap<u128, String>,
+    pub names: HashMap<u128, String>,
     /// `PlayerSocialManager.discoveredNamesToUUID`: every player name the tab list has carried,
     /// kept after they leave, so `guessChatUUID` can match a `<Name>` system line.
     discovered: HashMap<String, u128>,
@@ -76,7 +79,12 @@ impl Game<'_> {
     /// `PlayerSocialManager.addPlayer`: the name a new player-list entry carries joins
     /// `discoveredNamesToUUID`, and stays after the entry is removed.
     pub(super) fn social_add_player(&mut self, id: u128, name: &str) {
-        self.social.discovered.insert(name.to_owned(), id);
+        // Names a server made up and took away again stay here, so their number has an end.
+        if self.social.discovered.len() < MOST_SOCIAL_NAMES
+            || self.social.discovered.contains_key(name)
+        {
+            self.social.discovered.insert(name.to_owned(), id);
+        }
     }
     /// `ChatListener.guessChatUUID`: the plain text between the first `<` and the next `>`,
     /// looked up in `discoveredNamesToUUID`; 0 is `Util.NIL_UUID`.
@@ -89,10 +97,17 @@ impl Game<'_> {
         let Some(close) = after.find('>') else {
             return 0;
         };
+        let name = &after[..close];
+        let listed = || {
+            // A player still listed when `discovered` had no room for the name.
+            let players = &self.remote.as_ref()?.tab_players;
+            players.values().find(|p| p.name == name).map(|p| p.uuid)
+        };
         self.social
             .discovered
-            .get(&after[..close])
+            .get(name)
             .copied()
+            .or_else(listed)
             .unwrap_or(0)
     }
     /// `ChatListener.handleSystemMessage`'s first check: with Hide Matched Names on (its
@@ -156,10 +171,16 @@ impl Game<'_> {
         }
     }
     /// The page's rows, sorted and filtered as `SocialInteractionsPlayerList` does.
-    fn social_view(&mut self) -> SocialView {
+    pub(super) fn social_view(&mut self) -> SocialView {
         let (players, me) = self.social_players();
         for p in &players {
-            self.social.names.insert(p.uuid, p.name.clone());
+            // Kept after a player leaves, for the hidden ones: their number has an end.
+            if self.social.names.len() < MOST_SOCIAL_NAMES
+                || self.social.names.contains_key(&p.uuid)
+                || self.social.hidden.contains(&p.uuid)
+            {
+                self.social.names.insert(p.uuid, p.name.clone());
+            }
         }
         let hidden = self.social.hidden.clone();
         let search = self.social.search.value.to_lowercase();
@@ -342,14 +363,8 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod quirk_tests {
-    use super::Game;
-    use std::sync::Arc;
+    use crate::game::editbox_quirk_tests::{hold_edit_modifier, test_game};
     use winit::keyboard::KeyCode;
-
-    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
-        std::env::var_os("HORIZON_TEST_RESOURCES")?;
-        Some(crate::game::game_tests::tests::server_game(resources))
-    }
 
     /// `EditBox.keyPressed` word-steps on `hasControlDownWithQuirk`, so a
     /// physically held edit modifier (no modifiers word bit) deletes the
@@ -362,12 +377,7 @@ mod quirk_tests {
             return;
         };
         game.social.search.set_value("hello world");
-        game.modifiers = winit::keyboard::ModifiersState::empty();
-        if cfg!(target_os = "macos") {
-            game.physical_keys.insert(KeyCode::SuperLeft);
-        } else {
-            game.physical_keys.insert(KeyCode::ControlLeft);
-        }
+        hold_edit_modifier(&mut game);
         game.social_key_code(KeyCode::Backspace, None);
         assert_eq!(game.social.search.value, "hello ");
     }

@@ -103,7 +103,7 @@ impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
 /// OpenGL. Each is tried when the one before has no surface, adapter or device. A native
 /// crash in the driver can't be caught in the game; the launcher switches the setting to
 /// DirectX 12 after one at the renderer's start on Vulkan (#746) or, on Windows, OpenGL
-/// (#18291). macOS has Metal only.
+/// (#18291). macOS and iOS have Metal only.
 pub(crate) fn backend_order(
     api: GraphicsApi,
     os: &str,
@@ -111,7 +111,7 @@ pub(crate) fn backend_order(
     wgpu_backend: bool,
 ) -> Vec<wgpu::Backends> {
     use wgpu::Backends;
-    if os == "macos" || wgpu_backend {
+    if os == "macos" || os == "ios" || wgpu_backend {
         return vec![Backends::default()];
     }
     let windows = os == "windows";
@@ -338,11 +338,16 @@ pub(super) fn parse_device_open_timeout(seconds: Option<&str>) -> Duration {
         .map_or(DEVICE_OPEN_TIMEOUT, Duration::from_secs)
 }
 
+enum Target {
+    Native(Arc<Window>),
+    Texture([u32; 2]),
+}
+
+/// The renderer's initial extent comes from a window or a windowless texture.
 /// During Windows startup a failed swapchain can leave the HWND unusable by
-/// the next adapter (#25592). Only the event loop can supply a new window.
-/// Existing windows (including resource reloads) keep their identity.
+/// the next adapter (#25592). Only the event loop can supply a replacement.
 pub struct RendererWindow<'a> {
-    pub(super) current: Arc<Window>,
+    current: Target,
     recreate: Option<&'a mut dyn FnMut() -> Result<Arc<Window>>>,
     replace: bool,
 }
@@ -350,7 +355,7 @@ pub struct RendererWindow<'a> {
 impl From<Arc<Window>> for RendererWindow<'_> {
     fn from(current: Arc<Window>) -> Self {
         Self {
-            current,
+            current: Target::Native(current),
             recreate: None,
             replace: false,
         }
@@ -358,6 +363,32 @@ impl From<Arc<Window>> for RendererWindow<'_> {
 }
 
 impl<'a> RendererWindow<'a> {
+    /// Render into a texture of this physical size without a display connection.
+    pub fn windowless(size: [u32; 2]) -> Self {
+        Self {
+            current: Target::Texture(size),
+            recreate: None,
+            replace: false,
+        }
+    }
+
+    pub(super) fn native(&self) -> Option<&Arc<Window>> {
+        match &self.current {
+            Target::Native(window) => Some(window),
+            Target::Texture(_) => None,
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Option<Arc<Window>>, winit::dpi::PhysicalSize<u32>) {
+        match self.current {
+            Target::Native(window) => {
+                let size = window.inner_size();
+                (Some(window), size)
+            }
+            Target::Texture(size) => (None, size.into()),
+        }
+    }
+
     /// The loading screen adopts `Renderer::surface_window` once a device opens.
     #[cfg(windows)]
     pub fn startup(
@@ -376,16 +407,17 @@ impl<'a> RendererWindow<'a> {
     }
 
     /// Wait for another attempt so exhausting the search opens no extra window.
-    fn for_attempt(&mut self) -> std::result::Result<&Arc<Window>, NoDevice> {
+    fn for_attempt(&mut self) -> std::result::Result<Option<&Arc<Window>>, NoDevice> {
         if self.replace
             && let Some(recreate) = &mut self.recreate
         {
             log::warn!("Horizon renderer: retrying surface setup on a fresh window");
-            self.current =
-                recreate().map_err(|e| NoDevice::Failed(format!("creating a new window: {e}")))?;
+            self.current = Target::Native(
+                recreate().map_err(|e| NoDevice::Failed(format!("creating a new window: {e}")))?,
+            );
             self.replace = false;
         }
-        Ok(&self.current)
+        Ok(self.native())
     }
 }
 
@@ -728,11 +760,11 @@ async fn open_backend(
 ) -> std::result::Result<Opened, NoDevice> {
     let window = target.for_attempt()?;
     let name = backends_name(backends);
-    let vulkan_req = (cfg!(not(target_os = "macos"))
+    let vulkan_req = (cfg!(not(target_vendor = "apple"))
         && backends.with_env().contains(wgpu::Backends::VULKAN))
     .then(crate::render_slots::vulkan_device::collect_once);
     let open = |dx12_compiler| {
-        let desc = instance_descriptor(backends, Some(window), allow_nonconformant, dx12_compiler);
+        let desc = instance_descriptor(backends, window, allow_nonconformant, dx12_compiler);
         if let Some(req) = vulkan_req
             && !req.instance_extensions().is_empty()
             && let Some(instance) = horizon_hdr::vulkan_interop::create_vulkan_instance(
@@ -745,10 +777,10 @@ async fn open_backend(
         wgpu::Instance::new(desc)
     };
     let instance = open(wgpu::Dx12Compiler::Fxc);
+    let surface_window = window.filter(|_| !offscreen);
     let (surface, adapter) = match surface_and_adapter(
         &instance,
-        window,
-        offscreen,
+        surface_window,
         vulkan_req.and_then(|req| req.adapter_picker()),
     )
     .await
@@ -761,6 +793,14 @@ async fn open_backend(
     // shortly after the first frame on some cards (#18073); skip it under Auto so
     // DirectX 12 runs on the same driver instead of the game dying uncatchably.
     let adapter_info = adapter.get_info();
+    // Defer this exact driver only on Auto's hardware pass. If every other backend
+    // fails, the last pass can still use it instead of leaving the game unstartable.
+    let defer = |info: &wgpu::AdapterInfo| {
+        !offscreen
+            && !allow_cpu
+            && policy_api == GraphicsApi::Auto
+            && super::safe_start::skip_after_loss(info)
+    };
     if skip_vulkan_for_old_nvidia(policy_api, std::env::consts::OS, &adapter_info) {
         log::warn!(
             "Horizon renderer: skipping {} on Vulkan: NVIDIA driver {} is older than 430 and \
@@ -790,7 +830,7 @@ async fn open_backend(
     let forced = dx12_compiler::forced();
     let sm_6_5 = needs.shader_model_6_5();
     let dxc = if dx12_compiler::wants_dxc(&adapter.get_info(), forced, sm_6_5) {
-        open_dxc(&adapter.get_info(), window, offscreen, open).await
+        open_dxc(&adapter.get_info(), surface_window, open).await
     } else {
         None
     };
@@ -817,8 +857,14 @@ async fn open_backend(
     let mut tried = Vec::new();
     let mut adapter = adapter;
     loop {
-        let failure =
-            match open_adapter(name, &target.current, surface.as_ref(), &adapter, needs).await {
+        let failure = if defer(&adapter.get_info()) {
+            AdapterFailure::Failed(format!(
+                "{name}: repeated device loss on {}",
+                adapter.get_info().name
+            ))
+        } else {
+            let output = surface.as_ref().zip(target.native());
+            match open_adapter(name, output, &adapter, needs).await {
                 Ok(adapted) => {
                     return Ok(Opened {
                         instance,
@@ -831,7 +877,8 @@ async fn open_backend(
                     });
                 }
                 Err(failure) => failure,
-            };
+            }
+        };
         target.failed(&failure);
         let gives_way = gives_way(&failure, allow_cpu);
         let failed_to_open = matches!(failure, AdapterFailure::Failed(_));
@@ -855,9 +902,12 @@ async fn open_backend(
                 let info = other.get_info();
                 !tried.contains(&info) && (allow_cpu || !is_software(info.device_type))
             }) {
+                let replacement = target
+                    .for_attempt()?
+                    .ok_or_else(|| NoDevice::Failed("missing replacement window".into()))?;
                 surface = Some(
                     instance
-                        .create_surface(target.for_attempt()?.clone())
+                        .create_surface(replacement.clone())
                         .map_err(|e| NoDevice::Failed(format!("{name} surface: {e}")))?,
                 );
             }
@@ -872,6 +922,7 @@ async fn open_backend(
                         .as_ref()
                         .is_none_or(|s| !s.get_capabilities(other).formats.is_empty()),
                     tried: tried.contains(&info)
+                        || defer(&info)
                         || skip_vulkan_for_old_nvidia(policy_api, std::env::consts::OS, &info),
                 }
             })
@@ -914,18 +965,17 @@ fn gives_way(failure: &AdapterFailure, _allow_cpu: bool) -> bool {
 /// request's.
 async fn surface_and_adapter(
     instance: &wgpu::Instance,
-    window: &Arc<Window>,
-    offscreen: bool,
+    window: Option<&Arc<Window>>,
     adapter_picker: Option<crate::render_slots::vulkan_device::PickAdapterFn>,
 ) -> std::result::Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), NoDevice> {
-    let surface = if offscreen {
-        None
-    } else {
+    let surface = if let Some(window) = window {
         Some(
             instance
                 .create_surface(window.clone())
                 .map_err(|e| NoDevice::Failed(e.to_string()))?,
         )
+    } else {
+        None
     };
     if let Some(picker) = adapter_picker
         && let Some(raw_inst) = horizon_hdr::vulkan_interop::instance_raw_handle(instance)
@@ -962,8 +1012,7 @@ async fn surface_and_adapter(
 /// offers another GPU: the FXC instance stays.
 async fn open_dxc(
     fxc: &wgpu::AdapterInfo,
-    window: &Arc<Window>,
-    offscreen: bool,
+    window: Option<&Arc<Window>>,
     open: impl FnOnce(wgpu::Dx12Compiler) -> wgpu::Instance,
 ) -> Option<(
     wgpu::Instance,
@@ -978,7 +1027,7 @@ async fn open_dxc(
         return None;
     };
     let instance = open(dx12_compiler::dxc(&dll));
-    let why = match surface_and_adapter(&instance, window, offscreen, None).await {
+    let why = match surface_and_adapter(&instance, window, None).await {
         Ok((surface, adapter)) if dx12_compiler::same_adapter(fxc, &adapter.get_info()) => {
             log::info!(
                 "Horizon renderer: DirectX 12 compiles shaders with DXC ({}) on this {:?}",
@@ -1003,9 +1052,9 @@ async fn open_dxc(
 const NO_GPU_DRIVER: &str = "No graphics driver with Vulkan, DirectX 12 or OpenGL found: Horizon needs \
      a GPU driver with one of them. Install the latest driver for your NVIDIA, AMD or Intel GPU and \
      start the game again";
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const NO_GPU_DRIVER: &str = "No Metal graphics device found";
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
 const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon needs the Vulkan loader \
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
 
@@ -1105,6 +1154,24 @@ mod tests {
         assert_eq!(api_choice(Dx12, Some(Vulkan), true), "WGPU_BACKEND");
     }
 
+    #[test]
+    fn windowless_retry_keeps_its_extent_without_attaching_a_display() {
+        let mut target = super::RendererWindow::windowless([853, 479]);
+        target.failed(&AdapterFailure::CannotPresent("surface lost".into()));
+        let window = target.for_attempt().unwrap();
+        assert!(window.is_none());
+        let descriptor = super::instance_descriptor(
+            wgpu::Backends::VULKAN,
+            window,
+            false,
+            wgpu::Dx12Compiler::Fxc,
+        );
+        assert!(descriptor.display.is_none());
+        let (window, size) = target.into_parts();
+        assert!(window.is_none());
+        assert_eq!((size.width, size.height), (853, 479));
+    }
+
     /// #25592: keep the same window through adapter discovery, replace it
     /// after a failed swapchain, and keep the replacement for the next try.
     #[cfg(windows)]
@@ -1143,13 +1210,13 @@ mod tests {
                     AdapterFailure::Failed("device".into()),
                 ] {
                     target.failed(&failure);
-                    assert_eq!(target.for_attempt().unwrap().id(), original);
+                    assert_eq!(target.for_attempt().unwrap().unwrap().id(), original);
                 }
                 target.failed(&AdapterFailure::CannotPresent("device lost".into()));
-                let next = target.for_attempt().unwrap().id();
+                let next = target.for_attempt().unwrap().unwrap().id();
                 assert_ne!(next, original);
                 assert!(old.upgrade().is_none());
-                assert_eq!(target.for_attempt().unwrap().id(), next);
+                assert_eq!(target.for_attempt().unwrap().unwrap().id(), next);
                 event_loop.exit();
             }
 

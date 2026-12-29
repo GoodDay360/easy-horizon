@@ -24,7 +24,7 @@ use mod_api::{
 use std::{
     cell::Cell,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -193,7 +193,9 @@ pub(crate) struct State {
     refusals: std::collections::HashSet<String>,
     /// The revision of the wire form (`mod_api::wire::REVISION`) the group was built with.
     revision: u32,
-    fuel_budget: u64,
+    epoch_budget: u64,
+    call_cpu_start: Option<std::time::Duration>,
+    call_wall_start: Option<std::time::Instant>,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -216,7 +218,9 @@ impl State {
             path: Vec::with_capacity(64),
             refusals: Default::default(),
             revision: mod_api::wire::REVISION,
-            fuel_budget: 0,
+            epoch_budget: 0,
+            call_cpu_start: None,
+            call_wall_start: None,
             group: 0,
             lending: Arc::default(),
         }
@@ -224,14 +228,7 @@ impl State {
 }
 
 /// Explicit engine settings; the remaining defaults are covered by Wasmtime compatibility.
-pub(crate) const ENGINE_CONFIG: (&str, bool) = ("consume_fuel", true);
-
-/// Guest fuel for one outermost ordinary (non-`Load`) call. Chosen as guest work, not wall time:
-/// roughly the work a fast machine did in the old 100 ms budget, with headroom.
-pub(crate) const HOOK_FUEL_BUDGET: u64 = 250_000_000;
-
-/// Guest fuel for one outermost `Load` call, which also covers group instantiation and start.
-pub(crate) const LOAD_FUEL_BUDGET: u64 = 20_000_000_000;
+pub(crate) const ENGINE_CONFIG: (&str, bool) = ("epoch_interruption", true);
 
 /// Wasm threads stay off: Wasmtime's `threads` feature is compiled in, which turns the proposal on
 /// by default, but no mod may define or import shared memory or run an atomic instruction. Pulley
@@ -245,17 +242,17 @@ pub(crate) fn without_threads(config: &mut wasmtime::Config) -> &mut wasmtime::C
         .shared_memory(THREADS[1].1)
 }
 
-/// Wasmtime's other defaults with [`THREADS`], without fuel metering for tests that need none.
+/// Wasmtime's other defaults with [`THREADS`]: for tests that need no epoch deadlines.
 #[cfg(test)]
 pub(crate) fn test_engine() -> Engine {
     Engine::new(without_threads(&mut wasmtime::Config::new())).unwrap()
 }
 
-/// The settings of the engine mods run on.
+/// The settings of the engine mods run on, without its epoch ticker.
 pub(crate) fn engine_config() -> wasmtime::Config {
     let mut config = wasmtime::Config::new();
     without_threads(&mut config);
-    config.consume_fuel(ENGINE_CONFIG.1);
+    config.epoch_interruption(ENGINE_CONFIG.1);
     config.max_wasm_stack(horizon_guest_stack::GUEST_STACK_BYTES);
     // Wasmtime validates this bound even for synchronous engines. No async
     // support or fiber execution is enabled by setting its size.
@@ -265,8 +262,144 @@ pub(crate) fn engine_config() -> wasmtime::Config {
     config
 }
 
+struct EpochState {
+    started: bool,
+    #[cfg(test)]
+    stopped: bool,
+    engines: Vec<wasmtime::EngineWeak>,
+    active_calls: usize,
+    #[cfg(test)]
+    ticks: u64,
+}
+
+/// Shared epoch ticker for all Wasm engines: parks idle on a condvar while no guest call is
+/// running, and ticks every 1 ms only while at least one [`EpochCallGuard`] is live.
+struct EpochTicker {
+    state: Mutex<EpochState>,
+    wake: Condvar,
+}
+
+static EPOCH_TICKER: EpochTicker = EpochTicker::new();
+
+impl EpochTicker {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(EpochState {
+                started: false,
+                #[cfg(test)]
+                stopped: false,
+                engines: Vec::new(),
+                active_calls: 0,
+                #[cfg(test)]
+                ticks: 0,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn register(&'static self, engine: &Engine) -> std::io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.engines.retain(|weak| weak.upgrade().is_some());
+        state.engines.push(engine.weak());
+        if !state.started {
+            std::thread::Builder::new()
+                .name("wasm epoch".into())
+                .spawn(move || self.run())?;
+            state.started = true;
+        }
+        Ok(())
+    }
+
+    fn run(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while state.active_calls == 0 {
+                #[cfg(test)]
+                if state.stopped {
+                    return;
+                }
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            let deadline = Instant::now() + Duration::from_millis(1);
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                #[cfg(test)]
+                if state.stopped {
+                    return;
+                }
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, wait_result) = self
+                    .wake
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if state.active_calls == 0 || wait_result.timed_out() {
+                    break;
+                }
+            }
+            #[cfg(test)]
+            if state.stopped {
+                return;
+            }
+            if state.active_calls == 0 {
+                continue;
+            }
+            state.engines.retain(|weak| {
+                let Some(engine) = weak.upgrade() else {
+                    return false;
+                };
+                engine.increment_epoch();
+                true
+            });
+            #[cfg(test)]
+            {
+                state.ticks = state.ticks.wrapping_add(1);
+            }
+        }
+    }
+
+    fn enter(&self) -> EpochCallGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_calls += 1;
+        if state.active_calls == 1 {
+            self.wake.notify_one();
+        }
+        EpochCallGuard { ticker: self }
+    }
+
+    #[cfg(test)]
+    fn ticks(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).ticks
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        self.wake.notify_one();
+    }
+}
+
+struct EpochCallGuard<'a> {
+    ticker: &'a EpochTicker,
+}
+
+impl Drop for EpochCallGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.ticker.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_calls -= 1;
+        if state.active_calls == 0 {
+            self.ticker.wake.notify_one();
+        }
+    }
+}
+
 pub(crate) fn engine() -> wasmtime::Result<Engine> {
-    Engine::new(&engine_config())
+    let config = engine_config();
+    let engine = Engine::new(&config)?;
+    EPOCH_TICKER.register(&engine)?;
+    Ok(engine)
 }
 
 struct Releases<T> {
@@ -385,13 +518,51 @@ thread_local! {
         ).into()
     };
 }
-/// A test's fuel override for non-load calls in this process; 0 keeps [`HOOK_FUEL_BUDGET`].
-/// Process-wide: the calls it covers run on the game's own threads.
+/// A test's budget for non-load calls in this process, in epoch ticks (about 1 ms each); 0 keeps
+/// a hook's 100. Process-wide: the calls it covers run on the game's own threads.
 pub(crate) static CALL_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WALL_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(5);
+fn thread_cpu() -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Some(std::time::Duration::new(
+            ts.tv_sec.max(0) as u64,
+            ts.tv_nsec.max(0) as u32,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        horizon_threads::thread_cpu()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+/// Whether a call past its epoch deadline may continue: hook budgets count
+/// thread CPU time, so a descheduled thread does not spend its budget, with a
+/// wall-clock backstop that interrupts at the next guest epoch check after a
+/// host call returns; it cannot end a synchronous host call while it is blocked.
+/// Load budgets and platforms without a thread CPU clock keep wall-time semantics.
+fn deadline_continue(
+    budget: u64,
+    cpu: Option<std::time::Duration>,
+    wall: std::time::Duration,
+) -> bool {
+    let budget_ms = std::time::Duration::from_millis(budget);
+    if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+        return wall < budget_ms;
+    }
+    match cpu {
+        Some(cpu) => cpu < budget_ms && wall < budget_ms.max(WALL_BACKSTOP),
+        None => wall < budget_ms,
+    }
+}
 fn note(reason: String) {
     LAST_REFUSAL.with(|last| *last.borrow_mut() = Some(reason));
 }
-/// Why this thread's last guest call answered nothing: a fuel budget, a trap with its
+/// Why this thread's last guest call answered nothing: an epoch deadline, a trap with its
 /// code, a refusal by the stack guard, the group's state or the guest's own refusal.
 pub(crate) fn take_refusal() -> String {
     LAST_REFUSAL
@@ -400,8 +571,16 @@ pub(crate) fn take_refusal() -> String {
 }
 fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> String {
     let reason = match error.downcast_ref::<wasmtime::Trap>() {
-        Some(wasmtime::Trap::OutOfFuel) => {
-            format!("runaway guest: the call ran past its budget of {budget} fuel")
+        Some(wasmtime::Trap::Interrupt) => {
+            if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+                format!(
+                    "epoch deadline: the call ran past its load budget of {budget} ms of wall time"
+                )
+            } else {
+                format!(
+                    "epoch deadline: the call ran past its budget of {budget} ms of thread CPU time or the wall-clock backstop"
+                )
+            }
         }
         Some(trap) => format!("{trap}"),
         None => format!("fault: {error:#}"),
@@ -526,6 +705,14 @@ pub struct WasmMod {
     hook: TypedFunc<u32, u64>,
     pub subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
+    resources: ModuleResources,
+}
+
+#[derive(Clone)]
+struct ModuleResources {
+    /// Also available to a proxy before it borrows the group's store so it
+    /// can lend only the host that this revision received.
+    revision: u32,
     released: Arc<Releases<Id>>,
     prepared_releases: Arc<Releases<(u32, u32)>>,
     prepared: Arc<Mutex<crate::prepared::Slots>>,
@@ -537,6 +724,13 @@ pub struct WasmMod {
     /// The mod's exports the game has since changed: never called.
     changed: Arc<ChangedExports>,
 }
+
+impl ModuleResources {
+    fn slots(&self) -> std::sync::MutexGuard<'_, crate::prepared::Slots> {
+        self.prepared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// The exports of a mod built against an earlier API that the game has since changed.
 #[derive(Default)]
 struct ChangedExports {
@@ -552,17 +746,15 @@ pub(crate) struct WeakWasmMod {
     hook: TypedFunc<u32, u64>,
     subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
-    released: Arc<Releases<Id>>,
-    prepared_releases: Arc<Releases<(u32, u32)>>,
-    prepared: Arc<Mutex<crate::prepared::Slots>>,
-    prepared_entries: Arc<std::collections::HashMap<u32, TypedFunc<(), u64>>>,
-    subscriptions: Arc<Mutex<std::collections::HashMap<(Id, u32), &'static [Option<HookId>]>>>,
-    missing: Arc<[u32]>,
-    changed: Arc<ChangedExports>,
+    resources: ModuleResources,
 }
 impl WeakWasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn equip_instance(&self) -> usize {
-        Arc::as_ptr(&self.prepared) as usize
+        Arc::as_ptr(&self.resources.prepared) as usize
     }
     pub(crate) fn prepare(&self, bytes: &[u8]) -> Option<(u32, u32)> {
         if self
@@ -573,18 +765,14 @@ impl WeakWasmMod {
             note("its group has stopped or was unloaded".into());
             return None;
         }
-        if self.prepared_entries.len() != 3 {
+        if self.resources.prepared_entries.len() != 3 {
             note(
                 "can_equip requires prepare_can_equip, ask_can_equip and release_can_equip exports"
                     .into(),
             );
             return None;
         }
-        let token = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prepare()?;
+        let token = self.resources.slots().prepare()?;
         struct Pending<'a> {
             module: &'a WeakWasmMod,
             token: (u32, u32),
@@ -625,7 +813,7 @@ impl WeakWasmMod {
             Ok(CallOutcome::Answered(())) => {}
             Err(_) => {
                 // The guest never received the preparation.
-                let mut slots = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slots = self.resources.slots();
                 slots.release(token.0, token.1);
                 slots.finish_release(token.0);
                 pending.committed = true;
@@ -640,18 +828,10 @@ impl WeakWasmMod {
         self.running
             .upgrade()
             .is_some_and(|r| !r.poisoned.load(Ordering::Relaxed))
-            && self
-                .prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(slot, generation)
+            && self.resources.slots().check(slot, generation)
     }
     pub(crate) fn release(&self, slot: u32, generation: u32) {
-        let released = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(slot, generation);
+        let released = self.resources.slots().release(slot, generation);
         if !released {
             return;
         }
@@ -673,8 +853,8 @@ impl WeakWasmMod {
             },
             |r| r.take::<()>(),
         ) {
-            Ok(CallOutcome::Answered(())) => module.finish_prepared_release(slot),
-            Err(_) => self.prepared_releases.push((slot, generation)),
+            Ok(CallOutcome::Answered(())) => module.resources.slots().finish_release(slot),
+            Err(_) => self.resources.prepared_releases.push((slot, generation)),
             Ok(CallOutcome::Failed(_) | CallOutcome::Undecodable(_)) => module.disable(),
         }
     }
@@ -721,13 +901,7 @@ impl WeakWasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         })
     }
 }
@@ -755,6 +929,7 @@ impl WasmHandler {
     pub fn subscriptions(&self, owner: &'static str, export_id: u32) -> &'static [Option<HookId>] {
         if let Some(value) = self
             .module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -781,8 +956,10 @@ impl WasmHandler {
             note(call);
             return &[];
         }
-        let value = crate::boundary::subscriptions_of(owner, names);
+        let value =
+            crate::published_hooks::subscriptions(owner, names, self.module.wire_revision());
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -793,11 +970,12 @@ impl WasmHandler {
 impl Drop for WasmHandler {
     fn drop(&mut self) {
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(id, _), _| *id != self.index);
-        self.module.released.push(self.index);
+        self.module.resources.released.push(self.index);
     }
 }
 
@@ -1010,6 +1188,10 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
 }
 
 impl WasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn check_prepared_hooks(&self, hooks: &[Option<HookId>]) -> Result<(), String> {
         // Asking a handler for its subscriptions can stop the mod (`refuse_changed`).
         if self.is_stopped() {
@@ -1025,7 +1207,7 @@ impl WasmMod {
                 continue;
             }
             for (name, id) in entries {
-                if !self.prepared_entries.contains_key(id) {
+                if !self.resources.prepared_entries.contains_key(id) {
                     return Err(format!(
                         "{hook} requires prepared wasm export {name}; no fallback is available"
                     ));
@@ -1042,13 +1224,7 @@ impl WasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         }
     }
     /// Why the game does not call export `id`, which it changed since the mod was built. A trait
@@ -1075,7 +1251,7 @@ impl WasmMod {
         names
             .iter()
             .map(|name| format!("{owner}::{name}"))
-            .find(|key| self.changed.keys.contains(key))
+            .find(|key| self.resources.changed.keys.contains(key))
     }
     /// Stops the mod when a handler of its subscribes to a method the game has changed, and says
     /// which: skipping the method instead would run the rest of the handler without it.
@@ -1140,15 +1316,42 @@ impl WasmMod {
         let limits = Limits::new(group.join("+").into(), memory_mib);
         let mut store = Store::new(engine, State::new(limits));
         store.limiter(|state| &mut state.limits);
-        store
-            .set_fuel(LOAD_FUEL_BUDGET)
-            .map_err(|error| Refusal::Runtime(format!("{error:#}")))?;
+        store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+        store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+        store.data_mut().call_cpu_start = thread_cpu();
+        store.data_mut().call_wall_start = Some(std::time::Instant::now());
+        store.epoch_deadline_callback(|state| {
+            let budget = state.data().epoch_budget;
+            let Some(wall_start) = state.data().call_wall_start else {
+                return Ok(wasmtime::UpdateDeadline::Interrupt);
+            };
+            let cpu = match (state.data().call_cpu_start, thread_cpu()) {
+                (Some(start), Some(now)) => Some(now.saturating_sub(start)),
+                _ => None,
+            };
+            let in_budget = deadline_continue(budget, cpu, wall_start.elapsed());
+            Ok(if in_budget {
+                wasmtime::UpdateDeadline::Continue(1)
+            } else {
+                wasmtime::UpdateDeadline::Interrupt
+            })
+        });
+        let mut epoch_guard = None;
         // Each API call is its own import, linked by name: what the group imports, the imports
         // this game changed or doesn't have, and the first one wasm mods may not make. Each
         // import has a switch, set below once the mod's table shows that its layout changed.
         let mut imported = std::collections::BTreeMap::<String, Arc<AtomicBool>>::new();
         let mut unlinked = std::collections::BTreeMap::new();
         let mut denied = None;
+        let compiled = |store: &mut Store<State>| {
+            // Compilation is not guest execution. Arm before instantiation so even
+            // an import-less group's constructors run under the load deadline.
+            store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+            store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+            store.data_mut().call_cpu_start = thread_cpu();
+            store.data_mut().call_wall_start = Some(std::time::Instant::now());
+            epoch_guard = Some(EPOCH_TICKER.enter());
+        };
         let resolve = |store: &mut Store<State>, module: &str, name: &str| {
             if module != "horizon" {
                 return None;
@@ -1207,8 +1410,9 @@ impl WasmMod {
                 }
             }
         };
-        let mut group = Group::link_cached_with(store, members, cache, |_| {}, resolve)
+        let mut group = Group::link_cached_with(store, members, cache, compiled, resolve)
             .map_err(|error| denied.take().unwrap_or_else(|| Refusal::from_link(error)))?;
+        let _epoch_guard = epoch_guard;
         group.store.data_mut().memory = Some(group.memory);
         let mut exports = Vec::new();
         let calls = imported.keys().cloned().collect();
@@ -1267,6 +1471,7 @@ impl WasmMod {
             }
             exports.push((name, input, hook, Arc::new(prepared_entries), older));
         }
+        let revision = group.store.data().revision;
         let lending = group.store.data().lending.clone();
         let running = Arc::new(Running {
             lending,
@@ -1290,16 +1495,19 @@ impl WasmMod {
                 hook,
                 subscribed: &[],
                 listeners: &[],
-                released: Arc::default(),
-                prepared_releases: Arc::default(),
-                prepared: Arc::default(),
-                prepared_entries,
-                subscriptions: Arc::default(),
-                missing: older.missing.into(),
-                changed: Arc::new(ChangedExports {
-                    ids: older.changed,
-                    keys: older.changed_keys,
-                }),
+                resources: ModuleResources {
+                    revision,
+                    released: Arc::default(),
+                    prepared_releases: Arc::default(),
+                    prepared: Arc::default(),
+                    prepared_entries,
+                    subscriptions: Arc::default(),
+                    missing: older.missing.into(),
+                    changed: Arc::new(ChangedExports {
+                        ids: older.changed,
+                        keys: older.changed_keys,
+                    }),
+                },
             })
             .collect())
     }
@@ -1378,7 +1586,7 @@ impl WasmMod {
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
-        if self.changed.ids.binary_search(&id).is_ok() {
+        if self.resources.changed.ids.binary_search(&id).is_ok() {
             return Ok(CallOutcome::Failed(self.changed_export(id)));
         }
         let key = Arc::as_ptr(&self.running) as usize;
@@ -1457,19 +1665,19 @@ impl WasmMod {
             None => {
                 let store = &mut locked.as_mut().expect("group locked without a loan").store;
                 let budget = if class == CallClass::Load {
-                    LOAD_FUEL_BUDGET
+                    horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS
                 } else {
                     match CALL_BUDGET.load(Ordering::Relaxed) {
-                        0 => HOOK_FUEL_BUDGET,
+                        0 => 100,
                         budget => budget,
                     }
                 };
-                if let Err(error) = store.set_fuel(budget) {
-                    log::error!("wasm mod {}: cannot set fuel budget: {error:#}", self.id);
-                    note(format!("cannot set fuel budget: {error:#}"));
-                    return Ok(CallOutcome::Failed(format!("cannot set fuel budget: {error:#}")));
+                store.set_epoch_deadline(budget);
+                store.data_mut().epoch_budget = budget;
+                if top {
+                    store.data_mut().call_cpu_start = thread_cpu();
+                    store.data_mut().call_wall_start = Some(Instant::now());
                 }
-                store.data_mut().fuel_budget = budget;
                 store.as_context_mut()
             }
         };
@@ -1481,7 +1689,7 @@ impl WasmMod {
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
-        let budget = store.data().fuel_budget;
+        let budget = store.data().epoch_budget;
         let depth = store.data().depth + 1;
         if depth > 64 {
             let path = format!("{:?} -> ({}, {id}), limit 64", store.data().path, self.id);
@@ -1523,9 +1731,10 @@ impl WasmMod {
         // This guard unwinds before the resource scope, whose native destructors
         // must already see the group stopped.
         let panic_stop = PoisonOnPanic(&self.running.poisoned);
+        let epoch_guard = EPOCH_TICKER.enter();
         let result = (|| -> Result<R, CallError> {
             if top {
-                for (slot, generation) in self.prepared_releases.take() {
+                for (slot, generation) in self.resources.prepared_releases.take() {
                     w.clear();
                     w.put(&slot);
                     w.put(&generation);
@@ -1541,13 +1750,13 @@ impl WasmMod {
                                 .context("deferred prepared release"),
                         ));
                     }
-                    self.finish_prepared_release(slot);
+                    self.resources.slots().finish_release(slot);
                 }
             }
             // Deferred releases have the same empty frame as a direct release.
             let frame = frame.for_revision(store.data().revision);
             *store.data_mut().cx.frames.last_mut().unwrap() = frame;
-            let released = self.released.take();
+            let released = self.resources.released.take();
             if !released.is_empty() {
                 w.clear();
                 w.put(&released);
@@ -1572,6 +1781,7 @@ impl WasmMod {
             }
             Ok(value)
         })();
+        drop(epoch_guard);
         store.data_mut().inputs[depth] = w;
         store.data_mut().outputs[depth] = output;
         // A failed guest release may leave retained state in the slot.
@@ -1591,8 +1801,8 @@ impl WasmMod {
             _ => None,
         };
         // An export added after the mod was built: the mod has none, which is no failure.
-        let absent =
-            matches!(result, Err(CallError::Refused(_))) && self.missing.binary_search(&id).is_ok();
+        let absent = matches!(result, Err(CallError::Refused(_)))
+            && self.resources.missing.binary_search(&id).is_ok();
         if absent {
             drop(panic_stop);
             drop(resources);
@@ -1639,7 +1849,7 @@ impl WasmMod {
                 let reason = fault.unwrap_or_default();
                 if first_failure {
                     log::error!(
-                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active fuel budget {budget}: {reason}: {e:#}",
+                        "wasm mod {} stopped its group: {class:?}, depth {depth}, active epoch budget {budget}: {reason}: {e:#}",
                         self.id
                     );
                 }
@@ -1647,12 +1857,6 @@ impl WasmMod {
                 Ok(CallOutcome::Failed(reason))
             }
         }
-    }
-    fn finish_prepared_release(&self, slot: u32) {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish_release(slot);
     }
 
     fn invoke(
@@ -1679,7 +1883,7 @@ impl WasmMod {
             .map_err(|e| CallError::Fault(e.into()))?;
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(true, input.bytes().len());
-        let result = if let Some(entry) = self.prepared_entries.get(&id) {
+        let result = if let Some(entry) = self.resources.prepared_entries.get(&id) {
             entry.call(&mut *store, ()).map_err(CallError::Fault)?
         } else {
             self.hook.call(&mut *store, id).map_err(CallError::Fault)?

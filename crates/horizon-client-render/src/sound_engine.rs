@@ -2498,7 +2498,6 @@ mod tests {
         let mut ctx = TickContext {
             vehicle: Some(99),
             carts: vec![cart],
-            player_underwater: false,
             ..TickContext::default()
         };
 
