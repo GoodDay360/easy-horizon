@@ -1,8 +1,8 @@
 diff --git a/launcher/src/frame.rs b/launcher/src/frame.rs
-index 38f35b4325..46c521430e 100644
+index 76d976af9d..a4a35c3d68 100644
 --- a/launcher/src/frame.rs
 +++ b/launcher/src/frame.rs
-@@ -994,7 +994,8 @@ impl Launcher {
+@@ -1002,7 +1002,8 @@ impl Launcher {
          let strip = self.nav_strip.render(tabs, &t, performance, window);
  
          let (name, how) = self.who_plays();
@@ -12,7 +12,7 @@ index 38f35b4325..46c521430e 100644
          let open = self.account_menu;
          // Signed out, the chip is only the face: the Sign in with Microsoft button beside it
          // says it once, and the page tabs keep their room.
-@@ -1059,7 +1060,7 @@ impl Launcher {
+@@ -1067,7 +1068,7 @@ impl Launcher {
              .children(self.glass_account_menu(cx));
  
          // Signing in with Microsoft, while nobody is: the mockup's button.
@@ -21,7 +21,7 @@ index 38f35b4325..46c521430e 100644
              keyboard(
                  div()
                      .id("topbar-sign-in")
-@@ -1073,7 +1074,7 @@ impl Launcher {
+@@ -1081,7 +1082,7 @@ impl Launcher {
                      .bg(white(fill::BUTTON))
                      .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
                      .cursor_pointer()
@@ -30,7 +30,7 @@ index 38f35b4325..46c521430e 100644
                      .when(!tight, |d| {
                          d.child(
                              ui::text(14., FontWeight::MEDIUM, ink::FULL)
-@@ -1217,7 +1218,7 @@ impl Launcher {
+@@ -1225,7 +1226,7 @@ impl Launcher {
          }
          let t = self.theme;
          let soft = self.look.accent_soft;

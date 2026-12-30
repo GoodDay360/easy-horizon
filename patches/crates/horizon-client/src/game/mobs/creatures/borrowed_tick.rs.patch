@@ -1,0 +1,267 @@
+diff --git a/crates/horizon-client/src/game/mobs/creatures/borrowed_tick.rs b/crates/horizon-client/src/game/mobs/creatures/borrowed_tick.rs
+index 30f4f07db6..c49fdf4bbc 100644
+--- a/crates/horizon-client/src/game/mobs/creatures/borrowed_tick.rs
++++ b/crates/horizon-client/src/game/mobs/creatures/borrowed_tick.rs
+@@ -134,6 +134,66 @@ impl Game<'_> {
+         let uuid = state.uuid;
+         let level_id = state.level_id;
+         let round = state.round;
++        // easy-horizon: server-only parallel mob islands. Dedicated servers with the parallel
++        // tick on and no interactive hooks tick independent mob islands on helper threads; any
++        // condition the island loop does not handle falls back to the serial loop below.
++        #[cfg(feature = "upstream-parallel-mobs")]
++        {
++            let mut parallel_pushes = std::mem::take(state.pushes);
++            if self.is_dedicated_server()
++                && horizon_client::parallel::parallel_tick() > 0
++                && !round.is_listening()
++                && !round.sections()
++                && blocked.is_empty()
++                && lazy_passengers.is_empty()
++                && !mobs.is_empty()
++                && !doses.between_turns(&mobs)
++            {
++                match self.try_parallel_mobs(
++                    &mut mobs,
++                    &mut snapshot,
++                    &mut events,
++                    &mut dead,
++                    &mut corpses,
++                    &mut died,
++                    &mut ticked,
++                    &mut guests,
++                    &mut spare,
++                    &mut bindings,
++                    &guest_ids,
++                    &mut guest_events,
++                    &path_writes,
++                    &mut gone,
++                    &mut parallel_pushes,
++                    passenger_objects,
++                    lent,
++                    uuid,
++                    level_id,
++                ) {
++                    Ok(new_lent) => {
++                        lent = new_lent;
++                        *state.mobs = mobs;
++                        *state.snapshot = snapshot;
++                        *state.events = events;
++                        *state.dead = dead;
++                        *state.corpses = corpses;
++                        *state.died = died;
++                        *state.ticked = ticked;
++                        *state.guests = guests;
++                        *state.spare = spare;
++                        *state.bindings = bindings;
++                        *state.guest_events = guest_events;
++                        *state.player_credit = player_credit;
++                        *state.path_writes = path_writes;
++                        *state.gone = gone;
++                        *state.pushes = parallel_pushes;
++                        return (lent, None);
++                    }
++                    Err(restored_lent) => lent = restored_lent,
++                }
++            }
++            *state.pushes = parallel_pushes;
++        }
+         // Each mob's position updates in its tick, in order, filed and told before the next mob
+         // is examined. The small record remains separate from `Mob` because teleports update
+         // the same position field as ordinary movement.
+@@ -1356,6 +1416,195 @@ impl Game<'_> {
+     }
+ }
+ 
++#[cfg(feature = "upstream-parallel-mobs")]
++impl Game<'_> {
++    /// easy-horizon: run this tick's mobs in parallel islands when the plan accepts them.
++    /// Returns `Ok(lent)` after updating the loop state, or `Err(lent)` to run the serial loop.
++    #[allow(clippy::too_many_arguments)]
++    fn try_parallel_mobs(
++        &mut self,
++        mobs: &mut horizon_client::join_seq::JoinList<Mob>,
++        snapshot: &mut Vec<Seen>,
++        events: &mut Vec<MobEvent>,
++        dead: &mut Vec<Mob>,
++        corpses: &mut Vec<Mob>,
++        died: &mut horizon_client::fast_hash::FxHashSet<u32>,
++        ticked: &mut horizon_client::fast_hash::FxHashSet<u32>,
++        guests: &mut super::super::lan_mobs::GuestViews,
++        spare: &mut Option<PlayerView>,
++        bindings: &mut horizon_client::fast_hash::FxHashMap<u32, u32>,
++        guest_ids: &[(u32, u32)],
++        guest_events: &mut Vec<(u32, u32, MobEvent)>,
++        path_writes: &[((i32, i32, i32), u32, u32, i64)],
++        gone: &mut Vec<(u32, Vec3, f64, f64, Option<Mob>)>,
++        pushes: &mut horizon_client::mobs::PendingPushes,
++        passenger_objects: &[Seen],
++        lent: horizon_client::health::LentLevel,
++        uuid: Option<[i32; 4]>,
++        level_id: &'static str,
++    ) -> std::result::Result<horizon_client::health::LentLevel, horizon_client::health::LentLevel> {
++        // The island loop needs the actual level random and attachments, which `LentLevel`
++        // holds while the borrowed loop runs.
++        lent.give_back(&mut self.world);
++        self.leash_boats.clear();
++        self.leash_boats
++            .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
++        self.stand_targets = self.armor_stand_targets();
++        self.solid_general_entities = self.collidable_general_entities();
++        let mut base = self.mob_world_base(&[]);
++        base.passenger_objects = passenger_objects;
++        let player_view = base.player.take();
++        let path_changes = horizon_client::mobs::collision_changes(&base, path_writes);
++        let ticking = self.entity_ticking_area();
++        let island_ticking =
++            || -> Box<dyn Fn(i32, i32) -> bool + Send> { Box::new(self.entity_ticking_area()) };
++        let players = self.level_players();
++        let nearest_players = super::super::natural_spawning::NearestPlayers::new(&players);
++        let single_player = horizon_client::mobs::single_player_pos(
++            players.iter().map(|p| (p.position, p.spectator)),
++        );
++        let nearest = super::prep::MobsNearest::new(&nearest_players, mobs, single_player.is_none());
++        let dimension = self.dimension_type();
++        let clock_total = self.named_clock_time("minecraft:overworld");
++        let world_ref = &self.world;
++        let difficulty = |at: [f64; 3]| {
++            super::local_difficulty_in(world_ref, dimension, at, clock_total, None)
++        };
++        let shared = super::mob_group::Shared {
++            uuid,
++            level_id,
++            path_changes: &path_changes,
++            guest_ids,
++        };
++        let plan_start = super::mob_group::Start {
++            events: Vec::new(),
++            random: self.world.random.clone(),
++            guests: guests.clone(),
++            player: player_view.clone(),
++            bindings: Default::default(),
++            died: Default::default(),
++            ticked: Default::default(),
++            targets: Vec::new(),
++        };
++        let mut turns = super::mob_group::Turns {
++            base: &base,
++            ticking: &ticking,
++            nearest: &nearest,
++            single_player,
++            canceled: &|_| false,
++            difficulty: &difficulty,
++            cached_difficulty: None,
++            doses: None,
++        };
++        let islands = super::mob_islands::Islands {
++            uuid: self
++                .player
++                .is_some()
++                .then_some(self.level.player_uuid)
++                .flatten(),
++            ticking: &island_ticking,
++        };
++        // easy-horizon: dedicated servers only; integrated server/client stays serial.
++        let Some(plan) = islands.plan_dedicated(self.is_dedicated_server(), mobs, snapshot, &turns, &plan_start) else {
++            return Err(horizon_client::health::LentLevel::take(&mut self.world));
++        };
++        let start = super::mob_group::Start {
++            events: std::mem::take(events),
++            random: self.world.random.clone(),
++            guests: std::mem::take(guests),
++            player: player_view,
++            bindings: std::mem::take(bindings),
++            died: std::mem::take(died),
++            ticked: std::mem::take(ticked),
++            targets: mobs.iter().map(|m| m.ai.target).collect(),
++        };
++        let vec_mobs: Vec<Mob> = mobs.drain(..).collect();
++        let group = match islands.run(
++            plan,
++            vec_mobs,
++            std::mem::take(snapshot),
++            start,
++            &mut turns,
++            &shared,
++        ) {
++            Ok(group) => group,
++            // easy-horizon: a lane's thread was refused before any mob moved: the loop's state
++            // goes back as it was taken, and this tick runs the serial loop.
++            Err(back) => {
++                let back = *back;
++                mobs.extend(back.mobs);
++                *snapshot = back.snapshot;
++                *events = back.start.events;
++                *guests = back.start.guests;
++                *bindings = back.start.bindings;
++                *died = back.start.died;
++                *ticked = back.start.ticked;
++                return Err(horizon_client::health::LentLevel::take(&mut self.world));
++            }
++        };
++        self.world.random = group.random;
++        let events_out = group.events;
++        let mut pushes_out = group.pushes;
++        let snapshot_out = group.snapshot;
++        let dead_out = group.dead;
++        let corpses_out = group.corpses;
++        let gone_out = group.gone;
++        let died_out = group.died;
++        let ticked_out = group.ticked;
++        let guests_out = group.guests;
++        let bindings_out = group.bindings;
++        let guest_events_out = group.guest_events;
++        let keep = group.keep;
++        let mut mobs_out = group.mobs;
++        let kept = |i: usize| keep.get(i).copied().unwrap_or(true);
++        for (i, mob) in mobs_out.iter().enumerate() {
++            if !kept(i) {
++                let reason = if mob.alive() {
++                    mod_api::LeaveReason::Discarded
++                } else {
++                    mod_api::LeaveReason::Killed
++                };
++                self.note_leave(mob.id, reason, None);
++            }
++        }
++        if !self.persist.off_level.is_empty() {
++            let mounted: std::collections::HashSet<u32> = mobs_out
++                .iter()
++                .chain(self.mob_objects())
++                .filter_map(|m| m.extra.mount)
++                .collect();
++            for (i, mob) in mobs_out.iter().enumerate() {
++                if !kept(i) && mounted.contains(&mob.id) {
++                    let mut removed = mob.clone();
++                    removed.removed = true;
++                    self.persist
++                        .off_level
++                        .insert(mob.id, crate::game::persist::OffLevel::Mob(removed));
++                }
++            }
++        }
++        let mut flags = keep.iter().copied();
++        mobs_out.retain(|_| flags.next().unwrap_or(true));
++        for m in &mut mobs_out {
++            horizon_client::mobs::apply_mob_pushes(m, &mut pushes_out);
++        }
++        mobs.clear();
++        mobs.extend(mobs_out);
++        *spare = guests_out.first().map(|g| g.1.clone());
++        *events = events_out;
++        *pushes = pushes_out;
++        *snapshot = snapshot_out;
++        *dead = dead_out;
++        *corpses = corpses_out;
++        *gone = gone_out;
++        *died = died_out;
++        *ticked = ticked_out;
++        *guests = guests_out;
++        *bindings = bindings_out;
++        *guest_events = guest_events_out;
++        Ok(horizon_client::health::LentLevel::take(&mut self.world))
++    }
++}
+ impl Game<'_> {
+     /// The killing blow of a mob as the death hooks name it: its damage
+     /// type and the causing entity's id (0 for none).

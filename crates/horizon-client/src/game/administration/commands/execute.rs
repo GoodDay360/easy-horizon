@@ -542,7 +542,8 @@ impl Game<'_> {
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
     /// Validate arguments that need the loaded world before any redirects or result consumers run.
-    pub(super) fn run_parsed_chain(&mut self, root: &Context, ctx: &Context) -> R<i32> {
+    // easy-horizon: widened from pub(super) for the compiled function cache in functions.rs.
+    pub(in crate::game) fn run_parsed_chain(&mut self, root: &Context, ctx: &Context) -> R<i32> {
         self.validate_loot_argument(ctx)?;
         self.run_chain(root, ctx)
     }

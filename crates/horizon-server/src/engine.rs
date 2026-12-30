@@ -634,18 +634,18 @@ mod tests {
             env(on, "HORIZON_DAB_ACTIVATION_DIST_MOD").as_deref(),
             Some("7")
         );
-        assert_eq!(env(Entities::default(), "HORIZON_DAB"), None);
-        let capped = Entities {
-            max_collisions: 8,
+        // easy-horizon: DAB and the collision cap are on by default; false/0 turns them off.
+        let vanilla = Entities {
+            dab: false,
+            max_collisions: 0,
             ..Entities::default()
         };
+        assert_eq!(env(vanilla.clone(), "HORIZON_DAB"), None);
+        assert_eq!(env(vanilla.clone(), "HORIZON_MAX_ENTITY_COLLISIONS"), None);
+        assert_eq!(env(Entities::default(), "HORIZON_DAB").as_deref(), Some("1"));
         assert_eq!(
-            env(capped, "HORIZON_MAX_ENTITY_COLLISIONS").as_deref(),
+            env(Entities::default(), "HORIZON_MAX_ENTITY_COLLISIONS").as_deref(),
             Some("8")
-        );
-        assert_eq!(
-            env(Entities::default(), "HORIZON_MAX_ENTITY_COLLISIONS"),
-            None
         );
     }
 

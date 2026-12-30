@@ -154,7 +154,7 @@ pub(super) fn named_scope<'scope, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     name: &str,
     f: impl FnOnce() -> T + Send + 'scope,
-) -> std::thread::ScopedJoinHandle<'scope, T> {
+) -> Loader<'scope, T> {
     #[cfg(test)]
     let inherited = mod_api::testing::inherit_mods(move |_: &()| f());
     #[cfg(test)]
@@ -165,21 +165,63 @@ pub(super) fn named_scope<'scope, T: Send + 'scope>(
         horizon_hooks::engine::set_seat(seat);
         f()
     };
-    horizon_guest_stack::builder()
+    // easy-horizon: a step the OS refuses a thread for runs here instead of panicking. Each loader
+    // asks for a guest-sized stack (136 MiB), and a 32-bit (armv7) server building a region game
+    // ran out of address space for them: every `Region game maker` panicked, so regions never
+    // split and the whole server stayed on one core. The step's result is the same either way.
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+    let theirs = std::sync::Arc::clone(&slot);
+    let spawned = horizon_guest_stack::builder()
         // Linux keeps 15 bytes of a thread name: a short prefix keeps them apart
         // ("horizon-load-core" and "horizon-load-collision" would both read
         // "horizon-load-co").
         .name(format!("load-{name}"))
-        .spawn_scoped(scope, f)
-        // `Scope::spawn`, which this replaces, panics when the OS refuses a
-        // thread. Keeping that: a resource load cannot go on without it.
-        .expect("resource loader thread")
+        .spawn_scoped(scope, move || {
+            let f = theirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("a loader step runs once");
+            f()
+        });
+    match spawned {
+        Ok(handle) => Loader::Thread(handle),
+        Err(e) => {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                log::warn!(
+                    "Horizon: no thread for resource step {name} ({e}); running such steps one after another"
+                );
+            });
+            let f = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("a refused thread never ran its step");
+            Loader::Ran(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)))
+        }
+    }
+}
+
+/// easy-horizon: a [`named_scope`] step: on its own thread, or already run on the caller's when the
+/// OS refused one. `join` gives what `ScopedJoinHandle::join` gives, a panic as its `Err`.
+pub(super) enum Loader<'scope, T> {
+    Thread(std::thread::ScopedJoinHandle<'scope, T>),
+    Ran(std::thread::Result<T>),
+}
+impl<T> Loader<'_, T> {
+    pub(super) fn join(self) -> std::thread::Result<T> {
+        match self {
+            Self::Thread(handle) => handle.join(),
+            Self::Ran(result) => result,
+        }
+    }
 }
 
 /// A step of the resource load: on its own scoped thread, or, when the
 /// settings allow a single worker, run where it is joined.
 pub(super) enum Step<'scope, T> {
-    Thread(std::thread::ScopedJoinHandle<'scope, T>),
+    Thread(Loader<'scope, T>),
     Later(Box<dyn FnOnce() -> T + Send + 'scope>),
 }
 impl<'scope, T: Send + 'scope> Step<'scope, T> {

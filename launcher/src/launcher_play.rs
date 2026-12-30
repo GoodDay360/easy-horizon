@@ -33,8 +33,9 @@ impl Launcher {
 
     /// The launcher's default resolution for screens that need a Horizon build without an instance.
     pub(crate) fn launcher_version(&self) -> Option<&String> {
+        // easy-horizon: Stable, as instances default to.
         let version = horizon_launcher::nightly::latest_for(
-            instances::Channel::Nightly,
+            instances::Channel::Stable,
             &self.installed,
             self.settings.selected.as_deref(),
         )?;

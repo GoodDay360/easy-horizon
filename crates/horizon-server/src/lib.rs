@@ -3,6 +3,7 @@
 
 mod admin;
 mod api;
+mod auto_resources;
 mod backup;
 mod cli;
 mod console;

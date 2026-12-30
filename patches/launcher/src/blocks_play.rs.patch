@@ -1,8 +1,8 @@
 diff --git a/launcher/src/blocks_play.rs b/launcher/src/blocks_play.rs
-index 41f7145334..8a92a9d988 100644
+index 845ab40d97..2ab78cf468 100644
 --- a/launcher/src/blocks_play.rs
 +++ b/launcher/src/blocks_play.rs
-@@ -129,8 +129,8 @@ impl Launcher {
+@@ -137,8 +137,8 @@ impl Launcher {
          let first = (!prepared && !self.preparing)
              .then_some(self.owner)
              .flatten();

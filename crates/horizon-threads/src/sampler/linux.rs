@@ -1,6 +1,7 @@
 //! Linux: a per-thread CPU-time POSIX timer signals SIGPROF to its own thread.
 
 use std::io;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::OnceLock;
 
 #[derive(Default)]

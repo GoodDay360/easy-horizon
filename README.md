@@ -35,14 +35,17 @@ What Easy Horizon changes from upstream Horizon:
 - **Offline names** instead of Microsoft accounts.
 - **Direct game download:** the Minecraft files come straight from Mojang; no existing install or
   copying from another launcher.
+- **One-command server setup:** `horizon-server start` downloads and prepares the Minecraft server
+  files from Mojang on first start when they're missing, with no manual `import-resources` step and
+  no Java install needed.
 - **Cloudflare Tunnel:** join servers shared through a Cloudflare Tunnel from a built-in bridge;
   no cloudflared install, and the bridge stays up after the launcher closes.
+- **Game versions straight from upstream Horizon:** Stable follows upstream's main builds, and
+  Nightly adds upstream's mirror builds too.
 - **Updates itself** from this repository's releases, signed with this project's own key.
 - **Missing libraries and native files:** any library or native linker file the game needs (such
   as LWJGL and its natives on Windows, macOS and Linux) is downloaded and checked instead of
   stopping Play.
-
-The game engine and the server are upstream Horizon's, unchanged.
 
 Easy Horizon is an unofficial fork, not made by or affiliated with the Horizon team, Mojang or
 Microsoft. Everything below is upstream Horizon's own README.

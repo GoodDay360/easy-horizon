@@ -1,8 +1,8 @@
 diff --git a/launcher/src/update_handoff.rs b/launcher/src/update_handoff.rs
-index d5effd8185..df23d987ff 100644
+index b0b764d357..5911e85d7c 100644
 --- a/launcher/src/update_handoff.rs
 +++ b/launcher/src/update_handoff.rs
-@@ -574,8 +574,8 @@ fn install(staged: &Staged) -> Result<(), String> {
+@@ -549,8 +549,8 @@ fn install(staged: &Staged) -> Result<(), String> {
      let target = backend::update_target();
      let installed = backend::installed_launcher_version(&target);
      let Some(staged) = still_wanted(installed.as_deref(), staged, || {

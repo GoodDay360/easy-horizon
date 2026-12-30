@@ -1,8 +1,8 @@
 diff --git a/launcher/src/wardrobe_page.rs b/launcher/src/wardrobe_page.rs
-index a250299bf8..99b6e82f69 100644
+index 12afc549a2..eaf481e313 100644
 --- a/launcher/src/wardrobe_page.rs
 +++ b/launcher/src/wardrobe_page.rs
-@@ -484,6 +484,10 @@ impl Launcher {
+@@ -556,6 +556,10 @@ impl Launcher {
      /// answer, or the selected account's own (a preview for it, a claim), from this visit or kept
      /// on disk.
      pub(super) fn wardrobe_shown(&self) -> bool {

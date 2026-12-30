@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-release-sign/src/lib.rs b/crates/horizon-release-sign/src/lib.rs
-index d8fa74c8a7..73fe1dcdbd 100644
+index 6762469099..caf97e3b91 100644
 --- a/crates/horizon-release-sign/src/lib.rs
 +++ b/crates/horizon-release-sign/src/lib.rs
 @@ -31,6 +31,8 @@ pub const SIGNATURE: &str = "SHA256SUMS.sig";

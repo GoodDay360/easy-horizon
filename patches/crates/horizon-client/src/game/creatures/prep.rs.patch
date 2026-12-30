@@ -1,0 +1,22 @@
+diff --git a/crates/horizon-client/src/game/creatures/prep.rs b/crates/horizon-client/src/game/creatures/prep.rs
+index 4dec6366bf..c50490b160 100644
+--- a/crates/horizon-client/src/game/creatures/prep.rs
++++ b/crates/horizon-client/src/game/creatures/prep.rs
+@@ -103,7 +103,7 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
+         compact_tickets,
+         others,
+         live_mobs: _,
+-        dragon,
++        dragons,
+         armor_stands,
+         leash_boats,
+         others_grid,
+@@ -176,7 +176,7 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
+         compact_tickets,
+         others,
+         live_mobs: None,
+-        dragon,
++        dragons: dragons.clone(),
+         armor_stands,
+         leash_boats,
+         others_grid,

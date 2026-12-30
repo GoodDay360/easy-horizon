@@ -4055,8 +4055,9 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
             .ok_or_else(|| format!("{tag} is not installed."));
     }
     let settings = Settings::load();
+    // easy-horizon: Stable, as instances default to.
     crate::nightly::latest_for(
-        crate::instances::Channel::Nightly,
+        crate::instances::Channel::Stable,
         &installed,
         settings.selected.as_deref(),
     )

@@ -1,5 +1,5 @@
 diff --git a/launcher/src/i18n.rs b/launcher/src/i18n.rs
-index 099001e405..7ea86564b6 100644
+index 5569006d03..c5d02c66ac 100644
 --- a/launcher/src/i18n.rs
 +++ b/launcher/src/i18n.rs
 @@ -801,6 +801,7 @@ fn table(language: Language) -> &'static Table {

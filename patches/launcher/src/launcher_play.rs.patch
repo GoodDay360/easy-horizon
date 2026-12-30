@@ -1,8 +1,19 @@
 diff --git a/launcher/src/launcher_play.rs b/launcher/src/launcher_play.rs
-index b9fdec22b7..f2a029c0a8 100644
+index b9fdec22b7..8a037de596 100644
 --- a/launcher/src/launcher_play.rs
 +++ b/launcher/src/launcher_play.rs
-@@ -534,7 +534,7 @@ impl Launcher {
+@@ -33,8 +33,9 @@ impl Launcher {
+ 
+     /// The launcher's default resolution for screens that need a Horizon build without an instance.
+     pub(crate) fn launcher_version(&self) -> Option<&String> {
++        // easy-horizon: Stable, as instances default to.
+         let version = horizon_launcher::nightly::latest_for(
+-            instances::Channel::Nightly,
++            instances::Channel::Stable,
+             &self.installed,
+             self.settings.selected.as_deref(),
+         )?;
+@@ -534,7 +535,7 @@ impl Launcher {
          self.prepare_error = None;
          self.prepare_fix = None;
          self.prepare_log
@@ -11,7 +22,7 @@ index b9fdec22b7..f2a029c0a8 100644
          self.prepare_job = Some(backend::prepare_job::Preparation::start(
              tag,
              minecraft,
-@@ -1275,6 +1275,12 @@ impl Launcher {
+@@ -1275,6 +1276,12 @@ impl Launcher {
      }
  
      pub(crate) fn begin_sign_in(&mut self, target: Option<account::Account>) {

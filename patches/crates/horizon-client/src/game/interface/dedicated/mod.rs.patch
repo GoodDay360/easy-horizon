@@ -1,0 +1,14 @@
+diff --git a/crates/horizon-client/src/game/interface/dedicated/mod.rs b/crates/horizon-client/src/game/interface/dedicated/mod.rs
+index 69dea52013..df75885610 100644
+--- a/crates/horizon-client/src/game/interface/dedicated/mod.rs
++++ b/crates/horizon-client/src/game/interface/dedicated/mod.rs
+@@ -1146,7 +1146,8 @@ struct EntitySettings {
+ impl Default for EntitySettings {
+     fn default() -> Self {
+         Self {
+-            villager_lobotomize: false,
++            // easy-horizon: on by default (stuck villagers skip their brain); false returns to vanilla.
++            villager_lobotomize: true,
+             villager_lobotomize_check_interval:
+                 horizon_client::mobs::villager::lobotomy::DEFAULT_INTERVAL,
+             spawn_limits: horizon_server_files::mob_spawning::SpawnLimitsConfig::default(),

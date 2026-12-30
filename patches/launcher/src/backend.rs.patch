@@ -1,5 +1,5 @@
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 12c4abd8c0..cb3692f3db 100644
+index 12c4abd8c0..b0eff23db4 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
 @@ -834,6 +834,8 @@ pub(crate) fn parse_releases(
@@ -267,7 +267,18 @@ index 12c4abd8c0..cb3692f3db 100644
      set_prepare_step(PrepareStep::Java);
      let java_home = java(
          major,
-@@ -4820,7 +4731,8 @@ pub fn update_target() -> PathBuf {
+@@ -4144,8 +4055,9 @@ pub fn resolve_version(requested: Option<&str>) -> Result<String, String> {
+             .ok_or_else(|| format!("{tag} is not installed."));
+     }
+     let settings = Settings::load();
++    // easy-horizon: Stable, as instances default to.
+     crate::nightly::latest_for(
+-        crate::instances::Channel::Nightly,
++        crate::instances::Channel::Stable,
+         &installed,
+         settings.selected.as_deref(),
+     )
+@@ -4820,7 +4732,8 @@ pub fn update_target() -> PathBuf {
  /// The launcher archive this build installs from: the AppImage's when it runs from one (a `.tar.gz`
  /// binary would be written inside the read-only mount), this platform's otherwise.
  pub fn launcher_asset() -> Option<&'static str> {
@@ -277,7 +288,7 @@ index 12c4abd8c0..cb3692f3db 100644
  }
  
  fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
-@@ -5449,8 +5361,8 @@ pub fn stage_update(
+@@ -5449,8 +5362,8 @@ pub fn stage_update(
          return Ok(None);
      }
      let asset = launcher_asset().unwrap_or_default();
@@ -288,7 +299,7 @@ index 12c4abd8c0..cb3692f3db 100644
      let work = update_work_dir();
      remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
      PendingUpdate::prepare(&work, |stage| {
-@@ -5466,6 +5378,8 @@ pub fn stage_update(
+@@ -5466,6 +5379,8 @@ pub fn stage_update(
      .map(Some)
  }
  
@@ -297,7 +308,7 @@ index 12c4abd8c0..cb3692f3db 100644
  /// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
  /// the `SHA256SUMS` and signature that prove it. Each base's pair is checked together: a wrong
  /// pair gives way to the next base.
-@@ -5488,6 +5402,8 @@ pub(crate) fn launcher_pinned(
+@@ -5488,6 +5403,8 @@ pub(crate) fn launcher_pinned(
      Ok((pinned_file(bases, entry, asset)?, proof))
  }
  
@@ -306,7 +317,7 @@ index 12c4abd8c0..cb3692f3db 100644
  /// `tag` and its file `asset` when the snapshot offers them as an update for the launcher `own`:
  /// only a strictly newer launcher the list names.
  fn offered_launcher<'a>(
-@@ -5510,6 +5426,8 @@ fn offered_launcher<'a>(
+@@ -5510,6 +5427,8 @@ fn offered_launcher<'a>(
      Ok((entry, entry.file(asset).ok_or_else(not_offered)?))
  }
  

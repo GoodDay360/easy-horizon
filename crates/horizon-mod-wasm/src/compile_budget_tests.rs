@@ -68,7 +68,7 @@ fn actual_child_timeout_then_same_module_succeeds_and_is_cached() {
     );
     crate::test_stack::on_guest_stack(|| {
         let mut store = wasmtime::Store::new(&engine, ());
-        store.set_epoch_deadline(u64::MAX / 2);
+        store.set_fuel(crate::runtime::LOAD_FUEL_BUDGET).unwrap();
         let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
         assert_eq!(
             instance

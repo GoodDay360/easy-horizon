@@ -1,9 +1,9 @@
 diff --git a/launcher/src/account.rs b/launcher/src/account.rs
-index dd61c4a041..7626de9792 100644
+index ab58ea3afe..02e7bda19c 100644
 --- a/launcher/src/account.rs
 +++ b/launcher/src/account.rs
-@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
- /// The keychain service name every secret is stored under.
+@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ /// The service name for credentials in the system keychain.
  pub const SERVICE: &str = "dev.playhorizon.launcher";
  const SCOPE: &str = "XboxLive.signin offline_access";
 -pub const NOT_CONFIGURED: &str = "This build of the launcher has no Microsoft sign-in (HORIZON_MSA_CLIENT_ID), so it can't start the game.";
@@ -11,7 +11,7 @@ index dd61c4a041..7626de9792 100644
  /// What every Play says while no account in the launcher owns the game.
  pub const NEEDS_OWNER: &str =
      "Sign in with a Microsoft account that owns Minecraft: Java Edition to play";
-@@ -48,11 +48,8 @@ const OWNERSHIP_TRUSTED: u64 = 24 * 3600;
+@@ -47,11 +47,8 @@ const OWNERSHIP_TRUSTED: u64 = 24 * 3600;
  /// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
  /// empty value means none.
  pub fn client_id() -> Option<String> {
@@ -25,7 +25,7 @@ index dd61c4a041..7626de9792 100644
  }
  
  /// Where the requests go: the real services, or a mock in tests.
-@@ -2527,13 +2524,19 @@ pub struct Accounts {
+@@ -2412,13 +2409,19 @@ pub struct Accounts {
      pub accounts: Vec<Account>,
      /// The UUID of the account the game starts with; none: the first one.
      pub selected: Option<String>,
@@ -50,7 +50,7 @@ index dd61c4a041..7626de9792 100644
  /// The secrets an account keeps in `store`, if it still has them there.
  fn secrets_in(store: &dyn SecretStore, uuid: &str) -> Option<Secrets> {
      store
-@@ -2579,16 +2582,6 @@ impl Accounts {
+@@ -2464,16 +2467,6 @@ impl Accounts {
              let _ = std::fs::remove_file(&tmp);
              return Err(e.to_string());
          }
@@ -67,7 +67,7 @@ index dd61c4a041..7626de9792 100644
          Ok(())
      }
      /// Saves what a launch renewed (names, skins) into `accounts.json` as it is now, under the
-@@ -2607,8 +2600,7 @@ impl Accounts {
+@@ -2492,8 +2485,7 @@ impl Accounts {
          // A changed profile still goes through the lock below and is merged into the list
          // as it is then, so sign-ins and sign-outs meanwhile stay.
          let saved = Self::load_from(path);
@@ -77,7 +77,7 @@ index dd61c4a041..7626de9792 100644
                  saved
                      .accounts
                      .iter()
-@@ -2669,6 +2661,7 @@ impl Accounts {
+@@ -2554,6 +2546,7 @@ impl Accounts {
              &serde_json::to_string(secrets).map_err(|e| e.to_string())?,
          )?;
          self.selected = Some(account.uuid.clone());
@@ -85,7 +85,7 @@ index dd61c4a041..7626de9792 100644
          match self.accounts.iter_mut().find(|a| a.uuid == account.uuid) {
              Some(a) => *a = account,
              None => self.accounts.push(account),
-@@ -2678,6 +2671,10 @@ impl Accounts {
+@@ -2563,6 +2556,10 @@ impl Accounts {
      /// Whether an account here owned the game at its last check (the keychain's answer, no
      /// request): what Play needs.
      pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
@@ -94,9 +94,9 @@ index dd61c4a041..7626de9792 100644
 +            return true;
 +        }
          // The selected account first: it owning the game ends the search after one account's
-         // item — every account's item read can ask for the keychain (macOS, #4912).
-         self.selected()
-@@ -2692,6 +2689,7 @@ impl Accounts {
+         // item, without waiting for any other keychain reads.
+         let selected = self.selected();
+@@ -2593,6 +2590,7 @@ impl Accounts {
              return Err("That account isn't signed in.".into());
          }
          self.selected = Some(uuid.to_string());
@@ -104,7 +104,7 @@ index dd61c4a041..7626de9792 100644
          Ok(())
      }
  
-@@ -3247,12 +3245,17 @@ pub struct GameSession {
+@@ -3193,12 +3191,17 @@ pub struct GameSession {
      /// The account that plays on its kept ownership answer ([`Launch::recheck`]): ask again once
      /// the game runs.
      pub recheck: Option<String>,
@@ -122,7 +122,7 @@ index dd61c4a041..7626de9792 100644
      let pass = launch_for_game(
          &Endpoints::live(),
          client_id().as_deref(),
-@@ -3276,6 +3279,11 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
+@@ -3222,6 +3225,11 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
  /// `account select` picked is not touched.
  pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, String> {
      let mut accounts = Accounts::load();

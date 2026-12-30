@@ -136,6 +136,14 @@ pub const HORIZON_MIXINS_SOURCE: &str =
 /// with its own key) come from; this launcher updates itself only from there.
 pub const EASY_REPO: &str = "GoodDay360/easy-horizon";
 
+/// easy-horizon: where upstream serves its builds now, `<base>/<tag>/<file>` (its GitHub
+/// organization is gone). Every file is still checked against upstream's signing keys.
+pub const UPSTREAM_DOWNLOADS: &str = "https://dl.playhorizon.dev";
+
+/// easy-horizon: published computed tables for `horizon-server`'s Java-free game-file setup.
+pub const SERVER_FACTS: &str =
+    "https://raw.githubusercontent.com/GoodDay360/easy-horizon/facts/server-facts.json";
+
 /// Where the fork publishes each game build's mod SDK (`sdk-<build id>`) and the game releases
 /// whose `sdk.json` names their build; a release's tag and file follow. `HORIZON_SDK_BASE`
 /// overrides it.

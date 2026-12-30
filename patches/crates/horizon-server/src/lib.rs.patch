@@ -1,0 +1,12 @@
+diff --git a/crates/horizon-server/src/lib.rs b/crates/horizon-server/src/lib.rs
+index fdcd296fb0..139f5d73a1 100644
+--- a/crates/horizon-server/src/lib.rs
++++ b/crates/horizon-server/src/lib.rs
+@@ -3,6 +3,7 @@
+ 
+ mod admin;
+ mod api;
++mod auto_resources;
+ mod backup;
+ mod cli;
+ mod console;

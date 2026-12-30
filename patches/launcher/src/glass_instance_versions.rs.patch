@@ -1,0 +1,25 @@
+diff --git a/launcher/src/glass_instance_versions.rs b/launcher/src/glass_instance_versions.rs
+index 15cd0a23f6..8851ff8792 100644
+--- a/launcher/src/glass_instance_versions.rs
++++ b/launcher/src/glass_instance_versions.rs
+@@ -409,17 +409,9 @@ impl Launcher {
+             is_earlier_mc,
+             |tag| self.minecraft_of_tag(tag),
+         );
+-        let name = |tag: &str| match stable
+-            .iter()
+-            .find(|b| b.tag == tag && channel == Channel::Stable)
+-            .and_then(|b| b.week.as_deref())
+-        {
+-            Some(week) => trf(
+-                "Week of {date}",
+-                &[("date", &glass_versions::published(week, ""))],
+-            ),
+-            None => self.version_label(tag),
+-        };
++        // easy-horizon: one name for a build on both channels, the day it came out ("Nov 22
++        // update"), never Stable's "Week of" its Monday.
++        let name = |tag: &str| self.version_label(tag);
+         let row = |id: String,
+                    on: bool,
+                    title: String,

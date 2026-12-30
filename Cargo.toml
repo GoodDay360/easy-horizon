@@ -199,8 +199,10 @@ opt-level = 3
 [profile.release.package.proc-macro2]
 opt-level = 3
 
+# easy-horizon: full (fat) LTO for prod builds. Not stripped: crash reports and hang dumps
+# print std::backtrace, which needs the symbols.
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
 
 # The game's largest crates in 16 units each: one unit kept a single core busy for most of a release build.

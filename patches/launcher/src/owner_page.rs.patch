@@ -1,8 +1,8 @@
 diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
-index 6ab3af1744..cfcd97c3f6 100644
+index ca856c1ba9..7516abd3e6 100644
 --- a/launcher/src/owner_page.rs
 +++ b/launcher/src/owner_page.rs
-@@ -8,15 +8,27 @@ impl Launcher {
+@@ -9,15 +9,27 @@ impl Launcher {
      /// Whether the screen covers the window: no owner, and either Play was refused or the player
      /// hasn't read it yet. The data question comes first.
      pub(crate) fn asking_owner(&self) -> bool {
