@@ -236,7 +236,6 @@
   "Created {name}": "{name} oluşturuldu",
   "Creating…": "Oluşturuluyor…",
   "Creative": "Yaratıcı",
-  "CurseForge (coming soon)": "CurseForge (yakında)",
   "Dark": "Koyu",
   "Dark by default. System follows your computer's light or dark.": "Varsayılan olarak koyu. Sistem, bilgisayarınızın açık veya koyu modunu takip eder.",
   "Data collection": "Veri toplama",
@@ -861,7 +860,6 @@
   "Restoring replaces the world with this backup. The world as it is now isn't deleted: it's moved into the backups folder. A running server stops and starts again with the restored world.": "Geri yükleme, dünyayı bu yedekle değiştirir. Dünyanın mevcut hali silinmez: yedekler klasörüne taşınır. Çalışan bir sunucu durur ve geri yüklenen dünyayla yeniden başlar.",
   "Retry": "Tekrar dene",
   "Reusing patched game source": "Değiştirilmiş oyun kaynak kodu yeniden kullanılıyor",
-  "Roadmap": "Roadmap",
   "Run `horizon-launcher install latest` to get one.": "Bir tane edinmek için `horizon-launcher install latest` komutunu çalıştırın.",
   "Run the game through": "Oyunu şununla çalıştır",
   "Running": "Çalışıyor",
@@ -1189,7 +1187,6 @@
   "not found": "bulunamadı",
   "not listed": "not listed",
   "on the dedicated GPU": "harici GPU'da",
-  "only on CurseForge (CurseForge downloads coming soon: choose your installed instance instead)": "yalnızca CurseForge üzerinde (CurseForge indirmeleri yakında geliyor: bunun yerine yüklü örneğinizi seçin)",
   "optimization": "Optimizasyon",
   "played by {names}": "{names} oynuyor",
   "realistic": "Gerçekçi",
@@ -1396,5 +1393,7 @@
   "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Cargo bu modlar için tek bir {crate} sürümü gerektiriyor ancak sabitlenen sürümlerin hiçbiri tüm gereksinimleri ({requirements}) karşılamıyor. Mod geliştiricilerinin ortak bir sürümde anlaşması gerekiyor.",
   "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: {crate} {version} modların gereksinimlerini karşılamıyor.",
   "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: Cargo.lock dosyasında {crate} {version}, {parent} paketinin bağımlılığı olarak belirtilmemiş.",
-  "No installed mod supplies the locked dependencies of {crate} {version}.": "Yüklü modların hiçbiri {crate} {version} için sabitlenen bağımlılıkları sağlamıyor."
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Yüklü modların hiçbiri {crate} {version} için sabitlenen bağımlılıkları sağlamıyor.",
+  "Reports are being sent right now, so nothing was deleted. Try again in a moment.": "Raporlar şu anda gönderiliyor, bu yüzden hiçbir şey silinmedi. Biraz sonra tekrar deneyin.",
+  "Nothing was deleted, as the uploads could not be paused: {error}": "Gönderimler duraklatılamadığı için hiçbir şey silinmedi: {error}"
 }

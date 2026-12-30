@@ -26,7 +26,8 @@ const SECTOR: usize = 4096;
 /// Zero padding for a chunk's last sector: streamed from this instead of a resized Vec.
 const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
-const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+/// The most stored bytes of one chunk. Vanilla has no cap; this is [`Limits::chunks`]'s byte cap.
+const MAX_COMPRESSED: usize = 1 << 30;
 /// The `.mcc` removals one handle tries before it lists its folder to learn
 /// which of them have a file: a few cost less than a listing.
 const REMOVALS_BEFORE_LISTING: u32 = 16;
@@ -60,7 +61,7 @@ pub fn sync_chunk_writes() -> bool {
 
 /// The most decode buffer a region-reading worker retains between chunks: a
 /// normal chunk decodes to well under this, and a crafted one that expands
-/// toward [`Limits::saved`]'s byte cap must not pin that much per thread for
+/// toward [`Limits::chunks`]'s byte cap must not pin that much per thread for
 /// the thread's life.
 pub const RETAINED_DECODE_BYTES: usize = 1 << 20;
 
@@ -98,12 +99,39 @@ impl ChunkRecord {
     /// [`nbt`](Self::nbt) with only the root's entries named in `keys`; the others are read past
     /// with the same checks, not built. It reads and refuses the same records.
     pub fn nbt_entries(&self, limits: Limits, keys: &[&str]) -> io::Result<NamedTag> {
+        self.selected_entries(limits, keys, None)
+    }
+    /// Read the old-chunk fields and, in the same pass, the names under
+    /// `structures.starts`. A missing or ambiguous list is not proof of absence.
+    pub fn structure_probe(&self, limits: Limits) -> io::Result<(NamedTag, Option<Box<[String]>>)> {
+        let mut starts = None;
+        let root =
+            self.selected_entries(limits, &["DataVersion", "blending_data"], Some(&mut starts))?;
+        Ok((root, starts))
+    }
+    fn selected_entries(
+        &self,
+        limits: Limits,
+        keys: &[&str],
+        mut starts: Option<&mut Option<Box<[String]>>>,
+    ) -> io::Result<NamedTag> {
         self.decoded(limits, |bytes| {
             let Some(mut file) = nbt::Cursor::file(bytes, limits)? else {
                 return nbt::read_named(bytes, limits).map(|(root, _)| root);
             };
             let mut root = nbt::Compound::new();
             while let Some((key, id)) = file.next_key()? {
+                if let Some(out) = starts.as_deref_mut()
+                    && key.is("structures")
+                {
+                    *out = if id == 10 {
+                        start_names(&mut file)?
+                    } else {
+                        file.skip(id, 1)?;
+                        None
+                    };
+                    continue;
+                }
                 match keys.iter().find(|name| key.is(name)) {
                     Some(&name) => {
                         root.insert(name.into(), file.tag(id, 1)?);
@@ -117,11 +145,22 @@ impl ChunkRecord {
             })
         })
     }
-    fn decoded(
+    /// Like `nbt`, retaining Java table order below the named field.
+    pub fn nbt_with_field_order(
         &self,
         limits: Limits,
-        read: impl FnOnce(&[u8]) -> Result<NamedTag, nbt::Error>,
-    ) -> io::Result<NamedTag> {
+        field: &[u16],
+    ) -> io::Result<(NamedTag, nbt::SavedOrder)> {
+        self.decoded(limits, |bytes| {
+            nbt::read_named_with_field_order(bytes, limits, field)
+                .map(|(root, order, _)| (root, order))
+        })
+    }
+    fn decoded<T>(
+        &self,
+        limits: Limits,
+        read: impl FnOnce(&[u8]) -> Result<T, nbt::Error>,
+    ) -> io::Result<T> {
         NBT_DECODE_BUFFER.with_borrow_mut(|bytes| {
             bytes.clear();
             let decoded = self
@@ -139,6 +178,45 @@ impl ChunkRecord {
             result
         })
     }
+}
+
+/// Skip the pieces, even for a potential match. Bound retained names per
+/// chunk and fall back to the full reader for unusual or oversized keys.
+fn start_names(file: &mut nbt::Cursor<'_>) -> Result<Option<Box<[String]>>, nbt::Error> {
+    file.compound(1)?;
+    let mut starts = None;
+    while let Some((key, id)) = file.next_key()? {
+        if !key.is("starts") {
+            file.skip(id, 2)?;
+            continue;
+        }
+        if id != 10 {
+            file.skip(id, 2)?;
+            starts = None;
+            continue;
+        }
+        file.compound(2)?;
+        let mut names = Some(Vec::new());
+        let mut budget = 256;
+        while let Some((name, id)) = file.next_key()? {
+            if let Some(keys) = &mut names {
+                if let Some(key) = name.as_ascii()
+                    && key.contains(':')
+                    && !key.starts_with(':')
+                    && keys.len() < 8
+                    && key.len() <= budget
+                {
+                    budget -= key.len();
+                    keys.push(key.to_owned());
+                } else {
+                    names = None;
+                }
+            }
+            file.skip(id, 3)?;
+        }
+        starts = names.map(Vec::into_boxed_slice);
+    }
+    Ok(starts)
 }
 
 /// What a region file's bytes are kept in: the file, or in tests a disk that
@@ -598,6 +676,10 @@ fn read_record(
         let path = external_path(directory, chunk);
         match fs::metadata(&path) {
             Ok(meta) if !meta.is_file() => return Ok(None),
+            // Refused by its size, before any of it is read into memory.
+            Ok(meta) if meta.len() > MAX_COMPRESSED as u64 => {
+                return Err(invalid("external chunk compressed limit exceeded"));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
             Ok(_) => {}
@@ -910,7 +992,7 @@ impl RegionFile {
             Some(codec) if codec != record.compression => {
                 let bytes = record
                     .compression
-                    .decode(&record.compressed, Limits::saved().max_bytes)?;
+                    .decode(&record.compressed, Limits::chunks().max_bytes)?;
                 converted = ChunkRecord {
                     compression: codec,
                     compressed: codec.encode(&bytes)?,
@@ -1394,6 +1476,9 @@ impl RegionFile {
                     external.display()
                 )));
             }
+            Ok(meta) if meta.len() > MAX_COMPRESSED as u64 => {
+                return Err(invalid("external chunk compressed limit exceeded"));
+            }
             Ok(_) => {
                 bytes.truncate(5);
                 let limit = MAX_COMPRESSED + 1;
@@ -1408,7 +1493,7 @@ impl RegionFile {
 
     pub fn read_nbt(&mut self, chunk: ChunkPos) -> io::Result<Option<NamedTag>> {
         self.read(chunk)?
-            .map(|record| record.nbt(Limits::saved()))
+            .map(|record| record.nbt(Limits::chunks()))
             .transpose()
     }
 

@@ -432,7 +432,7 @@ impl Game<'_> {
     fn falling_block_landed(&mut self, f: &mut FallingBlock) {
         if f.fall_distance > 0.0 {
             let bounds = f.bounds();
-            if let Some((distance, _)) = self.non_living_fall_on(
+            if let Some((distance, _, _)) = self.non_living_fall_on(
                 f.id,
                 f.position,
                 bounds,
@@ -454,6 +454,8 @@ impl Game<'_> {
         if self.tick_falling_in_air(i, entities)? {
             return Ok(());
         }
+        // The full step can land, damage entities or create drops.
+        self.flush_ordered_item_removals();
         let entity_drops = self
             .ui
             .rules

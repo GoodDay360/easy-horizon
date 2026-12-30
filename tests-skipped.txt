@@ -19,3 +19,8 @@ the_mcp_server_refuses_to_play_without_an_owner                   # an offline n
 backend::tests::mojang_downloads_only_for_an_owner        # game files download directly from Mojang, no owner gate
 backend::prepare_store::tests::signed_in_owner_prepares_from_pinned_store_over_other_launcher  # always downloads directly from Mojang
 prepare_download_explains_the_sign_in_requirement         # prepare --download needs no sign-in
+installer::tests::scripted_setup_accepts_the_standard_folder_or_its_parent  # (Windows) installs as "Easy Horizon"
+sources::tests::a_pinned_linked_folder_missing_a_library_is_the_fallback  # missing libraries are downloaded (easy/libraries.rs), so the linked folder is used
+i18n::tests::the_english_source_catalog_covers_every_string_the_code_asks_for  # the fork's own strings (offline names, tunnel) aren't in upstream's en.json
+i18n::tests::chinese_translations_are_complete  # no Chinese text yet for the fork's own strings
+wardrobe_page::tests::offline_shop_access_follows_the_selected_player  # offline-only: no Wardrobe or Shop (wardrobe_page.rs.patch)

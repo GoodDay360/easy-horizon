@@ -399,7 +399,14 @@ fn supported(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
     let limits = device.limits();
     flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::COMPUTE_SHADERS)
         && limits.max_storage_buffers_per_shader_stage >= 3
-        && limits.max_storage_buffer_binding_size >= super::arena::PAGE_BYTES
+        && (limits.max_storage_buffer_binding_size >= super::arena::PAGE_BYTES
+            || software_as_card(&adapter.get_info()))
+}
+
+/// Mesa's software drivers bind 128 MiB. The arena's pages are that small there
+/// (`Arena::with_usage`), which is enough for a recording's short render distance.
+fn software_as_card(info: &wgpu::AdapterInfo) -> bool {
+    super::is_software(info.device_type) && !super::spares_software(info)
 }
 
 fn storage(binding: u32, stage: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -570,10 +577,10 @@ fn plan(
         }
         let list = &mut by_source[list_at].1;
         if let Source::Shadow(_) = source {
-            // Four quads per lane in a workgroup of 64.
+            let group = shadow::GROUP_QUADS;
             let [quads, _, base, call] = range;
-            for first in (0..quads).step_by(256) {
-                list.push([(quads - first).min(256), first, base, call]);
+            for first in (0..quads).step_by(group as usize) {
+                list.push([(quads - first).min(group), first, base, call]);
             }
         } else {
             list.push(range);

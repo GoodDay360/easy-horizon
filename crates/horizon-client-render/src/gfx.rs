@@ -2426,7 +2426,7 @@ pub struct Renderer {
     prepared_draws: Vec<PreparedModelDraw>,
     /// The blocks staged for this frame (`stage_block_instances`), and what draws them.
     block_instances: BlockInstances,
-    block_draws: Option<block_instances::BlockDraws>,
+    block_draws: std::sync::OnceLock<block_instances::BlockDraws>,
     /// Ordinary-stream cuts for `prepared_draws`, filled once per frame.
     prepared_cuts: Vec<u32>,
     prepared_ranges: Vec<prepared_model::OrderedSpan>,
@@ -2595,6 +2595,8 @@ pub struct Renderer {
     indirect_capacity: u64,
     /// Indirect draws may set `first_instance` (the section origin).
     pub multi_draw: bool,
+    /// Without this downlevel flag wgpu accepts anisotropic samplers but uses 1x.
+    pub anisotropic_filtering: bool,
     /// The most draws an indirect multi-draw may hold and still be one command
     /// (`native_multi_draw_limit`).
     multi_draw_limit: u32,
@@ -3070,7 +3072,7 @@ fn sprite_sampler_descriptor(anisotropy: u16) -> wgpu::SamplerDescriptor<'static
     }
 }
 /// `Options.maxAnisotropyValue` for a `maxAnisotropyBit`: `1 << bit`, at most wgpu's 16.
-fn sampler_anisotropy(bit: i32) -> u16 {
+pub fn sampler_anisotropy(bit: i32) -> u16 {
     1u16 << bit.clamp(0, 4)
 }
 /// The anisotropy bit a classic pack's stitched atlas is padded for: vanilla's `Stitcher`
@@ -3578,6 +3580,12 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 impl Renderer {
+    /// The resolved swapchain route, or `None` when it cannot be queried.
+    pub fn swapchain_route(&self) -> Option<&'static str> {
+        self.surface.as_ref()?;
+        device::swapchain_route(&self.instance, self.info.backend)
+    }
+
     /// Uploads one generation of prepared geometry. A failed upload leaves the previous
     /// generation in place.
     pub fn install_prepared_models(
@@ -6189,7 +6197,7 @@ impl Renderer {
             prepared_models: None,
             prepared_draws: Vec::new(),
             block_instances: Default::default(),
-            block_draws: None,
+            block_draws: std::sync::OnceLock::new(),
             prepared_cuts: Vec::new(),
             prepared_ranges: Vec::new(),
             prepared_uploaded: Vec::new(),
@@ -6290,6 +6298,7 @@ impl Renderer {
             indirect,
             indirect_capacity: 1024,
             multi_draw,
+            anisotropic_filtering: downlevel.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING),
             multi_draw_limit,
             visible: Vec::new(),
             visible_lods: Vec::new(),
@@ -7449,6 +7458,17 @@ impl Renderer {
     /// This renderer's output as applied, with what its destination offers and reports.
     pub fn output(&self) -> output::EffectiveOutput {
         output::EffectiveOutput {
+            cacheable_shadows: self.executor.is_some_and(|c| c.shadow_keepable)
+                || self
+                    .pack_post
+                    .as_ref()
+                    .and_then(|(_, post)| post.as_ref())
+                    .is_some_and(pack_post::PackPost::can_cache_shadows),
+            // A chain resolve copies TAA history without the sharpening pass.
+            pack_sharpens: self
+                .executor
+                .is_some_and(|c| c.engine_resolve && c.engine_upscale),
+            no_gpu_timer: self.gpu_timer.is_none(),
             msaa: self.msaa_offered(),
             api: self.active_backend(),
             ..self.output_with_rays()
@@ -8485,9 +8505,8 @@ impl Renderer {
                 || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
         // A mod's frames, whatever the player's setting is, else Horizon's own. HDR's last pass
         // and a bent world's motion are not what a mod is told it gets.
-        let config = self.surface_config();
         let mod_can = fg && self.hdr.is_none() && frame.world_warp.is_none();
-        let by_mod = self.frame_gen.ask_mod(&self.device, &config, mod_can) > 0;
+        let by_mod = self.frame_gen.ask_mod(&self.device, &self.config, mod_can) > 0;
         let own = self.frame_gen.on && self.frame_gen.supported && !self.frame_gen.no_room;
         let fg = fg && (by_mod || own);
         // Why frame generation stayed off while the player asked for it, once per
@@ -8541,6 +8560,7 @@ impl Renderer {
         // Its frames and world target are made here, before the frame is drawn: without the room
         // for them (#13624) whoever makes them is off until the surface is configured again.
         let fg_frames = if fg {
+            let config = self.surface_config();
             // The world target takes the frame's format: a pack's output pass draws
             // its composed picture onto it directly, and the engine's resolve does
             // the same without a pack.
@@ -10816,7 +10836,8 @@ impl Renderer {
                 pack.fog,
                 lights,
                 self.output.frame.linear_light,
-            );
+            )
+            .with_dynamic_lights(frame.dynamic_lights);
             models.prepare(
                 &self.queue,
                 &mut encoder,
@@ -10826,20 +10847,10 @@ impl Renderer {
                 &self.entity_batch.combined[..((entity_quads * 4 - posed) as usize)],
             );
         }
-        if self.block_draws.is_none() && !self.block_instances.is_empty() {
-            self.block_draws =
-                frame_targets::made(&self.device, frame_targets::Kind::Buffers, || {
-                    block_instances::BlockDraws::new(
-                        &self.device,
-                        &self.reuse,
-                        &self.entity_bindings,
-                        self.output.frame.format,
-                        self.output.frame.linear_light,
-                        self.block_instances.replacement.take(),
-                    )
-                });
+        if !self.block_instances.is_empty() && self.block_draws.get().is_none() {
+            let _ = self.ensure_block_draws();
         }
-        let uploaded = match &mut self.block_draws {
+        let uploaded = match self.block_draws.get_mut() {
             Some(draws) => draws.upload(
                 &self.device,
                 &mut self.uploads,
@@ -12986,7 +12997,7 @@ impl Renderer {
                             core_models,
                             vertices: &self.entity_buffer,
                             indices: &self.indices,
-                            blocks: self.block_draws.as_ref(),
+                            blocks: self.block_draws.get(),
                             clipped: false,
                         },
                         self.prepared_models.as_ref(),
@@ -13592,7 +13603,11 @@ impl Renderer {
             .flatten()
             .filter(|_| !self.world_post.has_camera_cut())
             .map(|(reproject, _)| reproject);
-        if upscale_motion && let Some(guide) = &motion_view {
+        // Keep tracking the guide across warped frames for the next flat frame, but
+        // resolve_upscaler_with skips the external upscaler while either view is bent.
+        if (by_mod || (upscale_motion && !self.world_post.warped_motion()))
+            && let Some(guide) = &motion_view
+        {
             (self.world_post).resolve_motion(
                 &self.device,
                 &self.queue,
@@ -13622,6 +13637,8 @@ impl Renderer {
                     fov_y: frame.fov_degrees.to_radians(),
                 },
             );
+        let raw_world = !frame.title && native_render::world_drawn_hooked();
+        let msaa_depth = !fg && self.msaa_samples() > 1;
         if let Some((color, depth)) = &scaled
             && pack_post
             && let Some((dimension, Some(mut post))) = self.pack_post.take()
@@ -13855,6 +13872,9 @@ impl Renderer {
                 pack_post::ModFrame {
                     primitives: routed_in_pack.then_some(&self.world_primitives),
                     uniforms: frame.world_primitives.pack_uniforms,
+                    // Only the raw hook and MSAA post chains (post_depth) can read scaled
+                    // depth here. Text and primitives below convert depthtex0 separately.
+                    skip_depth_export: !(raw_world || msaa_depth && post_reads_depth),
                 },
             );
             // Keep the capacity, not the buffers: a page the arena frees must not stay alive
@@ -14054,7 +14074,7 @@ impl Renderer {
         }
         if !frame.title {
             self.draw_world_views(&mut encoder, frame, globals, flat_frame, entity_quads);
-            if native_render::world_drawn_hooked() {
+            if raw_world {
                 let (depth, depth_size) = match &scaled {
                     Some((_, depth)) => (depth, self.world_post.size().unwrap_or(size)),
                     None => (self.depth.as_ref().expect(WINDOW_DEPTH), size),
@@ -14114,7 +14134,7 @@ impl Renderer {
             crosshair,
             first_crosshair: debug_depth + debug_top,
             world_depth: scaled.is_none(),
-            msaa_depth: !fg && self.msaa_samples() > 1,
+            msaa_depth,
             real: true,
             hand_drawn: !pack_draws_hand,
             hand_view_proj,
@@ -14461,8 +14481,8 @@ impl Renderer {
             // A scaled screenshot's encoder hit a GPU error and may have been rejected:
             // invalidate incremental caches and re-upload on the next frame.
             self.frame_lost = true;
-            // Made or grown in this frame without scopes of its own, it may be invalid.
-            self.block_draws = None;
+            // The block pipelines and instance buffer have their own error scopes.
+            // The skull draws may have been made under the screenshot's scopes.
             self.skull_draws = None;
             if let Some(vis) = &mut self.visbuf {
                 vis.forget();
@@ -14514,7 +14534,7 @@ impl Renderer {
             self.pre_present();
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
-                device::log_presenting(&self.info, self.config.present_mode);
+                device::log_presenting(&self.instance, &self.info, self.config.present_mode);
             }
             self.queue.present(surface_frame);
             if self.hdr.is_some()

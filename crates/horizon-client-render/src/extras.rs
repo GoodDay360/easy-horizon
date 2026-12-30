@@ -1,8 +1,10 @@
 //! Horizon's optional extras (minimap, lighting, inventory tools): their
 //! settings, kept in `horizon-extras.txt` next to `options.txt` so that file
-//! stays exactly vanilla's, and the logic behind them. Every extra is off by
-//! default; see `docs/extras.md`. Horizon's own switches outside the Extras page
-//! (No AI, Agent Control) are kept here too.
+//! stays exactly vanilla's, and the logic behind them.
+//! Message indicators, pack splash overrides, smooth zoom, zoom sensitivity
+//! adjustment, LOD zoom detail, keystroke click counts and splitscreen names
+//! default on. See `docs/extras.md` for their parent features and other defaults.
+//! Horizon's own switches outside the Extras page (No AI, Agent Control) live here too.
 use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::{collections::VecDeque, fs, path::Path};
 
@@ -914,17 +916,10 @@ impl Item {
     /// The switch this setting belongs to: it does nothing while that is off.
     pub fn parent(self) -> Option<Item> {
         use Item::*;
-        Some(match self {
-            UiSoundReserve => return None,
-            ChatIndicator => ChatAnimation,
-            Pvp(o) => return o.parent().map(Pvp),
-            Fullbright | DynamicLights | HideBlockParticles | ShaderPackKey | AutoReconnect
-            | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
-            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerMode | ReloadAnimation
-            | SpyglassPolarLook | LodZoomDetail => {
-                return None;
-            }
-        })
+        match self {
+            Pvp(o) => o.parent().map(Pvp),
+            _ => None,
+        }
     }
     /// The English description: the fallback of [`Item::description_text`].
     pub fn description(self) -> &'static str {

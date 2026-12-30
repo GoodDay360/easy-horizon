@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod budget;
+mod entity_shadow;
 mod shadow;
 
 /// naga expressions a stage may hold, over all its functions: a traced material stage holds
@@ -414,6 +415,10 @@ pub struct Report {
     pub shadow: Option<crate::manifest::Shadow>,
     /// Validated, self-contained terrain shadow function and input declaration.
     pub shadow_source: Option<String>,
+    /// Validated entity caster function and input.
+    pub entity_shadow_source: Option<String>,
+    /// The caster may change coverage every frame.
+    pub shadow_animated: bool,
     /// Whether Horizon fogs the material's colour: not under `[frame] fog = "pack"`.
     pub material_fog: bool,
     /// The manifest's `[[textures]]`, and each PNG decoded, in that order: none for an entry
@@ -567,12 +572,34 @@ fn check_pack(
         .chain(m.tonemap.iter().map(|s| (StageKind::Tonemap, s, None)))
         .chain(m.entity.iter().map(|s| (StageKind::Entity, s, None)));
     let (mut checked, mut problems) = (Vec::new(), Vec::new());
+    let mut caster_options = Vec::new();
+    let mut shadow_animated = false;
     let shadow_source = m
         .shadow
         .as_ref()
         .and_then(|s| s.file.as_deref())
+        .and_then(|file| {
+            match shadow::checked(pack.source(file).unwrap_or_default(), &m.options) {
+                Ok((source, ids)) => {
+                    caster_options = ids;
+                    // Check tokens in the pack alone, excluding the generated input declaration.
+                    shadow_animated = identifiers(pack.source(file).unwrap_or_default())
+                        .iter()
+                        .any(|&(_, name)| name == "time");
+                    Some(source)
+                }
+                Err(why) => {
+                    problems.push(problem(file, why));
+                    None
+                }
+            }
+        });
+    let entity_shadow_source = m
+        .shadow
+        .as_ref()
+        .and_then(|s| s.entity_file.as_deref())
         .and_then(
-            |file| match shadow::checked(pack.source(file).unwrap_or_default()) {
+            |file| match entity_shadow::checked(pack.source(file).unwrap_or_default()) {
                 Ok(source) => Some(source),
                 Err(why) => {
                     problems.push(problem(file, why));
@@ -616,12 +643,13 @@ fn check_pack(
             .iter()
             .filter(|o| !renderer_options.contains(&&o.id) && cloud_option != Some(o.id.as_str()))
         {
-            let used = checked.iter().any(|c| {
-                c.module
-                    .overrides
-                    .iter()
-                    .any(|(_, o)| o.name.as_deref() == Some(&option.id))
-            });
+            let used = caster_options.contains(&option.id)
+                || checked.iter().any(|c| {
+                    c.module
+                        .overrides
+                        .iter()
+                        .any(|(_, o)| o.name.as_deref() == Some(&option.id))
+                });
             if !used {
                 problems.push(problem(
                     crate::MANIFEST,
@@ -688,6 +716,8 @@ fn check_pack(
             reflection: m.reflection.clone(),
             shadow: m.shadow.clone(),
             shadow_source,
+            entity_shadow_source,
+            shadow_animated,
             material_fog: m.fog == crate::Fog::Engine,
             manifest,
         })

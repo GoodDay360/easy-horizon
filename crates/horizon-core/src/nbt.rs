@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 mod saved;
 use saved::ReadOrder;
-pub use saved::{SavedOrder, SavedStep, SavedTag, read_saved_tag};
+pub use saved::{
+    SavedOrder, SavedOrderChange, SavedStep, SavedTag, read_named_with_field_order, read_saved_tag,
+};
 
 /// Java strings can contain unpaired surrogates, which Rust UTF-8 strings cannot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -369,16 +371,12 @@ impl Limits {
         }
     }
 
-    /// Chunks, entities, POI and the world's `.dat` files: vanilla reads and
-    /// writes them with `NbtAccounter.unlimitedHeap()` (`NbtIo.read`), so a
-    /// chunk past the default node cap (a few thousand full containers) still
-    /// loads. The byte cap is the launcher's level.dat cap (32 MiB): real
-    /// `.dat` files are kilobytes, a full-height chunk's sections are well
-    /// under a megabyte decoded, and even an entity- or block-entity-dense
-    /// chunk (tens of thousands of entries at tens of tags each) stays far
-    /// inside both caps. Past them, [`MAX_SAVED_NODES`] bounds what the tree
-    /// takes in memory, so a crafted chunk that expands ~1000:1 is refused
-    /// after a bounded allocation instead of exhausting the process.
+    /// The world's `.dat` files and other single trees saved with them (region records take
+    /// [`Limits::chunks`]): vanilla reads and writes them with `NbtAccounter.unlimitedHeap()`
+    /// (`NbtIo.read`), so one past the default node cap still loads. The byte cap is the
+    /// launcher's level.dat cap (32 MiB): real `.dat` files are kilobytes. Past the caps,
+    /// [`MAX_SAVED_NODES`] bounds what the tree takes in memory, so a crafted file that expands
+    /// ~1000:1 is refused after a bounded allocation instead of exhausting the process.
     pub fn saved() -> Self {
         Self {
             max_bytes: 32 << 20,
@@ -387,11 +385,12 @@ impl Limits {
         }
     }
 
-    /// Chunk records an eager world upgrade reads and writes again: vanilla's `RegionFileStorage` reads
-    /// them with `NbtAccounter.unlimitedHeap()`, and a world can hold a chunk well past [`Limits::saved`]'s
-    /// 32 MiB (seen: 147 MB unpacked, an oversized `c.X.Z.mcc` record) that opens in vanilla. These are the
-    /// server's own world files, not network or mod input: 1 GiB of decoded bytes and 2^27 tags bound what
-    /// a damaged or crafted record takes in memory.
+    /// Region records (chunks, proto chunks, entities and POI), in play and in world upgrades and
+    /// conversions: vanilla's `RegionFileStorage.read` reads them with `NbtAccounter.unlimitedHeap()`,
+    /// and a world can hold a chunk well past [`Limits::saved`]'s 32 MiB (seen: 147 MB unpacked, an
+    /// oversized `c.X.Z.mcc` record) that opens in vanilla. These are the server's own world files, not
+    /// network or mod input: 1 GiB of decoded bytes (seven times that chunk) and 2^27 tags only bound
+    /// what a damaged or crafted record takes in memory, and a record past them is kept as it is.
     pub fn chunks() -> Self {
         Self {
             max_bytes: 1 << 30,
@@ -673,7 +672,7 @@ impl<'a> Reader<'a, '_> {
         // vector grow with the elements actually read.
         let mut values = Vec::with_capacity(len.min(LIST_PREALLOCATION));
         for index in 0..len {
-            let mut child = O::default();
+            let mut child = order.child_order(None);
             let mut value = self.recorded_payload(element_id, depth + 1, &mut child)?;
             if let Tag::Compound(map) = &mut value
                 && map.len() == 1
@@ -705,7 +704,7 @@ impl<'a> Reader<'a, '_> {
             if self.strict && map.contains_key(&name) {
                 return Err(self.error("duplicate key"));
             }
-            let mut child = O::default();
+            let mut child = order.child_order(Some(&name));
             let value = if id == 9 && depth <= 1 && self.streams(&name) {
                 self.stream_list(depth + 1)?
             } else if parent && !self.strict && self.bounds(&name) {
@@ -1643,6 +1642,13 @@ pub struct Key<'a> {
     decoded: Option<JavaString>,
 }
 impl Key<'_> {
+    /// Borrow an ASCII key directly. Noncanonical encodings need the decoded key.
+    pub fn as_ascii(&self) -> Option<&str> {
+        if self.decoded.is_some() {
+            return None;
+        }
+        std::str::from_utf8(self.bytes).ok()
+    }
     pub fn is(&self, name: &str) -> bool {
         match &self.decoded {
             None => self.bytes == name.as_bytes(),

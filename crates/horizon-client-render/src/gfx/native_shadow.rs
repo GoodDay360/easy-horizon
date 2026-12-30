@@ -115,7 +115,7 @@ fn horizon_shadow_sample(in: HorizonShadowOut) -> HorizonShadowSample {
 ";
 
 const PACK_COVERAGE: &str = "
-fn horizon_caster_input(in: HorizonShadowOut, translucent: bool) -> horizon_caster_ShadowInput {
+fn horizon_shadow_caster_input(in: HorizonShadowOut, translucent: bool) -> horizon_caster_ShadowInput {
     let layer = in.layer & 0x7fffu;
     let sprite = horizon_terrain_sprite(in.uv, layer);
     let solid = (in.layer & 0x8000u) != 0u || horizon_shadow_solid(layer);
@@ -123,13 +123,21 @@ fn horizon_caster_input(in: HorizonShadowOut, translucent: bool) -> horizon_cast
     let alpha = select(min(sprite.a, 0.99), 1.0, in.fluid != 0u);
     let transmission = vec4(horizon_line_in(sprite.rgb * in.tint), alpha);
     return horizon_caster_ShadowInput(sprite, in.tint, in.uv, horizon_sprite_material(layer),
-        translucent, in.fluid != 0u, covered, transmission);
+        translucent, in.fluid != 0u, covered, transmission, frame.time);
 }
 fn horizon_shadow_cutout(in: HorizonShadowOut) {
-    _ = horizon_caster_shadow(horizon_caster_input(in, false));
+    _ = horizon_caster_shadow(horizon_shadow_caster_input(in, false));
 }
 @fragment fn horizon_shadow_fs_translucent(in: HorizonShadowOut) -> @location(0) vec4<f32> {
-    return horizon_caster_shadow(horizon_caster_input(in, true));
+    return horizon_caster_shadow(horizon_shadow_caster_input(in, true));
+}
+struct HorizonShadowSample {
+    @location(0) transmission: vec4<f32>,
+    @location(1) sprite: vec4<f32>,
+}
+@fragment fn horizon_shadow_fs_sprite(in: HorizonShadowOut) -> HorizonShadowSample {
+    let input = horizon_shadow_caster_input(in, true);
+    return HorizonShadowSample(horizon_caster_shadow(input), input.sprite);
 }
 ";
 
@@ -180,9 +188,21 @@ struct HorizonStaticEntity {
         - horizon_static_entity.camera_fraction.xyz;
     return horizon_entity_shadow(camera_relative, uv, layer, color);
 }
+";
+
+const DEFAULT_ENTITY_FRAGMENT: &str = "
 @fragment fn horizon_entity_shadow_fs(in: HorizonEntityShadowOut) {
     let alpha = textureSampleLevel(horizon_atlas, horizon_atlas_sampler, in.uv, 0.0).a;
     if alpha * in.alpha < 0.5 { discard; }
+}
+";
+
+const PACK_ENTITY_FRAGMENT: &str = "
+@fragment fn horizon_entity_shadow_fs(in: HorizonEntityShadowOut) {
+    let sprite = textureSampleLevel(horizon_atlas, horizon_atlas_sampler, in.uv, 0.0);
+    let input = horizon_entity_caster_EntityShadowInput(
+        sprite, in.uv, in.alpha, sprite.a * in.alpha >= 0.5);
+    if !horizon_entity_caster_entity_shadow(input) { discard; }
 }
 ";
 
@@ -518,9 +538,13 @@ pub struct NativeShadow {
 
 /// The entity draw's shader. Like the terrain's (`shader_source`), it declares `Frame` without
 /// the field only some packs' preludes have (`moon_phase`).
-fn entity_source() -> String {
+fn entity_source(caster: Option<&str>) -> String {
+    let (source, fragment) = match caster {
+        Some(source) => (source, PACK_ENTITY_FRAGMENT),
+        None => ("", DEFAULT_ENTITY_FRAGMENT),
+    };
     format!(
-        "{}@group({GROUP}) @binding(0) var<uniform> frame: Frame;\n{}{ENTITY_ENTRIES}",
+        "{}@group({GROUP}) @binding(0) var<uniform> frame: Frame;\n{}{ENTITY_ENTRIES}{source}{fragment}",
         FrameInputs::declared_wgsl(true, true, false, false, false, false),
         horizon_shader_api::stages::SHADOW_HELPERS,
     )
@@ -686,18 +710,18 @@ impl NativeShadow {
         device: &wgpu::Device,
         shape: &TerrainShape<'_>,
         frame: &super::native_post::NativeFrame,
-        settings: (&[u32], Option<&str>),
+        (solid_materials, terrain, caster): (&[u32], Option<&str>, Option<&str>),
         vertex: Option<&horizon_shader_api::check::CheckedStage>,
         constants: &[(String, f64)],
         grid: Option<ShadowGrid<'_>>,
     ) -> Result<Self, String> {
         let text = shader_source(
-            &(shadow_solid(shape.sprite_materials, settings.0)
+            &(shadow_solid(shape.sprite_materials, solid_materials)
                 + super::looks::wgsl(shape.looks.is_some())),
             vertex.map(|s| s.source.as_str()),
             shape.sprite_materials,
             grid.as_ref().map(|g| g.material.source.as_str()),
-            settings.1,
+            terrain,
         );
         // The vertex stage's call (`DISPLACE_PACK`) passes `shaded_tint` where its input has it.
         let shaded = vertex.is_some_and(horizon_shader_api::check::CheckedStage::shaded_tint);
@@ -705,7 +729,16 @@ impl NativeShadow {
         let staged = vertex.is_some();
         let module = naga::front::wgsl::parse_str(&text)
             .map_err(|e| format!("shadow pass: {}", e.emit_to_string(&text)))?;
+        // Resolve the private copy independently of overrides in vertex and material stages.
+        let caster_values: Vec<_> = constants
+            .iter()
+            .map(|(name, value)| (format!("horizon_caster_{name}"), *value))
+            .collect();
         let mut constants = super::native_post::present_constants(&module, constants);
+        constants.extend(super::native_post::present_constants(
+            &module,
+            &caster_values,
+        ));
         constants.extend([
             ("horizon_terrain_SPRITE_ARRAYS", shape.sprites[0]),
             ("horizon_terrain_SPRITE_SPLIT", shape.sprites[1]),
@@ -726,7 +759,7 @@ impl NativeShadow {
                 // The frame alone, and under `[displacement]` the height maps its grid moves by.
                 let frame_entry = wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -908,7 +941,7 @@ impl NativeShadow {
                 });
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("Native shader pack entity shadow"),
-                    source: wgpu::ShaderSource::Wgsl(entity_source().into()),
+                    source: wgpu::ShaderSource::Wgsl(entity_source(caster).into()),
                 });
                 let entity = entity_pipeline(device, &module, shape.entities, None, &frame_layout);
                 let static_entity = entity_pipeline(
@@ -1237,7 +1270,7 @@ mod tests {
             format!("{:x}", Sha256::digest(&frame)),
             "88afec7c6709091383bffd26f431131ac68e2f6fd5d1079dd7febb591209211a"
         );
-        assert!(entity_source().starts_with(&frame));
+        assert!(entity_source(None).starts_with(&frame));
         let solid = shader_source(&shadow_solid(&[], &[7]), None, &[], None, None);
         assert!(solid.starts_with(&frame));
     }
@@ -1247,9 +1280,13 @@ mod tests {
         use horizon_shader_api::{MANIFEST, Pack, StageKind, check};
         let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
             [material]\nfile = \"material.wgsl\"\n[shadow]\nfile = \"caster.wgsl\"\n[displacement]\n";
-        let caster = "fn shadow(input: ShadowInput) -> vec4<f32> {
-            if input.material == 7u && !input.covered { discard; }
-            return input.transmission;
+        let caster = "fn rgb(v: vec3<f32>) -> vec3<f32> { return v; }
+        fn input(v: ShadowInput) -> vec4<f32> {
+            return vec4(rgb(v.sprite. /* swizzle */ rgb), v.transmission.a);
+        }
+        fn shadow(v: ShadowInput) -> vec4<f32> {
+            if v.material == 7u && !v.covered { discard; }
+            return input(v);
         }";
         let material = "fn material(input: MaterialInput) -> Surface {\n    \
                 return Surface(input.albedo);\n}\n\
@@ -1285,7 +1322,11 @@ mod tests {
             )
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-            for entry in ["horizon_shadow_vs_displaced", "horizon_shadow_fs_displaced"] {
+            for entry in [
+                "horizon_shadow_vs_displaced",
+                "horizon_shadow_fs_displaced",
+                "horizon_shadow_fs_sprite",
+            ] {
                 assert!(
                     module.entry_points.iter().any(|e| e.name == entry),
                     "{entry}"
@@ -1304,7 +1345,7 @@ mod tests {
 
     #[test]
     fn the_entity_shader_validates() {
-        let text = entity_source();
+        let text = entity_source(None);
         let module = naga::front::wgsl::parse_str(&text).unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),

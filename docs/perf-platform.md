@@ -494,7 +494,8 @@ horizon-ctl profile mark NAME
 - **`client`:** the window only. **`server`:** the server only. In single player that is the integrated server
   thread; when connected to a server, it is that server, through §4.2.
 - **`stop`** replies with the written path and the web UI's address. **`status`** gives the running sides, elapsed
-  time and bytes written.
+  time and the local capture file size in `bytes`. An empty file reports `0`. If the file size is unavailable,
+  `bytes` is `null` even while `capturing` is true.
 - **`/profiler start|stop [client|server]`** in chat runs `profile start` / `profile stop`. **`HORIZON_PROFILE=DIR`** captures the whole run and
   writes it into DIR at exit.
 - **`/profiler start [client|server] detailed [SECONDS]`** requests CPU and wall samples on registered threads,
@@ -504,6 +505,12 @@ horizon-ctl profile mark NAME
   A local writer also saves `profile-….hzperf.summary.json` with its main thread's timing, up to ten root phases
   and five worst frames or ticks. Phase means include units where the phase was absent. Largest spans can
   include child work. The companion stays local and expires with the capture.
+  Client slow events and worst frames include `redraw_gap` for complete wall intervals seen during capture.
+  Add the previous redraw's remaining work, handler and skipped totals, both outside times and the arriving
+  redraw's setup to recover the interval. `outside_pending_ms` is time outside measured callbacks with a redraw
+  outstanding. It includes native dispatch, sleep and scheduling. Request latency overlaps these times and
+  runs from the first coalesced request to native delivery. Mouse counts are callbacks, so a physical move
+  can contribute both a cursor move and raw motion. No coordinates, keys or device identifiers are recorded.
   Local detailed completion reports `summary_saved`. If publication fails, chat warns and the capture is still usable. A remote server sends only the capture.
 - **As built:** in single player a bare `profile` writes both sides into the window's file. The server thread
   (`game/world/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
@@ -1019,8 +1026,16 @@ What leaves the game: there are no `profile-summary`, `-query`, `-diff`, `-list`
 
 ## 10. Overhead budgets
 
-Each producer measures its own cost during the capture and writes it to `Stop.overhead`. The summary's `cost` line
-prints it, and adds a warning when a budget is exceeded.
+The summary's `cost` line uses the estimates in `Stop.overhead`. These do not include the full cost of
+recording a client frame. To measure that path separately, run
+`cargo run --profile fast -p horizon-client-perf --example client_recording_bench`.
+
+The benchmark reports median wall nanoseconds per frame across nine runs after warmup. Compare always-on
+health recording with a capture of the same frames, then with a capture that also copies and aggregates three
+pre-timed spans per frame. Each run feeds 60 seconds at 60 fps without sleeping, including the once-a-second
+gauge updates through `ServerPerf::tick`. Timing excludes capture setup, shutdown and readback. It includes
+queueing work for background threads, but does not measure their CPU time. No rendering, sampling, slow frames,
+GPU queries or timeline recording are involved. These synthetic costs cannot establish a live frame-rate change.
 
 | Producer | When on | Budget | Known measurement |
 |---|---|---|---|

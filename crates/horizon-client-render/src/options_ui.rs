@@ -182,6 +182,17 @@ pub(crate) const MOUSE_OPTIONS: &[Opt] = &[
     Opt::AllowCursorChanges,
 ];
 
+impl Settings {
+    /// The localized caption key shared by video options and F3.
+    pub fn texture_filtering_key(&self) -> &'static str {
+        [
+            "options.textureFiltering.none",
+            "options.textureFiltering.rgss",
+            "options.textureFiltering.anisotropic",
+        ][self.file.int("textureFiltering").clamp(0, 2) as usize]
+    }
+}
+
 impl Opt {
     /// Keep controls visible while their underlying systems are still missing.
     pub(crate) fn available(self) -> bool {
@@ -194,8 +205,6 @@ impl Opt {
                 | Opt::RealmsNotifications
                 | Opt::InGameNotification
                 | Opt::SharePresence
-                // Saved, but nothing in rendering reads it yet.
-                | Opt::ChunkBuilder
         )
     }
     fn file_key(self) -> Option<&'static str> {
@@ -489,11 +498,7 @@ impl Opt {
                     "options.exclusiveFullscreen.off"
                 }
             }
-            Opt::TextureFiltering => [
-                "options.textureFiltering.none",
-                "options.textureFiltering.rgss",
-                "options.textureFiltering.anisotropic",
-            ][s.file.int("textureFiltering").clamp(0, 2) as usize],
+            Opt::TextureFiltering => s.texture_filtering_key(),
             // `MusicToastDisplayState`: a tooltip per value.
             Opt::MusicToast => [
                 "options.musicToast.never",
@@ -855,11 +860,7 @@ impl Opt {
             Opt::Vsync => on_off(s.vsync),
             Opt::Fullscreen => on_off(s.fullscreen),
             Opt::ExclusiveFullscreen => on_off(s.file.bool("exclusiveFullscreen")),
-            Opt::TextureFiltering => tr([
-                "options.textureFiltering.none",
-                "options.textureFiltering.rgss",
-                "options.textureFiltering.anisotropic",
-            ][s.file.int("textureFiltering").clamp(0, 2) as usize]),
+            Opt::TextureFiltering => tr(s.texture_filtering_key()),
             Opt::GraphicsBackend => tr(match s.horizon.api {
                 crate::graphics::GraphicsApi::OpenGl => "options.graphicsApi.opengl",
                 crate::graphics::GraphicsApi::Vulkan => "options.graphicsApi.vulkanNonExperimental",
@@ -1867,6 +1868,13 @@ pub struct MusicGroup {
     /// The rows, in `sounds.json` order.
     pub tracks: Vec<MusicTrack>,
 }
+/// The held modifier that makes a text field's key a shortcut, in GLFW's bits
+/// (`InputQuirks.EDIT_SHORTCUT_KEY_MODIFIER`): Command on macOS, else Ctrl.
+const EDIT_MODIFIER: u32 = if cfg!(target_os = "macos") {
+    8
+} else {
+    crate::mod_list::CONTROL
+};
 pub struct OptionsUi {
     frame_draw: Option<draw::FrameDraw>,
     pub stack: Vec<Page>,
@@ -4525,7 +4533,8 @@ impl OptionsUi {
         key: winit::keyboard::KeyCode,
         text: Option<&str>,
     ) -> Vec<Event> {
-        self.key_modifiers(s, atlas, key, text, false)
+        let shift = self.modifiers & crate::mod_list::SHIFT != 0;
+        self.key_modifiers(s, atlas, key, text, shift)
     }
 
     /// Keys while the options are open, including Shift modifier state.
@@ -4568,6 +4577,13 @@ impl OptionsUi {
             }
             return Vec::new();
         }
+        // `hasControlDownWithQuirk`: a word at a time in the pack and mod searches.
+        let ctrl = self.modifiers & EDIT_MODIFIER != 0;
+        // Ctrl+B types no b into a search, but AltGr's letters are text.
+        let alt = self.modifiers & crate::mod_list::ALT != 0;
+        let text = text.filter(|_| {
+            crate::clipboard::types_text(ctrl, alt, crate::clipboard::ALTGR_IS_CTRL_ALT)
+        });
         if self.page() == Page::Packs
             && let Some(p) = &mut self.pack_screen
         {
@@ -4578,10 +4594,7 @@ impl OptionsUi {
                     p.cancel_confirm(&m);
                     return Vec::new();
                 }
-                K::Backspace => {
-                    p.erase(&m, 1);
-                    return Vec::new();
-                }
+                _ if p.key(&m, key, text, shift, ctrl) => return Vec::new(),
                 _ => {}
             }
         }
@@ -4590,10 +4603,6 @@ impl OptionsUi {
         {
             let m = crate::screen_draw::Measure(&atlas.font);
             match key {
-                K::Backspace => {
-                    p.erase(&m, 1);
-                    return Vec::new();
-                }
                 K::ArrowUp => {
                     p.step(-1);
                     return Vec::new();
@@ -4602,6 +4611,7 @@ impl OptionsUi {
                     p.step(1);
                     return Vec::new();
                 }
+                _ if p.key(&m, key, text, shift, ctrl) => return Vec::new(),
                 _ => {}
             }
         }
@@ -5097,6 +5107,63 @@ mod tests {
         assert!(!ui.typing(), "the pack screen's search is not open yet");
     }
 
+    /// The keyboard reaches the pack and mod searches as the window sends it: a key with the
+    /// text it types.
+    #[test]
+    fn the_pack_and_mod_searches_take_the_keyboard() {
+        use winit::keyboard::KeyCode as K;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 320.0);
+        ui.show(Page::Packs);
+        ui.packs(&atlas, size);
+        assert!(ui.typing(), "the pack search opens with the focus");
+        let searched = |ui: &OptionsUi| match ui.page() {
+            Page::Packs => ui.pack_screen.as_ref().unwrap().search.value.clone(),
+            _ => ui.mods_screen.as_ref().unwrap().search.value.clone(),
+        };
+        for page in [Page::Packs, Page::Mods] {
+            if page == Page::Mods {
+                ui.show(page);
+                ui.click(&mut s, &atlas, 60.0, 16.0, size, [480, 320], false, false);
+                assert!(ui.typing());
+            }
+            for (key, text) in [(K::KeyF, "f"), (K::KeyA, "a"), (K::KeyR, "r")] {
+                ui.key(&mut s, &atlas, key, Some(text));
+            }
+            assert_eq!(searched(&ui), "far");
+            ui.key(&mut s, &atlas, K::Home, None);
+            ui.key(&mut s, &atlas, K::Delete, None);
+            ui.key(&mut s, &atlas, K::ArrowRight, None);
+            ui.key(&mut s, &atlas, K::KeyI, Some("i"));
+            assert_eq!(searched(&ui), "air");
+            ui.key(&mut s, &atlas, K::End, None);
+            ui.key(&mut s, &atlas, K::Space, Some(" "));
+            ui.key(&mut s, &atlas, K::KeyX, Some("x"));
+            assert_eq!(searched(&ui), "air x");
+            ui.modifiers = EDIT_MODIFIER;
+            ui.key(&mut s, &atlas, K::Backspace, None);
+            assert_eq!(searched(&ui), "air ", "a word at a time with Ctrl");
+            ui.key(&mut s, &atlas, K::KeyB, Some("b"));
+            assert_eq!(searched(&ui), "air ", "Ctrl+B types nothing");
+            // Polish AltGr+A, which Windows reports as Ctrl+Alt+A.
+            ui.modifiers = crate::mod_list::ALT;
+            if crate::clipboard::ALTGR_IS_CTRL_ALT {
+                ui.modifiers |= EDIT_MODIFIER;
+            }
+            ui.key(&mut s, &atlas, K::KeyA, Some("ą"));
+            ui.modifiers = 0;
+            ui.key(&mut s, &atlas, K::KeyB, Some("b"));
+            assert_eq!(searched(&ui), "air ąb", "AltGr+A types and selects nothing");
+            ui.modifiers = crate::mod_list::SHIFT;
+            ui.key(&mut s, &atlas, K::ArrowLeft, None);
+            ui.modifiers = 0;
+            ui.key(&mut s, &atlas, K::KeyX, Some("x"));
+            assert_eq!(searched(&ui), "air ąx", "Shift+Left selects one letter");
+        }
+    }
+
     /// The page layout is made once per size and revision, not per frame,
     /// draw, hit test or scroll that changed nothing it reads.
     #[test]
@@ -5558,6 +5625,7 @@ mod tests {
         for opt in [
             Opt::ChunkFade,
             Opt::ImprovedTransparency,
+            Opt::ChunkBuilder,
             Opt::ChatDelay,
             Opt::SaveChatDrafts,
             Opt::HideMatchedNames,
@@ -5571,9 +5639,19 @@ mod tests {
             Opt::RealmsNotifications,
             Opt::InGameNotification,
             Opt::SharePresence,
-            Opt::ChunkBuilder,
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
+        }
+    }
+
+    #[test]
+    fn chunk_builder_cycles_both_ways_and_keeps_its_mode_after_reload() {
+        let mut settings = Settings::parse("graphicsPreset:\"fancy\"\nprioritizeChunkUpdates:0\n");
+        for (back, mode) in [(false, 1), (false, 2), (false, 0), (true, 2)] {
+            Opt::ChunkBuilder.cycle(&mut settings, back, [854, 480]);
+            settings = Settings::parse(&settings.serialize());
+            assert_eq!(settings.prioritize_chunk_updates, mode);
+            assert_eq!(settings.graphics_preset, "custom");
         }
     }
 
@@ -9574,7 +9652,7 @@ mod tests {
         // 2. Horizon Graphics page through OptionsUi:
         // Tab onto ChunkUpdates slider, ArrowRight adjusts value, Space toggles can_change_value
         ui.show(Page::Graphics);
-        ui.graphics.show(crate::graphics_ui::Page::Performance);
+        ui.graphics.show(crate::graphics_ui::Page::Advanced);
         s.horizon.chunk_updates = 10;
         let chunk_updates = crate::graphics_ui::Item::Horizon(crate::graphics_ui::H::ChunkUpdates);
         ui.size = size;

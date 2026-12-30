@@ -379,13 +379,14 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn chunk_heightmap(&self, chunk: ChunkRef, kind: Heightmap) -> Option<Vec<i16>>;
     /// Side: server.
-    /// When the saved chunk `pos` was last written to its region file, as the region header
-    /// stores it: whole seconds since the Unix epoch, which is what a map or backup mod compares
-    /// to know a chunk changed. A write still waiting for the region writer reads as the time of
+    /// Last saved write in whole seconds since the Unix epoch. Anvil uses the chunk's header
+    /// timestamp. Native storage checks the chunk index and reads the region file's modification
+    /// time (or now if unavailable), so a neighbour's write can make the chunk look newer.
+    /// A write still waiting for the region writer reads as the time of
     /// this call. None for a chunk the save does not hold (never saved, erased, or still being
     /// generated), a chunk outside the world, a stale handle and a client. Loaded chunks are
     /// answered from the file too, so a chunk edited since its last save reads as older than it
-    /// is. A read of the header in memory; the disk is touched only to open a region file once.
+    /// is. Anvil reads the header in memory after opening the region file once.
     /// Works for the level in place and for a parked one.
     #[access(WorldOnly)]
     fn level_saved_chunk_modified(&self, level: LevelRef, pos: [i32; 2]) -> Option<i64>;
@@ -2047,8 +2048,9 @@ pub trait LevelsBackendMut {
     /// The ring around each chunk is generated for the features but not written. Returns how many
     /// chunks were replaced. Refusals are whole, checked before any chunk changes, and named by
     /// `RegenRefusal`: `Stale`, `Client`, `NotInPlace`, `NotLoaded` (a chunk is not loaded),
-    /// `NoGenerator` (the level has no generator of the engine's own) and `TooManyChunks` (over 64
-    /// a call; the generation runs on the server thread).
+    /// `NoGenerator` (the level has no engine generator or it could not generate a requested
+    /// chunk or a required neighbour) and `TooManyChunks` (over 64 distinct stored chunks per
+    /// call, since generation runs on the server thread).
     #[access(WorldOnly)]
     fn level_regenerate_chunks(
         &mut self,

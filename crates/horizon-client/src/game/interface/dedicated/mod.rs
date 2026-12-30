@@ -422,6 +422,8 @@ struct Setup {
     bonus_chest: bool,
     /// `--forceUpgrade` or `--recreateRegionFiles`: upgrade an existing world before the server starts.
     force_upgrade: Option<ForceUpgrade>,
+    /// Until the server is ready. An upgrade goes through the whole world, so it keeps none.
+    kept_pages: Option<horizon_threads::KeptPages>,
 }
 
 /// `Main.forceUpgrade`'s options: `--eraseCache` and `--recreateRegionFiles`.
@@ -1307,6 +1309,27 @@ pub(in crate::game) fn log(level: &str, message: &str) {
     log_from("Server thread", level, message);
 }
 
+/// The next line of the console without its line end; None once `from` ends. Bytes that aren't UTF-8
+/// become `U+FFFD`, as Java's reader does, so they never end the console.
+fn read_console_line(from: &mut impl std::io::BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    from.read_until(b'\n', &mut line).ok().filter(|n| *n > 0)?;
+    let line = String::from_utf8_lossy(&line);
+    Some(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+#[cfg(test)]
+mod read_console_line_tests {
+    use super::read_console_line;
+
+    #[test]
+    fn a_line_that_is_not_utf_8_keeps_the_ones_after_it() {
+        let mut input: &[u8] = b"say caf\xe9\r\n\nstop";
+        let lines: Vec<String> = std::iter::from_fn(|| read_console_line(&mut input)).collect();
+        assert_eq!(lines, ["say caf\u{fffd}", "", "stop"]);
+    }
+}
+
 /// A line from another of vanilla's threads (the login's User Authenticator).
 fn log_from(thread: &str, level: &str, message: &str) {
     let file_level = match level {
@@ -1458,6 +1481,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
         return Ok(false);
     }
     let level_name = world.unwrap_or_else(|| props.level_name.clone());
+    let force_upgrade = ForceUpgrade::requested(force, erase_cache, recreate_region_files);
     SETUP
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1471,7 +1495,10 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
             allow_missing_mods,
             safe_mode,
             bonus_chest,
-            force_upgrade: ForceUpgrade::requested(force, erase_cache, recreate_region_files),
+            kept_pages: force_upgrade
+                .is_none()
+                .then(horizon_threads::keep_free_pages),
+            force_upgrade,
         });
     Ok(true)
 }
@@ -2646,6 +2673,7 @@ impl Game<'_> {
             safe_mode,
             bonus_chest,
             force_upgrade,
+            kept_pages,
         } = SETUP
             .get()
             .and_then(|m| m.lock().unwrap().take())
@@ -2705,16 +2733,11 @@ impl Game<'_> {
         std::thread::Builder::new()
             .name("Server console handler".into())
             .spawn(move || {
-                let stdin = std::io::stdin();
-                let mut line = String::new();
-                while stdin.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    if tx
-                        .send(line.trim_end_matches(['\r', '\n']).to_owned())
-                        .is_err()
-                    {
+                let mut stdin = std::io::stdin().lock();
+                while let Some(line) = read_console_line(&mut stdin) {
+                    if tx.send(line).is_err() {
                         break;
                     }
-                    line.clear();
                 }
             })?;
         // Main: Services.create loads the universe's usercache.json.
@@ -3234,6 +3257,7 @@ impl Game<'_> {
         if self.save_game_if_storage_healthy(true)? {
             self.log_saved_levels();
         }
+        startup::time("server.give_back_pages", || drop(kept_pages));
         if let Some(host) = self.lan.as_mut() {
             host.hub.entity_range_percent = props.entity_broadcast_range_percentage;
         }
@@ -3660,12 +3684,39 @@ impl Game<'_> {
         horizon_threads::release_everywhere();
     }
 
+    /// Where the level's players are now, for the size of its ticket map. A region knows its own
+    /// players; the server's game also knows who left the level, from it or from a region, and
+    /// counts everybody's moves, once a tick.
+    fn move_ticket_players(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let elsewhere = |conn: u32| {
+            let sets = self.regions.resident.iter();
+            sets.filter(|(dim, _)| **dim != self.dim)
+                .flat_map(|(_, set)| set.games.iter())
+                .any(|slot| slot.players.iter().any(|p| p.conn == conn))
+        };
+        // One who disconnects in a region stays `away`, and only the shared roster drops them.
+        let left = |conn| !host.hub.lan.shared.roster_has(conn);
+        let gone = |conn| !host.hub.away.contains(&conn) || left(conn) || elsewhere(conn);
+        let here = host.loading_players(self.dim.id(), self.spectators_generate_chunks());
+        if self.regions.link.is_some() {
+            self.streaming.move_players(here);
+        } else {
+            self.streaming.count_moves(here, gone);
+        }
+    }
+
+    pub(super) fn spectators_generate_chunks(&self) -> bool {
+        self.ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS)
+    }
+
     /// The first loading guest chunk in the level in place, if any.
     fn loading_guest_chunk(&self) -> Option<(i32, i32)> {
-        let rule = self
-            .ui
-            .rules
-            .bool_at(horizon_client::gamerules::vanilla::SPECTATORS_GENERATE_CHUNKS);
+        let rule = self.spectators_generate_chunks();
         self.lan.as_ref().and_then(|h| {
             // A held player (arriving from another server) is sent the level too, so it
             // holds the world loaded around it as a placed player does.
@@ -3687,6 +3738,23 @@ impl Game<'_> {
     /// nobody is online a dedicated server keeps none (vanilla has no spawn
     /// ticket), an integrated one the spawn chunk's.
     pub(super) fn update_dedicated_streaming(&mut self) {
+        self.move_ticket_players();
+        self.update_streaming_area();
+    }
+
+    /// [`Self::update_dedicated_streaming`] for a view pass, which comes after the level's turn:
+    /// `players_left_levels` has counted its players. Who came since waits for the next turn.
+    pub(super) fn update_viewed_streaming(&mut self) {
+        if self.level_has_players(self.dim)
+            && let Some(host) = self.lan.as_ref()
+        {
+            let here = host.loading_players(self.dim.id(), self.spectators_generate_chunks());
+            self.streaming.move_players(here);
+        }
+        self.update_streaming_area();
+    }
+
+    fn update_streaming_area(&mut self) {
         let guest = self.loading_guest_chunk();
         self.streaming.radius = streaming_radius(
             self.is_dedicated_server(),
@@ -5386,6 +5454,233 @@ mod tests {
             a[1].contains("Alex") && a[1].contains(", ") && a[1].contains("Steve"),
             "{a:?}"
         );
+    }
+
+    /// The streaming centre goes from one player to another, or to the spawn, without anybody
+    /// moving: only a player's own jump grows the ticket map.
+    #[test]
+    #[ignore = "daily"]
+    fn the_ticket_map_grows_with_a_players_jump_not_with_the_streaming_centre() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut tick = |conn, x: f64, dimension: &str| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| {
+                    guest.position[0] = x;
+                    guest.dimension = dimension.into();
+                })
+                .unwrap();
+                game.update_dedicated_streaming();
+                (game.streaming.center.0, game.streaming.ticket_slots())
+            };
+            assert_eq!(tick(12, 8.0, "minecraft:overworld"), (0, 8192));
+            assert_eq!(tick(13, 16_008.0, "minecraft:overworld"), (0, 8192));
+            assert_eq!(tick(12, 8.0, "minecraft:the_nether"), (1000, 8192));
+            assert_eq!(tick(12, 32_008.0, "minecraft:overworld").1, 8192);
+            assert_eq!(tick(13, 8.0, "minecraft:overworld").1, 16_384);
+        });
+    }
+
+    /// The tickets stay where a teleport left from until the client confirms it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_teleport_moves_the_tickets_once_it_is_confirmed() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut tick = |x: f64, held: Option<(i32, i32)>| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                for conn in [12, 13] {
+                    hub.update_guest(conn, |guest| {
+                        guest.position[0] = x;
+                        guest.held_ticket_chunk = held;
+                    })
+                    .unwrap();
+                }
+                game.update_dedicated_streaming();
+                (game.streaming.center.0, game.streaming.ticket_slots())
+            };
+            assert_eq!(tick(8.0, None), (0, 8192));
+            assert_eq!(tick(16_008.0, Some((0, 0))), (1000, 8192));
+            assert_eq!(tick(8.0, Some((0, 0))), (0, 8192));
+            assert_eq!(tick(16_008.0, Some((0, 0))), (1000, 8192));
+            assert_eq!(tick(16_008.0, None), (1000, 16_384));
+        });
+    }
+
+    /// Nothing ticks a level its last player left, which still has to notice that they are gone.
+    #[test]
+    #[ignore = "daily"]
+    fn coming_back_to_an_empty_level_does_not_grow_its_ticket_map() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let mut tick = |x: f64, dimension: &str| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                for conn in [12, 13] {
+                    hub.update_guest(conn, |guest| {
+                        guest.position[0] = x;
+                        guest.dimension = dimension.into();
+                    })
+                    .unwrap();
+                }
+                game.tick_server(false).unwrap();
+                game.enter_level(crate::game::Dim::Overworld).unwrap();
+                game.streaming.ticket_slots()
+            };
+            assert_eq!(tick(8.0, "minecraft:overworld"), 8192);
+            assert_eq!(tick(8.0, "minecraft:the_nether"), 8192);
+            assert_eq!(tick(16_008.0, "minecraft:overworld"), 8192);
+            assert_eq!(tick(8.0, "minecraft:overworld"), 16_384);
+        });
+    }
+
+    /// Players sent out of a level after its turn and back before its next one never left it, though
+    /// it is not ticked meanwhile: the two areas around them do not count as gone.
+    #[test]
+    #[ignore = "daily"]
+    fn players_back_before_a_levels_turn_do_not_grow_its_ticket_map() {
+        use crate::game::{Dim, server_travel::LevelTeleport};
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let place = |game: &mut crate::game::Game<'_>, conn, dimension: &str, x| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| {
+                    guest.position[0] = x;
+                    guest.dimension = dimension.into();
+                })
+                .unwrap();
+            };
+            let tick = |game: &mut crate::game::Game<'_>| {
+                game.tick_server(false).unwrap();
+                game.enter_level(Dim::Nether).unwrap();
+                game.streaming.ticket_slots()
+            };
+            // One after the other, so that joining does not grow the map.
+            for (conn, x) in [(12, 8.0), (13, 16_008.0)] {
+                place(game, conn, "minecraft:the_nether", x);
+                assert_eq!(tick(game), 8192);
+            }
+            for (conn, x) in [(12, 8.0), (13, 16_008.0)] {
+                place(game, conn, "minecraft:overworld", x);
+                game.level_teleports.push(LevelTeleport {
+                    conn,
+                    dim: Dim::Nether,
+                    from: None,
+                    at: [x, 70.0, 8.0],
+                    rotation: None,
+                    vehicle: None,
+                    hurt: None,
+                });
+            }
+            assert_eq!(tick(game), 8192, "sent back in the Overworld's turn");
+            assert!(game.level_has_players(Dim::Nether));
+            assert_eq!(tick(game), 8192);
+        });
+    }
+
+    /// Two players apart in a level leave it, come back together in an earlier level's turn, and are
+    /// gone again before it is ticked. Its own turn saw them together: then one area goes, not two.
+    #[test]
+    #[ignore = "daily"]
+    fn a_visit_between_a_levels_ticks_counts_at_its_turn() {
+        use crate::game::{Dim, server_travel::LevelTeleport};
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let place = |game: &mut crate::game::Game<'_>, conn, dimension: &str, x| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| {
+                    guest.position[0] = x;
+                    guest.dimension = dimension.into();
+                })
+                .unwrap();
+            };
+            let tick = |game: &mut crate::game::Game<'_>| {
+                game.tick_server(false).unwrap();
+                game.enter_level(Dim::Nether).unwrap();
+                game.streaming.ticket_slots()
+            };
+            for (conn, x) in [(12, 8.0), (13, 648.0)] {
+                place(game, conn, "minecraft:the_nether", x);
+                assert_eq!(tick(game), 8192);
+            }
+            for conn in [12, 13] {
+                place(game, conn, "minecraft:overworld", 8.0);
+                game.level_teleports.push(LevelTeleport {
+                    conn,
+                    dim: Dim::Nether,
+                    from: None,
+                    at: [8.0, 70.0, 8.0],
+                    rotation: None,
+                    vehicle: None,
+                    hurt: None,
+                });
+            }
+            assert_eq!(tick(game), 8192);
+            assert!(game.level_has_players(Dim::Nether), "back for a visit");
+            for conn in [12, 13] {
+                place(game, conn, "minecraft:overworld", 8.0);
+            }
+            assert_eq!(tick(game), 8192);
+        });
+    }
+
+    /// Take the two guests out of the server's game as a region does. What is returned holds them.
+    fn lend_both_guests(game: &mut crate::game::Game<'_>) -> impl Sized + use<> {
+        game.lan.as_ref().unwrap().hub.publish_roster();
+        [12, 13].map(|conn| {
+            let kit = game.take_player_kit(conn, game.dim).unwrap();
+            game.lan.as_mut().unwrap().hub.away.insert(conn);
+            kit
+        })
+    }
+
+    /// Two players stand together in a region and one disconnects there. The other's jump then
+    /// leaves nobody behind, so it counts both areas.
+    #[test]
+    #[ignore = "daily"]
+    fn a_player_who_disconnects_in_a_region_leaves_the_ticket_map() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let kits = lend_both_guests(game);
+            let mut region = game.streaming.fork();
+            region.move_players([(12, Some((0, 0))), (13, Some((0, 0)))].into_iter());
+            game.update_dedicated_streaming();
+            game.lan.as_ref().unwrap().hub.lan.shared.roster_remove(13);
+            region.move_players([(12, Some((0, 0)))].into_iter());
+            game.update_dedicated_streaming();
+            assert_eq!(region.ticket_slots(), 8192, "nobody moved");
+            region.move_players([(12, Some((1000, 0)))].into_iter());
+            game.update_dedicated_streaming();
+            assert_eq!(region.ticket_slots(), 16_384);
+            drop(kits);
+        });
+    }
+
+    /// Players lent to a region stay in the level, whose ticket map the region's streamer shares.
+    #[test]
+    #[ignore = "daily"]
+    fn regions_share_their_levels_ticket_map() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let place = |game: &mut crate::game::Game<'_>, conn, x: f64| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.update_guest(conn, |guest| guest.position[0] = x)
+                    .unwrap();
+                game.update_dedicated_streaming();
+                game.streaming.ticket_slots()
+            };
+            assert_eq!(place(game, 13, 8.0), 8192);
+            assert_eq!(place(game, 13, 328.0), 8192);
+            assert_eq!(place(game, 13, 648.0), 8192);
+
+            let kits = lend_both_guests(game);
+            game.update_dedicated_streaming();
+            let mut region = game.streaming.fork();
+            let here = |x| [(12, Some((0, 0))), (13, Some((x, 0)))].into_iter();
+            region.move_players(here(40));
+            game.update_dedicated_streaming();
+            assert_eq!(region.ticket_slots(), 8192, "nobody moved");
+            region.move_players(here(1000));
+            game.update_dedicated_streaming();
+            assert_eq!(
+                game.streaming.ticket_slots(),
+                16_384,
+                "a jump in the region"
+            );
+            drop(kits);
+        });
     }
 
     #[test]

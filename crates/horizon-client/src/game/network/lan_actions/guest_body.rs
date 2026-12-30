@@ -121,15 +121,40 @@ impl Game<'_> {
         );
     }
 
-    /// The guest's body on the server each tick: ServerPlayer.tick's damage
-    /// clock and Entity.baseTick's fluid phase (burning), then for each move
-    /// ServerPlayer.doCheckFallDamage (the fall distance grows while they go
-    /// down and hurts them where they land, as the host's own landing does;
-    /// water resets it, lava halves it) and checkMovementStatistics (the
-    /// exhaustion of sprinting and swimming), then LivingEntity.baseTick's
-    /// hazards (drowning, lava, fire blocks, suffocation, the void), and
-    /// regeneration and the food tick (ServerPlayer.doTick). Their hurt
-    /// sounds are heard at the guest.
+    /// `LivingEntity.aiStep` checks freezing after travel, when `tickEffects`
+    /// has already removed an expiring effect. Spectators skip travel here,
+    /// but `LivingEntity.canFreeze` makes them thaw even with the effect.
+    fn guest_travel_and_freezing(&mut self, mod_boxes: &[horizon_core::geometry::Aabb]) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let mut w = MotionWorld {
+            entities: mod_boxes,
+            player,
+            scene: &mut self.world,
+            assets: &self.pack.assets,
+            collision_binding: self.collision,
+            resources: self.motion,
+            health: &self.health_resources,
+            tag_items: Some(world_items!(self)),
+            loop_context: &self.loop_context,
+            damage_hooks: &self.damage_hooks,
+            block_registries: Some(&self.pack.block_registries),
+        };
+        if !w.player.spectator {
+            let _ = w.server_travel();
+        }
+        let _ = w.server_freezing();
+        // LivingEntity.tick, after aiStep: spectators already advanced
+        // their post-impulse grace in `server_impulse::spectator_tick`.
+        if !w.player.spectator {
+            w.player.impulse.tick_grace_time();
+        }
+    }
+
+    /// `ServerGamePacketListenerImpl.handlePlayerPositionChange` checks each accepted
+    /// move for fall damage and movement statistics. The guest's body tick drains those
+    /// moves and runs the hazards, regeneration and food tick of `ServerPlayer.doTick`.
     pub(in crate::game) fn guest_server_tick(&mut self, conn: u32) {
         self.guest_replay(conn);
         self.guest_vehicle_tick(conn);
@@ -143,18 +168,22 @@ impl Game<'_> {
             .and_then(|g| g.moves.last().map(|m| m.delta()[1]))
             .unwrap_or(0.0);
         self.guest_glide_tick(conn, fell);
-        let Some((moves, from_ground, bursts)) = self.lan.as_mut().and_then(|host| {
-            host.hub.update_guest(conn, |g| {
-                let moves = std::mem::take(&mut g.moves);
-                let from_ground = if moves.is_empty() {
-                    g.on_ground
-                } else {
-                    g.moves_from_ground
-                };
-                let bursts = std::mem::take(&mut g.bursts_after_moves);
-                (moves, from_ground, bursts)
+        let Some((moves, before_teleport, from_ground, bursts)) =
+            self.lan.as_mut().and_then(|host| {
+                host.hub.update_guest(conn, |g| {
+                    let moves = std::mem::take(&mut g.moves);
+                    let before_teleport =
+                        std::mem::take(&mut g.moves_before_teleport).min(moves.len());
+                    let from_ground = if moves.is_empty() {
+                        g.on_ground
+                    } else {
+                        g.moves_from_ground
+                    };
+                    let bursts = std::mem::take(&mut g.bursts_after_moves);
+                    (moves, before_teleport, from_ground, bursts)
+                })
             })
-        }) else {
+        else {
             return;
         };
         let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
@@ -188,6 +217,7 @@ impl Game<'_> {
                 if !loaded {
                     return;
                 }
+                game.guest_travel_and_freezing(&[]);
                 let rules = game.world.health_rules;
                 let Some(player) = game.player.as_mut() else {
                     return;
@@ -226,7 +256,7 @@ impl Game<'_> {
             self.as_guest(conn, |game| game.server_spin_attack());
         }
         let in_wall = !sleeping && self.in_wall(conn, at, dimensions);
-        // `Entity.doCheckFallDamage` per move, at that move's end
+        // `Entity.updateFallDistanceAndCheckFallDamageForClientControlledEntity` at each move's end
         // (`handleMovePlayer`'s `setPos`): skipped whole — no fall distance
         // gained, landed or reset — while the box touches an unloaded chunk.
         // A teleport may have moved the player on since, so not from `end`.
@@ -298,8 +328,11 @@ impl Game<'_> {
                 block_registries: Some(&game.pack.block_registries),
             };
             w.player.health.advance_clock();
-            let _ = w.fluid_base_tick();
-            w.player.ground.on_ground = from_ground;
+            // Destination water must not erase a fall checked before the teleport.
+            if before_teleport == 0 {
+                let _ = w.fluid_base_tick();
+            }
+            let end_ground = std::mem::replace(&mut w.player.ground.on_ground, from_ground);
             // Player.getMovementEmission reads isShiftKeyDown for the moves
             // below: the packet that changed it was handled before this tick.
             w.player.shift_key_down = sneaking;
@@ -321,15 +354,16 @@ impl Game<'_> {
             let tick_movement = travelled.iter().fold(Vec3::ZERO, |sum, d| {
                 sum.add_vector(Vec3::new(d[0], d[1], d[2]))
             });
-            // Entity.move's movementThisTick: each move, from where the
-            // tick's first one started.
+            // Entity.teleportSetPosition clears movementThisTick. Don't replay an
+            // earlier fall through the blocks above the teleport destination.
             let end = w.player.position;
-            let start = travelled
+            let since_teleport = &travelled[before_teleport..];
+            let start = since_teleport
                 .iter()
                 .fold(end, |p, d| p.subtract(Vec3::new(d[0], d[1], d[2])));
             w.player.history.clear();
             let mut from = start;
-            for d in &travelled {
+            for d in since_teleport {
                 let delta = Vec3::new(d[0], d[1], d[2]);
                 let to = from.add_vector(delta);
                 w.player
@@ -341,7 +375,9 @@ impl Game<'_> {
                     });
                 from = to;
             }
-            let _ = w.server_stuck_in_blocks(start);
+            if before_teleport == 0 {
+                let _ = w.server_stuck_in_blocks(start);
+            }
             let mut move_start = horizon_client::server_impulse::MoveStart::of(&w);
             // Where the first move that ended the tracked fall before landing (it went up, or
             // passed a resetting block) ended, if one did, and whether the player was alive
@@ -350,10 +386,11 @@ impl Game<'_> {
             let had_moves = !moves.is_empty();
             // Trampled farmland lifts the player (`Block.pushEntitiesUp`).
             let mut lifted = Vec3::ZERO;
-            for ((queued, moved), touching) in moves
+            for (i, ((queued, moved), touching)) in moves
                 .into_iter()
                 .zip(travelled.iter().copied())
                 .zip(move_touching.iter().copied())
+                .enumerate()
             {
                 let on_ground = queued.on_ground;
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
@@ -400,7 +437,20 @@ impl Game<'_> {
                     }
                     w.check_movement_statistics(movement)
                 })();
-                lifted = lifted.add_vector(w.player.position.subtract(at));
+                if i >= before_teleport {
+                    lifted = lifted.add_vector(w.player.position.subtract(at));
+                } else if i + 1 == before_teleport {
+                    // The teleport supersedes the landing's lift and support.
+                    // A subsequent move finds its own support, otherwise the
+                    // destination is where the body's Block.stepOn runs.
+                    w.player.position = end;
+                    let _ = w.fluid_base_tick();
+                    if since_teleport.is_empty() {
+                        let horizontal = w.player.ground.horizontal_collision;
+                        let _ = w.set_on_ground_with_movement(end_ground, horizontal, Vec3::ZERO);
+                    }
+                    let _ = w.server_stuck_in_blocks(start);
+                }
                 move_start.grounded |= on_ground;
                 if landed.is_err() {
                     break;
@@ -425,7 +475,7 @@ impl Game<'_> {
             w.player.freeze_immune = freeze_immune;
             w.player.burn_from_stepping_immune = burn_immune;
             w.player.breathes_under_water = breathes_under_water;
-            let _ = w.server_block_damage(start);
+            let _ = w.server_block_contacts(start);
             let _ = w.update_soul_speed_block();
             let mut w = if !w.player.client_side
                 && !w.player.health.dead_or_dying()
@@ -551,6 +601,17 @@ impl Game<'_> {
                 return (Vec::new(), None);
             };
             let _ = player.peaceful_regeneration(&game.loop_context, rules);
+            // The movement was the server copy's before this tick (`handleMovePlayer`): what a
+            // damage hook has written since comes after it.
+            if !player.health.velocity_written {
+                player.carry_client_movement(tick_movement);
+            }
+            game.guest_travel_and_freezing(&mod_boxes);
+            // ServerPlayer.doTick runs FoodData.tick after LivingEntity.aiStep.
+            // A due food heal cannot rescue a guest killed by freezing this tick.
+            let Some(player) = game.player.as_mut() else {
+                return (events, None);
+            };
             let _ = player.food_tick(
                 &game.loop_context,
                 crate::game::entity::damage_level_of!(game),
@@ -558,29 +619,6 @@ impl Game<'_> {
                 rules,
             );
             events.append(&mut player.events);
-            // The movement was the server copy's before this tick (`handleMovePlayer`): what a
-            // damage hook has written since comes after it.
-            if !player.health.velocity_written {
-                player.carry_client_movement(tick_movement);
-            }
-            let _ = MotionWorld {
-                entities: &mod_boxes,
-                player,
-                scene: &mut game.world,
-                assets: &game.pack.assets,
-                collision_binding: game.collision,
-                resources: game.motion,
-                health: &game.health_resources,
-                tag_items: Some(world_items!(game)),
-                loop_context: &game.loop_context,
-                damage_hooks: &game.damage_hooks,
-                block_registries: Some(&game.pack.block_registries),
-            }
-            .server_travel();
-            // LivingEntity.tick, after aiStep: the post-impulse grace counts
-            // down, so a wind charge spares the moved-wrongly check and the
-            // impulse reset for 40 ticks, not for good.
-            player.impulse.tick_grace_time();
             // The food tick and the travel above run after this tick's
             // shoulder poll: a starvation or wall hurt recorded the removal
             // on the body for this drain, the same tick it landed in.

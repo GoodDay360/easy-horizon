@@ -59,8 +59,6 @@ pub(super) struct InstanceDialog {
     pub(super) java: new_instance::JavaChoice,
     /// The Horizon version it keeps (`Instance::version`); None follows the launcher's.
     pub(super) pin: Option<String>,
-    /// The builds "latest" follows (`Instance::channel`); a new instance starts on Stable.
-    pub(super) channel: instances::Channel,
     /// The loader logo `picture` was made from, when it was one.
     pub(super) logo: Option<&'static str>,
     /// The sheet was closed with edits not saved: asking whether to drop them.
@@ -118,9 +116,11 @@ pub(super) fn registry_pack_on_home<'a>(list: &'a [Instance], work: &Path) -> Op
 
 impl Launcher {
     pub(super) fn reload_instances(&mut self) {
-        self.instances.list = instances::list();
-        self.instances.total_played = instances::total_played();
-        self.instances.removed = instances::removed_default();
+        (
+            self.instances.list,
+            self.instances.total_played,
+            self.instances.removed,
+        ) = instances::listing();
         // A picture may have come or gone with the change.
         self.instances
             .icons
@@ -395,9 +395,6 @@ impl Launcher {
         self.instances.dialog = Some(InstanceDialog {
             icon: editing.as_ref().and_then(|i| i.icon.clone()),
             pin: editing.as_ref().and_then(|i| i.version.clone()),
-            channel: editing
-                .as_ref()
-                .map_or(instances::Channel::Stable, |i| i.channel),
             logo: None,
             discarding: false,
             copying: false,
@@ -416,11 +413,8 @@ impl Launcher {
         }
     }
 
-    /// Opens the dialog for a copy of the selected instance, named after it and
-    /// starting on the build it plays: saving would otherwise hand the fresh
-    /// dialog's empty pin and Stable to `create_with_installation`, which
-    /// overwrites the copied values, and the copy would open the worlds it just
-    /// copied in another build. Both stay editable in the dialog.
+    /// Start a copy on its source's pin so saving the dialog cannot silently change
+    /// the build that opens the copied worlds.
     pub(super) fn start_copy(&mut self) {
         let Some(source) = self.selected_instance().cloned() else {
             return;
@@ -432,7 +426,6 @@ impl Launcher {
         if let Some(d) = &mut self.instances.dialog {
             d.copy = true;
             d.pin = source.version.clone();
-            d.channel = source.channel;
         }
     }
 
@@ -538,7 +531,7 @@ impl Launcher {
             return;
         };
         let icon = d.icon.clone();
-        let (pin, channel) = (d.pin.clone(), d.channel);
+        let pin = d.pin.clone();
         let picture = d
             .picture
             .as_ref()
@@ -592,7 +585,6 @@ impl Launcher {
                         &name,
                         copy.as_deref(),
                         pin.clone(),
-                        channel,
                         downloading.as_deref(),
                     )?
                     .id
@@ -626,7 +618,6 @@ impl Launcher {
                 }
                 if plays_horizon {
                     m.version = pin;
-                    m.channel = Some(channel);
                 }
             })
         });

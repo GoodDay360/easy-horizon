@@ -142,10 +142,32 @@ enum Kind {
     Composter(i32),
 }
 
+#[derive(Clone, Debug)]
+enum Parts {
+    One((Pos, usize)),
+    Two([(Pos, usize); 2]),
+}
+impl std::ops::Deref for Parts {
+    type Target = [(Pos, usize)];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(part) => std::slice::from_ref(part),
+            Self::Two(parts) => parts,
+        }
+    }
+}
+impl<'a> IntoIterator for &'a Parts {
+    type Item = &'a (Pos, usize);
+    type IntoIter = std::slice::Iter<'a, (Pos, usize)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// A container: one block entity, or a double chest (`CompoundContainer`).
 #[derive(Clone, Debug)]
 struct View {
-    parts: Vec<(Pos, usize)>,
+    parts: Parts,
     kind: Kind,
     /// A mod block's container rules (`Kind::Mod`).
     container: Option<Arc<ModContainer>>,
@@ -358,7 +380,7 @@ impl Containers<'_> {
         if is_composter(name) {
             let level = self.prop(state, "level").and_then(|l| l.parse().ok())?;
             return Some(View {
-                parts: vec![(pos, usize::from(level != 7))],
+                parts: Parts::One((pos, usize::from(level != 7))),
                 kind: Kind::Composter(level),
                 container: None,
             });
@@ -373,7 +395,7 @@ impl Containers<'_> {
             }
             let container = Arc::clone(self.world.block_entities.mod_container(state.0)?);
             return Some(View {
-                parts: vec![(pos, container.slots)],
+                parts: Parts::One((pos, container.slots)),
                 kind: Kind::Mod,
                 container: Some(container),
             });
@@ -430,9 +452,9 @@ impl Containers<'_> {
                         return None;
                     }
                     let parts = if own.kind == "right" {
-                        vec![(pos, size), (other, 27)]
+                        Parts::Two([(pos, size), (other, 27)])
                     } else {
-                        vec![(other, 27), (pos, size)]
+                        Parts::Two([(other, 27), (pos, size)])
                     };
                     return Some(View {
                         parts,
@@ -443,7 +465,7 @@ impl Containers<'_> {
             }
         }
         Some(View {
-            parts: vec![(pos, size)],
+            parts: Parts::One((pos, size)),
             kind,
             container: None,
         })
@@ -461,7 +483,7 @@ impl Containers<'_> {
             return None;
         }
         Some(View {
-            parts: vec![(pos, 1)],
+            parts: Parts::One((pos, 1)),
             kind: Kind::Pot,
             container: None,
         })
@@ -1517,7 +1539,10 @@ impl Game<'_> {
             // entity pass, a tick a mod canceled) is left to the block tick,
             // whichever of the four ticks its count stopped on.
             let moved = item.position != item.previous;
-            if item.stack.count == 0 || !(moved || item_ticks.contains_key(&item.id)) {
+            if item.stack.count == 0
+                || !(moved || item_ticks.contains_key(&item.id))
+                || !self.in_item_phase(item)
+            {
                 i += 1;
                 continue;
             }
@@ -2040,6 +2065,9 @@ impl Game<'_> {
     /// The alive container entities (`EntitySelector.CONTAINER_ENTITY_SELECTOR`: chest and
     /// hopper minecarts, chest boats) whose box meets the 1x1x1 box around `at`.
     fn container_entities_at(&self, at: [f64; 3]) -> Vec<u32> {
+        if self.carts.is_empty() && self.boats.is_empty() {
+            return Vec::new();
+        }
         let meets = |b: horizon_core::geometry::Aabb| {
             let (lo, hi) = (b.min_position(), b.max_position());
             lo.x < at[0] + 0.5
@@ -2188,7 +2216,7 @@ impl Game<'_> {
             .get(&key)
             .map_or(0, |e| e.slots().len());
         let view = View {
-            parts: vec![(key, size)],
+            parts: Parts::One((key, size)),
             kind: Kind::Generic,
             container: None,
         };
@@ -3533,7 +3561,7 @@ mod item_column_tests {
 
 #[cfg(test)]
 mod mod_container_tests {
-    use super::{Kind, ModContainer, View, room};
+    use super::{Kind, ModContainer, Parts, View, room};
     use horizon_client::items::ItemStack;
     use horizon_core::geometry::Direction;
     use std::sync::Arc;
@@ -3584,7 +3612,7 @@ mod mod_container_tests {
         faces[Direction::Down as usize] = vec![2];
         faces[Direction::North as usize] = vec![1];
         let view = View {
-            parts: vec![((0, 0, 0), 3)],
+            parts: Parts::One(((0, 0, 0), 3)),
             kind: Kind::Mod,
             container: Some(Arc::new(ModContainer {
                 slots: 3,
@@ -3627,7 +3655,7 @@ mod mod_container_tests {
         let books = |count| ItemStack::new("minecraft:book", count);
         let limit = |kind| {
             let view = View {
-                parts: vec![((0, 0, 0), 6)],
+                parts: Parts::One(((0, 0, 0), 6)),
                 kind,
                 container: None,
             };
@@ -3642,7 +3670,7 @@ mod mod_container_tests {
 
 #[cfg(test)]
 mod capacity_tests {
-    use super::{Containers, Kind, View};
+    use super::{Containers, Kind, Parts, View};
     use horizon_client::{brewing::Brewing, containers::BlockEntity, items::ItemStack};
     use std::collections::HashSet;
 
@@ -3712,7 +3740,7 @@ mod capacity_tests {
         };
         for (x, &(block, kind, len, _, offered)) in (0..).zip(&cases) {
             let view = View {
-                parts: vec![((x, 64, 0), len)],
+                parts: Parts::One(((x, 64, 0), len)),
                 kind,
                 container: None,
             };
@@ -3975,6 +4003,27 @@ mod hopper_cart_transfer_tests {
     use horizon_client::{containers::BlockEntity, items::ItemStack};
     use horizon_core::geometry::Vec3;
     use horizon_core::nbt::Tag;
+
+    #[test]
+    #[ignore = "daily"]
+    fn moving_hopper_cart_only_pulls_while_under_a_chest_boat() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let mut cart = Minecart::new(1, CartKind::Hopper, Vec3::new(8.5, 64.0, 8.5));
+        game.hopper_cart_suck(&mut cart);
+        assert!(cart.items.iter().all(Option::is_none));
+
+        let mut boat = Boat::new(2, "oak".into(), Vec3::new(10.5, 65.0, 8.5), 0.0).with_chest();
+        boat.items[0] = Some(ItemStack::new("minecraft:stone", 2));
+        game.boats.push(boat);
+        cart.position.x = 10.5;
+        game.hopper_cart_suck(&mut cart);
+        assert_eq!(cart.items[0].as_ref().unwrap().count, 1);
+
+        cart.position.x = 12.5;
+        game.hopper_cart_suck(&mut cart);
+        assert_eq!(game.boats[0].items[0].as_ref().unwrap().count, 1);
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -4899,7 +4948,7 @@ mod can_take_tests {
         let game = server_game(&mut resources);
         let tag = "minecraft:furnace_fuel_bottom_takeable";
         let furnace = View {
-            parts: vec![((0, 64, 0), 3)],
+            parts: Parts::One(((0, 64, 0), 3)),
             kind: Kind::Furnace,
             container: None,
         };

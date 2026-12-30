@@ -88,6 +88,7 @@ mod mob_attribute_nbt_fixture;
 mod mob_attributes_fixture;
 mod music_fixture;
 mod natural_spawn_fixture;
+mod old_chunk_probe;
 mod options_probe;
 mod pack_resources_fixture;
 mod pack_screen_fixture;
@@ -105,6 +106,7 @@ mod recipe_book_render_fixture;
 mod recipe_book_view_fixture;
 mod recipe_fixture;
 mod remote_attack_probe;
+mod renderer_facts_fixture;
 mod scene_collision_probe;
 mod scene_motion_probe;
 mod scoreboard_fixture;
@@ -132,6 +134,7 @@ mod tab_list_fixture;
 mod team_rules_fixture;
 mod text_display_fixture;
 mod text_display_render_fixture;
+mod ticket_map_growth_probe;
 mod toggle_keys_probe;
 mod tooltip_display_fixture;
 mod trade_components_probe;
@@ -217,6 +220,7 @@ probes! {
     mob_attributes_fixture,
     music_fixture,
     natural_spawn_fixture,
+    old_chunk_probe,
     options_probe,
     pack_resources_fixture,
     pack_screen_fixture,
@@ -234,6 +238,7 @@ probes! {
     recipe_book_view_fixture,
     recipe_fixture,
     remote_attack_probe,
+    renderer_facts_fixture,
     scene_collision_probe,
     scene_motion_probe,
     scoreboard_fixture,
@@ -260,6 +265,7 @@ probes! {
     subtitle_fixture,
     tab_list_fixture,
     team_rules_fixture,
+    ticket_map_growth_probe,
     toggle_keys_probe,
     tooltip_display_fixture,
     text_display_fixture,

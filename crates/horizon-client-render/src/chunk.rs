@@ -1167,12 +1167,17 @@ pub struct Chunk {
     pub light_loaded: bool,
     /// Newly generated (not loaded from a save): eligible for generation-time spawns.
     pub fresh: bool,
+    /// A generated chunk that gets no original mobs: one still upgrading
+    /// (`ChunkStatusTasks.generateSpawn`). It is new, and saved, all the same.
+    pub no_original_mobs: bool,
     /// Finished from a proto chunk just now, in any kind of world, not read
     /// from a save (`ChunkEvent.Load`'s `isNewChunk`).
     pub generated: bool,
     /// Of a generated chunk, how many of `entities` its generation placed: they come first, then
     /// the ones the save held for it.
     pub generated_entities: usize,
+    /// Generated because the saved chunk did not read, though it may be whole: not saved over it.
+    pub stand_in: bool,
     /// Block entities read from a save, moved into the world on arrival.
     pub block_entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
     /// On a save snapshot, the store revision each of `block_entities` had
@@ -1190,6 +1195,7 @@ pub struct Chunk {
     /// The entity record read with this column. A speculative read belongs
     /// only to its result until the streamer accepts it.
     pub entity_read: EntityRead,
+    entity_data: horizon_client_core::entity_data::EntityData,
     /// Entities read from a save (vanilla entity NBT), spawned on arrival.
     pub entities: Vec<horizon_core::nbt::Tag>,
     /// Structure starts reaching into this chunk (`structures.References`):
@@ -1208,6 +1214,12 @@ pub struct Chunk {
     pub dynamic_pending: bool,
 }
 impl Chunk {
+    pub fn set_entity_data(&mut self, data: horizon_client_core::entity_data::EntityData) {
+        self.entity_data = data;
+    }
+    pub fn take_entity_data(&mut self) -> horizon_client_core::entity_data::EntityData {
+        std::mem::take(&mut self.entity_data)
+    }
     /// Sets the block entities of a save snapshot with the store revision of
     /// each (`BlockEntities::revision`), in the same order. A revision says
     /// the copy is the one the store had then; `None` says nothing. Take
@@ -1318,9 +1330,12 @@ impl Chunk {
             lit: false,
             light_loaded: false,
             fresh: false,
+            no_original_mobs: false,
             generated: false,
             generated_entities: 0,
+            stand_in: false,
             entity_read: EntityRead::Ready,
+            entity_data: Default::default(),
             block_entities: Vec::new(),
             block_entity_revisions: Vec::new(),
             block_names: Vec::new(),
@@ -1861,11 +1876,8 @@ impl Chunk {
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
         let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
         if section.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
-            let [x, y, z] = [qx & 3, qy & 3, qz & 3].map(|q| q * 4);
-            for i in 0..64 {
-                let (dx, dy, dz) = (i & 3, i >> 4, i >> 2 & 3);
-                let at = (y + dy) << 8 | (z + dz) << 4 | (x + dx);
-                section.biomes.set(at as usize, u32::from(biome));
+            for at in biome_cell_blocks(qx, qy, qz) {
+                section.biomes.set(at, u32::from(biome));
             }
             return;
         }
@@ -1874,6 +1886,49 @@ impl Chunk {
             u32::from(biome),
         );
     }
+    /// What [`Self::set_biome_cell`] would overwrite, for [`Self::restore_biome_cell`].
+    pub fn biome_cell(&self, qx: i32, qy: i32, qz: i32) -> BiomeCell {
+        let biomes = &self.sections[(qy >> 2) as usize].biomes;
+        if biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes {
+            let blocks = biome_cell_blocks(qx, qy, qz).map(|at| biomes.get(at) as u16);
+            if blocks.iter().any(|biome| *biome != blocks[0]) {
+                return BiomeCell::Mixed(Box::new(blocks));
+            }
+            return BiomeCell::Uniform(blocks[0]);
+        }
+        let at = (qy & 3) << 4 | (qz & 3) << 2 | (qx & 3);
+        BiomeCell::Uniform(biomes.get(at as usize) as u16)
+    }
+    /// Puts back what [`Self::biome_cell`] read. The section keeps its resolution.
+    pub fn restore_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, cell: &BiomeCell) {
+        match cell {
+            BiomeCell::Uniform(biome) => self.set_biome_cell(qx, qy, qz, *biome),
+            BiomeCell::Mixed(blocks) => {
+                let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
+                debug_assert!(
+                    section.biomes.strategy().kind == horizon_core::paletted::Kind::BlockBiomes
+                );
+                for (at, biome) in biome_cell_blocks(qx, qy, qz).into_iter().zip(blocks.iter()) {
+                    section.biomes.set(at, u32::from(*biome));
+                }
+            }
+        }
+    }
+}
+
+/// The biomes one quart cell held ([`Chunk::biome_cell`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BiomeCell {
+    /// One biome in the whole cell.
+    Uniform(u16),
+    /// A biome per block, in the order of `biome_cell_blocks`.
+    Mixed(Box<[u16; 64]>),
+}
+
+/// Where a quart cell's 64 blocks are in a section that holds a biome per block.
+fn biome_cell_blocks(qx: i32, qy: i32, qz: i32) -> [usize; 64] {
+    let [x, y, z] = [qx & 3, qy & 3, qz & 3].map(|q| q as usize * 4);
+    std::array::from_fn(|i| (y + (i >> 4)) << 8 | (z + (i >> 2 & 3)) << 4 | (x + (i & 3)))
 }
 
 /// [`Chunk::biome`] over a detached column snapshot.
@@ -1913,6 +1968,8 @@ pub struct SavedProto {
     pub noise_biomes: Option<Vec<PalettedContainer>>,
     /// Below-zero retrogen metadata retained while the saved chunk resumes.
     pub retrogen: Option<horizon_world::retrogen::BelowZeroRetrogen>,
+    /// Saved before the retrogen ran its terrain step, so nothing below y 0 is generated yet.
+    pub terrain_pending: bool,
 }
 
 /// Original metadata for a container whose loot has not been accessed.
@@ -2703,6 +2760,19 @@ mod tests {
         assert_eq!(chunk.biome(-2, 1, 2), 7);
         assert_eq!(chunk.biome(-5, 1, 2), 0);
         assert_eq!(chunk.biome(-3, -1, 2), 0);
+    }
+
+    #[test]
+    fn restoring_a_quart_cell_keeps_the_section_at_quart_resolution() {
+        let mut chunk = Chunk::with_layout(0, 0, ColumnLayout::new(-16, 32).unwrap());
+        chunk.set_biome_cell(1, 5, 2, 7);
+        let kept = chunk.biome_cell(1, 5, 2);
+
+        chunk.set_biome_cell(1, 5, 2, 9);
+        chunk.restore_biome_cell(1, 5, 2, &kept);
+
+        assert_eq!(chunk.biome(4, 4, 8), 7);
+        assert!(!chunk.block_biomes_at_y(4));
     }
 
     #[cfg(test)]

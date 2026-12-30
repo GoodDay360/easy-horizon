@@ -52,10 +52,8 @@ impl ScoreOps {
     }
 
     fn apply_storage(&self, storage: &mut CommandStorage) {
-        for op in &self.storage {
-            storage.apply(op);
-        }
-        self.storage_orders.apply(storage);
+        self.storage_orders
+            .apply_with_values(storage, &self.storage);
     }
 
     fn apply(&self, board: &mut Scoreboard, storage: &mut CommandStorage, bars: &mut BossBars) {
@@ -300,7 +298,7 @@ impl Game<'_> {
         let global = Arc::clone(&self.regions.global);
         let prev = global.scores.snapshot();
         let board = match &prev {
-            Some(p) if *p.board == self.score.board => Arc::clone(&p.board),
+            Some(p) if p.board.same_snapshot(&self.score.board) => Arc::clone(&p.board),
             _ => Arc::new(self.score.board.clone()),
         };
         let storage = match &prev {

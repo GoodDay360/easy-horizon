@@ -71,7 +71,7 @@ use std::{
 const HELP: &str = "\
 horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline mode, creative)
 
-  --server HOST:PORT     default 127.0.0.1:25565
+  --server HOST:PORT     default 127.0.0.1:25565; an IPv6 host in brackets, [::1]:25565
   --bots N               default 10
   --behaviour B          idle, hotbar, walk, explore, fight, build or mixed (60 % walk, 20 % explore, 20 % idle);
                          default mixed.
@@ -304,6 +304,27 @@ struct Options {
     far_dump: Option<String>,
 }
 
+/// `--server`'s host and port: `HOST`, `HOST:PORT`, `[IPV6]:PORT` or an IPv6 address alone. `::1:25565`
+/// is no IPv6 address, so its last part is a port; `::1:2555` is one, so a port needs `[::1]:2555`.
+fn server_address(text: &str) -> Option<(String, u16)> {
+    if !text.starts_with('[')
+        && text.parse::<std::net::Ipv6Addr>().is_err()
+        && let Some((host, port)) = text.rsplit_once(':')
+    {
+        return Some((host.to_owned(), port.parse().ok()?));
+    }
+    horizon_protocol::server_status::split_address(text)
+}
+
+/// The address as `--server` takes it.
+fn address_text(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options {
         host: "127.0.0.1".into(),
@@ -404,9 +425,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         let number = |what: &str| format!("{arg} needs {what}, not {value:?}");
         match arg.as_str() {
             "--server" => {
-                let (host, port) = value.rsplit_once(':').unwrap_or((&value, "25565"));
-                o.host = host.into();
-                o.port = port.parse().map_err(|_| number("a port"))?;
+                (o.host, o.port) = server_address(&value).ok_or_else(|| number("HOST:PORT"))?;
             }
             "--bots" => o.bots = value.parse().map_err(|_| number("a number"))?,
             "--behaviour" => o.behaviour = value,
@@ -425,12 +444,25 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
                 o.survive_at = Some([x, y, z]);
             }
-            "--join-every" => o.join_every = value.parse().map_err(|_| number("seconds"))?,
-            "--seconds" => o.seconds = value.parse().map_err(|_| number("seconds"))?,
+            "--join-every" => {
+                o.join_every = value.parse().map_err(|_| number("seconds"))?;
+                if Duration::try_from_secs_f64(o.join_every).is_err() {
+                    return Err(number("0 or more finite seconds"));
+                }
+            }
+            "--seconds" => {
+                o.seconds = value.parse().map_err(|_| number("seconds"))?;
+                if o.seconds > MAX_SECONDS {
+                    return Err(number(&format!("at most {MAX_SECONDS} seconds")));
+                }
+            }
             "--view-distance" => o.view_distance = value.parse().map_err(|_| number("2 to 32"))?,
             "--seed" => o.seed = value.parse().map_err(|_| number("a number"))?,
             "--explore-speed" => {
                 o.explore_speed = value.parse().map_err(|_| number("blocks a second"))?;
+                if !o.explore_speed.is_finite() || o.explore_speed <= 0.0 {
+                    return Err(number("positive finite blocks a second"));
+                }
             }
             "--explore-distance" => {
                 o.explore_distance = value.parse().map_err(|_| number("positive blocks"))?;
@@ -755,6 +787,8 @@ impl Random {
 /// Vanilla's bare-hand attack speed is 4 a second: a full-strength swing every 20 / 4 ticks.
 /// The farthest `--far`: what a server offers at most (`horizon-lod-distance`, 1024 chunks).
 const FAR_MAX: u32 = 1024;
+/// The longest `--seconds`: a century. The clock can't hold a time much further off.
+const MAX_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 
 const ATTACK_COOLDOWN_TICKS: u32 = 5;
 /// How far, in blocks, a fight bot strikes (the survival entity interaction range is 3).
@@ -2424,7 +2458,7 @@ fn main() {
         total.report()
     });
     let mut summary = json!({
-        "server": format!("{}:{}", o.host, o.port),
+        "server": address_text(&o.host, o.port),
         "bots": o.bots,
         "behaviour": o.behaviour,
         "seed": o.seed,
@@ -2510,6 +2544,65 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_takes_a_name_ipv4_or_ipv6_address_with_or_without_a_port() {
+        for (given, host, port) in [
+            ("127.0.0.1:25570", "127.0.0.1", 25570),
+            ("localhost", "localhost", 25565),
+            ("[::1]:25570", "::1", 25570),
+            ("[::1]", "::1", 25565),
+            ("::1", "::1", 25565),
+            ("::1:25570", "::1", 25570),
+            ("::1:2557", "::1:2557", 25565),
+        ] {
+            let o = options(["--server", given].map(str::to_owned).into_iter())
+                .unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((o.host.as_str(), o.port), (host, port), "{given}");
+            // The report's address is one `--server` takes back.
+            let text = address_text(host, port);
+            assert_eq!(server_address(&text), Some((o.host, o.port)), "{text}");
+        }
+        for bad in ["localhost:x", "[::1", "localhost:70000", ""] {
+            assert!(
+                options(["--server", bad].map(str::to_owned).into_iter()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn times_and_speeds_a_run_cannot_use_are_refused() {
+        let one = |flag: &str, value: &str| {
+            options([flag, value].map(str::to_owned).into_iter())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        for (flag, bad) in [
+            ("--join-every", "-1"),
+            ("--join-every", "NaN"),
+            ("--join-every", "inf"),
+            ("--join-every", "1e300"),
+            ("--seconds", "18446744073709551615"),
+            ("--explore-speed", "NaN"),
+            ("--explore-speed", "-22"),
+            ("--explore-speed", "0"),
+            ("--explore-speed", "inf"),
+        ] {
+            let error = one(flag, bad).expect_err(&format!("{flag} {bad}"));
+            assert!(error.contains(flag) && error.contains(bad), "{error}");
+        }
+        for (flag, good) in [
+            ("--join-every", "0"),
+            ("--join-every", "0.08"),
+            ("--seconds", "0"),
+            ("--seconds", "31536000"),
+            ("--explore-speed", "0.5"),
+            ("--explore-speed", "200"),
+        ] {
+            one(flag, good).unwrap_or_else(|e| panic!("{flag} {good}: {e}"));
+        }
+    }
 
     #[test]
     fn a_reconnecting_bot_dials_again_after_the_server_drops_it() {

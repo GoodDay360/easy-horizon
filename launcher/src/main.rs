@@ -249,6 +249,12 @@ enum PrepareFix {
     Mojang(String),
 }
 
+enum ReleaseCheck {
+    Load,
+    Refresh,
+    Periodic,
+}
+
 enum Load<T> {
     Loading,
     Ready(T),
@@ -341,13 +347,6 @@ struct Launcher {
     manual_install_for: Option<instances::ManualInstallTarget>,
     /// Pending downloads retain the reason and instance that requested them.
     install_queue: VecDeque<QueuedInstall>,
-    /// The Stable build Home's Update is installing (`nightly::install_stable`).
-    stable_install: Option<Release>,
-    /// A Stable build whose download failed: not offered again until the release list is read
-    /// from the network (`backend::ReleaseSource::Network`).
-    stable_failed: Option<Release>,
-    /// Incremented on each Stable failure. An earlier list request cannot clear it.
-    stable_generation: u64,
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
@@ -512,7 +511,7 @@ struct Launcher {
     shop_status: Option<horizon_launcher::wardrobe::Claim>,
     /// The selected account's own answer on it from its last Wardrobe visit, kept on disk (a
     /// preview the service grants it, its claim).
-    shop_kept: Option<horizon_launcher::wardrobe::Claim>,
+    shop_kept: Option<(String, horizon_launcher::wardrobe::Claim)>,
     /// Work the look out again on the next frame (a launcher theme put on or taken off).
     restyle: bool,
     /// Why the last picture for Home's background was refused.
@@ -802,6 +801,16 @@ fn key_bindings() -> Vec<KeyBinding> {
 }
 
 impl Launcher {
+    fn installed_minecraft(installed: &[String]) -> HashMap<String, String> {
+        installed
+            .iter()
+            .filter_map(|tag| {
+                horizon_launcher::version_groups::installed_minecraft(&backend::version_dir(tag))
+                    .map(|mc| (tag.clone(), mc))
+            })
+            .collect()
+    }
+
     /// Refreshes `self.installed` from disk, refreshes the cached `research-lock.json`
     /// Minecraft versions for installed builds, and enriches any loaded release entries
     /// missing Minecraft metadata.
@@ -812,14 +821,7 @@ impl Launcher {
             self.disk.invalidate();
         }
         self.installed = installed;
-        self.installed_minecraft = self
-            .installed
-            .iter()
-            .filter_map(|tag| {
-                horizon_launcher::version_groups::installed_minecraft(&backend::version_dir(tag))
-                    .map(|mc| (tag.clone(), mc))
-            })
-            .collect();
+        self.installed_minecraft = Self::installed_minecraft(&self.installed);
         if let Load::Ready(list) = &mut self.releases {
             for release in list.iter_mut().filter(|r| r.minecraft.is_none()) {
                 if let Some(mc) = self.installed_minecraft.get(&release.tag) {
@@ -850,7 +852,7 @@ impl Launcher {
                 .instances
                 .list
                 .iter()
-                .any(|i| i.java.is_none() && i.version.as_deref() == Some(tag))
+                .any(|i| i.required_version() == Some(tag))
     }
 
     /// Records an actionable version error and clears any explicit fold choice on that
@@ -1141,7 +1143,7 @@ mod tests {
     fn home_shows_running_and_starting_for_the_started_instance_only() {
         use super::frame::RowPhase;
         use super::{other_game_info, other_game_label, selected_game_state, SelectedGameState};
-        use horizon_launcher::instances::{Channel, Instance, Kind};
+        use horizon_launcher::instances::{Instance, Kind};
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
@@ -1200,7 +1202,6 @@ mod tests {
             icon: None,
             group: None,
             version: None,
-            channel: Channel::Nightly,
             held: Default::default(),
             native_profile: Default::default(),
             played: Duration::ZERO,

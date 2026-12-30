@@ -828,6 +828,12 @@ impl StructureRegistry {
         world_seed
     }
 
+    /// With custom placement callbacks, the next cell cannot be asked
+    /// for until the previous one has been checked.
+    pub(in crate::worldgen) fn can_batch_spread(&self, set: &StructureSet) -> bool {
+        self.candidate_selectors.is_none() && set.avoid.is_none() && set.exclusion.is_none()
+    }
+
     pub(in crate::worldgen) fn spread_candidates(
         &self,
         set: &StructureSet,
@@ -1302,6 +1308,12 @@ pub trait StartContext: JigsawContext {
     /// make there.
     fn is_old_chunk(&self, _chunk: ChunkPos) -> bool {
         false
+    }
+    /// See `OldWorld::prefetch_old_chunks`.
+    fn prefetch_old_chunks(&self, _chunks: &mut [ChunkPos]) {}
+    /// See `OldWorld::may_have_saved_start`.
+    fn may_have_saved_start(&self, _chunk: ChunkPos, _names: &[String]) -> bool {
+        true
     }
     /// The starts that old chunk saved: see `OldWorld::saved_starts`.
     fn saved_starts(&self, _chunk: ChunkPos) -> Vec<crate::worldgen::blending::SavedStart> {

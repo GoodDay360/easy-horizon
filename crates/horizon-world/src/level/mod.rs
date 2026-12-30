@@ -203,6 +203,7 @@ pub use fluids::{
     fluid_can_be_replaced_with, fluid_drip_particle, fluid_explosion_resistance,
     fluid_randomly_ticks, fluid_tick_delay,
 };
+pub use hooks::feet_can_tilt_big_dripleaf;
 
 /// A write a block's part asks for when an entity is inside it (`Block.entityInside`'s
 /// own `setBlockAndUpdate` or `destroyBlock`), at the block the entity touched. The
@@ -1186,6 +1187,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     }
     /// `#horizon:golem_heads` resolved once for this level; `None` leaves vanilla carved pumpkins as the only heads.
     fn golem_heads(&self) -> Option<&data::BlockSet> {
+        None
+    }
+    /// Membership in this world's loaded tags. An absent tag in a loaded
+    /// registry answers false. None uses the bundled block or fluid tags.
+    fn block_tag_contains(&self, _tag: &str, _block: &str) -> Option<bool> {
+        None
+    }
+    fn fluid_tag_contains(&self, _tag: &str, _fluid: &str) -> Option<bool> {
         None
     }
     /// The level's dimension type.

@@ -1483,8 +1483,11 @@ impl Game<'_> {
             // Overworld's.
             let clock = self.level_clock_name(target);
             p.world.day_time = self.switch_clock(&clock);
-            // The guests of the level are sent its clock at once, a held time too.
-            self.sync_hub_clocks();
+            // Keep the early refresh for level-open hooks. A parked level needs only
+            // the refresh after the swap below.
+            if opened {
+                self.sync_hub_clocks();
+            }
             p.world.end_clock = self.world.end_clock;
             p.world.weather = self.world.weather;
             // The game rules and the difficulty are the server's, not a
@@ -1796,6 +1799,8 @@ impl Game<'_> {
         let dims = self.levels_to_tick();
         let order = dims.clone();
         let n = dims.len();
+        let all: Vec<Dim> = Dim::all().into_iter().collect();
+        let mut turns = 0;
         let mut result = Ok(());
         for (k, dim) in dims.into_iter().enumerate() {
             // Each level's share of the tick (the first one also reads the network and runs the
@@ -1816,6 +1821,10 @@ impl Game<'_> {
             if let Err(e) = self.enter_level(dim) {
                 result = Err(e);
                 break;
+            }
+            if let Some(turn) = all.iter().position(|&d| d == dim) {
+                self.players_left_levels(&all[turns..turn]);
+                turns = turn + 1;
             }
             #[cfg(feature = "state-digest")]
             self.begin_state_dispatch(server);
@@ -1906,6 +1915,7 @@ impl Game<'_> {
             let _span = horizon_client::spans::guard("idle_borders");
             result = self.tick_idle_borders(&order);
         }
+        self.players_left_levels(&all[turns..]);
         // Finish unloading even if the empty server paused before the workers finished.
         if result.is_ok() {
             result = self.drain_idle_levels(&order);
@@ -2120,7 +2130,7 @@ impl Game<'_> {
         paused: bool,
     ) -> Option<Duration> {
         if self.is_dedicated_server() {
-            horizon_threads::jobs::pool().lend_core(self.pregenerates_unwatched());
+            horizon_threads::jobs::pool().lend_core(self.nobody_plays_yet());
         }
         let now = Instant::now();
         if !paused && self.clock.sprinting() {
@@ -2313,6 +2323,23 @@ impl Game<'_> {
             .iter()
             .map(|t| (t.chunk, (block_ticking - t.level).max(1)))
             .collect()
+    }
+
+    /// The players of the levels left out of the tick, counted when the levels' turn would be, as
+    /// `ServerLevel.tick` does with nobody there too. Mostly they are gone, and whoever comes back
+    /// joins, and does not jump there from where they left; but a level before it may just have
+    /// sent some back, who can leave again before it is ticked.
+    fn players_left_levels(&mut self, left_out: &[Dim]) {
+        let rule = self.spectators_generate_chunks();
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        for &dim in left_out {
+            if let Some(parked) = self.levels.parked.get_mut(&dim) {
+                let here = host.loading_players(dim.id(), rule);
+                parked.streaming.count_moves(here, |_| true);
+            }
+        }
     }
 
     /// `ServerLevel.tick` runs its chunk source even past the 300 empty ticks.
@@ -2513,6 +2540,7 @@ impl Game<'_> {
         let census = self
             .collect_chunk_provenance(chunks.iter().map(|c| (c.x, c.z)))
             .map(|mut census| {
+                self.empty_stand_ins(&mut census);
                 let keys = chunks.iter().map(|c| (c.x, c.z)).collect();
                 census.extend(self.collect_entity_provenance(&keys).into_iter().flatten());
                 census

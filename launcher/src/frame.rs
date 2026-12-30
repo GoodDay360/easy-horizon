@@ -741,7 +741,6 @@ impl Launcher {
             ));
         }
         let links = [
-            ("roadmap", tr("Roadmap"), "map", self.links.roadmap.clone()),
             ("docs", tr("Documentation"), "book", self.links.docs.clone()),
             (
                 "website",
@@ -1057,7 +1056,7 @@ impl Launcher {
                     }
                     this.account_menu = !this.account_menu;
                     if this.account_menu {
-                        this.accounts = Accounts::load();
+                        this.replace_accounts(Accounts::load());
                         this.load_profile_heads();
                     }
                     cx.notify();

@@ -30,7 +30,7 @@ impl Launcher {
             if reconcile_profile {
                 let saved = Accounts::load();
                 if saved != self.accounts {
-                    self.accounts = saved;
+                    self.replace_accounts(saved);
                     self.load_profile_heads();
                 }
             }
@@ -86,41 +86,28 @@ impl Launcher {
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
-                Msg::Releases(generation, r) => {
+                Msg::Releases(r) => {
                     horizon_launcher::launcher_log::outcome("Load releases", r.is_ok());
                     if let (Ok(_), Some(checked)) = (&r, self.checked) {
                         self.perf.record_since("launcher.release_list_ms", checked);
                     }
                     let ok = r.is_ok();
-                    if let Ok(catalog) = &r {
-                        horizon_launcher::nightly::note_published(&catalog.builds);
-                        if catalog.clears_stable_failure(generation, self.stable_generation) {
-                            self.stable_failed = None;
+                    self.releases = r.map_or_else(Load::Failed, |(builds, links)| {
+                        horizon_launcher::nightly::note_published(&builds);
+                        if self.links != links {
+                            self.multiplayer.stale();
+                            self.links = links;
                         }
-                    }
-                    self.releases =
-                        r.map_or_else(Load::Failed, |catalog| Load::Ready(catalog.builds));
+                        Load::Ready(builds)
+                    });
                     if ok {
                         // Nightlies of one day are ordered by when they came out, known now, and
                         // installed builds name their Minecraft version where the list doesn't.
                         self.refresh_installed();
+                        self.follow_min_launcher(cx);
                     }
                     self.notes.clear();
                     self.stale_list = stale_list();
-                }
-                Msg::StableRetry(next) => {
-                    // The same download under its new tag still belongs to the instance's update.
-                    if self.stable_install.take().is_some() {
-                        self.instance_install = Some(next.tag.clone());
-                        self.stable_install = Some(next);
-                    }
-                }
-                Msg::Links(links) => {
-                    // The official server may have moved: its list entry and its count follow.
-                    self.multiplayer.stale();
-                    telemetry::set_official_server(&links.official_server);
-                    self.links = links;
-                    self.follow_min_launcher(cx);
                 }
                 // The page reads is_prepared when drawn; `changed` redraws it.
                 Msg::Reused(_) => {
@@ -164,7 +151,7 @@ impl Launcher {
                     self.retry_pending_recheck();
                     match result {
                         Ok(owns) => {
-                            self.accounts = Accounts::load();
+                            self.replace_accounts(Accounts::load());
                             self.auth_status.remove(&uuid);
                             #[cfg(target_os = "linux")]
                             self.clear_storage_note(&uuid);
@@ -248,7 +235,7 @@ impl Launcher {
                     if let Some(owner) = owner {
                         self.owner = Some(owner);
                         self.owner_screen_open |= !owner;
-                        self.accounts = Accounts::load();
+                        self.replace_accounts(Accounts::load());
                     }
                     self.client_error = notice;
                     self.client_vars = vars;
@@ -295,7 +282,6 @@ impl Launcher {
                     let as_update = self.update_install.take_if(|t| *t == tag);
                     let for_instance = self.instance_install.take_if(|t| *t == tag).is_some();
                     let manual_target = self.manual_install_for.take();
-                    let stable = self.stable_install.take_if(|r| r.tag == tag);
                     if let (Ok(()), Some(started)) = (&result, self.install_started.take()) {
                         let name = if as_update.is_some() {
                             "launcher.update_ms"
@@ -335,17 +321,13 @@ impl Launcher {
                             {
                                 self.use_saved_selection(&saved);
                             }
-                            // An instance's own version leaves the selection where it is, unless
-                            // an instance on the Nightly channel is pinned to it and the
-                            // selection follows the newest. Home's Stable update never moves it.
-                            let instance = (for_instance || stable.is_some()).then(|| {
-                                stable.is_none()
-                                    && horizon_launcher::instances::list().iter().any(|i| {
-                                        i.java.is_none()
-                                            && i.channel
-                                                == horizon_launcher::instances::Channel::Nightly
-                                            && i.version.as_deref() == Some(tag.as_str())
-                                    })
+                            // A pin may have changed while the instance download was running.
+                            let instance = for_instance.then(|| {
+                                horizon_launcher::instances::list().iter().any(|i| {
+                                    i.java.is_none()
+                                        && (i.version.as_ref() == Some(&tag)
+                                            || i.held.on.as_ref() == Some(&tag))
+                                })
                             });
                             let saved = if let Some(target) = manual_target {
                                 match horizon_launcher::instances::finish_manual_install(
@@ -380,13 +362,6 @@ impl Launcher {
                             }
                         }
                         Err(e) => {
-                            // Home's Stable update already read the list again and retried
-                            // once: this build isn't offered again until the list is read
-                            // from the network, not from a kept copy.
-                            if let Some(failed) = stable {
-                                self.stable_generation += 1;
-                                self.stable_failed = Some(failed);
-                            }
                             self.record_install_error(tag, e);
                         }
                     }
@@ -445,10 +420,8 @@ impl Launcher {
                     self.checking_updates = false;
                     self.update_error = None;
                     self.updates = *updates;
-                    // Back online: a check that couldn't be made is made now.
-                    if self.held.unknown() {
-                        self.check_held();
-                    }
+                    // Files or compatibility information can change without another Nightly.
+                    self.recheck_held();
                     if self.settings.auto_install() {
                         self.install_update();
                     }
@@ -790,6 +763,16 @@ impl Launcher {
                             // The run's own game folder: an instance's or a pack's keeps its reports.
                             let home = self.client_home.clone().unwrap_or_else(backend::game_home);
                             let since = self.client_started.take();
+                            // Stop kills the Unix process group, including the holder. A racing
+                            // exit (even code 1 from an older holder) must not switch APIs.
+                            #[cfg(unix)]
+                            if stop_pressed {
+                                // A run that ended well before Stop: as below.
+                                if error.is_none() {
+                                    self.auto_prepared = None;
+                                }
+                                continue;
+                            }
                             let report =
                                 horizon_launcher::refusals::crash_report(leases_refused, || {
                                     since
@@ -930,7 +913,7 @@ impl Launcher {
                     #[cfg(target_os = "linux")]
                     self.clear_storage_note(&account.uuid);
                     self.sign_in_target = None;
-                    self.accounts = Accounts::load();
+                    self.replace_accounts(Accounts::load());
                     self.load_profile_heads();
                     self.load_auth_statuses(false);
                     // Sign-in refuses accounts that don't own the game.
@@ -952,7 +935,7 @@ impl Launcher {
                 .checked
                 .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
         {
-            self.check_updates(false);
+            self.check_updates(ReleaseCheck::Periodic);
             // The tiles switch to "Checking…": redraw without waiting for
             // the answer.
             changed = true;

@@ -502,6 +502,7 @@ struct GameLevel<'w> {
     seed: i64,
     behaviours: &'w Behaviours,
     items: &'w Items,
+    synced_tags: Option<horizon_protocol::registry::SyncedNames<'w>>,
     /// Cooking recipes' experience, which a removed furnace pays out.
     recipes: &'w horizon_client::crafting::Recipes,
     /// Container loot tables (`unpackLootTable`).
@@ -977,7 +978,7 @@ pub struct PackResources {
     polytone_post: Option<Arc<horizon_client::polytone_post::PolytonePost>>,
     /// The packs' Polytone custom colours (`polytone/colors.json`).
     polytone_colors: Arc<horizon_client::pack_palette::PackColors>,
-    /// Whether any active local or server resource pack overrides or filters leaf assets.
+    /// Whether any active local or server resource pack prevents leaf culling.
     pub(crate) packs_override_leaves: bool,
 }
 
@@ -1378,6 +1379,7 @@ struct Game<'a> {
     open_container_slots: Option<((i32, i32, i32), usize)>,
     /// Open workstation menu (enchanting table, anvil, ...).
     station: Option<stations::Station>,
+    hovered_tooltip: Option<Box<stations::HoveredTooltip>>,
     /// Status effects and thrown potions (game/items/potions.rs).
     potions: potions::PotionState,
     scratch_slot: Option<ItemStack>,
@@ -1588,6 +1590,8 @@ struct Game<'a> {
     hud_layers_drawn: horizon_client::gui_layers::LayerBounds,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
     mod_view_distances: std::cell::OnceCell<native_block_entity_draw::ViewDistances>,
+    /// Per-state pre/post subscriptions for vanilla block entity renderers.
+    mod_block_draws: std::cell::OnceCell<Option<Arc<[u8]>>>,
     /// `item_level` for one frame, game time, day time and dimension.
     item_level_cache: std::cell::RefCell<
         Option<(
@@ -3781,6 +3785,13 @@ impl Game<'_> {
             seed: self.level.seed,
             behaviours: self.res.behaviours(),
             items: world_items!(self),
+            synced_tags: self
+                .remote
+                .as_ref()
+                .map(|r| horizon_protocol::registry::SyncedNames {
+                    builtin: &r.builtin,
+                    dynamic: &r.registries,
+                }),
             recipes: world_recipes!(self),
             // A client rolls no loot (LootTable.getRandomItems needs a
             // ServerLevel): it doesn't load the tables on its game thread.
@@ -5727,7 +5738,6 @@ impl Game<'_> {
             horizon_client::spans::time("tick_item_frames", || self.tick_item_frames());
             self.tick_explicit_knots();
             self.tick_summoned_eyes();
-            // Each vehicle, stand, rocket, TNT and orb handles its portal as its own tick opens.
             span("vehicle_portals", || self.handle_vehicle_portals());
             self.ordered_before(ordered_tick::Batch::ArmorStands)?;
             // Stands an earlier-joined shulker can reach wait for the mobs
@@ -5742,9 +5752,9 @@ impl Game<'_> {
             })?;
             horizon_client::spans::time("tick_cushions", || self.tick_cushions());
             self.ordered_before(ordered_tick::Batch::Boats)?;
-            horizon_client::spans::time("tick_boats", || self.tick_boats());
+            horizon_client::spans::time("tick_boats", || self.tick_ordered_boats())?;
             self.ordered_before(ordered_tick::Batch::Carts)?;
-            horizon_client::spans::time("tick_carts", || self.tick_carts());
+            horizon_client::spans::time("tick_carts", || self.tick_ordered_carts())?;
             self.tick_vehicle_watch();
             horizon_client::spans::time("tick_lecterns", || self.tick_lecterns());
             horizon_client::spans::time("tick_maps", || self.tick_maps());
@@ -5764,14 +5774,7 @@ impl Game<'_> {
                 self.handle_entity_portals();
                 self.handle_end_gateway_portals();
             });
-            self.ordered_before(ordered_tick::Batch::Items)?;
-            let original_item_moves =
-                horizon_client::spans::time("tick_items", || self.tick_items());
-            if self.remote.is_none() {
-                span("hoppers_catch_items", || {
-                    self.hoppers_catch_items(&original_item_moves)
-                });
-            }
+            self.items_before_mobs()?;
             // Merged, burnt, despawned or picked up.
             span("mods_leaves_flush", || self.native_leaves_flush());
             span("mods_joins_flush", || self.native_joins_flush(false, 0));
@@ -5840,7 +5843,7 @@ impl Game<'_> {
             // general rows (arismoko/horizon#792), then the mobile kinds' remainder.
             self.ordered_before(ordered_tick::Batch::General)?;
             horizon_client::spans::time("tick_general", || self.tick_general())?;
-            // Orbs, primed TNT and falling blocks still to tick, in join order.
+            // Any remaining ordered entities, including late item turns.
             self.finish_ordered_ticks()?;
             horizon_client::spans::time("tick_experience", || self.tick_experience());
             // Merged, despawned or picked up.
@@ -6302,6 +6305,7 @@ impl Game<'_> {
                 !self.block_entity_occluded(bounds)
             };
             let anim = |p: [i32; 3], kind| self.block_anim_for(p, kind, alpha as f32);
+            let draws = self.world_block_draws(camera, alpha as f32, &cracks);
             let scene = BlockEntityScene {
                 camera,
                 spyglass_outline: self.camera_type.is_first_person() && self.scoping(),
@@ -6329,6 +6333,9 @@ impl Game<'_> {
                 ),
                 font: Some(&self.gui.atlas.font),
                 dynamic_visible: Some(&dynamic_visible),
+                submission: draws
+                    .as_ref()
+                    .map(|draw| draw as &dyn horizon_client::block_entity_render::Submission),
                 simple_from: self.settings.horizon.simple_distant_decorations,
             };
             let block_entity_cache = CacheOptions {
@@ -7196,6 +7203,7 @@ impl Game<'_> {
         self.item_activation.reset();
         self.kept_block_entities.get_mut().clear();
         self.mod_view_distances.take();
+        self.mod_block_draws.take();
         self.bosses = Default::default();
         // The window's streaming keeps the world's generator (and the shared
         // worldgen bundle) alive; the empty generator lets them go (#19332).
@@ -9440,6 +9448,9 @@ impl Game<'_> {
             camera.y.floor() as i32,
             camera.z.floor() as i32,
         ];
+        // LevelRenderer.compileSections uses the positioned camera, including a
+        // spectator's view and third-person pullback, to identify nearby edits.
+        self.flush_immediate_meshes(Some(block));
         // The camera inside an opaque block sees nothing through it: disable.
         let cave_culling = self.settings.horizon.cave_culling
             && !self
@@ -10777,6 +10788,9 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    if let Some(timing) = &mut self.profile.perf.redraw {
+                        timing.skip("closing_save");
+                    }
                     if let Err(error) = self.render_closing_save() {
                         self.error = Some(error.into());
                         self.exit_on_error(event_loop);
@@ -11805,10 +11819,21 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    if let Some(timing) = &mut self.profile.perf.redraw {
+                        timing.skip(if self.export.is_some() {
+                            "export"
+                        } else {
+                            "frame_error"
+                        });
+                    }
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
                     self.observe_fullscreen();
                     self.sync_ime();
                     let now = Instant::now();
+                    let pointer =
+                        self.profile.perf.redraw.as_ref().map(|_| {
+                            (self.os_pointer_visible(), self.captured, self.pad_in_menu())
+                        });
                     horizon_threads::work::tick_start();
                     // The simulation delta: every pass advances `previous`, so ticking,
                     // camera and animations see the whole wall time even when a pass
@@ -11900,7 +11925,6 @@ impl Game<'_> {
                         self.tick_world_icon();
                     }
                     let ticked = Instant::now();
-                    self.flush_immediate_meshes();
                     let context = (!exporting).then(|| self.frame_context());
                     let framerate_limit = if let Some(context) = context {
                         self.framerate_limit_and_cap(context)
@@ -11912,11 +11936,27 @@ impl Game<'_> {
                         self.shader_overlay_frame = false;
                         self.export.is_some() && self.export_draw()
                     } else if self.skips_render(framerate_limit.value) {
+                        if let Some(timing) = &mut self.profile.perf.redraw {
+                            timing.skip("mod_frame_limit");
+                        }
                         self.slowdown.mod_skipped();
                         false
                     } else {
-                        self.render_and_flip(elapsed)?
+                        let drawn = self.render_and_flip(elapsed)?;
+                        if !drawn && let Some(timing) = &mut self.profile.perf.redraw {
+                            timing.skip(match &self.renderer {
+                                None => "no_renderer",
+                                Some(r) if r.device_lost() => "device_lost",
+                                Some(r) => r.not_drawn().map_or("no_draw", |why| why.as_str()),
+                            });
+                        }
+                        drawn
                     };
+                    // Even when the world pass was skipped, finish the player's
+                    // edits before the next update hands them to the workers.
+                    if !self.world.immediate_sections.is_empty() {
+                        self.flush_immediate_meshes(None);
+                    }
                     if !exporting || rendered {
                         self.native_frame_end()?;
                     }
@@ -11936,6 +11976,18 @@ impl Game<'_> {
                         self.last_presented.on_skipped(refused);
                         None
                     };
+                    if rendered
+                        && let Some((visible, grabbed, menu)) = pointer
+                        && let Some(timing) = &mut self.profile.perf.redraw
+                    {
+                        timing.presented(
+                            now,
+                            visible,
+                            grabbed,
+                            menu,
+                            !exporting && presented_elapsed.is_some(),
+                        );
+                    }
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.
                     let frame_spans = if horizon_client::spans::recording_here() {
@@ -12509,6 +12561,7 @@ impl<'a> Game<'a> {
             container: None,
             open_container_slots: None,
             station: None,
+            hovered_tooltip: None,
             potions: Default::default(),
             scratch_slot: None,
             mining: None,
@@ -12627,6 +12680,7 @@ impl<'a> Game<'a> {
             hud_pass: Default::default(),
             hud_layers_drawn: Default::default(),
             mod_view_distances: Default::default(),
+            mod_block_draws: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
             shader_overlay_frame: false,

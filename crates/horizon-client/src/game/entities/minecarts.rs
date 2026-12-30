@@ -944,8 +944,6 @@ impl Game<'_> {
         }
 
         c.tick_count += 1;
-        // The tick-end lava pass reads this after the tick clears the flag.
-        c.first_tick_now = c.first_tick;
         c.last_tick = Some(self.ticks);
         c.previous = c.position;
         c.previous_yaw = c.yaw;
@@ -1020,13 +1018,16 @@ impl Game<'_> {
             self.push_from_ticked_cart(c, slot, index);
         }
         // AbstractMinecart.tick: updateFluidInteraction, a stream pushes the cart.
-        c.in_water = c
-            .push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context)
-            .0
-            > 0.0;
-        // updateFluidInteraction: being in water resets the fall distance.
-        if c.in_water {
-            c.fall_distance = 0.0;
+        let (water, lava) =
+            c.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
+        c.in_water = water > 0.0;
+        c.in_lava = lava > 0.0;
+        c.touched_water = false;
+        // AbstractMinecart.tick uses the refreshed sample for its own hurt
+        // and halving, including on the cart's very first tick.
+        if c.in_lava {
+            c.fall_distance *= 0.5;
+            c.lava_hits += 1;
         }
         // Entity.move: water (WaterFluid.entityInside) and rain put a burning
         // entity out. (Powder snow and a water cauldron do too; not here yet.)
@@ -1728,12 +1729,24 @@ impl Game<'_> {
             && self.carts.store_back(index, cart)
     }
 
-    /// Every cart but the ridden one (which ticks with its rider).
+    /// Standalone pass for native callers and fixtures. World ticks use the
+    /// fallible entry point to propagate errors from intervening level events.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "native mods may tick this vehicle type directly")
+    )]
     pub(super) fn tick_carts(&mut self) {
+        self.tick_ordered_carts().unwrap();
+    }
+
+    /// Every cart but the ridden one (which ticks with its rider).
+    pub(super) fn tick_ordered_carts(&mut self) -> horizon_client::Result<()> {
         self.native_cart_sizes();
         self.vehicles_ticking(true);
-        self.tick_carts_now();
+        let result = self.tick_carts_now();
         self.vehicles_ticking(false);
+        horizon_threads::work::clear_work();
+        result
     }
     /// `Entity.rideTick`: a cart that rides something ticks from rest, then its vehicle seats it.
     fn rest_riding_cart(&mut self, i: usize) {
@@ -1741,7 +1754,7 @@ impl Game<'_> {
             self.carts.update(i, |c| c.velocity = Vec3::ZERO);
         }
     }
-    fn tick_carts_now(&mut self) {
+    fn tick_carts_now(&mut self) -> horizon_client::Result<()> {
         self.push_carts();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
@@ -1761,9 +1774,20 @@ impl Game<'_> {
         };
         let mut hint = 0;
         for &id in &ids {
-            let Some(i) = cart_at(&self.carts, id, hint) else {
+            let Some(mut i) = cart_at(&self.carts, id, hint) else {
                 continue;
             };
+            if self.advance_items_before_vehicle(
+                super::ordered_tick::Batch::Tridents,
+                id,
+                self.carts[i].join,
+            )? {
+                index.forget_carts();
+                let Some(slot) = cart_at(&self.carts, id, i) else {
+                    continue;
+                };
+                i = slot;
+            }
             hint = i + 1;
             let p = self.carts[i].position;
             let (bx, bz) = (
@@ -1817,49 +1841,36 @@ impl Game<'_> {
                     horizon_threads::work::set_entity(horizon_threads::work::entity_id(
                         self.carts[i].kind.id(),
                     ));
-                    // `Entity.isInLava` is false while `firstTick` stands.
-                    // The tick recorded whether it was the cart's first
-                    // (`first_tick_now`), on the server and rider paths
-                    // alike, before clearing the flag itself.
-                    let first_tick = self.carts[i].first_tick_now;
                     self.cart_fire_tick(id, i);
                     self.cart_cactus_tick(id, i);
                     self.cart_rider_falls(id, i);
-                    self.cart_lava_tick(id, i, first_tick);
+                    self.cart_lava_tick(id, i);
                 }
             }
         }
-        horizon_threads::work::clear_work();
+        Ok(())
     }
-    /// `lavaHurt` twice a tick in lava: from `LavaFluid.entityInside` in the
-    /// behaviour's `applyEffectsFromBlocks`, then from `AbstractMinecart.tick`'s
-    /// own `isInLava`. The second breaks the cart, or primes a TNT minecart
-    /// (`MinecartTNT.destroy` for a fire source). A cart has no `baseTick`,
-    /// so the fire `lavaIgnite` lights never burns it. On the cart's first
-    /// tick `isInLava` is false (`Entity.firstTick`): no second hurt, and no
-    /// halving of the fall distance the tick's branch does after its hurt.
-    fn cart_lava_tick(&mut self, id: u32, slot: usize, first_tick: bool) {
+    /// `LavaFluid.entityInside` and cauldrons can each queue a hurt per
+    /// block per pass. The cart's own tick adds another when immersed.
+    /// Apply them once the cart is stored, stopping when a hurt breaks it.
+    fn cart_lava_tick(&mut self, id: u32, slot: usize) {
         let Some(i) = cart_at(&self.carts, id, slot) else {
             return;
         };
-        // Cauldrons queue a hurt per block and pass, even on the first
-        // tick. Only actual fluid gets the extra isInLava hurt and fall reset.
-        let hits = self.carts[i].lava_cauldron_hits;
-        if hits != 0 {
-            self.carts.update(i, |c| c.lava_cauldron_hits = 0);
-            self.ignite_cart(id, i, 300);
-            let c = &self.carts[i];
-            if c.in_water || self.in_rain(c.position, c.position.y + HEIGHT) {
-                self.clear_cart_fire(id);
-            }
+        let hits = self.carts[i].lava_hits;
+        if hits == 0 {
+            return;
         }
-        for pass in 0..hits + if first_tick { 1 } else { 2 } {
+        self.carts.update(i, |c| c.lava_hits = 0);
+        self.ignite_cart(id, i, 300);
+        let c = &self.carts[i];
+        if !c.in_lava && (c.in_water || self.in_rain(c.position, c.position.y + HEIGHT)) {
+            self.clear_cart_fire(id);
+        }
+        for _ in 0..hits {
             let Some(i) = cart_at(&self.carts, id, slot) else {
                 return;
             };
-            if pass >= hits && !self.in_lava(self.carts[i].bounds()) {
-                return;
-            }
             let p = self.carts[i].position;
             let kind = self.carts[i].kind.id();
             let source = horizon_client::health::HurtSource {
@@ -1877,12 +1888,6 @@ impl Game<'_> {
                 self.lava_hurt_sound([p.x, p.y, p.z]);
             }
         }
-        if !first_tick
-            && let Some(i) = cart_at(&self.carts, id, slot)
-            && self.in_lava(self.carts[i].bounds())
-        {
-            self.carts.update(i, |c| c.fall_distance *= 0.5);
-        }
     }
     /// `ClientPacketListener.postAddEntitySoundInstance` for the carts that
     /// joined the level since the last tick, and `LocalPlayer.startRiding`'s
@@ -1899,8 +1904,11 @@ impl Game<'_> {
                 speed: (c.velocity.x * c.velocity.x + c.velocity.z * c.velocity.z).sqrt(),
             })
             .collect();
-        self.cart_sounds
-            .retain(|id| carts.iter().any(|c| c.id == *id));
+        self.cart_sounds.retain(super::mob_sounds::sound_id_present(
+            &carts,
+            |c| c.id,
+            self.cart_sounds.len(),
+        ));
         for cart in &carts {
             if !self.cart_sounds.contains(&cart.id) {
                 let instance = SoundInstance::minecart(cart, random_source::create());
@@ -2740,6 +2748,7 @@ impl Game<'_> {
             ),
             font: Some(&self.gui.atlas.font),
             dynamic_visible: None,
+            submission: None,
             simple_from: 0,
         };
         self.res
@@ -3157,7 +3166,7 @@ mod tnt_impact_tests {
         let mut last = false;
         for _ in 0..200 {
             game.world.game_time += 1;
-            game.tick_carts_now();
+            game.tick_carts_now().unwrap();
             game.tick_blocks().unwrap();
             let on = registry
                 .state(game.world.block(0, 65, 8))

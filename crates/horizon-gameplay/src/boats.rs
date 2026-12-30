@@ -102,8 +102,12 @@ pub struct Boat {
     /// `Entity.fallDistance`: counted by `AbstractBoat.checkFallDamage`, saved
     /// and loaded (`fall_distance`).
     pub fall_distance: f64,
+    /// Last fluid sample, including water touched by a block pass since then.
+    pub fall_multiplier: f64,
+    /// Server-side movement records from accepted driver packets.
+    pub client_moves: Option<Box<horizon_world::entity_move::MovementHistory>>,
     /// `AbstractBoat.lastYd`: the vertical velocity `checkFallDamage` saw,
-    /// before the move's collisions zeroed it; `getWaterLevelAbove` scans with it.
+    /// after the move's collisions; `getWaterLevelAbove` scans with it.
     pub last_yd: f64,
     /// `Entity.stuckSpeedMultiplier`: set where the boat sits in powder snow
     /// (`PowderSnowBlock.entityInside`) or a cobweb (`WebBlock.entityInside`),
@@ -215,6 +219,8 @@ impl Boat {
             on_ground: false,
             support: Default::default(),
             fall_distance: 0.0,
+            fall_multiplier: 1.0,
+            client_moves: None,
             last_yd: 0.0,
             stuck: Vec3::ZERO,
             chest: false,

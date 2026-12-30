@@ -133,7 +133,7 @@ impl Outstanding {
         if let Some((at, newer)) = pending.get_mut(&key)
             && *at > sequence
         {
-            if let Record::Limbo(_, old) = record {
+            if let Record::Limbo(_, old, _) = record {
                 *newer = newer.clone().inherit_originals(old);
             }
         } else {
@@ -254,6 +254,10 @@ impl SaveDir {
         if fence.is_some_and(|abandoned| abandoned.load(Ordering::Acquire)) {
             return Err(WriteFenced.into());
         }
+        let (mut records, mut poi) = (records, poi);
+        if folder == Folder::Region {
+            self.hold_back_unread(&mut records, &mut poi);
+        }
         let wait = wait.into();
         let barrier = || match wait {
             Wait::Async => Ok(()),
@@ -290,6 +294,39 @@ impl SaveDir {
         } else {
             Err(errors.join("; ").into())
         }
+    }
+    /// Takes out the stand-ins ([`Chunk::stand_in`]) that would go over a record that did not
+    /// read, with their POI.
+    fn hold_back_unread(
+        &self,
+        records: &mut Vec<((i32, i32), Record, Option<PersistCallback>)>,
+        poi: &mut Vec<Record>,
+    ) {
+        let mut snapshots = std::mem::take(poi).into_iter();
+        let mut kept = Vec::new();
+        records.retain(|((x, z), record, _)| {
+            let snapshot = snapshots.next();
+            // It tells for itself: a chunk that was there before a failed read is the player's
+            // own, and a stand-in stays one when a later read gets the record.
+            let keep = match record {
+                Record::Chunk(chunk, ..) => !chunk.stand_in,
+                Record::Proto(proto, _) => !proto.column.stand_in,
+                _ => true,
+            };
+            if keep {
+                poi.extend(snapshot);
+            } else {
+                kept.push((*x, *z));
+            }
+            keep
+        });
+        for (x, z) in kept {
+            self.report_held_back(x, z);
+        }
+    }
+    pub(super) fn report_held_back(&self, x: i32, z: i32) {
+        let why = "its saved record did not read and is kept";
+        crate::chunk_io::report_save_failure(&self.root, x, z, &why);
     }
     #[cfg(test)]
     pub(super) fn register(
@@ -337,7 +374,8 @@ impl SaveDir {
                 // A second stop can have read the pending snapshot, which lacks the
                 // entity still owed to another file. Keep its original until settled.
                 if folder == Folder::Entities
-                    && let Some((_, Record::Limbo(_, prior))) = pending.get(&(folder, key.0, key.1))
+                    && let Some((_, Record::Limbo(_, prior, _))) =
+                        pending.get(&(folder, key.0, key.1))
                 {
                     record = record.inherit_originals(prior);
                 }
@@ -372,11 +410,16 @@ impl SaveDir {
                         Record::Chunk(..) | Record::Tag(_) => {
                             columns.entry(region).or_default()[word] |= mask;
                         }
-                        Record::Poi(..) | Record::Limbo(..) => unreachable!(),
+                        Record::Poi(..) | Record::Entities(..) | Record::Limbo(..) => {
+                            unreachable!()
+                        }
                     }
                 }
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
                 pending.insert((folder, key.0, key.1), (seq, record.clone()));
+                if folder == Folder::Region {
+                    self.old_chunks.lock().unwrap().forget(key);
+                }
                 if let Some(snapshot) = poi.get(batch.len()) {
                     pending.insert((Folder::Poi, key.0, key.1), (seq, snapshot.clone()));
                 }

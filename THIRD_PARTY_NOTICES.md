@@ -93,7 +93,8 @@ not refused. Its GL backend offers compute shaders and storage buffers only from
 (ES 3.10), where naga can write their binding slots, and below that assigns every slot after
 linking: a 3.3 context that listed `GL_ARB_compute_shader` left them all at zero and drew the
 world wrong. Its GL backend copies depth and stencil textures with a framebuffer blit, where
-`glCopyTexSubImage` read only colour and left the copy empty. Its DirectX 12 backend leaves out
+`glCopyTexSubImage` read only colour and left the copy empty. On Windows, threads wait 6 seconds for
+the GL context and not 1, as elsewhere: a slow driver holds it that long, and the game ended. Its DirectX 12 backend leaves out
 an adapter that offers neither `IDXGIAdapter4` nor `IDXGIAdapter3`, where an `unwrap` ended the
 program. Its Metal backend offers mesh shaders only with Metal 3 (macOS 13 / iOS 16) on physical
 devices, where older systems lack the mesh encoder selectors (#26623). It also skips the indirect
@@ -224,9 +225,11 @@ files ship beside the DLL as `DXC-LICENSE-MS.txt` and `DXC-LICENSE-LLVM.txt`, wi
 `third_party/libmimalloc-sys` is [libmimalloc-sys](https://github.com/purpleprotocol/mimalloc_rust)
 0.1.49 by Octavian Oncescu, with the [mimalloc](https://github.com/microsoft/mimalloc) v3 sources it
 bundles (Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen), both under the MIT license
-(`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. Two
+(`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. Three
 changes: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
-x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264); and `build.rs`
+x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264); a forced collect
+in `src/arena.c` also purges the pages scheduled under an earlier purge delay once the delay is 0
+(#30987); and `build.rs`
 sets `MI_ENABLE_LARGE_PAGES=0`, which keeps less freed memory committed.
 
 ## KEMAR headphone measurements

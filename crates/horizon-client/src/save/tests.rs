@@ -3163,6 +3163,7 @@ fn a_late_border_proto_cannot_replace_a_finished_chunk_until_deleted() {
         entities: Vec::new(),
         noise_biomes: None,
         retrogen: None,
+        terrain_pending: false,
     };
     let full = Arc::new(Chunk::empty(-1, -33));
     save.save_later(&[full], assets.registry, &biomes).unwrap();
@@ -6523,7 +6524,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     );
     // A 1.20.1 Nether chunk: upgraded it has no `blending_data` (only Overworld
     // chunks blend) and the current DataVersion, so only the saved record says
-    // it is older than blending (4997), as `IOWorker.isOldChunk` reads it.
+    // it is older than 5122, as `IOWorker.isOldChunk` reads it.
     write_old_record(
         &nether,
         "region",
@@ -6564,6 +6565,17 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     assert!(!nether.is_old_chunk(1, 0));
     assert!(!nether.is_old_chunk(2, 0));
     assert_eq!(nether.old_chunk_bits(0, 0)[0] & 0b110, 0);
+    // `IOWorker.isOldChunk`'s cutoff is 5122: a 26.3 chunk (5023) is old under any level.dat.
+    for (version, old) in [(5023, true), (5121, true), (5122, false)] {
+        write_old_record(
+            &nether,
+            "region",
+            Tag::compound([("DataVersion", Tag::Int(version))]),
+        );
+        // Opened anew: the level remembers which chunks it found old.
+        let reopened = SaveDir::new(nether.root.clone(), LevelShape::NETHER);
+        assert_eq!(reopened.is_old_chunk(0, 0), old, "{version}");
+    }
     // A POI record of before 1.14.4 (no DataVersion, read as 1945): its
     // sections at the root, which 1946 moved under `Sections`.
     let overworld = SaveDir::new(
@@ -8053,4 +8065,255 @@ fn saved_starts_are_the_whole_records() {
         .unwrap()
         .insert((Folder::Region, 1, 0), (1, pending));
     assert_eq!(save.saved_starts(1, 0).map(|starts| starts.len()), Some(1));
+}
+
+#[test]
+fn an_upgrade_that_does_not_list_features_keeps_the_saved_ones() {
+    use super::*;
+    let directory = tempfile::tempdir().unwrap();
+    let biomes = directory.path().join("data/minecraft/worldgen/biome");
+    fs::create_dir_all(&biomes).unwrap();
+    fs::write(biomes.join("plains.json"), "{}").unwrap();
+    let biomes = Biomes::load_for_server(
+        &horizon_assets::resource_source::ResourceRoot::directory(directory.path().to_owned()),
+    )
+    .unwrap();
+    let (registry, _) = BlockRegistry::from_facts_json_bytes(
+        br#"{"states":[["minecraft:air",true,false,"",{"id":"minecraft:air"}]],"defaults":{"minecraft:air":0}}"#,
+    )
+    .unwrap();
+    for (target, rerun, decorated) in [
+        (
+            "full",
+            r#""minecraft:biomes","minecraft:initialize_light""#,
+            true,
+        ),
+        ("full", r#""minecraft:biomes","minecraft:features""#, false),
+        ("terrain", r#""minecraft:biomes""#, false),
+    ] {
+        let tag = horizon_core::nbt::parse_snbt(&format!(
+            r#"{{xPos:0,zPos:0,sections:[],status:"minecraft:noise_biomes",retrogen:{{target_status:"minecraft:{target}",statuses_to_rerun:[{rerun}]}}}}"#,
+        ))
+        .unwrap()
+        .0;
+        let root = NamedTag {
+            name: "".into(),
+            tag,
+        };
+        let proto = decode_proto(&root, &registry, &biomes, None, ColumnLayout::VANILLA)
+            .expect("resumable");
+        assert_eq!(proto.decorated, decorated, "{target}: {rerun}");
+    }
+}
+
+#[test]
+fn old_chunk_search_keeps_gameplay_regions_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD);
+    write_old_record(
+        &save,
+        "region",
+        Tag::compound([("DataVersion", Tag::Int(3465))]),
+    );
+    let local = Arc::downgrade(
+        save.regions.lock().unwrap().regions[&(0, 0)]
+            .0
+            .as_ref()
+            .unwrap(),
+    );
+    for x in 1..=super::MAX_OPEN_REGIONS as i32 {
+        assert!(!save.is_old_chunk(x * 37, 0));
+    }
+    assert!(
+        local.upgrade().is_some(),
+        "the search evicted the loaded region"
+    );
+}
+
+#[test]
+fn old_chunk_search_follows_pending_and_flushed_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD);
+    let at = (-33, 63);
+    assert!(!save.is_old_chunk(at.0, at.1));
+    let record = |version| {
+        Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(version)),
+                ("xPos", Tag::Int(at.0)),
+                ("zPos", Tag::Int(at.1)),
+                ("Status", string("minecraft:full")),
+            ]),
+        }))
+    };
+    for (replacement, old) in [
+        (record(3465), true),
+        (record(WORLD_DATA_VERSION), false),
+        (record(3465), true),
+        (Record::Delete, false),
+    ] {
+        let batch = save
+            .register(Folder::Region, vec![(at, replacement)], Vec::new())
+            .unwrap();
+        assert_eq!(save.is_old_chunk(at.0, at.1), old);
+        save.submit(batch).unwrap();
+        save.flush().unwrap();
+        assert_eq!(save.is_old_chunk(at.0, at.1), old);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn old_chunk_search_refreshes_a_scanned_region_after_an_upgrade() {
+    use crate::{assets::Assets, biome::Biomes, old_world::SavedOldWorld};
+    use horizon_world::worldgen::{blending::OldWorld, generator::GeneratorData};
+
+    let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"));
+    let assets = Assets::load(&root).unwrap();
+    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.clone(),
+    ))
+    .unwrap();
+    let data = GeneratorData::load(&root.join("worldgen"), assets.registry).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD));
+    write_old_record(
+        &save,
+        "region",
+        Tag::compound([("DataVersion", Tag::Int(3465))]),
+    );
+    let world = SavedOldWorld::new(save.clone(), Arc::new(assets), Arc::new(biomes), data);
+    assert!(world.is_old_chunk_around(ChunkPos::new(0, 0), 0));
+    assert!(world.is_old_chunk(0, 0));
+    for (replacement, old) in [
+        (
+            Record::Tag(Arc::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([("DataVersion", Tag::Int(WORLD_DATA_VERSION))]),
+            })),
+            false,
+        ),
+        (
+            Record::Tag(Arc::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
+                    ("blending_data", Tag::Compound(Default::default())),
+                ]),
+            })),
+            true,
+        ),
+        (Record::Delete, false),
+    ] {
+        let batch = save
+            .register(Folder::Region, vec![((0, 0), replacement)], Vec::new())
+            .unwrap();
+        assert_eq!(world.is_old_chunk(0, 0), old);
+        save.submit(batch).unwrap();
+        save.flush().unwrap();
+        assert_eq!(world.is_old_chunk(0, 0), old);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn old_chunk_search_reads_only_requested_starts_and_honours_references() {
+    use crate::{
+        assets::Assets,
+        biome::Biomes,
+        old_world::SavedOldWorld,
+        vanillagen::{TerrainResources, VanillaTerrain},
+    };
+    use horizon_world::native_load_context::DataLoadOrigin;
+    let root = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"));
+    let assets = Arc::new(Assets::load(&root).unwrap());
+    let biomes = Arc::new(
+        Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+            root.clone(),
+        ))
+        .unwrap(),
+    );
+    let item_data =
+        crate::test_resources::item_data(&root, DataLoadOrigin::ServerDataLoad).unwrap();
+    let resources = TerrainResources {
+        data: None,
+        dir: &root.join("worldgen"),
+        registry: assets.registry,
+        biomes: &biomes,
+        item_data: &item_data,
+    };
+    let terrain = VanillaTerrain::new(resources, 1234).unwrap();
+    // RandomSpreadStructurePlacement with village salt 10387312, cell
+    // (0,0), seed 1234: the first two nextInt(26) draws are 3 and 5.
+    let at = (3, 5);
+    let record = |name: &str, references| {
+        Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
+                ("status", string("minecraft:full")),
+                ("xPos", Tag::Int(at.0)),
+                ("zPos", Tag::Int(at.1)),
+                ("blending_data", Tag::Compound(Default::default())),
+                (
+                    "structures",
+                    Tag::compound([(
+                        "starts",
+                        Tag::compound([(
+                            name,
+                            Tag::compound([
+                                ("id", string(name)),
+                                ("references", Tag::Int(references)),
+                            ]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        }))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write_region_records(
+        dir.path(),
+        &Default::default(),
+        "region",
+        None,
+        &[(at, &record("minecraft:mineshaft", 0))],
+    )
+    .unwrap();
+    let save = Arc::new(SaveDir::new(dir.path().to_owned(), LevelShape::OVERWORLD));
+    terrain.set_old_world(Arc::new(SavedOldWorld::new(
+        save.clone(),
+        assets.clone(),
+        biomes.clone(),
+        terrain.generator_data().clone(),
+    )));
+    let disk = save.clone();
+    terrain.set_saved_references(Arc::new(move |name, x, z| {
+        disk.start_references(x, z, name)
+    }));
+    let names = [
+        "minecraft:village_desert".into(),
+        "minecraft:village_plains".into(),
+    ];
+    let locate = |skip| terrain.locate_for_map(&names, [0, 64, 0], 0, skip);
+    assert_eq!(locate(false), None);
+    assert!(
+        save.regions.lock().unwrap().is_empty(),
+        "a nonmatching start loaded the full record"
+    );
+    let batch = save
+        .register(
+            Folder::Region,
+            vec![(at, record("minecraft:village_plains", 1))],
+            Vec::new(),
+        )
+        .unwrap();
+    save.submit(batch).unwrap();
+    save.flush().unwrap();
+    assert_eq!(locate(true), None);
+    assert_eq!(
+        locate(false),
+        Some(("minecraft:village_plains".into(), [48, 0, 80]))
+    );
 }

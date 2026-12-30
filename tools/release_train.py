@@ -6,7 +6,7 @@
     python3 tools/release_train.py notes --kind game --tag v2026.10.15 --out dist/notes
     python3 tools/release_train.py gate --kind game --smoke dist/smoke-test.json [--blockers]   # before publishing
 
-The game ships only the Nightly since 2026-10-28 (Ludovic): when `decide --kind game` says so, release.yml starts
+The game ships only the Nightly since 2026-10-28: when `decide --kind game` says so, release.yml starts
 `nightly build` on the commit it decided (tools/ci/nightly.py), and "the last release" is the published Nightly.
 A kind releases when a pull request merged into main since its last published release changed one of its
 player-facing paths (GAME_PATHS, LAUNCHER_RELEASE_PATHS), once BATCH of them are waiting and the newest merged at least
@@ -43,8 +43,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = os.environ.get("GITHUB_REPOSITORY", "horizon-rust/horizon")
-# The maintainer, left out of the notes' thanks (the repository's owner is the horizon-rust organization).
-MAINTAINER = "ludovic111"
 # Releases ship in batches, so players get a few releases a day rather than one per merge: BATCH player-facing pull
 # requests, settled for DEBOUNCE, or whatever is waiting once the oldest has waited MAX_WAIT.
 BATCH = 5
@@ -582,7 +580,7 @@ def notes(kind, version, prs, issues, previous=None):
         parts.append("### Fixed\n" + "\n".join(map(bullet, fixed)))
     if issues and kind == "game":
         parts.append("### Known issues\n" + "\n".join(issues))
-    contributors = sorted({pr["author"] for pr in shown if pr["author"] and pr["author"] != MAINTAINER})
+    contributors = sorted({pr["author"] for pr in shown if pr["author"]})
     if contributors:
         parts.append("### Contributors\nThanks to " + ", ".join(f"@{name}" for name in contributors) + ".")
     if kind == "launcher":
@@ -696,14 +694,14 @@ def parity_gate():
     return gate
 
 
-def green_main_head(parity=False):
+def green_main_head(parity=False, going=False):
     """The newest commit on main whose checks passed: what an automatic release builds. With parity (game
     releases), the newest commit the vanilla harnesses passed on (tools/parity_gate.py) whose checks passed too. They
     don't run on every commit: one they skipped is covered by the next run. A later run that failed holds only the
     merges after that commit, which the green one doesn't contain (2026-11-02: no Nightly for 30 h while main had a
-    green commit)."""
+    green commit). With going, a commit whose harnesses still run counts too (nightly-build.yml's `parity` waits)."""
     if parity:
-        return parity_gate().newest_green(also=lambda sha: passed_on("checks", sha))
+        return parity_gate().newest_green(also=lambda sha: passed_on("checks", sha), going=going)
     # 50, not 10: a busy hour of merges cancels many runs, which pushes the last finished one out of a short window.
     runs = gh_json("run", "list", "--repo", REPO, "--workflow", "checks", "--branch", "main", "--event", "push",
                    "--limit", "50", "--json", "headSha,status,conclusion")

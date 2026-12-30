@@ -38,11 +38,7 @@ pub enum Msg {
     Playing(Option<u64>),
     OfficialPlayers(Option<u64>),
     Storage(Result<Box<crate::storage::Report>, String>),
-    /// Stable failure generation at request time, and the resulting list.
-    Releases(u64, Result<ReleaseCatalog, String>),
-    /// Home's Stable update moved on to this build, `nightly` having moved on since the offer.
-    StableRetry(Release),
-    Links(Links),
+    Releases(Result<(Vec<Release>, Links), String>),
     Progress(String, f32),
     Installed(String, Result<(), String>),
     /// A version's files are gone (or could not be deleted).

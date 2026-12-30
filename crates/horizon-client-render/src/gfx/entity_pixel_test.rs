@@ -39,6 +39,7 @@ fn software_frame(
     view_proj: Mat4,
     sky: f32,
     size: [u32; 2],
+    glint: f32,
 ) -> std::result::Result<Frame, String> {
     let adapter = software_adapter()?;
     let mut required_limits = wgpu::Limits::default();
@@ -115,9 +116,25 @@ fn software_frame(
         },
         lightmap.size(),
     );
+    // Give armour its own blue glint so accidentally using the item texture
+    // (the test atlas) produces visibly different pixels.
+    let armor = texture(
+        1,
+        1,
+        format,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    queue.write_texture(
+        armor.as_image_copy(),
+        &[0, 0, 255, 255],
+        wgpu::TexelCopyBufferLayout::default(),
+        armor.size(),
+    );
+    let armor_view = armor.create_view(&Default::default());
     let sampler = device.create_sampler(&Default::default());
     let mut globals = Globals::zeroed();
     globals.view_proj = view_proj.to_cols_array_2d();
+    globals.fog_ends[3] = glint;
     globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
     // Sky factor for `hdr_scene`. Zero keeps the older pixel tests on colour only.
     globals.hdr_light = [sky, sky, 1.0, 0.0];
@@ -166,7 +183,7 @@ fn software_frame(
             },
             wgpu::BindGroupEntry {
                 binding: 7,
-                resource: wgpu::BindingResource::TextureView(&atlas_view),
+                resource: wgpu::BindingResource::TextureView(&armor_view),
             },
         ],
     });
@@ -231,7 +248,19 @@ pub fn render(
     view_proj: Mat4,
     hdr: bool,
 ) -> std::result::Result<Vec<u8>, String> {
-    render_with_core(vertices, atlas_size, atlas, view_proj, hdr, None)
+    // The HDR mark pass is gone. Keep the existing fixture signature.
+    let _ = hdr;
+    render_with_core(vertices, atlas_size, atlas, view_proj, 0.0, None, &[])
+}
+
+/// As `render`, with a half-strength blue armour glint.
+pub fn render_with_armor_glint(
+    vertices: &[Vertex],
+    atlas_size: [u32; 2],
+    atlas: &[u8],
+    view_proj: Mat4,
+) -> std::result::Result<Vec<u8>, String> {
+    render_with_core(vertices, atlas_size, atlas, view_proj, 0.5, None, &[])
 }
 
 fn render_with_core(
@@ -239,13 +268,12 @@ fn render_with_core(
     atlas_size: [u32; 2],
     atlas: &[u8],
     view_proj: Mat4,
-    hdr: bool,
+    glint: f32,
     core: Option<(&crate::hud::HudAtlas, bool, bool)>,
+    dynamic_lights: &[[f32; 4]],
 ) -> std::result::Result<Vec<u8>, String> {
-    // The HDR mark pass is gone (the entity shader has no `fs_hdr_mark`): `hdr` changes nothing.
-    let _ = hdr;
     let _gpu = crate::gfx::test_gpu::lock();
-    let frame = software_frame(atlas_size, atlas, view_proj, 0.0, [SIZE, SIZE])?;
+    let frame = software_frame(atlas_size, atlas, view_proj, 0.0, [SIZE, SIZE], glint)?;
     let shader = frame
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -336,7 +364,8 @@ fn render_with_core(
             [1000.0; 6],
             [glam::Vec3::Y, glam::Vec3::Y],
             linear,
-        );
+        )
+        .with_dynamic_lights(dynamic_lights);
         let skin = posed.then(|| entity_skin::SkinFrame {
             jobs: vec![entity_skin::SkinJob {
                 dst: 0,
@@ -486,7 +515,7 @@ void main() {
     ];
     let check = |core, expected: [u8; 4]| {
         let out =
-            render_with_core(&vertices, [4, 1], &pixels, Mat4::IDENTITY, false, core).unwrap();
+            render_with_core(&vertices, [4, 1], &pixels, Mat4::IDENTITY, 0.0, core, &[]).unwrap();
         let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
         let got = &out[at..at + 4];
         for (got, want) in got.iter().zip(expected) {
@@ -502,6 +531,69 @@ void main() {
     check(Some((&atlas, true, false)), [160, 128, 128, 255]);
     // The same colours in a linear frame; alpha remains coverage.
     check(Some((&atlas, false, true)), [91, 56, 56, 255]);
+}
+
+#[test]
+#[ignore = "daily"]
+fn core_item_receives_dynamic_block_light_in_uv2() {
+    use horizon_assets::resource_source::{Resource, ResourceSource};
+    let vertex = r#"
+in vec3 Position;
+in ivec2 UV2;
+out vec2 light;
+void main() {
+    gl_Position = vec4(Position, 1.0);
+    light = vec2(UV2) / 255.0;
+}
+"#;
+    let fragment = r#"
+in vec2 light;
+out vec4 fragColor;
+void main() { fragColor = vec4(light, 0.0, 1.0); }
+"#;
+    let pack = ResourceSource::indexed(
+        [("item.vsh", vertex), ("item.fsh", fragment)]
+            .map(|(name, source)| {
+                (
+                    format!("assets/minecraft/shaders/core/{name}"),
+                    Resource::bytes(source.as_bytes().to_vec()),
+                )
+            })
+            .into_iter()
+            .collect(),
+    );
+    let mut atlas = crate::hud::HudAtlas::boot();
+    atlas.model_shaders =
+        core_models::ModelShaders::load(&pack, &ResourceSource::indexed(Default::default()));
+    // All four corners are one block from the source. Blue distinguishes a native fallback.
+    let mut vertices = [[-0.6, -0.8], [0.6, -0.8], [0.6, 0.8], [-0.6, 0.8]].map(|[x, y]| Vertex {
+        pos: [x, y, 0.5],
+        light: 0x2030,
+        color: u32::MAX,
+        glint_uv: [1.0, CORE_ITEM_QUAD],
+        ..Vertex::zeroed()
+    });
+    let pixel = |vertices: &[Vertex], lights: &[[f32; 4]]| {
+        let pixels = render_with_core(
+            vertices,
+            [1, 1],
+            &[0, 0, 255, 255],
+            Mat4::IDENTITY,
+            0.0,
+            Some((&atlas, false, false)),
+            lights,
+        )
+        .unwrap();
+        let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+        pixels[at..at + 4].to_vec()
+    };
+    let torch = [[0.0, 0.0, 0.5, 14.0]];
+    assert_eq!(pixel(&vertices, &[]), [32, 48, 0, 255]);
+    assert_eq!(pixel(&vertices, &torch), [208, 48, 0, 255]);
+    for v in &mut vertices {
+        v.light = 0xf030;
+    }
+    assert_eq!(pixel(&vertices, &torch), [240, 48, 0, 255]);
 }
 
 /// Inputs for one offscreen prepared instance. Fields stay named so the draw is not a long argument list.
@@ -537,7 +629,7 @@ pub fn render_instance(draw: PreparedInstanceDraw<'_>) -> std::result::Result<Ve
         atlas,
         view_proj,
     } = draw;
-    let frame = software_frame(atlas_size, atlas, view_proj, 0.0, [SIZE, SIZE])?;
+    let frame = software_frame(atlas_size, atlas, view_proj, 0.0, [SIZE, SIZE], 0.0)?;
     let models = super::prepared_model::PreparedModels::create(
         &frame.device,
         &reuse::Reuse::default(),
@@ -879,6 +971,7 @@ pub fn render_hud(
         Mat4::IDENTITY,
         0.0,
         size,
+        0.0,
     )?;
     let sampler = frame.device.create_sampler(&Default::default());
     let mut hud = crate::hud::HudRenderer::new(
@@ -1027,7 +1120,7 @@ fn hand_halves(texel: [u8; 4], shader: &str, ranges: &[std::ops::Range<u32>]) ->
         mod_api::WorldDepth::Tested,
     )];
     let set = Pipelines::build(&registered, 1, |_| Ok(shader.to_owned())).unwrap();
-    let frame = software_frame([1, 1], &texel, Mat4::IDENTITY, 1.0, [SIZE, SIZE]).unwrap();
+    let frame = software_frame([1, 1], &texel, Mat4::IDENTITY, 1.0, [SIZE, SIZE], 0.0).unwrap();
     let vertices: Vec<Vertex> = [[-1.0, 0.0], [0.0, 1.0]]
         .into_iter()
         .flat_map(|[left, right]| {

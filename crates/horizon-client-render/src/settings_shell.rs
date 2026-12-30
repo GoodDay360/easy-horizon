@@ -19,7 +19,7 @@ use crate::{
     text::Text,
     ui,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// The screen's parts in GUI pixels. Down the left: the mark, the search
 /// field, the page list, and Undo and Done at the foot. On the right: the
@@ -310,6 +310,17 @@ fn register_tab(
     hover
 }
 
+fn fit_tab<'a>(atlas: &HudAtlas, label: &'a str, room: f32) -> Cow<'a, str> {
+    // Keep the localized separator and count intact. The narrator still gets the full title.
+    if atlas.font.width(label) <= room {
+        return Cow::Borrowed(label);
+    }
+    let (name, _) = name_and_value(label);
+    let suffix = &label[name.len()..];
+    let short = style::fit(atlas, &name, room - atlas.font.width(suffix));
+    Cow::Owned(format!("{short}{suffix}"))
+}
+
 /// A page in the page list: the open page on a plate with the accent's bar beside it, the
 /// others bare text. `has`: something to show under it.
 pub(crate) fn page_tab(
@@ -332,8 +343,19 @@ pub(crate) fn page_tab(
         (false, false) => style::muted(),
     };
     let ty = py + ((ph - 8.0) / 2.0).floor();
-    let name = Text::literal(style::fit(atlas, name, pw - 12.0));
-    batch.text_styled(atlas, &name, px + 8.0, ty, color, true);
+    // Keep a short count on a tab legible before resorting to an ellipsis.
+    let room = pw - 12.0;
+    let name = fit_tab(atlas, name, room / 0.875);
+    let scale = (room / atlas.font.width(&name)).min(1.0);
+    batch.text_styled_scaled(
+        atlas,
+        &Text::literal(name),
+        px + 8.0,
+        ty,
+        color,
+        true,
+        scale,
+    );
     if focused {
         style::ring(batch, atlas, rect, style::WHITE);
     }
@@ -517,6 +539,7 @@ pub(crate) struct RowView<'a> {
     pub(crate) slider: Option<f32>,
     /// Can be used now.
     pub(crate) live: bool,
+    pub(crate) inactive: bool,
     pub(crate) hover: bool,
     pub(crate) focused: bool,
     /// Its slider is being dragged.
@@ -545,6 +568,7 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         switch,
         slider,
         live,
+        inactive,
         hover,
         focused,
         held,
@@ -601,7 +625,11 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
             crate::widgets::outlined_by(target, rect);
         }
     }
-    let color = if live { style::WHITE } else { style::muted() };
+    let color = if live && !inactive {
+        style::WHITE
+    } else {
+        style::muted()
+    };
     let ty = y + ((style::ROW - 8.0) / 2.0).floor();
     let lit = live && (hover || held);
     let left = rect[0] + style::INSET;
@@ -612,8 +640,6 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
     } else {
         let value = value.unwrap_or_default();
         // A warning tag takes its room from the name, before the control.
-        let tag = tag.filter(|_| live);
-        let tag_w = tag.map_or(0.0, |tag| atlas.font.width(tag) + 6.0);
         // Where the control starts, and the value's text for a slider at rest.
         let start = match (switch, slider) {
             (Some(_), _) => right - style::CONTROL_H,
@@ -623,6 +649,11 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
                 None => right - style::value_w(atlas, value),
             },
         };
+        let tag = tag
+            .filter(|_| live)
+            .map(|t| style::fit(atlas, t, (start - left - 12.0) / 2.0));
+        let tag = tag.as_deref();
+        let tag_w = tag.map_or(0.0, |tag| atlas.font.width(tag) + 6.0);
         match (switch, slider) {
             (Some(on), _) => style::checkbox(batch, atlas, right, y, on, (lit, live)),
             (None, Some(position)) => {
@@ -1438,7 +1469,7 @@ pub(crate) struct Row<R> {
     pub(crate) chosen: Option<String>,
     /// Can be used now (a setting of a switch that is off can't).
     pub(crate) live: bool,
-    /// Why it can't be used now: shown in the strip, greyed, instead of what it does.
+    /// Why it is unavailable or has no effect. Only `live` controls input.
     pub(crate) why: Option<String>,
     /// What it costs, beside its name in the strip.
     pub(crate) cost: Option<style::Cost>,
@@ -1499,6 +1530,20 @@ impl<R> Row<R> {
     pub(crate) fn blocked(mut self, why: Option<String>) -> Self {
         self.live = why.is_none();
         self.why = why;
+        self
+    }
+    /// Explain an ineffective choice without disabling the control.
+    pub(crate) fn inactive(mut self, reason: Option<&str>) -> Self {
+        if let Some(reason) = reason {
+            let tag = lang::get("Inactive");
+            self.why = Some(crate::widgets::join_for_narration(&[
+                &tag,
+                &lang::get(reason),
+            ]));
+            if self.value == Value::Switch(true) {
+                self.tag = Some(tag);
+            }
+        }
         self
     }
     pub(crate) fn cost(mut self, cost: style::Cost) -> Self {
@@ -2194,10 +2239,14 @@ impl<S: Screen> Shell<S> {
             return list;
         };
         let pages: Vec<S::Page> = listed[section..].iter().map(|p| p.id).collect();
-        let names: Vec<String> = listed[section..].iter().map(|p| p.name.clone()).collect();
+        let mut names: Vec<String> = listed[section..].iter().map(|p| p.name.clone()).collect();
         let shown = pages.iter().position(|&p| Some(p) == list.lit).unwrap_or(0);
         let row = cols.page(list.used);
         list.used += 1;
+        let room = row[2] - 2.0 * tabs::collapsed_inset(atlas);
+        if let Cow::Owned(short) = fit_tab(atlas, &names[shown], room) {
+            names[shown] = short;
+        }
         let mut strip = tabs::collapsed(atlas, &names, shown, row);
         // While searching, the arrows skip the pages with no matches.
         let prev = pages[..shown].iter().rev().find(|&&p| self.has(p, view));
@@ -2533,6 +2582,9 @@ impl<S: Screen> Shell<S> {
     /// its shared one, else what the row does. A row's own `chosen` outranks the binding's note
     /// except while it waits, so a binding can say why it has no button (the radial opener).
     fn strip_text(&self, row: &Row<S::Row>) -> String {
+        if let Some(why) = &row.why {
+            return why.clone();
+        }
         let waits = self.waits(row);
         if let (Some(chosen), false) = (&row.chosen, waits) {
             return chosen.clone();
@@ -2633,6 +2685,7 @@ impl<S: Screen> Shell<S> {
                 _ => None,
             },
             live: row.live,
+            inactive: row.why.is_some(),
             hover,
             focused,
             held,
@@ -2670,7 +2723,7 @@ impl<S: Screen> Shell<S> {
         let left = x + DOCK_INSET;
         let top = y + DOCK_NAME_Y;
         let row = described.map(|i| &view.rows[i]);
-        let why = row.and_then(|row| row.why.as_deref().filter(|_| !row.live));
+        let why = row.and_then(|row| row.why.as_deref());
         // What the choice under the pointer does, else what the row does.
         let said = row.map(|row| choice.map_or_else(|| self.strip_text(row), str::to_owned));
         let (name, about, warning) = match (row, &said) {
