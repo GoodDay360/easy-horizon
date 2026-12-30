@@ -93,7 +93,7 @@ jobs:
         shell: bash
         working-directory: launcher
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The version, from the draft's tag
         run: |
           if [[ "$TAG" == launcher@* ]]; then
@@ -155,7 +155,7 @@ jobs:
             [ -e "$f" ] && mv "$f" "out/easy-horizon-${f#out/horizon-launcher-}"
           done
           ls -l out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: launcher-${{ matrix.name }}
           path: launcher/out/*
@@ -167,7 +167,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: rust
         run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
@@ -179,7 +179,7 @@ jobs:
         run: |
           mkdir -p wasm-std
           cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wasm-std
           path: wasm-std/horizon-wasm-std.wasm
@@ -202,8 +202,8 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: wasm-std
           path: wasm-std
@@ -260,7 +260,7 @@ jobs:
           tar -C pkg --owner=0 --group=0 -czf "out/$name.tar.gz" "$name"
           tar -tvzf "out/$name.tar.gz"
           ls -l out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: server-linux-arm32
           path: out/*
@@ -274,22 +274,22 @@ jobs:
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: tools/ci/sign_release.sh
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: launcher-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         # The ARM server goes in when its job built it; the launcher release never waits on it.
         if: needs.server-linux-arm32.result == 'success'
         with:
           name: server-linux-arm32
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: graph
@@ -323,15 +323,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
       - name: Build the graph
         run: |
           uv tool install graphifyy
           graphify update .
           gzip -9 -c graphify-out/graph.json > graph.json.gz
       - name: Keep as run artifact (the publish job attaches it)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: graph
           path: graph.json.gz
