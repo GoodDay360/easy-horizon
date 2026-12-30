@@ -179,14 +179,21 @@ impl Drop for DaemonLock {
     }
 }
 
-fn lock_holder(status: &Path) -> Option<u32> {
-    fs::read_to_string(lock_path(status))
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-}
+/// The running helper holds an OS lock on the lock file. The OS releases it when the helper
+/// ends, however it ends, so a PID left in the file after a crash or reboot (and reused by
+/// another process since) never looks like a live helper.
+struct HelperLock(#[allow(dead_code)] fs::File);
 
 fn lock_held(status: &Path) -> bool {
-    lock_holder(status).is_some_and(process_alive)
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path(status))
+    else {
+        return false;
+    };
+    // A successful probe lock is released again when `file` drops.
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
 /// Serialises config read-modify-write between the launcher and the tunnel helper, so saving
@@ -219,37 +226,31 @@ fn lock_config(config: &Path) -> Option<DaemonLock> {
     None
 }
 
-fn acquire_lock(status: &Path) -> Result<Option<DaemonLock>, String> {
+fn acquire_lock(status: &Path) -> Result<Option<HelperLock>, String> {
     let path = lock_path(status);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    for _ in 0..2 {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                return Ok(Some(DaemonLock(path)));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let old = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                if old != 0 && old != std::process::id() && process_alive(old) {
-                    return Ok(None);
-                }
-                let _ = fs::remove_file(&path);
-            }
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None), // another helper is running
+        Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
     }
-    Err(format!("Could not lock {}", path.display()))
+    // The PID is only for people reading the folder; liveness comes from the lock itself.
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "{}", std::process::id());
+    Ok(Some(HelperLock(file)))
 }
 
 fn daemon_status_alive(status: &RuntimeStatus) -> bool {
-    status.pid != 0
-        && lock_holder(&status_path()) == Some(status.pid)
-        && process_alive(status.pid)
+    status.pid != 0 && process_alive(status.pid) && lock_held(&status_path())
 }
 
 /// Clears a stale status and lock file when no helper process holds the lock.
@@ -948,6 +949,31 @@ mod tests {
             },
             config.active.as_ref().unwrap()
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_lock_naming_a_reused_pid_does_not_block_a_new_helper() {
+        let dir = std::env::temp_dir().join(format!(
+            "easy-cloudflare-tunnel-lock-test-{}-{}",
+            std::process::id(),
+            TOKENS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("runtime.json");
+        // A helper that died without cleaning up, whose PID now belongs to a live process.
+        fs::write(lock_path(&status), format!("{}\n", std::process::id())).unwrap();
+        assert!(!lock_held(&status));
+
+        let lock = acquire_lock(&status)
+            .unwrap()
+            .expect("a stale lock is taken over");
+        assert!(lock_held(&status));
+        assert!(acquire_lock(&status).unwrap().is_none());
+
+        drop(lock);
+        assert!(!lock_held(&status));
         let _ = fs::remove_dir_all(&dir);
     }
 }
